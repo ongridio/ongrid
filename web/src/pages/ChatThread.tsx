@@ -1,4 +1,5 @@
-import { generationStatus, modelSelectionForCatalog, type GenerationProgress } from '@/api/chat';
+import { modelSelectionForCatalog } from '@/api/chat';
+import { GenerationStatus, useGenerationPhase } from '@/components/GenerationStatus';
 import { useAssistantPage } from '@/lib/assistantPage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
@@ -55,7 +56,7 @@ export default function ChatThreadPage() {
   const sessionAgentID = sessionMeta?.agent_id;
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [progress, setProgress] = useState<GenerationProgress>();
+  const [progress, setProgress] = useGenerationPhase();
   const [partial, setPartial] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -175,7 +176,7 @@ export default function ChatThreadPage() {
     setLoading(true);
     sentInitialRef.current = false;
     stickToBottomRef.current = true;
-  }, [sessionId]);
+  }, [sessionId, setProgress]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -386,6 +387,7 @@ export default function ChatThreadPage() {
           },
           onToolStart: (t) => {
             if (activeSessionRef.current !== turnSessionID) return;
+            setProgress(undefined);
             const card: ChatMessage = {
               id: toolCardId(t.tool_call_id),
               role: 'tool',
@@ -493,6 +495,7 @@ export default function ChatThreadPage() {
           },
           onDone: () => {
             if (activeSessionRef.current !== turnSessionID) return;
+            setProgress(undefined);
             invalidateChatSessions();
           },
           onError: (err) => {
@@ -578,7 +581,7 @@ export default function ChatThreadPage() {
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0.2s' }} />
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0.4s' }} />
         </span>
-        <span>{progress ? generationStatus(progress, tr) : tr('正在分析…', 'Analyzing…')}</span>
+        {progress ? <GenerationStatus progress={progress} /> : <span>{tr('正在分析…', 'Analyzing…')}</span>}
         <span className="text-text-muted">·</span>
         <kbd className="rounded border border-border px-1 text-[10px] text-text-muted">Esc</kbd>
         <span className="text-text-muted">{tr('停止', 'stop')}</span>

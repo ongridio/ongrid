@@ -6,7 +6,8 @@ import { MessageBubble } from '@/components/MessageBubble';
 import { Button, EmptyState, Textarea } from '@/components/ui';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui/Dialog';
 import { useDialogs } from '@/components/ui/useDialogs';
-import { generationStatus, modelSelectionForCatalog, createSession, deleteSession, getMessages, listModels, listSessions, RejectedChatTurnError, streamMessage, updateSessionModel, type ContextUsage, type ChatMessage, type ChatSession, type ModelCatalog, type ModelSelection } from '@/api/chat';
+import { modelSelectionForCatalog, createSession, deleteSession, getMessages, listModels, listSessions, RejectedChatTurnError, streamMessage, updateSessionModel, type ContextUsage, type ChatMessage, type ChatSession, type ModelCatalog, type ModelSelection } from '@/api/chat';
+import { GenerationStatus, useGenerationPhase } from '@/components/GenerationStatus';
 import { ApiError } from '@/api/client';
 import { useI18n } from '@/i18n/locale';
 import { useAssistantSource, type AssistantPage } from '@/lib/assistantPage';
@@ -50,6 +51,7 @@ function FloatingAssistant() {
   const selectedModel = modelSelectionForCatalog(model ?? (catalog?.default?.provider && catalog.default.model ? catalog.default : null), catalog?.providers ?? []);
   const locked = busy || savingModel;
   const [status, setStatus] = useState('');
+  const [progress, setProgress] = useGenerationPhase();
   const [approval, setApproval] = useState('');
   const [error, setError] = useState('');
   const [unsupported, setUnsupported] = useState(false);
@@ -96,7 +98,7 @@ function FloatingAssistant() {
   }, [isHome]);
   useEffect(() => {
     if (open && scroller.current) scroller.current.scrollTop = messages.length ? scroller.current.scrollHeight : 0;
-  }, [open, history, messages, status]);
+  }, [open, history, messages, status, progress]);
   useEffect(() => {
     if (!open) { setHistory(false); setExpanded(false); }
     else if (!history && !narrow) input.current?.focus();
@@ -140,6 +142,7 @@ function FloatingAssistant() {
   }
   function clear() {
     setModel(null); setWebSearch(false);
+    setProgress(undefined);
     setContextUsage(undefined); setSessionVersion(undefined); setSessionId(''); setAnchor(null); setDraft(''); setMessages([]); setError(''); setStatus(''); setUncertain(false); setApproval('');
   }
   async function startNew() {
@@ -199,13 +202,14 @@ function FloatingAssistant() {
         onContextUsage: setContextUsage,
         onProgress: event => {
           if (controller.signal.aborted) return;
-          setStatus(generationStatus(event, tr));
+          setStatus('');
+          setProgress(event);
           if (event.text) { partial += event.text; updateAnswer(partial); }
         },
-        onAssistant: e => { partial = ''; if (e.content) updateAnswer(e.content); },
-        onToolStart: tool => setStatus(tr('正在调用 ', 'Using ') + tool.name),
-        onApprovalPending: e => { setApproval(e.approval_id); setStatus(tr('等待审批', 'Waiting for approval')); },
-        onDone: reply => { completed = true; if (reply.assistant_message?.content) updateAnswer(reply.assistant_message.content); },
+        onAssistant: e => { setProgress(undefined); partial = ''; if (e.content) updateAnswer(e.content); },
+        onToolStart: tool => { setProgress(undefined); setStatus(tr('正在调用 ', 'Using ') + tool.name); },
+        onApprovalPending: e => { setProgress(undefined); setApproval(e.approval_id); setStatus(tr('等待审批', 'Waiting for approval')); },
+        onDone: reply => { setProgress(undefined); completed = true; if (reply.assistant_message?.content) updateAnswer(reply.assistant_message.content); },
         onError: err => { throw err; },
       }, { locale, ...selectedModel, webSearchEnabled: webSearch }, controller.signal);
       if (!completed) throw new Error(tr('连接中断，请在完整会话核对结果。', 'Connection interrupted. Check the full conversation for the result.'));
@@ -225,6 +229,7 @@ function FloatingAssistant() {
       unregisterChatTurnController(sid, controller);
       active.current = null;
       if (transferred.current) { transferred.current = false; clear(); }
+      setProgress(undefined);
       setBusy(false);
       if (!controller.signal.aborted) { setStatus(''); setApproval(''); invalidateChatSessions(); }
     }
@@ -284,7 +289,7 @@ function FloatingAssistant() {
             </div>)}
           </div>
           <div className="px-4">
-          {status && <div role="status" className="mt-3 flex items-center gap-2 text-xs text-text-muted"><Loader2 size={13} className="animate-spin"/>{status}</div>}
+          {(progress || status) && <div role="status" className="mt-3 flex items-center gap-2 text-xs text-text-muted"><Loader2 size={13} className="animate-spin"/>{progress ? <GenerationStatus progress={progress} /> : status}</div>}
           {approval && <Button variant="link" onClick={() => {navigate('/approvals/' + encodeURIComponent(approval)); setOpen(false);}}>{tr('查看待审批操作', 'Review pending approval')}</Button>}
           {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
           {uncertain && <Button variant="link" onClick={fullChat}>{tr('在完整会话核对结果', 'Check result in full conversation')}</Button>}
