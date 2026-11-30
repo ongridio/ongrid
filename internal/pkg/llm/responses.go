@@ -34,6 +34,22 @@ type responsesTransport struct {
 	models sync.Map
 }
 
+func supportsZhipuToolStream(host, model string) bool {
+	if host != "open.bigmodel.cn" && host != "api.z.ai" {
+		return false
+	}
+	version, ok := strings.CutPrefix(strings.ToLower(model), "glm-")
+	if !ok {
+		return false
+	}
+	family, _, _ := strings.Cut(version, "-")
+	switch family {
+	case "4.6", "4.7", "5", "5.1", "5.2", "5.3":
+		return true
+	}
+	return false
+}
+
 func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !strings.HasSuffix(req.URL.Path, "/chat/completions") || req.Body == nil {
 		return t.base.RoundTrip(req)
@@ -66,6 +82,11 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// A chat may switch providers. Never send opaque Responses state as a
 	// DeepSeek reasoning string (or as an unknown Chat Completions field).
 	clean := chat
+	stream := streamFrom(req)
+	if stream != nil {
+		clean.Stream = true
+		clean.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+	}
 	// Chat Completions rejects tool_choice without tools; Responses accepts
 	// it and uses it to forbid tools inferred from history.
 	if len(clean.Tools) == 0 {
@@ -79,8 +100,15 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	// Switch-only and hybrid providers must not receive an invented effort value.
 	var payload any = clean
+	// Zhipu buffers function arguments by default even when text is streamed.
+	if stream != nil && len(clean.Tools) > 0 && supportsZhipuToolStream(req.URL.Hostname(), clean.Model) {
+		payload = struct {
+			openai.ChatCompletionRequest
+			ToolStream bool `json:"tool_stream"`
+		}{clean, true}
+	}
 	if (capability.Mode == ReasoningThinkingMode || capability.Mode == ReasoningHybridMode || capability.Mode == ReasoningAdaptiveMode) && chat.ReasoningEffort != "" {
-		wire, err := json.Marshal(clean)
+		wire, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
@@ -119,6 +147,11 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 		if err != nil {
 			return resp, err
 		}
+		if stream != nil && resp.StatusCode == http.StatusOK && isEventStream(resp) {
+			if err := readChatStream(resp, stream); err != nil {
+				return nil, err
+			}
+		}
 		return preserveChatExtras(resp, chat.Model)
 	}
 	body, err := io.ReadAll(resp.Body)
@@ -148,6 +181,9 @@ func requestWithJSON(original *http.Request, value any) (*http.Request, error) {
 		return nil, err
 	}
 	req := original.Clone(original.Context())
+	if streamFrom(original) != nil {
+		req.Header.Set("Accept", "text/event-stream, application/json")
+	}
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.ContentLength = int64(len(body))
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
@@ -202,6 +238,9 @@ func (t *responsesTransport) roundTripResponses(original *http.Request, chat ope
 		}
 	}
 	payload := map[string]any{"model": chat.Model, "input": input, "store": false, "include": []string{"reasoning.encrypted_content"}}
+	if streamFrom(original) != nil {
+		payload["stream"] = true
+	}
 	if limit := max(chat.MaxTokens, chat.MaxCompletionTokens); limit > 0 {
 		payload["max_output_tokens"] = limit
 	}
@@ -229,6 +268,11 @@ func (t *responsesTransport) roundTripResponses(original *http.Request, chat ope
 	resp, err := t.base.RoundTrip(request)
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, err
+	}
+	if stream := streamFrom(original); stream != nil && isEventStream(resp) {
+		if err := readResponsesStream(resp, stream); err != nil {
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	var result struct {

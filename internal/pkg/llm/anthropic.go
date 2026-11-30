@@ -106,6 +106,9 @@ func (t *responsesTransport) roundTripAnthropic(original *http.Request, chat ope
 	}
 	// Preserve the native default for callers without an explicit output budget.
 	payload := map[string]any{"model": chat.Model, "messages": messages, "max_tokens": 8192}
+	if streamFrom(original) != nil {
+		payload["stream"] = true
+	}
 	if limit := max(chat.MaxTokens, chat.MaxCompletionTokens); limit > 0 {
 		payload["max_tokens"] = limit
 	}
@@ -156,6 +159,11 @@ func (t *responsesTransport) roundTripAnthropic(original *http.Request, chat ope
 	resp, err := t.base.RoundTrip(request)
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, err
+	}
+	if stream := streamFrom(original); stream != nil && isEventStream(resp) {
+		if err := readAnthropicStream(resp, stream); err != nil {
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	var result struct {

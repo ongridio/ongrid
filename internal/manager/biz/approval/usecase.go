@@ -11,16 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
-	resultmodel "github.com/ongridio/ongrid/internal/manager/model/toolresult"
-	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	model "github.com/ongridio/ongrid/internal/manager/model/approval"
+	resultmodel "github.com/ongridio/ongrid/internal/manager/model/toolresult"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
 // Repo is the persistence contract.
@@ -111,6 +111,13 @@ func (u *Usecase) Propose(ctx context.Context, in ProposeInput) (*model.Approval
 		PayloadJSON: string(payload), Source: src, SessionID: in.SessionID,
 		Status: model.StatusPending, ProposedBy: in.ProposedBy,
 	}
+	if a.Source == model.SourceAgent && a.SessionID != "" && u.results != nil {
+		enabled, known := toolcapture.StorageMode(ctx)
+		if !known {
+			enabled = u.results.StorageEnabled(ctx)
+		}
+		a.StoreToolResult = enabled
+	}
 	if err := u.repo.Create(ctx, a); err != nil {
 		return nil, err
 	}
@@ -138,18 +145,21 @@ func (u *Usecase) Approve(ctx context.Context, approverID uint64, id string) (*m
 		return nil, err
 	}
 
-	if u.results != nil {
-		proposed, err := u.repo.Get(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if proposed.Source == model.SourceAgent && proposed.SessionID != "" {
-			if err = u.results.Preflight(ctx, toolresult.Scope{SessionID: proposed.SessionID, UserID: proposed.ProposedBy}); err != nil {
-				return nil, fmt.Errorf("result storage unavailable; approval was not executed: %w", err)
-			}
-		}
+	proposed, err := u.repo.Get(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	ctx = toolcapture.WithState(ctx)
+	storeResult := proposed.StoreToolResult && proposed.Source == model.SourceAgent && proposed.SessionID != ""
+	ctx = toolcapture.WithStorageMode(ctx, storeResult)
+	if storeResult {
+		if u.results == nil {
+			return nil, fmt.Errorf("result storage unavailable; approval was not executed")
+		}
+		if err = u.results.Preflight(ctx, toolresult.Scope{SessionID: proposed.SessionID, UserID: proposed.ProposedBy}); err != nil {
+			return nil, fmt.Errorf("result storage unavailable; approval was not executed: %w", err)
+		}
+		ctx = toolcapture.WithState(ctx)
+	}
 	now := time.Now().UTC()
 	if err := u.repo.Decide(ctx, id, map[string]any{
 		"status": model.StatusApproved, "approved_by": approverID, "decided_at": now,
@@ -182,7 +192,7 @@ func (u *Usecase) Approve(ctx context.Context, approverID uint64, id string) (*m
 		res = string(payload)
 	}
 
-	if u.results != nil && a.Source == model.SourceAgent && a.SessionID != "" {
+	if storeResult {
 		until := time.Now().UTC().Add(90 * 24 * time.Hour)
 		res = u.results.Capture(ctx, toolresult.Scope{SessionID: a.SessionID, UserID: a.ProposedBy}, "approval:"+a.ID, a.Kind, res, runErr, []resultmodel.Reference{{Kind: "approval", ID: a.ID, RetainUntil: &until}})
 		_, a.ResultID, _ = toolcapture.Get(ctx)

@@ -1,4 +1,4 @@
-import { modelSelectionForCatalog } from '@/api/chat';
+import { generationStatus, modelSelectionForCatalog, type GenerationProgress } from '@/api/chat';
 import { useAssistantPage } from '@/lib/assistantPage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
@@ -55,6 +55,8 @@ export default function ChatThreadPage() {
   const sessionAgentID = sessionMeta?.agent_id;
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [progress, setProgress] = useState<GenerationProgress>();
+  const [partial, setPartial] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -165,6 +167,8 @@ export default function ChatThreadPage() {
     abortRef.current = controller;
     const sessionSubmitting = controller !== null;
     submittingRef.current = sessionSubmitting;
+    setProgress(undefined);
+    setPartial('');
     setSubmitting(sessionSubmitting);
     setError(null);
     setMessages([]);
@@ -284,7 +288,7 @@ export default function ChatThreadPage() {
     if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, partial]);
 
   // onScrollerScroll updates stickToBottomRef from the user's actual
   // position. 120px slack tolerates "almost at bottom" without losing
@@ -342,8 +346,15 @@ export default function ChatThreadPage() {
         content,
         {
           onContextUsage: usage => setMeter({id:sessionId, usage}),
+          onProgress: (event) => {
+            if (activeSessionRef.current !== turnSessionID || ac.signal.aborted) return;
+            setProgress(event);
+            if (event.text) setPartial(text => text + event.text);
+          },
           onAssistant: (e) => {
             if (activeSessionRef.current !== turnSessionID) return;
+            setProgress(undefined);
+            setPartial('');
             // Tool-only turn (no text, agent is just dispatching tools);
             // suppress the bubble entirely.
             if (!e.content || e.content.length === 0) return;
@@ -525,6 +536,8 @@ export default function ChatThreadPage() {
       unregisterChatTurnController(turnSessionID, ac);
       if (activeSessionRef.current === turnSessionID) {
         submittingRef.current = false;
+        setProgress(undefined);
+        setPartial('');
         setSubmitting(false);
       }
       if (abortRef.current === ac) abortRef.current = null;
@@ -557,18 +570,18 @@ export default function ChatThreadPage() {
     });
   }
 
-  function ThinkingIndicator() {
+  function renderThinkingIndicator() {
     return (
-      <div className="flex items-center gap-2 text-[11px] text-zinc-600">
+      <div className="flex items-center gap-2 text-[11px] text-text-muted">
         <span className="inline-flex gap-0.5">
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0s' }} />
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0.2s' }} />
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0.4s' }} />
         </span>
-        <span>{tr('正在分析…', 'Analyzing…')}</span>
-        <span className="text-zinc-700">·</span>
-        <kbd className="rounded border border-zinc-700 px-1 text-[10px] text-zinc-500">Esc</kbd>
-        <span className="text-zinc-600">{tr('停止', 'stop')}</span>
+        <span>{progress ? generationStatus(progress, tr) : tr('正在分析…', 'Analyzing…')}</span>
+        <span className="text-text-muted">·</span>
+        <kbd className="rounded border border-border px-1 text-[10px] text-text-muted">Esc</kbd>
+        <span className="text-text-muted">{tr('停止', 'stop')}</span>
       </div>
     );
   }
@@ -690,6 +703,7 @@ export default function ChatThreadPage() {
                 />
               ))
             )}
+            {submitting && partial && <div className="whitespace-pre-wrap break-words text-sm">{partial}</div>}
             {submitting &&
               (awaitingApproval ? (
                 // HLD-021: cloud_bash blocks server-side while it waits for the
@@ -700,7 +714,7 @@ export default function ChatThreadPage() {
                   <span>{tr('等待你确认…', 'Waiting for your confirmation…')}</span>
                 </div>
               ) : (
-                <ThinkingIndicator />
+                renderThinkingIndicator()
               ))}
             {error && (
               <div

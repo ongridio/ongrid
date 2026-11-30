@@ -29,11 +29,11 @@ func (r *Repo) Recover(ctx context.Context) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer func() { r.usageKnown = false }()
-	if err := os.MkdirAll(r.root, 0o700); err != nil {
-		return 0, err
-	}
 	count := 0
 	err := filepath.WalkDir(r.root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if path == r.root && errors.Is(walkErr, fs.ErrNotExist) {
+			return nil // A fresh installation has no saved results to recover.
+		}
 		if walkErr != nil {
 			return walkErr
 		}

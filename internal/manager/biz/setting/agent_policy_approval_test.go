@@ -108,3 +108,24 @@ func TestAgentCommandPolicyApprovalUpdatesAcrossManagers(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentToolResultStorageOptIn(t *testing.T) {
+	ctx := t.Context()
+	repo := newFakeRepo()
+	first, second := New(repo, nil), New(repo, nil)
+	key := model.KeyAgentToolResultStorageEnabled
+	if second.AgentToolResultStorageEnabled(ctx) || New(policyApprovalErrorRepo{}, nil).AgentToolResultStorageEnabled(ctx) {
+		t.Fatal("missing or unreadable setting enabled capture")
+	}
+	for _, v := range []string{"true", "false"} {
+		if err := first.Set(ctx, model.CategoryAgent, key, v, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := second.AgentToolResultStorageEnabled(ctx); got != (v == "true") {
+			t.Fatalf("other manager did not observe %q", v)
+		}
+	}
+	if err := first.Set(ctx, model.CategoryAgent, key, "enabled", false); err == nil {
+		t.Fatal("accepted invalid opt-in")
+	}
+}

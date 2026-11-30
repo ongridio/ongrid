@@ -287,7 +287,7 @@ func (u *Usecase) CallToolRevision(ctx context.Context, serverName, toolName str
 	if res.IsError {
 		return "", fmt.Errorf("mcp tool %s/%s reported error: %s", serverName, toolName, res.TextContent())
 	}
-	return res.TextContent(), nil
+	return res.ModelContent(ctx)
 }
 
 // Revision returns an opaque identity without exposing resolved credentials.

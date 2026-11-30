@@ -345,8 +345,8 @@ export default function SettingsAgent() {
         </div>
         <p className="mb-4 text-xs leading-relaxed text-zinc-500">
           {tr(
-            '设置助理和工作流 LLM（单次）节点的请求超时，也用作巡检报告的总生成窗口。默认 120 秒；工作流智能体节点和工具的专用超时保持不变。',
-            'Sets the request timeout for assistant LLM calls and workflow LLM nodes, plus the total inspection-report generation window. Defaults to 120 seconds; workflow agent nodes and tools keep their own timeouts.',
+            '默认 120 秒。流式聊天等待首段输出和后续输出的最长空闲时间均使用此值。工作流 LLM 节点使用它作为请求超时，巡检报告使用它作为总生成时限。',
+            'Defaults to 120 seconds. Streaming chat uses this idle timeout for the first and subsequent output. Workflow LLM nodes use it as a request timeout and inspection reports as a total generation limit.',
           )}
         </p>
         {loading ? (

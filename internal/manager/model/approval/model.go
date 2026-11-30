@@ -17,6 +17,8 @@ import (
 
 // Approval is one pending/decided dangerous action.
 type Approval struct {
+	// StoreToolResult freezes the originating turn's Labs selection while approval is pending.
+	StoreToolResult     bool       `gorm:"default:false" json:"-"`
 	ResultID            string     `gorm:"type:char(36);column:result_id;index" json:"result_id,omitempty"`
 	ExecutionOwner      string     `gorm:"size:64" json:"-"`
 	ExecutionLeaseUntil *time.Time `gorm:"index" json:"execution_lease_until,omitempty"`

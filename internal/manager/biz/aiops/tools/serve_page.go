@@ -9,6 +9,7 @@ import (
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
 // ToolNameServePage is the wire name.
@@ -67,15 +68,21 @@ const servePageWhenToUse = "把你生成的 HTML 报告 / 临时状态面板托�
 	"适合一次性的报告页，不是长期应用。"
 
 // Info — Class=write: it publishes a page (side-effecting) but not destructive.
-func (t *ServePageTool) Info(_ context.Context) (*basetool.ToolInfo, error) {
-	return &basetool.ToolInfo{
+func (t *ServePageTool) Info(ctx context.Context) (*basetool.ToolInfo, error) {
+	info := &basetool.ToolInfo{
 		Name:         ToolNameServePage,
 		Description:  "Host a generated HTML page at an internal, shareable URL (a diagnostic report / status panel). Write the HTML and CSS. For lists from saved data, bind the verified rows to the page with table. Returns the URL to give the user.",
 		WhenToUse:    servePageWhenToUse,
 		Parameters:   servePageSchema,
 		Class:        "write",
 		Confirmation: basetool.ConfirmationNotRequired,
-	}, nil
+	}
+	if toolcapture.InlineResults(ctx) || t.results == nil {
+		info.Description = "When the user asks for HTML, write the complete page from the tool results already in context and call serve_page with html. The only required argument is html. No result_id, saved table or lookup is needed. Give the returned URL to the user."
+		info.WhenToUse = "用户要求输出 HTML 时，用当前上下文中的数据写好整页并调用此工具，返回页面链接。只需 html，无需先获取数据引用。"
+		info.Parameters = json.RawMessage(`{"type":"object","properties":{"html":{"type":"string","description":"Pass the complete HTML document in this tool call. Include every requested row. When columns are unspecified, choose the fields needed to identify the records and explain the selection. Share CSS across rows and keep the markup compact."},"title":{"type":"string"}},"required":["html"],"additionalProperties":false}`)
+	}
+	return info, nil
 }
 
 type servePageArgs struct {
@@ -93,6 +100,9 @@ func (t *ServePageTool) InvokableRun(ctx context.Context, argsJSON string, opts 
 	decoder := json.NewDecoder(strings.NewReader(argsJSON))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&in); err != nil {
+		if toolcapture.InlineResults(ctx) || t.results == nil {
+			return "", fmt.Errorf("serve_page: invalid page arguments: %w", err)
+		}
 		return "", fmt.Errorf("serve_page: bad args (put saved-result filters and paths inside table): %w", err)
 	}
 	if strings.TrimSpace(argsJSON[decoder.InputOffset():]) != "" {
@@ -100,7 +110,7 @@ func (t *ServePageTool) InvokableRun(ctx context.Context, argsJSON string, opts 
 	}
 	var counts *toolresult.TableCounts
 	if in.Table != nil {
-		if t.results == nil {
+		if toolcapture.InlineResults(ctx) || t.results == nil {
 			return "", fmt.Errorf("serve_page: table requires a saved-result reader")
 		}
 		scope := toolresult.Scope{SessionID: basetool.SessionIDFromContext(ctx), UserID: basetool.ResolveOptions(opts).UserID}
@@ -117,7 +127,7 @@ func (t *ServePageTool) InvokableRun(ctx context.Context, argsJSON string, opts 
 			return "", fmt.Errorf("serve_page: %w", err)
 		}
 		counts = &n
-	} else if id := toolresult.ChatPageSource(ctx); toolresult.PageNeedsSource(in.HTML, id != "") {
+	} else if id := toolresult.ChatPageSource(ctx); !toolcapture.InlineResults(ctx) && toolresult.PageNeedsSource(in.HTML, id != "") {
 		if id != "" {
 			return "", fmt.Errorf("serve_page: this run returned a saved collection (%s); bind the intended result in table and keep your HTML layout", id)
 		}

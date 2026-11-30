@@ -6,7 +6,7 @@ import { MessageBubble } from '@/components/MessageBubble';
 import { Button, EmptyState, Textarea } from '@/components/ui';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui/Dialog';
 import { useDialogs } from '@/components/ui/useDialogs';
-import { modelSelectionForCatalog, createSession, deleteSession, getMessages, listModels, listSessions, RejectedChatTurnError, streamMessage, updateSessionModel, type ContextUsage, type ChatMessage, type ChatSession, type ModelCatalog, type ModelSelection } from '@/api/chat';
+import { generationStatus, modelSelectionForCatalog, createSession, deleteSession, getMessages, listModels, listSessions, RejectedChatTurnError, streamMessage, updateSessionModel, type ContextUsage, type ChatMessage, type ChatSession, type ModelCatalog, type ModelSelection } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { useI18n } from '@/i18n/locale';
 import { useAssistantSource, type AssistantPage } from '@/lib/assistantPage';
@@ -194,9 +194,15 @@ function FloatingAssistant() {
       setMessages(old => [...old, { id: 'user-' + old.length, role: 'user', content: question }, { id: 'reply-' + old.length, role: 'assistant' }]); setDraft(''); posted = true;
       setStatus(tr('助理正在分析…', 'Analyzing…'));
       let completed = false;
+      let partial = '';
       await streamMessage(sid, question, {
         onContextUsage: setContextUsage,
-        onAssistant: e => { if (e.content) updateAnswer(e.content); },
+        onProgress: event => {
+          if (controller.signal.aborted) return;
+          setStatus(generationStatus(event, tr));
+          if (event.text) { partial += event.text; updateAnswer(partial); }
+        },
+        onAssistant: e => { partial = ''; if (e.content) updateAnswer(e.content); },
         onToolStart: tool => setStatus(tr('正在调用 ', 'Using ') + tool.name),
         onApprovalPending: e => { setApproval(e.approval_id); setStatus(tr('等待审批', 'Waiting for approval')); },
         onDone: reply => { completed = true; if (reply.assistant_message?.content) updateAnswer(reply.assistant_message.content); },

@@ -117,6 +117,8 @@ type Usage struct {
 // "zhipu", "gemini"). Empty → router uses the default provider. The
 // non-multi-provider single-client path ignores Provider.
 type ChatReq struct {
+	onProgress      func(GenerationProgress)
+	idleTimeout     time.Duration
 	MaxOutput       int
 	ReasoningEffort string
 	Model           string
@@ -130,8 +132,9 @@ type ChatReq struct {
 
 // ChatResp is the output of Client.Chat.
 type ChatResp struct {
-	Assistant Message // role=assistant; may have empty Content + non-empty ToolCalls
-	Usage     Usage
+	Assistant    Message // role=assistant; may have empty Content + non-empty ToolCalls
+	Usage        Usage
+	FinishReason string
 }
 
 // BudgetChecker gates Chat requests against a token budget. Called with an
@@ -168,12 +171,16 @@ type timeoutClient struct {
 }
 
 func (c timeoutClient) Chat(ctx context.Context, req ChatReq) (*ChatResp, error) {
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline && req.onProgress == nil {
 		return c.inner.Chat(ctx, req)
 	}
 	timeout := c.provider(ctx)
 	if timeout <= 0 {
 		timeout = defaultTimeout
+	}
+	if req.onProgress != nil {
+		req.idleTimeout = timeout
+		return c.inner.Chat(ctx, req)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -457,9 +464,17 @@ func (c *openaiClient) Chat(ctx context.Context, req ChatReq) (result *ChatResp,
 		tracing.RecordAgentContent(span, "input.value", sdkReq.Messages)
 	}
 
-	// 3. Bound ctx to cfg.Timeout if caller provided no deadline.
+	// Streaming calls renew their idle timeout on model output. Other calls retain their deadline.
 	callCtx := ctx
-	if _, ok := ctx.Deadline(); !ok {
+	if req.onProgress != nil {
+		idle := req.idleTimeout
+		if idle <= 0 {
+			idle = c.cfg.Timeout
+		}
+		var stop func()
+		callCtx, stop = withGenerationStream(ctx, idle, req.onProgress)
+		defer stop()
+	} else if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		callCtx, cancel = context.WithTimeout(ctx, c.cfg.Timeout)
 		defer cancel()
@@ -490,6 +505,10 @@ func (c *openaiClient) Chat(ctx context.Context, req ChatReq) (result *ChatResp,
 	c.metrics.requestSeconds.WithLabelValues(model).Observe(dur.Seconds())
 
 	if err != nil {
+		// An interrupted response body can report EOF instead of the watchdog cause.
+		if cause := context.Cause(callCtx); cause != nil && !errors.Is(err, cause) {
+			err = errors.Join(cause, err)
+		}
 		// 5. Error path — no Record, no retry (tools not idempotent).
 		c.metrics.requestsTotal.WithLabelValues(model, "error").Inc()
 		c.log.Error("llm chat completion failed",
@@ -555,7 +574,7 @@ func (c *openaiClient) Chat(ctx context.Context, req ChatReq) (result *ChatResp,
 	if !callbackOwned && len(sdkResp.Choices) > 0 {
 		tracing.RecordAgentContent(span, "output.value", sdkResp.Choices[0].Message)
 	}
-	return &ChatResp{Assistant: assistant, Usage: usage}, nil
+	return &ChatResp{Assistant: assistant, Usage: usage, FinishReason: string(sdkResp.Choices[0].FinishReason)}, nil
 }
 
 // toOpenAIReq translates the public ChatReq to the SDK request shape.
