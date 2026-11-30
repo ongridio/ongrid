@@ -172,7 +172,7 @@ type streamedTool struct {
 // Partial tool calls are only progress and are never sent to the dispatcher.
 func readChatStream(resp *http.Response, s *generationStream) error {
 	defer resp.Body.Close()
-	var content, reasoning, refusal strings.Builder
+	var content, reasoning strings.Builder
 	var calls []*streamedTool
 	var extra json.RawMessage
 	var id, model, finish string
@@ -235,8 +235,8 @@ func readChatStream(resp *http.Response, s *generationStream) error {
 				extra = d.Extra
 			}
 			content.WriteString(d.Content)
+			content.WriteString(d.Refusal)
 			reasoning.WriteString(d.Reasoning)
-			refusal.WriteString(d.Refusal)
 			s.output("reasoning", "", d.Reasoning)
 			s.output("text", "", d.Content)
 			s.output("text", "", d.Refusal)
@@ -275,7 +275,7 @@ func readChatStream(resp *http.Response, s *generationStream) error {
 		}
 	}
 	s.flush()
-	msg := map[string]any{"role": "assistant", "content": content.String(), "reasoning_content": reasoning.String(), "refusal": refusal.String(), "tool_calls": calls}
+	msg := map[string]any{"role": "assistant", "content": content.String(), "reasoning_content": reasoning.String(), "tool_calls": calls}
 	if extra != nil {
 		msg["extra_content"] = extra
 	}

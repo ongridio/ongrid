@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -30,8 +31,9 @@ type responsesHistory struct {
 // responsesTransport routes known native models and explicit provider rejections
 // to Responses. Its cache is scoped to one credential/base-URL SDK client.
 type responsesTransport struct {
-	base   http.RoundTripper
-	models sync.Map
+	base            http.RoundTripper
+	models          sync.Map
+	noStreamOptions sync.Map
 }
 
 func supportsZhipuToolStream(host, model string) bool {
@@ -85,7 +87,11 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	stream := streamFrom(req)
 	if stream != nil {
 		clean.Stream = true
-		clean.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+		if _, unsupported := t.noStreamOptions.Load(chat.Model); unsupported {
+			clean.StreamOptions = nil
+		} else {
+			clean.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+		}
 	}
 	// Chat Completions rejects tool_choice without tools; Responses accepts
 	// it and uses it to forbid tools inferred from history.
@@ -142,37 +148,88 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if needsDeepSeekReasoningCompatibility(clean) {
 		request = request.WithContext(context.WithValue(request.Context(), deepSeekReasoningKey{}, true))
 	}
-	resp, err := t.base.RoundTrip(request)
-	if err != nil || resp.StatusCode != http.StatusBadRequest {
+	retryStreamOptions := stream != nil && clean.StreamOptions != nil
+	for {
+		resp, err := t.base.RoundTrip(request)
 		if err != nil {
 			return resp, err
 		}
-		if stream != nil && resp.StatusCode == http.StatusOK && isEventStream(resp) {
-			if err := readChatStream(resp, stream); err != nil {
+		if resp.StatusCode != http.StatusBadRequest {
+			if stream != nil && resp.StatusCode == http.StatusOK && isEventStream(resp) {
+				if err := readChatStream(resp, stream); err != nil {
+					return nil, err
+				}
+			}
+			return preserveChatExtras(resp, chat.Model)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		var failure openai.ErrorResponse
+		decodeErr := json.Unmarshal(body, &failure)
+		if failure.Error == nil {
+			return resp, nil
+		}
+		if retryStreamOptions && decodeErr == nil && rejectsStreamOptions(failure.Error) {
+			// The upstream rejected a request option before producing any output.
+			request, err = omitStreamOptions(request, payload)
+			if err != nil {
 				return nil, err
 			}
+			t.noStreamOptions.Store(chat.Model, true)
+			retryStreamOptions = false
+			continue
 		}
-		return preserveChatExtras(resp, chat.Model)
+		message := strings.ToLower(failure.Error.Message)
+		if !strings.Contains(message, "/responses") || (!strings.Contains(message, "not supported") && !strings.Contains(message, "only supported")) {
+			return resp, nil
+		}
+		// The rejected request produced no model output or tool execution.
+		t.models.Store(chat.Model, true)
+		return t.roundTripResponses(req, chat)
 	}
-	body, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+}
+
+// Match message-only errors that name the rejected option next to the rejection.
+var streamOptionsRejection = regexp.MustCompile(
+	`\b(?:unknown|unsupported|unrecognized|unexpected)(?:\s+(?:request\s+)?(?:parameter|argument|field|keyword)(?:\s+supplied)?)?[\s:='"\x60]+stream_options\b` +
+		`|\bstream_options(?:\.include_usage)?['"\x60]?(?:\s+is)?\s+(?:not supported|unsupported|not allowed)\b`,
+)
+
+func rejectsStreamOptions(failure *openai.APIError) bool {
+	message := strings.ToLower(failure.Message)
+	if failure.Param == nil || strings.TrimSpace(*failure.Param) == "" {
+		return streamOptionsRejection.MatchString(message)
+	}
+	field := strings.ToLower(strings.TrimSpace(*failure.Param))
+	if field != "stream_options" && !strings.HasPrefix(field, "stream_options.") {
+		return false
+	}
+	switch failure.Code {
+	case "unsupported_parameter", "unknown_parameter", "unrecognized_request_argument":
+		return true
+	}
+	return strings.Contains(message, "unsupported") ||
+		strings.Contains(message, "not supported") ||
+		strings.Contains(message, "unknown") ||
+		strings.Contains(message, "unrecognized") ||
+		strings.Contains(message, "unexpected")
+}
+
+func omitStreamOptions(request *http.Request, payload any) (*http.Request, error) {
+	wire, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	var failure struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		return nil, err
 	}
-	_ = json.Unmarshal(body, &failure)
-	message := strings.ToLower(failure.Error.Message)
-	if !strings.Contains(message, "/responses") || (!strings.Contains(message, "not supported") && !strings.Contains(message, "only supported")) {
-		return resp, nil
-	}
-	// The rejected request produced no model output or tool execution.
-	t.models.Store(chat.Model, true)
-	return t.roundTripResponses(req, chat)
+	delete(fields, "stream_options")
+	return requestWithJSON(request, fields)
 }
 
 func requestWithJSON(original *http.Request, value any) (*http.Request, error) {

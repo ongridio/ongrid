@@ -91,6 +91,127 @@ func TestChatStreamForwardsBeforeCompletionAndAssemblesTools(t *testing.T) {
 	}
 }
 
+func TestChatStreamKeepsRefusalInFinalMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		deltas []string
+		want   string
+	}{
+		{"refusal only", []string{`{"refusal":"I cannot "}`, `{"refusal":"do that."}`}, "I cannot do that."},
+		{"mixed text and refusal", []string{`{"content":"Sorry. "}`, `{"refusal":"I cannot do that."}`, `{"content":" Try a different request."}`}, "Sorry. I cannot do that. Try a different request."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, delta := range tc.deltas {
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":%s}]}\n\n", delta)
+				}
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer server.Close()
+			client := newTestClient(t, Config{APIKey: "test", BaseURL: server.URL, Model: "custom"}, nil)
+			var visible strings.Builder
+			reply, err := client.Chat(t.Context(), ChatReq{
+				Messages: []Message{{Role: "user", Content: "test"}},
+				onProgress: func(p GenerationProgress) {
+					visible.WriteString(p.Text)
+				},
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, visible.String())
+			require.Equal(t, tc.want, einoMessageFromChatResp(reply).Content)
+		})
+	}
+}
+
+func TestChatStreamOptionsFallbackKeepsStreaming(t *testing.T) {
+	for _, tc := range []struct {
+		name, rejection string
+	}{
+		{"structured parameter", `{"error":{"param":"stream_options.include_usage","code":"unsupported_parameter","message":"Unsupported argument"}}`},
+		{"message only", `{"error":{"message":"Unknown parameter: 'stream_options'."}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := make(chan map[string]json.RawMessage, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				requests <- body
+				if body["stream_options"] != nil && string(body["model"]) == `"mimo-v2.6-flash"` {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, tc.rejection)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n")
+				fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\ndata: [DONE]\n\n")
+			}))
+			defer server.Close()
+			client := newTestClient(t, Config{APIKey: "test", BaseURL: server.URL, Model: "mimo-v2.6-flash"}, nil)
+			for _, model := range []string{"mimo-v2.6-flash", "mimo-v2.6-flash", "deepseek-v4-flash"} {
+				var visible strings.Builder
+				reply, err := client.Chat(t.Context(), ChatReq{
+					Model:           model,
+					ReasoningEffort: "none",
+					Messages:        []Message{{Role: "user", Content: "test"}},
+					Tools:           []ToolSchema{{Name: "probe", Parameters: json.RawMessage(`{"type":"object"}`)}},
+					onProgress:      func(p GenerationProgress) { visible.WriteString(p.Text) },
+				})
+				require.NoError(t, err)
+				require.Equal(t, "OK", visible.String())
+				require.Equal(t, "OK", reply.Assistant.Content)
+				require.Equal(t, 8, reply.Usage.TotalTokens)
+			}
+			require.Len(t, requests, 4)
+			first, retry, cached, other := <-requests, <-requests, <-requests, <-requests
+			require.JSONEq(t, `{"include_usage":true}`, string(first["stream_options"]))
+			require.Equal(t, "true", string(retry["stream"]))
+			require.JSONEq(t, `{"type":"disabled"}`, string(retry["thinking"]))
+			require.NotEmpty(t, retry["tools"])
+			require.NotContains(t, retry, "stream_options")
+			delete(first, "stream_options")
+			require.Equal(t, first, retry, "retry preserves the rest of the wire request")
+			require.Equal(t, retry, cached)
+			require.Contains(t, other, "stream_options")
+		})
+	}
+}
+
+func TestChatStreamOptionsFallbackIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name, rejection string
+		status, calls   int
+	}{
+		{"unrelated parameter", `{"error":{"param":"tools","message":"Unsupported parameter. stream_options is allowed."}}`, http.StatusBadRequest, 1},
+		{"incidental mention", `{"error":{"message":"Unsupported parameter: tools. stream_options is allowed."}}`, http.StatusBadRequest, 1},
+		{"invalid value", `{"error":{"param":"stream_options","message":"Value must be an object"}}`, http.StatusBadRequest, 1},
+		{"server failure", `{"error":{"message":"Unsupported field: stream_options"}}`, http.StatusInternalServerError, 1},
+		{"persistent rejection", `{"error":{"message":"Unsupported field: stream_options"}}`, http.StatusBadRequest, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := make(chan struct{}, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests <- struct{}{}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.rejection)
+			}))
+			defer server.Close()
+			client := newTestClient(t, Config{APIKey: "test", BaseURL: server.URL, Model: "custom"}, nil)
+			_, err := client.Chat(t.Context(), ChatReq{
+				Messages:   []Message{{Role: "user", Content: "test"}},
+				onProgress: func(GenerationProgress) { t.Error("no output expected") },
+			})
+			require.Error(t, err)
+			require.Len(t, requests, tc.calls)
+		})
+	}
+}
+
 func TestStreamRejectsUnfinishedTool(t *testing.T) {
 	for _, end := range []string{"", "data: [DONE]\n\n"} {
 		resp := &http.Response{Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"serve_page","arguments":"{"}}]}}]}` + "\n\n" + end))}
