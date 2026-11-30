@@ -226,7 +226,7 @@ func TestChatInventoryRequiresSourceForHTMLList(t *testing.T) {
 			}
 			store := pages.FileStore{Dir: t.TempDir()}
 			page := tools.NewServePageTool(store, u, nil)
-			bag := u.BindTools(scope, []basetool.BaseTool{inventoryFixture{payload: raw, display: data}, page})
+			bag := u.BindTools(t.Context(), scope, []basetool.BaseTool{inventoryFixture{payload: raw, display: data}, page})
 			ctx := basetool.WithSessionID(context.Background(), scope.SessionID)
 			call := func(tool basetool.BaseTool, args string) string {
 				out, err := tool.InvokableRun(toolcapture.WithState(ctx), args, basetool.WithUserID(scope.UserID))
@@ -260,7 +260,7 @@ func TestChatInventoryRequiresSourceForHTMLList(t *testing.T) {
 			// An unrelated prose document in the same run and a standalone table
 			// in a fresh run do not inherit the collection requirement.
 			call(bag[1], `{"html":"<h1>Instructions</h1><p>Read the runbook.</p>"}`)
-			call(u.BindTools(scope, []basetool.BaseTool{page})[0], unverified)
+			call(u.BindTools(t.Context(), scope, []basetool.BaseTool{page})[0], unverified)
 			if existing, err := store.List(ctx); err != nil || len(existing) != 2 {
 				t.Fatal("unexpected standalone publication result", err)
 			}

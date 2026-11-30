@@ -299,7 +299,7 @@ func (m *windowModel) summarize(ctx context.Context, previous string, part []*sc
 			}
 		}
 		// Reasoning and visible notes share the provider's completion allowance.
-		options := append(slices.Clone(opts), model.WithToolChoice(schema.ToolChoiceForbidden), model.WithTools([]*schema.ToolInfo{}), model.WithMaxTokens(out), llm.WithReasoningEffort(""))
+		options := append(slices.Clone(opts), model.WithToolChoice(schema.ToolChoiceForbidden), model.WithTools([]*schema.ToolInfo{}), model.WithMaxTokens(out), llm.WithReasoningEffort(""), llm.WithGenerationProgress(nil))
 		reply, e := m.generateSummary(ctx, messages, options)
 		if e != nil {
 			if errors.Is(e, context.DeadlineExceeded) && ctx.Err() == nil {

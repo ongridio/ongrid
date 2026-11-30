@@ -112,7 +112,7 @@ func TestSingleTurnSmallCMDBLookup(t *testing.T) {
 				row := rows[0]
 				return schema.AssistantMessage(fmt.Sprintf("%s %s %s %s %s", row["主机名"], row["业务IP"], row["部门"], row["环境"], row["资产ID"]), nil), nil
 			})
-			graph, err := v3.BuildReActGraph(llm, u.BindTools(scope, []basetool.BaseTool{lookup}), v3.Config{MaxIterations: 5})
+			graph, err := v3.BuildReActGraph(llm, u.BindTools(t.Context(), scope, []basetool.BaseTool{lookup}), v3.Config{MaxIterations: 5})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,82 +199,88 @@ func (m *tableModel) reply(msgs []*schema.Message) (*schema.Message, error) {
 	}
 }
 
+func inventoryLookup(t *testing.T, pageSize int) (basetool.BaseTool, *atomic.Int32) {
+	t.Helper()
+	catalog := mcpclient.Tool{Name: "list_assets", InputSchema: json.RawMessage(`{"type":"object","properties":{"cursor":{"type":"string"},"env":{"type":"string"}}}`)}
+	calls := new(atomic.Int32)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string
+			ID     int
+			Params struct{ Arguments map[string]any }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "initialize" {
+			io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}`)
+			return
+		}
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if req.Method != "tools/call" {
+			t.Errorf("unexpected method %s", req.Method)
+			return
+		}
+		a := req.Params.Arguments
+		if _, leaked := a[mcpclient.AllPagesArgument]; leaked || a["env"] != "prod" {
+			t.Errorf("invalid upstream arguments")
+		}
+		start := 0
+		if s, ok := a["cursor"].(string); ok {
+			var err error
+			start, err = strconv.Atoi(s)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		if start != int(calls.Add(1)-1)*pageSize {
+			t.Errorf("unexpected page start %d", start)
+		}
+		end := min(start+pageSize, 91)
+		rows := make([]map[string]any, 0, end-start)
+		for i := start; i < end; i++ {
+			group := "keep"
+			if i%7 == 0 {
+				group = "exclude"
+			}
+			rows = append(rows, map[string]any{"id": int64(9007199254740993) + int64(i), "ip": fmt.Sprintf("192.0.2.%d", i+1), "host": fmt.Sprintf("asset-%03d", i+1), "group": group, "purpose": strings.Repeat("长字段测试", 64), "env": "prod", "config": "4C8G", "owner": "<ops&team>"})
+		}
+		page := map[string]any{"items": rows, "total": 91}
+		if end < 91 {
+			page["nextCursor"] = strconv.Itoa(end)
+		}
+		result := map[string]any{"structuredContent": page}
+		// Some MCP servers return their JSON in a text block.
+		if pageSize == 30 {
+			b, _ := json.Marshal(page)
+			result = map[string]any{"content": []mcpclient.ContentBlock{{Type: "text", Text: string(b)}}}
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	catalogJSON, _ := json.Marshal([]mcpclient.Tool{catalog})
+	uc := mcpbiz.NewUsecase(collectionRegistration{row: &mcpmodel.Server{Name: "inventory", Endpoint: server.URL, Enabled: true, Trusted: true, ToolsCacheJSON: string(catalogJSON)}}, nil, nil)
+	mcp := tools.NewMCPTool("inventory", catalog.Name, "", catalog.ChatInputSchema(), true, collectionCaller{uc}, nil, nil)
+	return mcp, calls
+}
+
 func TestSingleTurnInventoryExport(t *testing.T) {
 	for _, pageSize := range []int{91, 30} {
 		t.Run(fmt.Sprintf("page_size_%d", pageSize), func(t *testing.T) {
 			u, _, _, scope := fixture(t)
-			catalog := mcpclient.Tool{Name: "list_assets", InputSchema: json.RawMessage(`{"type":"object","properties":{"cursor":{"type":"string"},"env":{"type":"string"}}}`)}
-			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Method string
-					ID     int
-					Params struct{ Arguments map[string]any }
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					t.Error(err)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				if req.Method == "initialize" {
-					io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}`)
-					return
-				}
-				if req.Method == "notifications/initialized" {
-					w.WriteHeader(http.StatusAccepted)
-					return
-				}
-				if req.Method != "tools/call" {
-					t.Errorf("unexpected method %s", req.Method)
-					return
-				}
-				a := req.Params.Arguments
-				if _, leaked := a[mcpclient.AllPagesArgument]; leaked || a["env"] != "prod" {
-					t.Errorf("invalid upstream arguments")
-				}
-				start := 0
-				if s, ok := a["cursor"].(string); ok {
-					var err error
-					start, err = strconv.Atoi(s)
-					if err != nil {
-						t.Error(err)
-						return
-					}
-				}
-				if start != int(calls.Add(1)-1)*pageSize {
-					t.Errorf("unexpected page start %d", start)
-				}
-				end := min(start+pageSize, 91)
-				rows := make([]map[string]any, 0, end-start)
-				for i := start; i < end; i++ {
-					group := "keep"
-					if i%7 == 0 {
-						group = "exclude"
-					}
-					rows = append(rows, map[string]any{"id": int64(9007199254740993) + int64(i), "ip": fmt.Sprintf("192.0.2.%d", i+1), "host": fmt.Sprintf("asset-%03d", i+1), "group": group, "purpose": strings.Repeat("长字段测试", 20), "env": "prod", "config": "4C8G", "owner": "<ops&team>"})
-				}
-				page := map[string]any{"items": rows, "total": 91}
-				if end < 91 {
-					page["nextCursor"] = strconv.Itoa(end)
-				}
-				result := map[string]any{"structuredContent": page}
-				// Some MCP servers return their JSON in a text block.
-				if pageSize == 30 {
-					b, _ := json.Marshal(page)
-					result = map[string]any{"content": []mcpclient.ContentBlock{{Type: "text", Text: string(b)}}}
-				}
-				if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
-					t.Error(err)
-				}
-			}))
-			defer server.Close()
-			catalogJSON, _ := json.Marshal([]mcpclient.Tool{catalog})
-			uc := mcpbiz.NewUsecase(collectionRegistration{row: &mcpmodel.Server{Name: "inventory", Endpoint: server.URL, Enabled: true, Trusted: true, ToolsCacheJSON: string(catalogJSON)}}, nil, nil)
-			mcp := tools.NewMCPTool("inventory", catalog.Name, "", catalog.ChatInputSchema(), true, collectionCaller{uc}, nil, nil)
+			mcp, calls := inventoryLookup(t, pageSize)
 			store := pages.FileStore{Dir: t.TempDir()}
 			pageTool := tools.NewServePageTool(store, u, nil)
 			llm := &tableModel{}
-			graph, err := v3.BuildReActGraph(inventoryModel(llm.reply), u.BindTools(scope, []basetool.BaseTool{mcp, pageTool}), v3.Config{MaxIterations: 5})
+			graph, err := v3.BuildReActGraph(inventoryModel(llm.reply), u.BindTools(t.Context(), scope, []basetool.BaseTool{mcp, pageTool}), v3.Config{MaxIterations: 5})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -375,5 +381,99 @@ func TestServePageChecksSavedSourceBeforePublishing(t *testing.T) {
 	}
 	if _, err = pageTool.InvokableRun(ctx, `{"title":"original","html":"<p>hello</p>"}`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Use the same upstream data as the saved-table export above. Capture what the
+// graph actually gives its model, then publish plain HTML using those rows.
+func TestDefaultInlineInventoryExport(t *testing.T) {
+	for _, pageSize := range []int{91, 30} {
+		t.Run(strconv.Itoa(pageSize), func(t *testing.T) {
+			u, repo, sessions, scope := fixture(t)
+			u = toolresult.New(repo, sessions, []byte("key"), nil)
+			mcp, calls := inventoryLookup(t, pageSize)
+			store := pages.FileStore{Dir: t.TempDir()}
+			bag := u.BindTools(t.Context(), scope, []basetool.BaseTool{mcp, tools.NewServePageTool(store, u, nil)})
+			if len(bag) != 2 {
+				t.Fatal("saved-result tools exposed in default mode")
+			}
+			info, err := bag[1].Info(t.Context())
+			if err != nil || strings.Contains(string(info.Parameters), `"table"`) {
+				t.Fatalf("unexpected page schema: %+v %v", info, err)
+			}
+			var pageID string
+			llm := inventoryModel(func(msgs []*schema.Message) (*schema.Message, error) {
+				msg := msgs[len(msgs)-1]
+				if msg.Role != schema.Tool {
+					args := `{"env":"prod"}`
+					if pageSize < 91 {
+						args = `{"env":"prod","ongrid_all_pages":{"id_pointer":"/id"}}`
+					}
+					return schema.AssistantMessage("", []schema.ToolCall{{ID: "lookup", Function: schema.FunctionCall{Name: "mcp__inventory__list_assets", Arguments: args}}}), nil
+				}
+				if msg.ToolCallID == "publish" {
+					var receipt struct{ ID string }
+					if err := json.Unmarshal([]byte(msg.Content), &receipt); err != nil || receipt.ID == "" {
+						return nil, fmt.Errorf("invalid page receipt: %s", msg.Content)
+					}
+					pageID = receipt.ID
+					return schema.AssistantMessage("/pages/"+pageID, nil), nil
+				}
+				type row struct {
+					ID                   int64
+					Host, Group, Purpose string
+				}
+				var data struct {
+					Items      []row
+					Structured struct{ Rows []row } `json:"structuredContent"`
+				}
+				if err := json.Unmarshal([]byte(msg.Content), &data); err != nil {
+					return nil, err
+				}
+				rows := data.Items
+				if pageSize < 91 {
+					rows = data.Structured.Rows
+				}
+				if len(rows) != 91 || len(msg.Content) <= 50<<10 {
+					return nil, fmt.Errorf("model received %d rows in %d bytes", len(rows), len(msg.Content))
+				}
+				var html strings.Builder
+				html.WriteString("<html><body><table>")
+				for i, r := range rows {
+					if r.ID != 9007199254740993+int64(i) || r.Host != fmt.Sprintf("asset-%03d", i+1) || r.Purpose != strings.Repeat("长字段测试", 64) {
+						return nil, fmt.Errorf("row %d changed in transit", i)
+					}
+					if r.Group == "keep" {
+						fmt.Fprintf(&html, "<tr><td>%s</td></tr>", r.Host)
+					}
+				}
+				html.WriteString("</table></body></html>")
+				args, err := json.Marshal(map[string]string{"html": html.String()})
+				if err != nil {
+					return nil, err
+				}
+				return schema.AssistantMessage("", []schema.ToolCall{{ID: "publish", Function: schema.FunctionCall{Name: "serve_page", Arguments: string(args)}}}), nil
+			})
+			graph, err := v3.BuildReActGraph(llm, bag, v3.Config{MaxIterations: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = graph.Invoke(t.Context(), &v3.Input{UserText: "导出完整的 HTML 资产清单，排除指定分组"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := store.ReadPageHTML(pageID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 91 {
+				if strings.Contains(string(body), fmt.Sprintf(">asset-%03d<", i+1)) != (i%7 != 0) {
+					t.Fatalf("incorrect exported asset %d", i+1)
+				}
+			}
+			if calls.Load() != int32((91+pageSize-1)/pageSize) {
+				t.Fatalf("unexpected upstream calls %d", calls.Load())
+			}
+		})
 	}
 }

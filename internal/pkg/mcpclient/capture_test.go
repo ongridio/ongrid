@@ -2,6 +2,7 @@ package mcpclient
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -48,5 +49,31 @@ func TestSSEMultilineMatchesIDAndBoundsWholeStream(t *testing.T) {
 	input = strings.Repeat(": keepalive\n", MaxResponseBytes/12+2)
 	if _, err = firstSSEData(strings.NewReader(input), 1); err == nil {
 		t.Fatal("unbounded stream accepted")
+	}
+}
+
+func TestInlineMCPResultContent(t *testing.T) {
+	const rows = `{"items":[{"id":9007199254740993}]}`
+	for _, tc := range []struct{ name, display, structured, want string }{
+		{"text only", rows, "", rows},
+		{"structured only", "", rows, rows},
+		{"same payload", rows, rows, rows},
+		{"display and separate rows", "one match", rows, `{"text":"one match","structuredContent":` + rows + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := CallResult{StructuredContent: json.RawMessage(tc.structured)}
+			if tc.display != "" {
+				r.Content = []ContentBlock{{Type: "text", Text: tc.display}}
+			}
+			ctx := toolcapture.WithStorageMode(toolcapture.WithState(t.Context()), false)
+			toolcapture.Raw(ctx, []byte("upstream payload"), false)
+			if raw, id, _ := toolcapture.Get(ctx); len(raw) != 0 || id != "" {
+				t.Fatal("inline mode retained raw capture state")
+			}
+			got, err := r.ModelContent(ctx)
+			if err != nil || got != tc.want {
+				t.Fatalf("got %s, want %s: %v", got, tc.want, err)
+			}
+		})
 	}
 }

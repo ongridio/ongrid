@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	model "github.com/ongridio/ongrid/internal/manager/model/toolresult"
 	"github.com/ongridio/ongrid/internal/pkg/resultfile"
 	"github.com/ongridio/ongrid/internal/pkg/resultset"
 )
@@ -57,35 +58,37 @@ func (s *TableSpec) UnmarshalJSON(data []byte) error {
 
 const maxTableBytes = 16 << 20
 
-func (u *Usecase) tableRows(ctx context.Context, scope Scope, spec TableSpec, maxBytes int64) ([]any, int64, error) {
-	var metaBytes int64
-	meta, source, err := u.Open(ctx, scope, spec.ResultID)
+func (u *Usecase) openRowSource(ctx context.Context, scope Scope, id string, maxBytes int64) (*model.Result, io.ReadSeekCloser, error) {
+	meta, err := u.Metadata(ctx, scope, id)
 	if err != nil {
-		return nil, metaBytes, err
+		return nil, nil, err
 	}
-	defer source.Close()
 	if meta.ExecutionStatus != "success" || meta.CaptureStatus != "complete" || meta.StorageStatus != "ready" {
-		return nil, metaBytes, fmt.Errorf("source is incomplete or unavailable")
+		return nil, nil, fmt.Errorf("source is incomplete or unavailable")
 	}
+	if meta.CapturedBytes > maxBytes {
+		return nil, nil, fmt.Errorf("table source exceeds %d bytes", maxBytes)
+	}
+	source, err := u.repo.Open(ctx, meta)
+	return meta, source, err
+}
+
+func originalRows(source io.Reader, meta *model.Result, spec TableSpec) ([]any, error) {
 	if meta.ToolName == "analyze_tool_results" {
-		return nil, metaBytes, fmt.Errorf("export the original saved rows and apply filters in table")
+		return nil, fmt.Errorf("export the original saved rows using the analysis report sources[].result_id and apply filters in table")
 	}
 	if isMCPResult(meta.ToolName) && spec.TextPointer == "" && (spec.Rows == "/content" || strings.HasPrefix(spec.Rows, "/content/")) {
-		return nil, metaBytes, fmt.Errorf("MCP content holds display blocks; select the business array or decode the JSON text block")
+		return nil, fmt.Errorf("MCP content holds display blocks; select the business array or decode the JSON text block")
 	}
-	metaBytes = meta.CapturedBytes
-	if meta.CapturedBytes > maxBytes {
-		return nil, 0, fmt.Errorf("table source exceeds %d bytes", maxBytes)
-	}
-	root, err := resultset.Decode(io.LimitReader(source, maxBytes+1))
+	root, err := resultset.Decode(io.LimitReader(source, meta.CapturedBytes+1))
 	if err != nil {
-		return nil, metaBytes, err
+		return nil, err
 	}
 	if spec.Rows == "" && spec.TextPointer == "" {
 		if _, rootArray := root.([]any); !rootArray {
 			h, _, err := autoTableSource(root, isMCPResult(meta.ToolName))
 			if err != nil {
-				return nil, metaBytes, err
+				return nil, err
 			}
 			spec.Rows, spec.TextPointer = h.RowsPointer, h.TextPointer
 		}
@@ -99,7 +102,7 @@ func (u *Usecase) tableRows(ctx context.Context, scope Scope, spec TableSpec, ma
 			} else if blocks, ok := obj["content"].([]any); ok {
 				source, err := resultset.SelectTextRows(mcpBlockTexts(blocks), &spec.Rows, "")
 				if err != nil {
-					return nil, metaBytes, err
+					return nil, err
 				}
 				root = source.Document
 			}
@@ -109,39 +112,39 @@ func (u *Usecase) tableRows(ctx context.Context, scope Scope, spec TableSpec, ma
 		v, _ := resultfile.Pointer(root, spec.TextPointer)
 		s, ok := v.(string)
 		if !ok {
-			return nil, metaBytes, fmt.Errorf("no JSON text at %q", spec.TextPointer)
+			return nil, fmt.Errorf("no JSON text at %q", spec.TextPointer)
 		}
 		root, err = resultset.Decode(strings.NewReader(s))
 		if _, obj := root.(map[string]any); err == nil && obj && spec.Rows == "" {
 			spec.Rows, _, err = resultset.DiscoverRows(root, "")
 		}
 		if err != nil {
-			return nil, metaBytes, err
+			return nil, err
 		}
 	}
 	page, err := spec.Page(root)
 	if err != nil {
-		return nil, metaBytes, err
+		return nil, err
 	}
 	n := len(page.Rows)
 	if page.Total != nil && n > *page.Total {
-		return nil, metaBytes, fmt.Errorf("saved collection has %d rows, exceeding its upstream total of %d; verify the selected array and upstream total before exporting", n, *page.Total)
+		return nil, fmt.Errorf("saved collection has %d rows, exceeding its upstream total of %d; verify the selected array and upstream total before exporting", n, *page.Total)
 	}
 	if spec.ExpectedRows != nil && n > *spec.ExpectedRows {
-		return nil, metaBytes, fmt.Errorf("expected_rows must be the unfiltered upstream total: the saved source already contains %d rows, exceeding expected_rows=%d; omit this optional argument unless the source declares it, and put subset criteria in table.filters", n, *spec.ExpectedRows)
+		return nil, fmt.Errorf("expected_rows must be the unfiltered upstream total: the saved source already contains %d rows, exceeding expected_rows=%d; omit this optional argument unless the source declares it, and put subset criteria in table.filters", n, *spec.ExpectedRows)
 	}
 	for _, total := range []*int{page.Total, spec.ExpectedRows} {
 		if total != nil && *total != n {
-			return nil, metaBytes, fmt.Errorf("incomplete collection: received %d of %d rows; finish upstream pagination before exporting", n, *total)
+			return nil, fmt.Errorf("incomplete collection: received %d of %d rows; finish upstream pagination before exporting", n, *total)
 		}
 	}
 	if spec.Next != "" && !page.HasNextField && page.Total == nil && spec.ExpectedRows == nil {
-		return nil, metaBytes, fmt.Errorf("cannot verify the final page: missing cursor %q and no expected row count", spec.Next)
+		return nil, fmt.Errorf("cannot verify the final page: missing cursor %q and no expected row count", spec.Next)
 	}
 	if page.HasMore || page.Next != "" {
-		return nil, metaBytes, fmt.Errorf("incomplete collection: received %d rows; finish upstream pagination before exporting", n)
+		return nil, fmt.Errorf("incomplete collection: received %d rows; finish upstream pagination before exporting", n)
 	}
-	return page.Rows, metaBytes, nil
+	return page.Rows, nil
 }
 
 func visitMatchingRows(ctx context.Context, rows []any, filters []preparedTableFilter, visit func(any) error) (TableCounts, error) {
@@ -178,7 +181,12 @@ func (u *Usecase) visitTable(ctx context.Context, scope Scope, spec TableSpec, f
 	if err != nil {
 		return counts, err
 	}
-	rows, _, err := u.tableRows(ctx, scope, spec, maxTableBytes)
+	meta, source, err := u.openRowSource(ctx, scope, spec.ResultID, maxTableBytes)
+	if err != nil {
+		return counts, err
+	}
+	defer source.Close()
+	rows, err := originalRows(source, meta, spec)
 	if err != nil {
 		return counts, err
 	}

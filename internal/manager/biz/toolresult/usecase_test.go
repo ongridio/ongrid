@@ -57,7 +57,9 @@ func fixture(t *testing.T) (*biz.Usecase, *store.Repo, sessions, biz.Scope) {
 	repo := store.New(db, t.TempDir())
 	scope := biz.Scope{SessionID: uuid.NewString(), UserID: 7}
 	sessions := sessions{scope.SessionID: &session.Session{ID: scope.SessionID, UserID: 7}}
-	return biz.New(repo, sessions, []byte("test-signing-key"), nil), repo, sessions, scope
+	u := biz.New(repo, sessions, []byte("test-signing-key"), nil)
+	u.SetStorageEnabled(func(context.Context) bool { return true })
+	return u, repo, sessions, scope
 }
 
 func capture(t *testing.T, u *biz.Usecase, scope biz.Scope, body string) string {
@@ -249,7 +251,7 @@ func TestMCPCollectionSelection(t *testing.T) {
 			if err := json.Unmarshal([]byte(encoded), &view); err != nil || view.ResultID == "" || len(encoded) > biz.ViewLimit || view.ViewStatus != "inline" || string(view.StructuredContent) != `{"content":[{"id":1},{"id":2},{"id":3}]}` {
 				t.Fatalf("unexpected inline view: %s", encoded)
 			}
-			reader := u.BindTools(scope, nil)[0]
+			reader := u.BindTools(t.Context(), scope, nil)[0]
 			for _, tc := range []struct {
 				args    string
 				records int
@@ -481,7 +483,7 @@ func TestLineScanBudget(t *testing.T) {
 	u, _, _, scope := fixture(t)
 	body := strings.Repeat("x\n", 25000)
 	id := capture(t, u, scope, body)
-	tool := u.BindTools(scope, nil)[1]
+	tool := u.BindTools(t.Context(), scope, nil)[1]
 	out, err := tool.InvokableRun(context.Background(), `{"result_id":"`+id+`","mode":"lines","count":true}`)
 	var p biz.Page
 	if err != nil || json.Unmarshal([]byte(out), &p) != nil || !p.CountExact || p.Count != 25000 || p.ScannedBytes != int64(len(body)) || p.NextCursor != "" {

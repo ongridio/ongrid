@@ -583,6 +583,7 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 			basePrompt = basePrompt + "\n\n" + catalog
 		}
 	}
+	sessionToolBag = rt.cfg.Results.BindTools(ctx, toolresult.Scope{SessionID: sess.ID, UserID: sess.UserID}, sessionToolBag)
 	if digest := buildToolCapabilityDigest(sessionToolBag); digest != "" {
 		basePrompt = basePrompt + "\n\n" + digest
 	}
@@ -627,9 +628,6 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	handlers := callbacks.NewDefaultHandlers(deps)
 	toolPersistence := callbacks.EnableSynchronousToolPersistence(handlers)
 	graphCfg.ToolPersistence = toolPersistence
-	if rt.cfg.Results != nil {
-		sessionToolBag = rt.cfg.Results.BindTools(toolresult.Scope{SessionID: sess.ID, UserID: sess.UserID}, sessionToolBag)
-	}
 	g, err := graph.BuildReActGraph(rt.cfg.ChatModel, sessionToolBag, graphCfg)
 	if err != nil {
 		return nil, fmt.Errorf("chatruntime: build graph: %w", err)
@@ -663,7 +661,17 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	//     model. When both are empty no option is added (default path
 	//     unchanged).
 	invokeOpts := []compose.Option{compose.WithCallbacks(handlers...)}
-	if mopts := chatModelOpts(req); len(mopts) > 0 {
+	mopts := chatModelOpts(req)
+	if req.Emit != nil {
+		guarded := callbacks.AlertDraftGuardFromHandlers(handlers) != nil
+		mopts = append(mopts, llm.WithGenerationProgress(func(p llm.GenerationProgress) {
+			if guarded {
+				p.Text = ""
+			}
+			emit(Event{Type: contract.EventGenerationProgress, Progress: &p})
+		}))
+	}
+	if len(mopts) > 0 {
 		invokeOpts = append(invokeOpts, compose.WithChatModelOption(mopts...))
 	}
 	invokeOpts = append(invokeOpts, compose.WithToolsNodeOption(
@@ -943,8 +951,7 @@ func isCancelIntent(userText string) bool {
 // callbacks.SSEEmitter the persistence/SSE chain consumes. The
 // adapter normalises the new event names back to the legacy ones
 // (SSEEventAssistantStart / SSEEventAssistantEnd → "assistant";
-// SSEEventAssistantDelta dropped — see PR-9 spec note about
-// IncludeDelta=false until the SPA catches up).
+// provider deltas travel separately as generation_progress).
 func (rt *Runtime) toCallbackEmitter(emit Emit, sessionID string) callbacks.SSEEmitter {
 	return func(ev callbacks.SSEEvent) {
 		switch ev.Type {
@@ -967,8 +974,7 @@ func (rt *Runtime) toCallbackEmitter(emit Emit, sessionID string) callbacks.SSEE
 			// count which matches the legacy "assistant" frame.
 			return
 		case callbacks.SSEEventAssistantDelta:
-			// Token-level streaming is gated behind a feature flag
-			// pending SPA support. Drop for now — see PR-9 spec.
+			// Provider progress has its own event. Avoid sending it twice.
 			return
 		case callbacks.SSEEventToolStart:
 			if ev.Tool == nil {
@@ -1604,6 +1610,10 @@ func containsAnyPromiseMarker(content string) bool {
 func buildGraphErrorApology(err error) string {
 	if err == nil {
 		return "抱歉，处理消息时遇到未知错误。请换个问法再问一次。"
+	}
+	var idle *llm.StreamIdleError
+	if errors.As(err, &idle) {
+		return fmt.Sprintf("已连续 %.0f 秒未收到模型的新输出，本次生成已超时。可以重试或切换模型。", idle.Timeout.Seconds())
 	}
 	msg := err.Error()
 	low := strings.ToLower(msg)

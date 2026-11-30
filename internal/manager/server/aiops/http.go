@@ -898,6 +898,8 @@ func eventName(t chatprotocol.EventType) string {
 
 func eventPayload(sessionID string, e chatprotocol.Event) any {
 	switch e.Type {
+	case chatprotocol.EventGenerationProgress:
+		return e.Progress
 	case chatprotocol.EventContextUsage:
 		return e.ContextUsage
 	case chatprotocol.EventAssistant:

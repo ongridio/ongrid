@@ -151,7 +151,7 @@ func TestSingleTurnExportFromMCPText(t *testing.T) {
 			return nil, fmt.Errorf("unexpected extra tool round")
 		}
 	})
-	g, err := v3.BuildReActGraph(llm, u.BindTools(scope, []basetool.BaseTool{lookup, tools.NewServePageTool(store, u, nil)}), v3.Config{MaxIterations: 5})
+	g, err := v3.BuildReActGraph(llm, u.BindTools(t.Context(), scope, []basetool.BaseTool{lookup, tools.NewServePageTool(store, u, nil)}), v3.Config{MaxIterations: 5})
 	if err != nil {
 		t.Fatal(err)
 	}

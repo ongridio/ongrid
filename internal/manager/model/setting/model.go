@@ -76,6 +76,7 @@ const (
 	// KeyAgentCommandPolicyApprovalEnabled allows policy-denied host commands
 	// to request human approval. Unset defaults to disabled.
 	KeyAgentCommandPolicyApprovalEnabled = "command_policy_approval_enabled"
+	KeyAgentToolResultStorageEnabled     = "tool_result_storage_enabled"
 	// KeyAgentRuntimeVersion selects the runtime for new sessions only.
 	KeyAgentRuntimeVersion = "runtime_version"
 	// KeyAgentLLMTimeoutSeconds bounds assistant/workflow LLM requests and report

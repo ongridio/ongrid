@@ -158,7 +158,7 @@ func (t *ToolSearchTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 
 	resp := toolSearchResponse{Query: args.Query, Tools: matches}
 	if len(matches) == 0 {
-		resp.Instruction = "No matching executable tool schema is available in this turn. Do not retry ToolSearch with synonyms. Use an available routing tool such as AgentTool for a multi-step task, or answer that this capability is unavailable."
+		resp.Instruction = "No matching executable tool schema is available in this turn. Do not retry ToolSearch with synonyms. Check the tools already available for the original task. An empty search applies only to this query. Use an available routing tool such as AgentTool if a further capability is needed."
 	}
 	out, err := json.Marshal(resp)
 	if err != nil {

@@ -142,7 +142,7 @@ func TestBothGraphsCaptureOnceAndReadCompressedEvidence(t *testing.T) {
 				llm.analyze = true
 				expectedSteps++
 			}
-			tools := u.BindTools(scope, []basetool.BaseTool{tool})
+			tools := u.BindTools(t.Context(), scope, []basetool.BaseTool{tool})
 			if version == "v2" {
 				graph, err := v2.BuildReActGraph(llm, tools, v2.Config{MaxIterations: 5})
 				if err != nil {

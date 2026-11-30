@@ -7,6 +7,24 @@ import (
 	"sync"
 )
 
+type storageModeKey struct{}
+
+// WithStorageMode binds schema discovery, execution and any resulting approval
+// to the delivery mode selected when this tool bag was built.
+func WithStorageMode(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, storageModeKey{}, enabled)
+}
+
+func StorageMode(ctx context.Context) (enabled, known bool) {
+	enabled, known = ctx.Value(storageModeKey{}).(bool)
+	return enabled, known
+}
+
+func InlineResults(ctx context.Context) bool {
+	enabled, known := StorageMode(ctx)
+	return known && !enabled
+}
+
 type key struct{}
 type State struct {
 	mu       sync.Mutex
@@ -18,6 +36,9 @@ type State struct {
 func WithState(ctx context.Context) context.Context { return context.WithValue(ctx, key{}, &State{}) }
 
 func Raw(ctx context.Context, body []byte, partial bool) {
+	if InlineResults(ctx) {
+		return
+	}
 	if s, ok := ctx.Value(key{}).(*State); ok {
 		s.mu.Lock()
 		defer s.mu.Unlock()

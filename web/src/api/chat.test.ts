@@ -34,3 +34,24 @@ it('drops stale effort for models whose capability no longer supports it', () =>
   expect(modelSelectionForCatalog(selection, [provider])).toEqual({ ...selection, reasoning_effort: '' });
   expect(modelSelectionForCatalog(selection, [])).toEqual(selection);
 });
+
+it('delivers generation progress while the assistant response is still open', async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(c) { stream = c; } });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+  const progress = vi.fn();
+  const assistant = vi.fn();
+  const completion = streamMessage('test', 'report', { onProgress: progress, onAssistant: assistant });
+  const frame = (event: string, data: object) =>
+    stream.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+  frame('generation_progress', { phase: 'text', text: 'hello', bytes: 5 });
+  frame('generation_progress', { phase: 'tool', tool: 'serve_page', bytes: 2048 });
+  await vi.waitFor(() => expect(progress).toHaveBeenCalledTimes(2));
+  expect(assistant).not.toHaveBeenCalled();
+  expect(progress.mock.calls[1][0]).toEqual({ phase: 'tool', tool: 'serve_page', bytes: 2048 });
+  frame('assistant', { content: 'hello', message_id: 'a' });
+  frame('done', {});
+  stream.close();
+  await completion;
+  expect(assistant).toHaveBeenCalledTimes(1);
+});
