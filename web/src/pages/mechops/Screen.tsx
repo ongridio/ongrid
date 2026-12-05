@@ -108,7 +108,7 @@ export default function MeChopsScreen() {
                   <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-red-400" />
                   <div className="min-w-0">
                     <div className="truncate text-zinc-200" title={a.title}>{a.title}</div>
-                    <div className="text-[11px] text-zinc-500">{relativeTime(a.last_fired_at)} · {tr('事件', 'events')} {a.event_count}</div>
+                    <div className="text-[11px] text-zinc-500">{relativeTime(a.last_fired_at, tr)} · {tr('事件', 'events')} {a.event_count}</div>
                   </div>
                 </li>
               ))}

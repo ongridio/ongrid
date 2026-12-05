@@ -112,7 +112,7 @@ export default function MeChopsOverview() {
                     <td className="px-3 py-2"><LevelChip level={lv ?? 'P3'} /></td>
                     <td className="max-w-[220px] truncate px-3 py-2 text-zinc-200" title={a.title}>{a.title}</td>
                     <td className="px-3 py-2"><StatusChip status={a.status === 'open' ? 'offline' : 'degraded'} /></td>
-                    <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at)}</td>
+                    <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at, tr)}</td>
                   </tr>
                 );
               })}
@@ -129,7 +129,7 @@ export default function MeChopsOverview() {
                   <td className="px-3 py-2 font-mono text-xs text-zinc-300">{o.order_no}</td>
                   <td className="px-3 py-2"><LevelChip level={o.level_code} /></td>
                   <td className="px-3 py-2"><OrderStatusChip status={o.status} /></td>
-                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(o.created_at)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(o.created_at, tr)}</td>
                 </tr>
               ))}
             </MeTable>

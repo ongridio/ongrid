@@ -134,7 +134,7 @@ export default function MeChopsAlerts() {
                   <td className="max-w-[320px] truncate px-3 py-2 text-zinc-200" title={a.title}>{a.title}</td>
                   <td className="px-3 py-2 text-zinc-300">{a.status}</td>
                   <td className="px-3 py-2 tabular-nums text-zinc-400">{a.event_count}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at, tr)}</td>
                 </tr>
               ))}
             </MeTable>

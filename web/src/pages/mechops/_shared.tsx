@@ -2,7 +2,7 @@
 // chips and the table shell here stops the ten pages from drifting apart
 // (见 docs/design/frontend-design-language.md).
 import type { ReactNode } from 'react';
-import { useI18n } from '@/i18n/locale';
+import { tr as translate, useI18n } from '@/i18n/locale';
 import { cn } from '@/lib/cn';
 import { EmptyState, EmptyStateCard } from '@/components/ui';
 import { STATUS_LABELS, LEVEL_LABELS, ORDER_STATUS_LABELS } from '@/api/mechops';
@@ -113,16 +113,27 @@ export function formatTime(v?: string): string {
   return d.toLocaleString();
 }
 
-/** relativeTime renders "3 分钟前" style ages for the alert feed. */
-export function relativeTime(v?: string): string {
+/** Translator signature: `useI18n().tr` and the standalone `tr` both match. */
+type Translator = (zh: string, en: string) => string;
+
+/**
+ * relativeTime renders "3 分钟前" / "3 min ago" style ages for the alert feed.
+ *
+ * `tr` defaults to the standalone translator so a caller outside React still
+ * gets the active locale; in-component calls pass their own `tr` so the value
+ * is recomputed on a locale switch (the ages are cheap string builds, no memo).
+ * Units are translated separately from the number because tr() takes exactly
+ * one zh/en pair and no placeholders.
+ */
+export function relativeTime(v?: string, tr: Translator = translate): string {
   if (!v) return '—';
   const t = new Date(v).getTime();
   if (Number.isNaN(t)) return v;
   const diff = Date.now() - t;
   const min = Math.floor(diff / 60000);
-  if (min < 1) return '刚刚';
-  if (min < 60) return `${min} 分钟前`;
+  if (min < 1) return tr('刚刚', 'Just now');
+  if (min < 60) return `${min} ${tr('分钟前', 'min ago')}`;
   const hour = Math.floor(min / 60);
-  if (hour < 24) return `${hour} 小时前`;
-  return `${Math.floor(hour / 24)} 天前`;
+  if (hour < 24) return `${hour} ${tr('小时前', 'h ago')}`;
+  return `${Math.floor(hour / 24)} ${tr('天前', 'd ago')}`;
 }
