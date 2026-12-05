@@ -1,0 +1,352 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// Repo is the single GORM implementation behind every biz/mechops consumer
+// interface. Splitting it per entity would multiply constructors without
+// adding testability (the biz layer already tests against interfaces).
+type Repo struct {
+	db *gorm.DB
+}
+
+// New builds the repository.
+func New(db *gorm.DB) *Repo { return &Repo{db: db} }
+
+func (r *Repo) ctx(ctx context.Context) *gorm.DB { return dbx.WithContext(ctx, r.db) }
+
+func notFoundOr(err error, what string) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("%w: %s", errs.ErrNotFound, what)
+	}
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Resource types
+// ---------------------------------------------------------------------------
+
+func (r *Repo) CreateType(ctx context.Context, t *mechops.ResourceType) error {
+	return r.createHonoringEnabled(ctx, t, t.Enabled)
+}
+
+func (r *Repo) UpdateType(ctx context.Context, t *mechops.ResourceType) error {
+	return r.ctx(ctx).Model(&mechops.ResourceType{}).Where("id = ?", t.ID).
+		Select("display_name_zh", "display_name_en", "icon_key", "spec_schema_json",
+			"subtype_defs_json", "status_source", "sort_order", "enabled", "updated_at").
+		Updates(t).Error
+}
+
+func (r *Repo) GetType(ctx context.Context, name string) (*mechops.ResourceType, error) {
+	var out mechops.ResourceType
+	err := r.ctx(ctx).Where("name = ? AND delete_marker = 0", name).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "resource type "+name)
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListTypes(ctx context.Context, p biz.Page, category string, enabled *bool) ([]*mechops.ResourceType, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.ResourceType{}).Where("delete_marker = 0")
+	if category != "" {
+		q = q.Where("category = ?", category)
+	}
+	if enabled != nil {
+		q = q.Where("enabled = ?", *enabled)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.ResourceType
+	if err := q.Order("sort_order asc").Order("id asc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) CreateMetricDef(ctx context.Context, m *mechops.MetricDef) error {
+	return r.createHonoringEnabled(ctx, m, m.Enabled)
+}
+
+func (r *Repo) ListMetricDefs(ctx context.Context, p biz.Page, resourceType string) ([]*mechops.MetricDef, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.MetricDef{}).Where("delete_marker = 0")
+	if resourceType != "" {
+		q = q.Where("resource_type = ?", resourceType)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.MetricDef
+	if err := q.Order("resource_type asc").Order("sort_order asc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) ListAlertLevels(ctx context.Context) ([]*mechops.AlertLevel, error) {
+	var out []*mechops.AlertLevel
+	if err := r.ctx(ctx).Where("delete_marker = 0").Order("priority asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Sites
+// ---------------------------------------------------------------------------
+
+func (r *Repo) CreateSite(ctx context.Context, s *mechops.Site) error {
+	return r.createHonoringEnabled(ctx, s, s.Enabled)
+}
+
+func (r *Repo) UpdateSite(ctx context.Context, s *mechops.Site) error {
+	return r.ctx(ctx).Model(&mechops.Site{}).Where("id = ? AND delete_marker = 0", s.ID).
+		Select("name_zh", "name_en", "site_type", "stake_number", "route_seq",
+			"layout_x", "layout_y", "geo_json", "props_json", "sort_order", "enabled", "updated_at").
+		Updates(s).Error
+}
+
+func (r *Repo) DeleteSite(ctx context.Context, id uint64) error {
+	res := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).
+		Delete(&mechops.Site{})
+	return res.Error
+}
+
+func (r *Repo) GetSite(ctx context.Context, id uint64) (*mechops.Site, error) {
+	var out mechops.Site
+	err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "site")
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListSites(ctx context.Context, p biz.Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.Site{}).Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	if siteType != "" {
+		q = q.Where("site_type = ?", siteType)
+	}
+	if sectionCode != "" {
+		q = q.Where("section_code = ?", sectionCode)
+	}
+	if parentID != nil {
+		q = q.Where("parent_id = ?", *parentID)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.Site
+	if err := q.Order("section_code asc").Order("sort_order asc").Order("id asc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error) {
+	q := r.ctx(ctx).Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	var out []*mechops.Site
+	if err := q.Order("section_code asc").Order("sort_order asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *Repo) CountSiteChildren(ctx context.Context, id uint64) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.Site{}).Where("parent_id = ? AND delete_marker = 0", id).Count(&n).Error
+	return n, err
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+func (r *Repo) CreateResource(ctx context.Context, res *mechops.Resource) error {
+	// createHonoringEnabled already maps a UNIQUE violation (resource_code) onto
+	// errs.ErrConflict → 409 mechops.conflict (D-1).
+	return r.createHonoringEnabled(ctx, res, res.Enabled)
+}
+
+func (r *Repo) UpdateResource(ctx context.Context, res *mechops.Resource) error {
+	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", res.ID).
+		Select("name", "subtype", "site_id", "site_code", "section_code", "dom", "edge_id",
+			"device_id", "node_id", "collect_target_id", "ip", "port", "protocol",
+			"credential_ref", "vendor", "model", "serial_no", "owner_team",
+			"maintenance_vendor", "stake_number", "props_json", "labels_json",
+			"enabled", "updated_at").
+		Updates(res).Error
+}
+
+func (r *Repo) DeleteResource(ctx context.Context, id uint64) error {
+	return r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).Delete(&mechops.Resource{}).Error
+}
+
+func (r *Repo) GetResource(ctx context.Context, id uint64) (*mechops.Resource, error) {
+	var out mechops.Resource
+	err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "resource")
+	}
+	return &out, nil
+}
+
+func (r *Repo) GetResourceByCode(ctx context.Context, code string) (*mechops.Resource, error) {
+	var out mechops.Resource
+	err := r.ctx(ctx).Where("resource_code = ? AND delete_marker = 0", code).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "resource code "+code)
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mechops.Resource, int64, error) {
+	db := r.ctx(ctx).Model(&mechops.Resource{}).Where("delete_marker = 0")
+	if len(q.Domains) > 0 {
+		db = db.Where("dom IN ?", q.Domains)
+	}
+	if q.ResourceType != "" {
+		db = db.Where("resource_type = ?", q.ResourceType)
+	}
+	if q.Subtype != "" {
+		db = db.Where("subtype = ?", q.Subtype)
+	}
+	if q.Status != "" {
+		db = db.Where("status = ?", q.Status)
+	}
+	if q.SiteCode != "" {
+		db = db.Where("site_code = ?", q.SiteCode)
+	}
+	if q.SectionCode != "" {
+		db = db.Where("section_code = ?", q.SectionCode)
+	}
+	if q.Keyword != "" {
+		like := "%" + q.Keyword + "%"
+		db = db.Where("name LIKE ? OR resource_code LIKE ?", like, like)
+	}
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	order := "id desc"
+	if q.SortBy != "" {
+		dir := "asc"
+		if q.Order == "desc" {
+			dir = "desc"
+		}
+		order = q.SortBy + " " + dir
+	}
+	var out []*mechops.Resource
+	if err := db.Order(order).Limit(q.PageSize).Offset(q.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) CountResourcesBySite(ctx context.Context, siteID uint64) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.Resource{}).
+		Where("site_id = ? AND delete_marker = 0", siteID).Count(&n).Error
+	return n, err
+}
+
+func (r *Repo) SetResourceRetired(ctx context.Context, id uint64) error {
+	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", id).
+		Updates(map[string]any{"status": mechops.StatusRetired, "enabled": false}).Error
+}
+
+func (r *Repo) UpdateStatusSnapshot(ctx context.Context, resourceID uint64, status, reachability, health, availability string, seenAt *time.Time) error {
+	updates := map[string]any{
+		"status": status, "reachability": reachability,
+		"health": health, "availability": availability,
+	}
+	if seenAt != nil {
+		updates["last_seen_at"] = *seenAt
+	}
+	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", resourceID).
+		Updates(updates).Error
+}
+
+// ---------------------------------------------------------------------------
+// Discovery candidates (read-only reuse of network_discovery_candidates)
+// ---------------------------------------------------------------------------
+
+func (r *Repo) ListCandidates(ctx context.Context, p biz.Page, status string) ([]*biz.DiscoveryCandidate, int64, error) {
+	type row struct {
+		ID             uint64
+		ObservationKey string
+		IPAddress      string
+		MAC            string
+		InterfaceName  string
+		Source         string
+		Status         string
+		Confidence     uint8
+		FirstSeenAt    time.Time
+		LastSeenAt     time.Time
+		PromotedDeviceID *uint64
+	}
+	q := r.ctx(ctx).Table("network_discovery_candidates")
+	if status != "" {
+		q = q.Where("status = ?", status)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var rows []row
+	if err := q.Order("last_seen_at desc").Limit(p.PageSize).Offset(p.Offset()).Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	out := make([]*biz.DiscoveryCandidate, 0, len(rows))
+	for _, x := range rows {
+		out = append(out, &biz.DiscoveryCandidate{
+			ID: x.ID, ObservationKey: x.ObservationKey, IPAddress: x.IPAddress, MAC: x.MAC,
+			InterfaceName: x.InterfaceName, Source: x.Source, Status: x.Status,
+			Confidence: x.Confidence, FirstSeenAt: x.FirstSeenAt, LastSeenAt: x.LastSeenAt,
+			PromotedTo: x.PromotedDeviceID,
+		})
+	}
+	return out, total, nil
+}
+
+func (r *Repo) GetCandidate(ctx context.Context, id uint64) (*biz.DiscoveryCandidate, error) {
+	var row struct {
+		ID             uint64
+		ObservationKey string
+		IPAddress      string
+		MAC            string
+		Status         string
+		PromotedDeviceID *uint64
+	}
+	if err := r.ctx(ctx).Table("network_discovery_candidates").Where("id = ?", id).First(&row).Error; err != nil {
+		return nil, notFoundOr(err, "discovery candidate")
+	}
+	return &biz.DiscoveryCandidate{ID: row.ID, ObservationKey: row.ObservationKey, IPAddress: row.IPAddress, MAC: row.MAC, Status: row.Status, PromotedTo: row.PromotedDeviceID}, nil
+}
+
+func (r *Repo) MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error {
+	return r.ctx(ctx).Table("network_discovery_candidates").Where("id = ?", id).
+		Updates(map[string]any{"status": "promoted", "promoted_device_id": resourceID}).Error
+}
