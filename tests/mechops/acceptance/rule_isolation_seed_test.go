@@ -185,7 +185,7 @@ func TestSRS81_63_SeedingDoesNotOverwrite(t *testing.T) {
 
 // TestSRS81_64_PermissionSeedingIsIdempotent is SRS 8.1 #64 (M1 播种, v0.9).
 //
-// Migrate 连续执行 2 次 → casbin 策略表中 mechops 前缀行数不变、无重复
+// Migrate + SeedRolePolicies 连续执行 2 次 → casbin 策略表中 mechops 前缀行数不变、无重复
 // (sub,dom,obj,act)；第 2 次执行未覆盖 operator 手改的策略行。
 //
 // 注：SRS 原文写「= 28 × 4 = 112（每个 obj:act 恰 4 行）」，实际设计是

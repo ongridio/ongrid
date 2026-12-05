@@ -152,7 +152,7 @@ var mechopsPermissionMatrix = []struct{ Obj, Act string }{
 // Mechops role names, kept in lock-step with biz/mechops.Role*.
 //
 // The four roles are the A/D/S/V set of HLD 11.2.1: admin (A 运维管理员),
-// operator (D 值班员 — the doc's `mechops_duty`, named operator in code),
+// operator (D 值班员 — HLD 11.2.1 的 D 角色；v0.10 起文档与代码同名),
 // section (S 路段管理员) and viewer (V 只读).
 const (
 	RoleMechopsAdmin    = "mechops_admin"

@@ -140,7 +140,7 @@ func (s *Service) CheckPermission(ctx context.Context, sc Scope, dom, obj, act s
 // internal/iam/biz/authz and this bridge share these names, so a policy miss
 // (fresh install, stale casbin cache) degrades to the same answer casbin would
 // have given. The four names are the A/D/S/V set of the design doc: admin,
-// operator (the doc's `mechops_duty` — D 值班员), section (S 路段管理员) and
+// operator (D 值班员, same name as HLD 11.2.1 from v0.10), section (S 路段管理员) and
 // viewer.
 const (
 	RoleAdmin    = "mechops_admin"

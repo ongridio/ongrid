@@ -36,7 +36,8 @@ func (CollectProfile) TableName() string { return "mechops_collect_profiles" }
 // documented in HLD 5.4 (`WHERE edge_id=? AND enabled=1 AND generation>?`),
 // and idx_target_gen(edge_id, generation) covers the incremental pull; `state`
 // is only ever read through the fetched rows, so it gets no index of its own.
-// The two doc sections contradict each other; 5.4 (the query pattern) wins.
+// HLD 5.1.6 was corrected to (edge_id, enabled) in v0.10, so the field table
+// and the query pattern now agree.
 type CollectTarget struct {
 	ID               uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	ProfileID        uint64                `gorm:"column:profile_id;not null;uniqueIndex:uk_target,priority:1" json:"profile_id"`
