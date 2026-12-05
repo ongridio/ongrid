@@ -93,6 +93,28 @@ type Usecase struct {
 
 const maxSilenceNameRunes = 256
 
+// ErrMechopsOwned rejects external mutation of incidents owned by the
+// mechops domain (v0.9 S-10 / VP-8, assembly touchpoint ⑰). The mechops
+// domain mirrors its incidents into alert_incidents with a dedupe_key of
+// "mechops:<rule>:<resource_id>", so the prefix is the ownership marker:
+// ack / resolve / silence for those rows must go through
+// /v1/mechops/alerts/{id}/* where the domain + resource checks live.
+// SystemResolveIncident deliberately does NOT consult this sentinel — it
+// is the recovery path the mechops evaluator itself drives.
+var ErrMechopsOwned = errors.New("incident is owned by the mechops domain")
+
+// mechopsDedupePrefix marks an incident row as mirrored from the mechops
+// domain (see mechops.DedupeKey).
+const mechopsDedupePrefix = "mechops:"
+
+// ownedByMechops reports whether the incident belongs to the mechops domain.
+func ownedByMechops(incident *model.Incident) bool {
+	if incident == nil {
+		return false
+	}
+	return strings.HasPrefix(incident.DedupeKey, mechopsDedupePrefix)
+}
+
 func NewUsecase(repo Repo, log *slog.Logger) *Usecase {
 	if log == nil {
 		log = slog.Default()
@@ -182,6 +204,11 @@ func (u *Usecase) SilenceIncident(ctx context.Context, id, operatorUserID uint64
 	if err != nil {
 		return err
 	}
+	// VP-8: mechops-owned incidents are silenced through the mechops
+	// domain only (it writes a resource_id matcher instead of a device).
+	if ownedByMechops(incident) {
+		return ErrMechopsOwned
+	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return fmt.Errorf("%w: silence reason required", errs.ErrInvalid)
@@ -270,6 +297,12 @@ func (u *Usecase) transition(ctx context.Context, id uint64, eventType string, s
 	incident, err := u.GetIncident(ctx, id)
 	if err != nil {
 		return err
+	}
+	// VP-8: the mechops domain owns its incidents — refuse an external
+	// ack/resolve/silence before any state change so the alert_events
+	// timeline stays authoritative inside that domain.
+	if ownedByMechops(incident) {
+		return ErrMechopsOwned
 	}
 	note = strings.TrimSpace(note)
 	now := u.clock.Now()

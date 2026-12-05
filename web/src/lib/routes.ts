@@ -10,7 +10,7 @@
 //   - group:   coarse grouping for display in the palette
 import { tr as trInline } from '@/i18n/locale';
 
-export type AppRouteGroup = '主页' | 'Agent' | '知识库' | '基础设施' | '监控告警' | '日常' | '设置' | '用户管理';
+export type AppRouteGroup = '主页' | 'Agent' | '知识库' | '基础设施' | '监控告警' | '机电运维' | '日常' | '设置' | '用户管理';
 
 export type AppRoute = {
   path: string;
@@ -44,6 +44,18 @@ const ROUTE_DEFS: RouteDef[] = [
   { path: '/traces', zh: '链路', en: 'Traces', keywords: ['traces', 'tracing', 'lianlu'], group: '监控告警' },
   { path: '/alerts', zh: '告警', en: 'Alerts', keywords: ['alerts', 'incidents', 'gaojing'], group: '监控告警' },
   { path: '/alerts/rules', zh: '告警规则', en: 'Alert rules', keywords: ['rules', 'guize'], group: '监控告警' },
+
+  // 机电运维（模块代号 mechops）
+  { path: '/mechops/overview', zh: '机电运维 / 总览', en: 'MechOps / Overview', keywords: ['mechops', 'jidiao', '机电', 'overview'], group: '机电运维' },
+  { path: '/mechops/screen', zh: '机电运维 / 大屏', en: 'MechOps / Screen', keywords: ['mechops', 'screen', 'daping', '大屏'], group: '机电运维' },
+  { path: '/mechops/resources', zh: '机电运维 / 资产台账', en: 'MechOps / Assets', keywords: ['mechops', 'assets', 'resources', '台账'], group: '机电运维' },
+  { path: '/mechops/types', zh: '机电运维 / 类型与指标', en: 'MechOps / Types', keywords: ['mechops', 'types', 'metrics', '指标'], group: '机电运维' },
+  { path: '/mechops/collect', zh: '机电运维 / 采集配置', en: 'MechOps / Collection', keywords: ['mechops', 'collect', 'adapter', '采集'], group: '机电运维' },
+  { path: '/mechops/alerts', zh: '机电运维 / 告警中心', en: 'MechOps / Alerts', keywords: ['mechops', 'alerts', '告警'], group: '机电运维' },
+  { path: '/mechops/diagnosis', zh: '机电运维 / 故障定位', en: 'MechOps / Diagnosis', keywords: ['mechops', 'diagnosis', '定位'], group: '机电运维' },
+  { path: '/mechops/orders', zh: '机电运维 / 处置工单', en: 'MechOps / Work orders', keywords: ['mechops', 'orders', '工单'], group: '机电运维' },
+  { path: '/mechops/audit', zh: '机电运维 / 日志留痕', en: 'MechOps / Audit', keywords: ['mechops', 'audit', '审计'], group: '机电运维' },
+  { path: '/mechops/views', zh: '机电运维 / 视图模板', en: 'MechOps / Views', keywords: ['mechops', 'views', '模板'], group: '机电运维' },
 
   { path: '/settings/integrations', zh: '设置 / 集成', en: 'Settings / Integrations', keywords: ['settings', 'integrations', 'shezhi'], group: '设置' },
   { path: '/settings/external-ai', zh: '设置 / MCP 访问', en: 'Settings / MCP access', keywords: ['mcp', 'pat', 'token', 'doubao', 'workbuddy'], group: '设置' },

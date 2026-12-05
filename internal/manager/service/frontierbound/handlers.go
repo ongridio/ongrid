@@ -14,6 +14,7 @@ import (
 	bizlogs "github.com/ongridio/ongrid/internal/manager/biz/logs"
 	metricbiz "github.com/ongridio/ongrid/internal/manager/biz/metric"
 	pkgpromwrite "github.com/ongridio/ongrid/internal/pkg/promwrite"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/tunnel"
 )
 
@@ -69,11 +70,22 @@ type EdgeAuthenticator interface {
 	Authenticate(ctx context.Context, accessKey, secretKey string) (tunnel.Session, error)
 }
 
+// TargetHealthSink receives one plugin's per-target health from a heartbeat.
+// Implemented in cmd/ongrid (adapter over the mechops domain).
+type TargetHealthSink interface {
+	IngestTargetHealth(ctx context.Context, edgeID uint64, plugin string, targets []edgebiz.PluginTargetHealth) error
+}
+
 // Wiring is the set of biz dependencies the manager-side handlers need.
 // It is supplied by cmd/ongrid/main.go and consumed by Install.
 type Wiring struct {
 	EdgeAuthn      EdgeAuthenticator
 	EdgeUC         *edgebiz.Usecase
+	// TargetHealthSink is optional. When non-nil, the per-target plugin health
+	// piggybacked on the heartbeat is forwarded to the plugin's owning domain
+	// (mechops), so a restarted manager re-learns target state from the next
+	// heartbeat instead of waiting for a full collection round (D-21).
+	TargetHealthSink TargetHealthSink
 	MetricIngester metricbiz.IngestService
 	// PromIngester is optional — nil means Prom is disabled. When nil the
 	// push_prom_samples handler still installs but silently accepts and
@@ -121,6 +133,36 @@ type PluginSecretProvider interface {
 	MarkApplied(ctx context.Context, edgeID, generation uint64, probeID, applyErr string) error
 }
 
+// ResolveEdgeID turns the Meta JSON carried on an edge dial into a canonical
+// edge id, authenticating the access key on the way. It is the logic behind
+// frontier's GetEdgeID callback, exported so the "unregistered edge is
+// rejected" contract (SRS 8.1 #37) is assertable without a live frontier
+// service: any failure returns (0, err) — the manager never allocates an
+// anonymous id, and credential failures collapse to errs.ErrUnauthorized
+// inside AccessKeyAuthenticator so the caller cannot enumerate edges.
+func ResolveEdgeID(ctx context.Context, authn EdgeAuthenticator, meta []byte, log *slog.Logger) (uint64, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if authn == nil {
+		return 0, errs.ErrNotWiredYet
+	}
+	var m tunnel.Meta
+	if err := json.Unmarshal(meta, &m); err != nil {
+		log.Warn("frontierbound: GetEdgeID: bad meta", slog.Any("err", err))
+		return 0, fmt.Errorf("bad meta: %w", err)
+	}
+	sess, err := authn.Authenticate(ctx, m.AccessKey, m.SecretKey)
+	if err != nil {
+		// AccessKeyAuthenticator already collapses all failure paths to
+		// errs.ErrUnauthorized so we don't leak enumeration here.
+		log.Warn("frontierbound: edge authn failed", slog.Any("err", err))
+		return 0, err
+	}
+	log.Info("frontierbound: GetEdgeID: authn ok", slog.Uint64("edge_id", sess.EdgeID))
+	return sess.EdgeID, nil
+}
+
 // Install registers all manager-side reverse-call handlers and the three
 // lifecycle callbacks (GetEdgeID, EdgeOnline, EdgeOffline) on the client.
 //
@@ -152,31 +194,8 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 		return fmt.Errorf("frontierbound: Install: MetricIngester is required")
 	}
 
-	authenticateEdge := func(authCtx context.Context, accessKey, secretKey string) (uint64, error) {
-		sess, err := w.EdgeAuthn.Authenticate(authCtx, accessKey, secretKey)
-		if err != nil {
-			// AccessKeyAuthenticator already collapses all failure paths to
-			// errs.ErrUnauthorized so we don't leak enumeration here.
-			log.Warn("frontierbound: edge authn failed", slog.Any("err", err))
-			return 0, err
-		}
-		return sess.EdgeID, nil
-	}
-
 	resolveEdgeID := func(meta []byte) (uint64, error) {
-		var m tunnel.Meta
-		if err := json.Unmarshal(meta, &m); err != nil {
-			log.Warn("frontierbound: GetEdgeID: bad meta", slog.Any("err", err))
-			return 0, fmt.Errorf("bad meta: %w", err)
-		}
-		edgeID, err := authenticateEdge(ctx, m.AccessKey, m.SecretKey)
-		if err != nil {
-			return 0, err
-		}
-		log.Info("frontierbound: GetEdgeID: authn ok",
-			slog.Uint64("edge_id", edgeID),
-		)
-		return edgeID, nil
+		return ResolveEdgeID(ctx, w.EdgeAuthn, meta, log)
 	}
 
 	// Lifecycle: GetEdgeID parses the edge's Meta JSON, runs access-key
@@ -373,6 +392,11 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 						UpdatedAt:     unixOrZero(t.UpdatedAt),
 					})
 				}
+				if w.TargetHealthSink != nil && p.Name == "mechops" && len(targets) > 0 {
+					if err := w.TargetHealthSink.IngestTargetHealth(rpcCtx, canonicalEdgeID, p.Name, targets); err != nil {
+						log.Warn("frontierbound: mechops target health sink", slog.Any("err", err))
+					}
+				}
 				items = append(items, edgebiz.PluginHealth{
 					Candidates:     p.Candidates,
 					DiscoveryError: p.DiscoveryError,
@@ -384,6 +408,9 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 					StartedAt:      unixOrZero(p.StartedAt),
 					UpdatedAt:      unixOrZero(p.UpdatedAt),
 					Targets:        targets,
+					// S-14 edge ring buffer (mechops only; zero for the rest).
+					BufferDepth:    p.BufferDepth,
+					BufferOverflow: p.BufferOverflow,
 				})
 			}
 			w.EdgeUC.RecordPluginHealth(canonicalEdgeID, items)

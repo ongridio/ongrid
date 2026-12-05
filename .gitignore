@@ -108,3 +108,7 @@ web/.vite/
 # throwaway probes — never commit them. Real e2e specs live in web/e2e/.
 /web/*.mjs
 /web/*.png
+
+# Python bytecode from local deploy scripts
+__pycache__/
+*.pyc

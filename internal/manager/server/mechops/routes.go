@@ -1,0 +1,278 @@
+// Package mechops is the HTTP adapter of the highway operations domain: chi
+// routes, DTO binding, {items,total} envelopes and error-code mapping. It
+// contains no business rules.
+package mechops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	auditmw "github.com/ongridio/ongrid/internal/manager/server/middleware"
+	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// forbiddenAction is the audit action recorded when a 403 reaches writeErr
+// without an obj:act on the request context (i.e. the handler was mounted
+// outside the guard). Keeps the audit row canonical instead of blank.
+const forbiddenAction = "mechops.forbidden"
+
+// objActKey carries the route's required obj:act from guard down into
+// writeErr, so a service-level 403 (requireDomain returning
+// errs.ErrForbidden) is audited with the same identifier the permission
+// check used (S-18).
+type objActKey struct{}
+
+// objActFrom returns the obj:act stashed by guard, or "" when absent.
+func objActFrom(ctx context.Context) string {
+	v, _ := ctx.Value(objActKey{}).(string)
+	return v
+}
+
+// Handler bundles the mechops routes.
+type Handler struct {
+	svc *svc.Service
+}
+
+// New builds the handler.
+func New(s *svc.Service) *Handler { return &Handler{svc: s} }
+
+const basePath = "/v1/mechops"
+
+// Register attaches all 78 mechops endpoints to the protected router. Every
+// route is wrapped with its own obj:act guard; there is no catch-all.
+func (h *Handler) Register(r chi.Router) {
+	// A. resource catalog & ledger
+	h.r(r, "GET", "/resource-types", "mechops:types:list", h.listResourceTypes)
+	h.r(r, "POST", "/resource-types", "mechops:types:write", h.createResourceType)
+	h.r(r, "GET", "/resource-types/{name}", "mechops:types:list", h.getResourceType)
+	h.r(r, "PATCH", "/resource-types/{name}", "mechops:types:write", h.updateResourceType)
+	h.r(r, "POST", "/resource-types/validate", "mechops:types:write", h.validateResourceType)
+	h.r(r, "GET", "/metric-defs", "mechops:types:list", h.listMetricDefs)
+	h.r(r, "POST", "/metric-defs", "mechops:types:write", h.createMetricDef)
+
+	h.r(r, "GET", "/sites", "mechops:sites:list", h.listSites)
+	h.r(r, "GET", "/sites/tree", "mechops:sites:list", h.siteTree)
+	h.r(r, "POST", "/sites", "mechops:sites:write", h.createSite)
+	h.r(r, "PATCH", "/sites/{id}", "mechops:sites:write", h.updateSite)
+	h.r(r, "DELETE", "/sites/{id}", "mechops:sites:write", h.deleteSite)
+
+	h.r(r, "GET", "/resources", "mechops:resources:list", h.listResources)
+	h.r(r, "POST", "/resources", "mechops:resources:write", h.createResource)
+	h.r(r, "GET", "/resources/{id}", "mechops:resources:list", h.getResource)
+	h.r(r, "PATCH", "/resources/{id}", "mechops:resources:write", h.updateResource)
+	h.r(r, "DELETE", "/resources/{id}", "mechops:resources:write", h.deleteResource)
+	h.r(r, "POST", "/resources/import", "mechops:resources:write", h.importResources)
+	h.r(r, "GET", "/resources/export", "mechops:resources:export", h.exportResources)
+	h.r(r, "GET", "/discovery/candidates", "mechops:resources:write", h.listCandidates)
+	h.r(r, "POST", "/discovery/candidates/{id}/promote", "mechops:resources:write", h.promoteCandidate)
+
+	// B. collection
+	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
+	h.r(r, "POST", "/collect/profiles", "mechops:collect:write", h.createProfile)
+	h.r(r, "PATCH", "/collect/profiles/{id}", "mechops:collect:write", h.updateProfile)
+	h.r(r, "DELETE", "/collect/profiles/{id}", "mechops:collect:write", h.deleteProfile)
+	h.r(r, "GET", "/collect/targets", "mechops:collect:list", h.listTargets)
+	h.r(r, "POST", "/collect/targets", "mechops:collect:write", h.createTarget)
+	h.r(r, "DELETE", "/collect/targets/{id}", "mechops:collect:write", h.deleteTarget)
+	h.r(r, "POST", "/collect/targets/{id}/test", "mechops:collect:test", h.testTarget)
+	h.r(r, "POST", "/collect/dispatch", "mechops:collect:dispatch", h.dispatch)
+	h.r(r, "GET", "/collect/adapters", "mechops:collect:list", h.listAdapters)
+	h.r(r, "GET", "/collect/health", "mechops:collect:list", h.collectHealth)
+
+	// C. status
+	h.r(r, "GET", "/status/current", "mechops:status:list", h.listStatusCurrent)
+	h.r(r, "GET", "/status/current/{resourceId}", "mechops:status:list", h.getStatusCurrent)
+	h.r(r, "GET", "/status/history", "mechops:status:list", h.listStatusHistory)
+	h.r(r, "GET", "/status/metrics", "mechops:status:list", h.queryMetrics)
+	h.r(r, "GET", "/status/overview", "mechops:status:list", h.overview)
+	h.r(r, "GET", "/availability", "mechops:status:list", h.availability)
+	h.r(r, "GET", "/availability/export", "mechops:status:export", h.exportAvailability)
+	h.r(r, "PATCH", "/status/manual", "mechops:status:manual", h.manualStatus)
+
+	// D. alerts
+	h.r(r, "GET", "/alert-levels", "mechops:alerts:list", h.listAlertLevels)
+	h.r(r, "GET", "/rule-templates", "mechops:alerts:list", h.listRuleTemplates)
+	h.r(r, "POST", "/rule-templates", "mechops:alerts:write", h.createRuleTemplate)
+	h.r(r, "PATCH", "/rule-templates/{id}", "mechops:alerts:write", h.updateRuleTemplate)
+	h.r(r, "DELETE", "/rule-templates/{id}", "mechops:alerts:write", h.deleteRuleTemplate)
+	h.r(r, "POST", "/rule-templates/{id}/preview", "mechops:alerts:write", h.previewRuleTemplate)
+	h.r(r, "POST", "/rule-templates/{id}/instantiate", "mechops:alerts:write", h.instantiateRuleTemplate)
+	h.r(r, "GET", "/alerts", "mechops:alerts:list", h.listAlerts)
+	h.r(r, "GET", "/alerts/{id}", "mechops:alerts:list", h.getAlert)
+	h.r(r, "POST", "/alerts/{id}/ack", "mechops:alerts:ack", h.ackAlert)
+	h.r(r, "POST", "/alerts/{id}/silence", "mechops:alerts:ack", h.silenceAlert)
+	h.r(r, "POST", "/alerts/{id}/escalate", "mechops:alerts:escalate", h.escalateAlert)
+	h.r(r, "POST", "/alerts/{id}/resolve", "mechops:alerts:ack", h.resolveAlert)
+	h.r(r, "GET", "/alert-events", "mechops:alerts:list", h.listAlertEvents)
+	h.r(r, "GET", "/notifications/deliveries", "mechops:alerts:list", h.listDeliveries)
+
+	// E. diagnosis & work orders
+	h.r(r, "GET", "/diagnosis/topology", "mechops:diagnosis:list", h.diagnosisTopology)
+	h.r(r, "GET", "/diagnosis/impact", "mechops:diagnosis:list", h.diagnosisImpact)
+	h.r(r, "GET", "/diagnosis/investigation/{incidentId}", "mechops:diagnosis:list", h.investigation)
+	h.r(r, "GET", "/orders", "mechops:orders:list", h.listOrders)
+	h.r(r, "POST", "/orders", "mechops:orders:write", h.createOrder)
+	h.r(r, "GET", "/orders/{id}", "mechops:orders:list", h.getOrder)
+	h.r(r, "POST", "/orders/{id}/events", "mechops:orders:write", h.transitionOrder)
+	h.r(r, "POST", "/orders/{id}/review", "mechops:orders:write", h.reviewOrder)
+	h.r(r, "POST", "/orders/{id}/actions", "mechops:orders:action", h.orderAction)
+
+	// F. audit
+	h.r(r, "GET", "/audit", "mechops:audit:list", h.listAudit)
+	h.r(r, "GET", "/audit/export", "mechops:audit:export", h.exportAudit)
+	h.r(r, "GET", "/audit/resource/{resourceId}", "mechops:audit:list", h.auditByResource)
+
+	// G. permissions
+	h.r(r, "GET", "/permissions/me", "", h.permissionsMe)
+	h.r(r, "GET", "/permissions/domains", "mechops:iam:list", h.permissionsDomains)
+	h.r(r, "POST", "/permissions/check", "mechops:iam:list", h.permissionsCheck)
+
+	// H. screen & views
+	h.r(r, "GET", "/views/templates", "mechops:views:list", h.listViews)
+	h.r(r, "POST", "/views/templates", "mechops:views:write", h.createView)
+	h.r(r, "PATCH", "/views/templates/{id}", "mechops:views:write", h.updateView)
+	h.r(r, "GET", "/views/screen", "mechops:screen:view", h.screen)
+	h.r(r, "GET", "/views/overview", "mechops:views:list", h.viewsOverview)
+	h.r(r, "GET", "/views/panels", "mechops:views:list", h.panels)
+
+	// I. extension points
+	h.r(r, "GET", "/extension-points", "mechops:types:list", h.extensionPoints)
+	h.r(r, "GET", "/extension-points/skills", "mechops:orders:list", h.extensionSkills)
+}
+
+// r registers one method+path with its obj:act guard.
+func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFunc) {
+	wrapped := h.guard(objAct, fn)
+	switch method {
+	case "GET":
+		r.Get(basePath+path, wrapped)
+	case "POST":
+		r.Post(basePath+path, wrapped)
+	case "PATCH":
+		r.Patch(basePath+path, wrapped)
+	case "DELETE":
+		r.Delete(basePath+path, wrapped)
+	}
+}
+
+// guard authenticates the caller, evaluates obj:act, and records a denied
+// audit event unconditionally when refusing (S-18 / VP-1..VP-8).
+func (h *Handler) guard(objAct string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sc, err := h.svc.Scope(r.Context())
+		if err != nil {
+			writeErr(w, r, err)
+			return
+		}
+		if objAct != "" && !h.svc.Domain().Allowed(r.Context(), sc, objAct) {
+			h.denied(w, r, objAct)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), objActKey{}, objAct)))
+	}
+}
+
+func (h *Handler) denied(w http.ResponseWriter, r *http.Request, objAct string) {
+	auditmw.SetAuditEvent(r, auditctx.Event{
+		Action: objAct, ResourceType: auditctx.ResourceMechops, Status: auditctx.StatusDenied,
+		ErrorMessage: "mechops.forbidden",
+	})
+	writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden", Code: "mechops.forbidden"})
+}
+
+// auditSuccess records one successful mutation or export (D-4). Read paths
+// deliberately do not call it — audit_logs stays a curated trail of
+// user-meaningful operations, matching the rest of the manager.
+func auditSuccess(r *http.Request, action, resourceID, resourceName string, payload map[string]any) {
+	auditmw.SetAuditEvent(r, auditctx.Event{
+		Action:       action,
+		ResourceType: auditctx.ResourceMechops,
+		ResourceID:   resourceID,
+		ResourceName: resourceName,
+		Status:       auditctx.StatusSuccess,
+		Payload:      payload,
+	})
+}
+
+// --- shared responses ---
+
+type errorBody struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
+}
+
+func writeJSON(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	if body == nil {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeItems(w http.ResponseWriter, items any, total int64) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
+}
+
+func writeOK(w http.ResponseWriter) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// writeErr maps sentinel errors onto the 12-row error table of HLD 6.5 and
+// records a denied audit row for every 403 it emits (S-18). The request is
+// needed for the audit slot; the guard's own refusal path (h.denied) sets
+// the same slot one level up and returns before reaching here, so a single
+// 403 still produces exactly one audit row.
+func writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	status, code := mapError(err)
+	if status == http.StatusForbidden {
+		code = "mechops.forbidden"
+		action := objActFrom(r.Context())
+		if action == "" {
+			action = forbiddenAction
+		}
+		auditmw.SetAuditEvent(r, auditctx.Event{
+			Action:       action,
+			ResourceType: auditctx.ResourceMechops,
+			Status:       auditctx.StatusDenied,
+			ErrorCode:    code,
+			ErrorMessage: err.Error(),
+		})
+	}
+	writeJSON(w, status, errorBody{Error: err.Error(), Code: code})
+}
+
+func mapError(err error) (int, string) {
+	switch {
+	case err == nil:
+		return http.StatusOK, ""
+	case errors.Is(err, errs.ErrUnauthorized):
+		return http.StatusUnauthorized, "mechops.unauthenticated"
+	case errors.Is(err, errs.ErrForbidden), errors.Is(err, errs.ErrTenantMismatch):
+		return http.StatusForbidden, "mechops.forbidden"
+	case errors.Is(err, errs.ErrNotFound):
+		return http.StatusNotFound, "mechops.not_found"
+	case errors.Is(err, errs.ErrConflict):
+		return http.StatusConflict, "mechops.conflict"
+	case errors.Is(err, errs.ErrInvalid):
+		return http.StatusBadRequest, "mechops.invalid_argument"
+	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):
+		return http.StatusTooManyRequests, "mechops.rate_limited"
+	case errors.Is(err, errs.ErrEdgeOffline):
+		return http.StatusServiceUnavailable, "mechops.edge_offline"
+	case errors.Is(err, errs.ErrNotWiredYet):
+		return http.StatusNotImplemented, "mechops.not-wired"
+	default:
+		if errors.Is(err, biz.ErrStaleVersion) {
+			return http.StatusConflict, "mechops.stale_version"
+		}
+		return http.StatusInternalServerError, "mechops.internal"
+	}
+}

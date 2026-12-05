@@ -1,0 +1,517 @@
+// mechops API client — 高速公路机电运维统一监控 (模块代号 mechops).
+// All calls go through request<T> so the bearer token, Accept-Language and
+// 401-refresh behaviour stay identical to the rest of the SPA.
+import { request } from './client';
+
+export type Page<T> = { items: T[]; total: number };
+
+export type ResourceType = {
+  id: number;
+  name: string;
+  display_name_zh: string;
+  display_name_en: string;
+  category: 'it_infra' | 'field_device' | 'facility';
+  icon_key: string;
+  status_source: string;
+  spec_schema_json: string;
+  subtype_defs_json: string;
+  builtin: boolean;
+  enabled: boolean;
+  sort_order: number;
+};
+
+export type MetricDef = {
+  id: number;
+  resource_type: string;
+  metric_name: string;
+  source_field: string;
+  value_type: string;
+  unit: string;
+  direction: string;
+  enabled: boolean;
+};
+
+export type Site = {
+  id: number;
+  site_code: string;
+  name_zh: string;
+  name_en: string;
+  site_type: string;
+  parent_id?: number;
+  section_code: string;
+  stake_number: string;
+  dom: string;
+  route_seq?: number;
+  enabled: boolean;
+  resource_count?: number;
+  children?: Site[];
+};
+
+export type MeResource = {
+  id: number;
+  resource_code: string;
+  name: string;
+  resource_type: string;
+  subtype: string;
+  site_id: number;
+  site_code: string;
+  section_code: string;
+  dom: string;
+  edge_id?: number;
+  status: string;
+  reachability: string;
+  health: string;
+  availability: string;
+  last_seen_at?: string;
+  ip: string;
+  port?: number;
+  protocol: string;
+  vendor: string;
+  model: string;
+  serial_no: string;
+  owner_team: string;
+  stake_number: string;
+  props_json: string;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+  status_detail?: StatusCurrent;
+};
+
+export type StatusCurrent = {
+  resource_id: number;
+  status: string;
+  reachability: string;
+  health: string;
+  availability: string;
+  reason_code: string;
+  reason_detail: string;
+  source: string;
+  observed_at: string;
+  last_change_at: string;
+  consecutive_failures: number;
+  generation: number;
+};
+
+export type CollectProfile = {
+  id: number;
+  profile_code: string;
+  name: string;
+  resource_type: string;
+  adapter_key: string;
+  protocol: string;
+  interval_seconds: number;
+  timeout_ms: number;
+  retry_max: number;
+  spec_json: string;
+  enabled: boolean;
+  version: number;
+};
+
+export type CollectTarget = {
+  id: number;
+  profile_id: number;
+  resource_id?: number;
+  edge_id: number;
+  target_key: string;
+  endpoint: string;
+  state: string;
+  enabled: boolean;
+  generation: number;
+  last_collect_at?: string;
+  last_error: string;
+};
+
+export type CollectHealth = {
+  target_id: number;
+  target_key: string;
+  edge_id: number;
+  state: string;
+  last_error: string;
+  last_collect_at?: string;
+  collect_lag_seconds: number;
+};
+
+export type AlertLevel = {
+  level_code: 'P1' | 'P2' | 'P3' | 'P4';
+  name_zh: string;
+  name_en: string;
+  mapped_severity: string;
+  priority: number;
+  color_token: string;
+  default_sla_minutes: number;
+  enabled: boolean;
+};
+
+export type RuleTemplate = {
+  id: number;
+  template_code: string;
+  name_zh: string;
+  name_en: string;
+  resource_type: string;
+  level_code: string;
+  metric_name: string;
+  expr_template: string;
+  eval_window_seconds: number;
+  for_duration_seconds: number;
+  debounce_seconds: number;
+  mapped_severity: string;
+  annotations_json: string;
+  generated_rule_id?: number;
+  enabled: boolean;
+  version: number;
+};
+
+export type CompiledRule = {
+  rule_key: string;
+  kind: string;
+  name: string;
+  source_type: string;
+  join_mode: string;
+  expr: string;
+  conditions_json: unknown;
+  severity: string;
+  labels_json: unknown;
+  annotations_json: unknown;
+  notify_channel_ids_json: string;
+  notify_window_seconds: number;
+  notify_min_fires: number;
+  scope_type: string;
+  enabled: boolean;
+  runbook_url: string;
+};
+
+export type Incident = {
+  id: number;
+  title: string;
+  rule: string;
+  rule_name: string;
+  severity: string;
+  status: string;
+  summary: string;
+  dedupe_key: string;
+  labels_json: string;
+  event_count: number;
+  first_fired_at: string;
+  last_fired_at: string;
+  acknowledged_at?: string;
+  resolved_at?: string;
+  silenced_until?: string;
+};
+
+export type AlertEvent = {
+  id: number;
+  incident_id: number;
+  event_type: string;
+  status_after: string;
+  severity: string;
+  title: string;
+  message: string;
+  actor_type: string;
+  occurred_at: string;
+};
+
+export type WorkOrder = {
+  id: number;
+  order_no: string;
+  title: string;
+  primary_resource_id: number;
+  resource_ids_json: string;
+  incident_id?: number;
+  level_code: string;
+  status: string;
+  assignee_id?: number;
+  assignee_team: string;
+  section_code: string;
+  site_code: string;
+  fault_started_at?: string;
+  acknowledged_at?: string;
+  resolved_at?: string;
+  closed_at?: string;
+  root_cause: string;
+  resolution: string;
+  review_json: string;
+  created_at: string;
+};
+
+export type WorkOrderEvent = {
+  id: number;
+  order_id: number;
+  event_type: string;
+  from_status: string;
+  to_status: string;
+  actor_name: string;
+  source: string;
+  note: string;
+  created_at: string;
+};
+
+export type AuditRow = {
+  id: number;
+  occurred_at: string;
+  user_email: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  status: string;
+  dom: string;
+  trace: string;
+};
+
+export type ViewTemplate = {
+  id: number;
+  template_code: string;
+  name_zh: string;
+  name_en: string;
+  scope: string;
+  resource_type: string;
+  layout_json: string;
+  panel_defs_json: string;
+  filter_schema_json: string;
+  refresh_interval_seconds: number;
+  icon_key: string;
+  enabled: boolean;
+  version: number;
+};
+
+export type Overview = {
+  kpi: Record<string, number>;
+  by_type: { resource_type: string; total: number; online: number; degraded: number; offline: number; unknown: number }[];
+  by_status: { status: string; count: number }[];
+  computed_at: string;
+};
+
+export type ScreenPayload = {
+  kpi: Record<string, number>;
+  segments: Overview['by_type'];
+  alerts: Incident[];
+  orders: WorkOrder[];
+  computed_at: string;
+  degraded: boolean;
+};
+
+export type PermissionView = {
+  doms: string[];
+  objs: string[];
+  menu: { key: string; path: string; obj_act: string; can_read: boolean; can_write: boolean }[];
+};
+
+const base = '/mechops';
+
+function qs(params: Record<string, string | number | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') sp.set(k, String(v));
+  }
+  const s = sp.toString();
+  return s ? `?${s}` : '';
+}
+
+// --- catalog & ledger ---
+export const listResourceTypes = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<ResourceType>>('GET', `${base}/resource-types${qs(p)}`);
+export const createResourceType = (body: Partial<ResourceType>) =>
+  request<ResourceType>('POST', `${base}/resource-types`, body);
+export const updateResourceType = (name: string, body: Partial<ResourceType>) =>
+  request<ResourceType>('PATCH', `${base}/resource-types/${name}`, body);
+export const validateResourceType = (type_name: string, sample: string) =>
+  request<{ valid: boolean; errors: string[] }>('POST', `${base}/resource-types/validate`, { type_name, sample });
+
+export const listMetricDefs = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<MetricDef>>('GET', `${base}/metric-defs${qs(p)}`);
+export const createMetricDef = (body: Partial<MetricDef>) =>
+  request<MetricDef>('POST', `${base}/metric-defs`, body);
+
+export const listSites = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<Site>>('GET', `${base}/sites${qs(p)}`);
+export const siteTree = (includeCounts = true) =>
+  request<{ items: Site[] }>('GET', `${base}/sites/tree${qs({ include_counts: includeCounts ? 1 : 0 })}`);
+export const createSite = (body: Partial<Site>) => request<Site>('POST', `${base}/sites`, body);
+export const updateSite = (id: number, body: Partial<Site>) => request<Site>('PATCH', `${base}/sites/${id}`, body);
+export const deleteSite = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/sites/${id}`);
+
+export const listResources = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<MeResource>>('GET', `${base}/resources${qs(p)}`);
+export const getResource = (id: number) => request<MeResource>('GET', `${base}/resources/${id}`);
+export const createResource = (body: Partial<MeResource>) => request<MeResource>('POST', `${base}/resources`, body);
+export const updateResource = (id: number, body: Partial<MeResource>) =>
+  request<MeResource>('PATCH', `${base}/resources/${id}`, body);
+export const deleteResource = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/resources/${id}`);
+export const importResources = (rows: Partial<MeResource>[]) =>
+  request<{ created: number; skipped: number; errors: { row: number; field: string; message: string }[] }>(
+    'POST', `${base}/resources/import`, { rows });
+export const resourcesExportUrl = (p: Record<string, string | number | undefined> = {}) =>
+  `/api/v1${base}/resources/export${qs(p)}`;
+export const listCandidates = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<{ id: number; ip_address: string; mac: string; status: string; confidence: number; last_seen_at: string }>>(
+    'GET', `${base}/discovery/candidates${qs(p)}`);
+export const promoteCandidate = (id: number, body: Partial<MeResource>) =>
+  request<MeResource>('POST', `${base}/discovery/candidates/${id}/promote`, body);
+
+// --- collection ---
+export const listProfiles = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<CollectProfile>>('GET', `${base}/collect/profiles${qs(p)}`);
+export const createProfile = (body: Partial<CollectProfile>) =>
+  request<CollectProfile>('POST', `${base}/collect/profiles`, body);
+export const updateProfile = (id: number, body: Partial<CollectProfile>) =>
+  request<CollectProfile>('PATCH', `${base}/collect/profiles/${id}`, body);
+export const deleteProfile = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/collect/profiles/${id}`);
+export const listTargets = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<CollectTarget>>('GET', `${base}/collect/targets${qs(p)}`);
+export const createTarget = (body: Partial<CollectTarget>) =>
+  request<CollectTarget>('POST', `${base}/collect/targets`, body);
+export const deleteTarget = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/collect/targets/${id}`);
+export const testTarget = (id: number) =>
+  request<{ reachable: boolean; latency_ms: number; error?: string }>('POST', `${base}/collect/targets/${id}/test`);
+export const dispatchCollect = (edge_id: number, generation = 0) =>
+  request<{ dispatched: number; generation: number }>('POST', `${base}/collect/dispatch`, { edge_id, generation });
+export const listAdapters = () =>
+  request<Page<{ key: string; protocols: string[] }>>('GET', `${base}/collect/adapters`);
+export const collectHealth = (edge_id?: number) =>
+  request<Page<CollectHealth>>('GET', `${base}/collect/health${qs({ edge_id })}`);
+
+// --- status ---
+export const listStatusCurrent = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<StatusCurrent>>('GET', `${base}/status/current${qs(p)}`);
+export const getStatusCurrent = (resourceId: number) =>
+  request<StatusCurrent>('GET', `${base}/status/current/${resourceId}`);
+export const listStatusHistory = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<{ id: number; resource_id: number; from_status: string; to_status: string; reason_code: string; source: string; observed_at: string }>>(
+    'GET', `${base}/status/history${qs(p)}`);
+export const queryMetrics = (p: { resource_id: number; metric_name: string; from?: string; to?: string; step?: number }) =>
+  request<{ series: { labels: Record<string, string>; values: { Ts: string; Value: number }[] }[] }>(
+    'GET', `${base}/status/metrics${qs(p)}`);
+export const statusOverview = (section_code?: string) =>
+  request<Overview>('GET', `${base}/status/overview${qs({ section_code })}`);
+export const availability = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<{ key: string; availability_pct: number; mtbf_hours: number; mttr_minutes: number; ack_p95_seconds: number }>>(
+    'GET', `${base}/availability${qs(p)}`);
+export const availabilityExportUrl = (p: Record<string, string | number | undefined> = {}) =>
+  `/api/v1${base}/availability/export${qs(p)}`;
+export const manualStatus = (resource_id: number, status: string, reason: string) =>
+  request<StatusCurrent>('PATCH', `${base}/status/manual`, { resource_id, status, reason });
+
+// --- alerts ---
+export const listAlertLevels = () => request<Page<AlertLevel>>('GET', `${base}/alert-levels`);
+export const listRuleTemplates = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<RuleTemplate>>('GET', `${base}/rule-templates${qs(p)}`);
+export const createRuleTemplate = (body: Partial<RuleTemplate>) =>
+  request<RuleTemplate>('POST', `${base}/rule-templates`, body);
+export const updateRuleTemplate = (id: number, body: Partial<RuleTemplate>) =>
+  request<RuleTemplate>('PATCH', `${base}/rule-templates/${id}`, body);
+export const deleteRuleTemplate = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/rule-templates/${id}`);
+export const previewRuleTemplate = (id: number, body: Partial<RuleTemplate>) =>
+  request<CompiledRule>('POST', `${base}/rule-templates/${id}/preview`, body);
+export const instantiateRuleTemplate = (id: number) =>
+  request<{ rule_id: number; rule_key: string; created: boolean; compiled: CompiledRule }>(
+    'POST', `${base}/rule-templates/${id}/instantiate`);
+
+export const listAlerts = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<Incident>>('GET', `${base}/alerts${qs(p)}`);
+export const getAlert = (id: number) =>
+  request<{ incident: Incident; resource?: MeResource; events: AlertEvent[]; orders: WorkOrder[] }>(
+    'GET', `${base}/alerts/${id}`);
+export const ackAlert = (id: number, note = '') => request<Incident>('POST', `${base}/alerts/${id}/ack`, { note });
+export const silenceAlert = (id: number, until: string, reason: string) =>
+  request<{ id: number; ends_at: string }>('POST', `${base}/alerts/${id}/silence`, { until, reason });
+export const escalateAlert = (id: number, level_code: string, reason: string) =>
+  request<Incident>('POST', `${base}/alerts/${id}/escalate`, { level_code, reason });
+export const resolveAlert = (id: number, reason: string) =>
+  request<Incident>('POST', `${base}/alerts/${id}/resolve`, { reason });
+export const listAlertEvents = (incident_id: number, p: Record<string, string | number | undefined> = {}) =>
+  request<Page<AlertEvent>>('GET', `${base}/alert-events${qs({ incident_id, ...p })}`);
+export const listDeliveries = (incident_id: number, p: Record<string, string | number | undefined> = {}) =>
+  request<Page<{ id: number; channel_id: number; status: string; attempt_count: number; error_message: string; created_at: string }>>(
+    'GET', `${base}/notifications/deliveries${qs({ incident_id, ...p })}`);
+
+// --- diagnosis & orders ---
+export const diagnosisTopology = (resource_id: number, depth?: number) =>
+  request<{ nodes: { node_id: number; node_type: string; name: string; resource_id: number; distance: number }[]; edges: { source: string; target: string; kind: string }[] }>(
+    'GET', `${base}/diagnosis/topology${qs({ resource_id, depth })}`);
+export const diagnosisImpact = (p: { section_code?: string; stake_number?: string; resource_id?: number }) =>
+  request<{ affected_resources: MeResource[]; affected_sites: string[]; summary: Record<string, number> }>(
+    'GET', `${base}/diagnosis/impact${qs(p)}`);
+export const investigation = (incidentId: number) =>
+  request<{ code_findings: Record<string, unknown>[]; root_cause_hypothesis: string; field_evidence: string[]; status: string }>(
+    'GET', `${base}/diagnosis/investigation/${incidentId}`);
+
+export const listOrders = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<WorkOrder>>('GET', `${base}/orders${qs(p)}`);
+export const createOrder = (body: Partial<WorkOrder>) => request<WorkOrder>('POST', `${base}/orders`, body);
+export const getOrder = (id: number) =>
+  request<{ order: WorkOrder; events: WorkOrderEvent[] }>('GET', `${base}/orders/${id}`);
+export const transitionOrder = (id: number, to_status: string, note = '') =>
+  request<{ order: WorkOrder; events: WorkOrderEvent[] }>('POST', `${base}/orders/${id}/events`, { to_status, note });
+export const reviewOrder = (id: number, body: Record<string, unknown>) =>
+  request<{ ok: boolean; review_json: string }>('POST', `${base}/orders/${id}/review`, body);
+export const orderAction = (id: number, skill_key: string, params: Record<string, unknown> = {}) =>
+  request<{ result: Record<string, unknown> }>('POST', `${base}/orders/${id}/actions`, { skill_key, params });
+
+// --- audit & permissions ---
+export const listAudit = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<AuditRow>>('GET', `${base}/audit${qs(p)}`);
+export const auditExportUrl = (p: Record<string, string | number | undefined> = {}) =>
+  `/api/v1${base}/audit/export${qs(p)}`;
+export const auditByResource = (resourceId: number, from?: string, to?: string) =>
+  request<Record<string, unknown>>('GET', `${base}/audit/resource/${resourceId}${qs({ from, to })}`);
+export const permissionsMe = () => request<PermissionView>('GET', `${base}/permissions/me`);
+export const permissionsDomains = () => request<{ items: string[]; total: number }>('GET', `${base}/permissions/domains`);
+export const permissionsCheck = (dom: string, obj: string, act: string, resource_id?: number) =>
+  request<{ allowed: boolean; reason: string }>('POST', `${base}/permissions/check`, { dom, obj, act, resource_id });
+
+// --- views & extension points ---
+export const listViews = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<ViewTemplate>>('GET', `${base}/views/templates${qs(p)}`);
+export const createView = (body: Partial<ViewTemplate>) => request<ViewTemplate>('POST', `${base}/views/templates`, body);
+export const updateView = (id: number, body: Partial<ViewTemplate>) =>
+  request<ViewTemplate>('PATCH', `${base}/views/templates/${id}`, body);
+export const screenPayload = (section_code?: string) =>
+  request<ScreenPayload>('GET', `${base}/views/screen${qs({ section_code })}`);
+export const viewsOverview = (section_code?: string) =>
+  request<{ kpi: Record<string, number>; by_type: Overview['by_type']; alerts: Incident[] }>(
+    'GET', `${base}/views/overview${qs({ section_code })}`);
+export const listPanels = (scope?: string) =>
+  request<Page<Record<string, unknown>>>('GET', `${base}/views/panels${qs({ scope })}`);
+export const extensionPoints = () =>
+  request<Page<{ key: string; name: string; description: string }>>('GET', `${base}/extension-points`);
+export const extensionSkills = () =>
+  request<Page<{ key: string; title: string; danger_level: string; description: string }>>(
+    'GET', `${base}/extension-points/skills`);
+
+export const STATUS_LABELS: Record<string, [string, string]> = {
+  online: ['在线', 'Online'],
+  degraded: ['降级', 'Degraded'],
+  offline: ['离线', 'Offline'],
+  unknown: ['未知', 'Unknown'],
+  maintenance: ['维护中', 'Maintenance'],
+  retired: ['已退役', 'Retired'],
+};
+
+export const LEVEL_LABELS: Record<string, [string, string]> = {
+  P1: ['P1 致命', 'P1 Critical'],
+  P2: ['P2 严重', 'P2 Major'],
+  P3: ['P3 一般', 'P3 Minor'],
+  P4: ['P4 提示', 'P4 Info'],
+};
+
+export const ORDER_STATUS_LABELS: Record<string, [string, string]> = {
+  pending: ['待派单', 'Pending'],
+  assigned: ['已指派', 'Assigned'],
+  processing: ['处置中', 'Processing'],
+  resolved: ['已解决', 'Resolved'],
+  closed: ['已关闭', 'Closed'],
+  cancelled: ['已取消', 'Cancelled'],
+  escalated: ['已升级', 'Escalated'],
+};
+
+export const RESOURCE_TYPE_LABELS: Record<string, [string, string]> = {
+  server: ['服务器', 'Server'],
+  database: ['数据库', 'Database'],
+  middleware: ['中间件', 'Middleware'],
+  business_app: ['业务系统', 'Business App'],
+  camera: ['摄像机', 'Camera'],
+  vms: ['情报板', 'VMS'],
+  tunnel_device: ['隧道机电', 'Tunnel Device'],
+  network_device: ['网络设备', 'Network Device'],
+  datacenter_env: ['机房动环', 'Data Center'],
+};

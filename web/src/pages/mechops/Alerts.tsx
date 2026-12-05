@@ -1,0 +1,198 @@
+import { useCallback, useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { Button, Card, PageHeader, PaginationFooter, Select } from '@/components/ui';
+import { useI18n } from '@/i18n/locale';
+import { usePoll } from '@/lib/usePoll';
+import {
+  ackAlert, escalateAlert, listAlertEvents, listAlerts, listDeliveries, resolveAlert, silenceAlert,
+  type AlertEvent, type Incident,
+} from '@/api/mechops';
+import { InTableEmpty, LevelChip, MeTable, PageEmpty, formatTime, relativeTime } from './_shared';
+
+const statusOptions = [
+  { value: '', label: '全部状态' },
+  { value: 'open', label: '未确认' },
+  { value: 'acknowledged', label: '已确认' },
+  { value: 'silenced', label: '已静默' },
+  { value: 'resolved', label: '已恢复' },
+];
+
+// Alerts — 告警中心。人工操作的唯一入口是本域端点（既有 /v1/alerts 对
+// mechops: 前缀 incident 一律 403，VP-8）。
+export default function MeChopsAlerts() {
+  const { tr } = useI18n();
+  const [rows, setRows] = useState<Incident[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
+  const [status, setStatus] = useState('open');
+  const [level, setLevel] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState<Incident | null>(null);
+  const [events, setEvents] = useState<AlertEvent[]>([]);
+  const [deliveries, setDeliveries] = useState<{ id: number; channel_id: number; status: string; error_message: string }[]>([]);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await listAlerts({
+        page: page + 1, page_size: 20,
+        status: status || undefined, level_code: level || undefined,
+      });
+      setRows(res.items ?? []);
+      setTotal(res.total ?? 0);
+      setError('');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, [page, status, level]);
+
+  useEffect(() => { void load(); }, [load]);
+  usePoll(load, 15000);
+
+  async function openDetail(inc: Incident) {
+    setSelected(inc);
+    try {
+      const [ev, dl] = await Promise.all([
+        listAlertEvents(inc.id, { page: 1, page_size: 50 }),
+        listDeliveries(inc.id, { page: 1, page_size: 20 }),
+      ]);
+      setEvents(ev.items ?? []);
+      setDeliveries(dl.items ?? []);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function act(kind: 'ack' | 'resolve' | 'silence' | 'escalate') {
+    if (!selected) return;
+    try {
+      if (kind === 'ack') await ackAlert(selected.id, window.prompt(tr('确认备注', 'Ack note')) ?? '');
+      if (kind === 'resolve') {
+        const reason = window.prompt(tr('恢复原因（必填）', 'Resolve reason (required)'));
+        if (!reason) return;
+        await resolveAlert(selected.id, reason);
+      }
+      if (kind === 'silence') {
+        const reason = window.prompt(tr('静默原因', 'Silence reason'));
+        if (!reason) return;
+        const until = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+        await silenceAlert(selected.id, until, reason);
+      }
+      if (kind === 'escalate') {
+        const next = selected.status === 'open' ? 'P1' : 'P1';
+        await escalateAlert(selected.id, next, tr('人工升级', 'Manual escalation'));
+      }
+      await load();
+      await openDetail(selected);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  function levelOf(inc: Incident): string {
+    try { return (JSON.parse(inc.labels_json)?.mechops_level as string) || 'P3'; } catch { return 'P3'; }
+  }
+
+  return (
+    <div className="flex flex-col">
+      <PageHeader
+        title={tr('告警中心', 'Alerts')}
+        subtitle={tr('确认 / 静默 / 升级 / 人工恢复，全链路留痕', 'Ack, silence, escalate and resolve — every step audited')}
+        actions={<Button variant="ghost" onClick={() => void load()}><RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}</Button>}
+        extra={
+          <div className="flex flex-wrap gap-2">
+            <Select value={status} onValueChange={(v) => { setStatus(v); setPage(0); }}
+              options={statusOptions.map((o) => ({ value: o.value, label: tr(o.label, o.value || 'All states') }))}
+              className="w-36" aria-label={tr('状态', 'Status')} />
+            <Select value={level} onValueChange={(v) => { setLevel(v); setPage(0); }}
+              options={[
+                { value: '', label: tr('全部级别', 'All levels') },
+                { value: 'P1', label: 'P1' }, { value: 'P2', label: 'P2' },
+                { value: 'P3', label: 'P3' }, { value: 'P4', label: 'P4' },
+              ]}
+              className="w-32" aria-label={tr('级别', 'Level')} />
+          </div>
+        }
+      />
+
+      <div className="grid gap-4 px-6 py-4 lg:grid-cols-[1fr_420px]">
+        <div className="space-y-3">
+          {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
+          {rows.length === 0 && !loading ? (
+            <PageEmpty title={tr('当前筛选下无告警', 'No alerts match the filter')} hint={tr('切换状态或级别后重试', 'Change the status or level filter')} />
+          ) : (
+            <MeTable head={[tr('级别', 'Level'), tr('标题', 'Title'), tr('状态', 'Status'), tr('次数', 'Count'), tr('最近触发', 'Last fired')]}>
+              {rows.length === 0 ? (
+                <InTableEmpty title={tr('筛选无结果', 'No matches')} />
+              ) : rows.map((a) => (
+                <tr key={a.id} onClick={() => void openDetail(a)}
+                  className={`cursor-pointer border-b border-zinc-800/40 last:border-0 hover:bg-zinc-800/30 ${selected?.id === a.id ? 'bg-zinc-800/40' : ''}`}>
+                  <td className="px-3 py-2"><LevelChip level={levelOf(a)} /></td>
+                  <td className="max-w-[320px] truncate px-3 py-2 text-zinc-200" title={a.title}>{a.title}</td>
+                  <td className="px-3 py-2 text-zinc-300">{a.status}</td>
+                  <td className="px-3 py-2 tabular-nums text-zinc-400">{a.event_count}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at)}</td>
+                </tr>
+              ))}
+            </MeTable>
+          )}
+          <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
+        </div>
+
+        <div>
+          {!selected ? (
+            <Card className="p-4 text-xs text-zinc-500">{tr('选择一条告警查看事件链与投递记录', 'Select an alert to inspect its event chain and deliveries')}</Card>
+          ) : (
+            <Card className="space-y-3 p-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <LevelChip level={levelOf(selected)} />
+                  <span className="text-sm text-zinc-200">{selected.title}</span>
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-zinc-500">{selected.dedupe_key}</div>
+                <div className="mt-1 text-[11px] text-zinc-500">
+                  {tr('首次触发', 'First fired')} {formatTime(selected.first_fired_at)} · {tr('事件数', 'events')} {selected.event_count}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => void act('ack')}>{tr('确认', 'Ack')}</Button>
+                <Button size="sm" onClick={() => void act('silence')}>{tr('静默 2h', 'Silence 2h')}</Button>
+                <Button size="sm" onClick={() => void act('escalate')}>{tr('升级', 'Escalate')}</Button>
+                <Button size="sm" variant="danger" onClick={() => void act('resolve')}>{tr('人工恢复', 'Resolve')}</Button>
+              </div>
+              <div>
+                <div className="mb-1 text-xs text-zinc-500">{tr('事件链', 'Event chain')}</div>
+                <ul className="max-h-56 space-y-1 overflow-auto text-[11px]">
+                  {events.length === 0 && <li className="text-zinc-600">{tr('暂无事件', 'No events')}</li>}
+                  {events.map((e) => (
+                    <li key={e.id} className="flex gap-2 text-zinc-400">
+                      <span className="w-28 shrink-0 text-zinc-500">{formatTime(e.occurred_at)}</span>
+                      <span className="w-24 shrink-0 text-zinc-300">{e.event_type}</span>
+                      <span className="truncate" title={e.message}>{e.message || e.title}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <div className="mb-1 text-xs text-zinc-500">{tr('通知投递', 'Notification deliveries')}</div>
+                <ul className="space-y-1 text-[11px] text-zinc-400">
+                  {deliveries.length === 0 && <li className="text-zinc-600">{tr('暂无投递记录', 'No deliveries')}</li>}
+                  {deliveries.map((d) => (
+                    <li key={d.id} className="flex justify-between gap-2">
+                      <span>#{d.channel_id}</span>
+                      <span className={d.status === 'success' ? 'text-emerald-300' : 'text-red-300'}>{d.status}</span>
+                      <span className="truncate text-zinc-500">{d.error_message}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </Card>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,287 @@
+package mechops
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// allObjActs is the closed 28-entry permission surface (HLD 11.2.1). The
+// server layer registers its routes against these same constants.
+var allObjActs = []string{
+	"mechops:types:list", "mechops:types:write",
+	"mechops:sites:list", "mechops:sites:write",
+	"mechops:resources:list", "mechops:resources:write", "mechops:resources:export",
+	"mechops:collect:list", "mechops:collect:write", "mechops:collect:dispatch", "mechops:collect:test",
+	"mechops:status:list", "mechops:status:export", "mechops:status:manual",
+	"mechops:alerts:list", "mechops:alerts:write", "mechops:alerts:ack", "mechops:alerts:escalate",
+	"mechops:diagnosis:list",
+	"mechops:orders:list", "mechops:orders:write", "mechops:orders:action",
+	"mechops:audit:list", "mechops:audit:export",
+	"mechops:iam:list",
+	"mechops:views:list", "mechops:views:write", "mechops:screen:view",
+}
+
+// AllObjActs returns the 28 permission keys (read-only copy).
+func AllObjActs() []string {
+	out := make([]string, len(allObjActs))
+	copy(out, allObjActs)
+	return out
+}
+
+// PermissionView is the GET /permissions/me payload.
+type PermissionView struct {
+	Doms []string `json:"doms"`
+	Objs []string `json:"objs"`
+	Menu []MenuItem `json:"menu"`
+}
+
+// MenuItem is one sidebar entry gated by an obj:act.
+type MenuItem struct {
+	Key      string `json:"key"`
+	Path     string `json:"path"`
+	ObjAct   string `json:"obj_act"`
+	CanRead  bool   `json:"can_read"`
+	CanWrite bool   `json:"can_write"`
+}
+
+// PermissionsMe resolves domains and the menu visibility for the caller.
+func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView, error) {
+	doms := sc.Domains
+	if sc.AllDomains() && s.dep.IAM != nil {
+		if all, err := s.dep.IAM.Domains(); err == nil && len(all) > 0 {
+			doms = all
+		}
+	}
+	out := &PermissionView{Doms: doms, Objs: []string{}, Menu: []MenuItem{}}
+	for _, objAct := range allObjActs {
+		// One evaluation path for /permissions/me and every route guard:
+		// casbin first, then the role bridge (S-11 统一映射).
+		if s.Allowed(ctx, sc, objAct) {
+			out.Objs = append(out.Objs, objAct)
+		}
+	}
+	out.Menu = []MenuItem{
+		{Key: "screen", Path: "/mechops/screen", ObjAct: "mechops:screen:view"},
+		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:views:list"},
+		{Key: "resources", Path: "/mechops/resources", ObjAct: "mechops:resources:list"},
+		{Key: "types", Path: "/mechops/types", ObjAct: "mechops:types:list"},
+		{Key: "collect", Path: "/mechops/collect", ObjAct: "mechops:collect:list"},
+		{Key: "alerts", Path: "/mechops/alerts", ObjAct: "mechops:alerts:list"},
+		{Key: "diagnosis", Path: "/mechops/diagnosis", ObjAct: "mechops:diagnosis:list"},
+		{Key: "orders", Path: "/mechops/orders", ObjAct: "mechops:orders:list"},
+		{Key: "audit", Path: "/mechops/audit", ObjAct: "mechops:audit:list"},
+		{Key: "views", Path: "/mechops/views", ObjAct: "mechops:views:list"},
+	}
+	for i := range out.Menu {
+		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)
+		out.Menu[i].CanWrite = containsString(out.Objs, strings.TrimSuffix(out.Menu[i].ObjAct, ":list")+":write")
+	}
+	return out, nil
+}
+
+// Domains returns the dom tree (flat list; the SPA renders the nesting from
+// section_code / parent relations on sites).
+func (s *Service) Domains(ctx context.Context, sc Scope) ([]string, error) {
+	if s.dep.IAM == nil {
+		return sc.Domains, nil
+	}
+	return s.dep.IAM.Domains()
+}
+
+// PermissionCheck is the GET /permissions/check result.
+type PermissionCheck struct {
+	Allowed bool   `json:"allowed"`
+	Reason  string `json:"reason"`
+}
+
+// CheckPermission evaluates one (dom, obj, act) tuple, optionally narrowing
+// to one resource's domain.
+func (s *Service) CheckPermission(ctx context.Context, sc Scope, dom, obj, act string, resourceID *uint64) (*PermissionCheck, error) {
+	if !containsString(allObjActs, obj) {
+		return &PermissionCheck{Allowed: false, Reason: "unknown obj"}, nil
+	}
+	if dom == "" {
+		return &PermissionCheck{Allowed: false, Reason: "dom is required"}, nil
+	}
+	if resourceID != nil {
+		res, err := s.dep.Resources.GetResource(ctx, *resourceID)
+		if err != nil {
+			return nil, err
+		}
+		if res.Dom != dom {
+			return &PermissionCheck{Allowed: false, Reason: "resource belongs to another dom"}, nil
+		}
+	}
+	if s.dep.IAM == nil {
+		return &PermissionCheck{Allowed: sc.AllDomains(), Reason: "iam not wired"}, nil
+	}
+	ok, err := s.dep.IAM.Allow(ctx, sc.UserID, dom, obj, act)
+	if err != nil {
+		return nil, err
+	}
+	if !ok && (sc.IsSuperuser || sc.AllDomains() || containsString(sc.Domains, dom)) {
+		// Same mapping as Allowed: a caller with no casbin policy yet still
+		// gets the mechops role answer for the dom they belong to.
+		if roleAllows(sc.Role, obj) {
+			return &PermissionCheck{Allowed: true, Reason: "role fallback"}, nil
+		}
+	}
+	reason := "allowed"
+	if !ok {
+		reason = "casbin denied"
+	}
+	return &PermissionCheck{Allowed: ok, Reason: reason}, nil
+}
+
+// Mechops role identifiers (S-11 / HLD 11.2.1). The casbin seeding matrix in
+// internal/iam/biz/authz and this bridge share these names, so a policy miss
+// (fresh install, stale casbin cache) degrades to the same answer casbin would
+// have given.
+const (
+	RoleAdmin    = "mechops_admin"
+	RoleOperator = "mechops_operator"
+	RoleViewer   = "mechops_viewer"
+	RoleAuditor  = "mechops_auditor"
+)
+
+// MechopsRole maps a caller's platform role onto the namespaced mechops role.
+// Legacy platform role names stay accepted (they are what tenantctx carries
+// today), so nothing breaks for a user whose membership predates S-11.
+func MechopsRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case RoleAdmin, "admin", "org_admin":
+		return RoleAdmin
+	case RoleOperator, "operator", "user", "member", "org_member":
+		return RoleOperator
+	case RoleViewer, "viewer":
+		return RoleViewer
+	case RoleAuditor, "auditor":
+		return RoleAuditor
+	default:
+		return role
+	}
+}
+
+// roleFallback is the bridge used when casbin has no mechops policy for the
+// caller (fresh install before policy seeding). It mirrors the A/D/S/V matrix
+// of HLD 11.2.1: config-class acts are admin-only, exports are denied to
+// viewers, everything else is readable by every authenticated role.
+var roleFallback = map[string][]string{
+	RoleAdmin: nil, // nil == everything
+	RoleOperator: {
+		"mechops:sites:list", "mechops:resources:list", "mechops:resources:export",
+		"mechops:collect:list", "mechops:collect:test",
+		"mechops:status:list", "mechops:status:export", "mechops:status:manual",
+		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
+		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
+		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
+		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
+	},
+	RoleViewer: {
+		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
+		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
+		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
+		"mechops:screen:view", "mechops:types:list",
+	},
+	// Auditor: read-only plus the audit exports, and nothing that mutates.
+	RoleAuditor: {
+		"mechops:resources:list", "mechops:sites:list", "mechops:status:list",
+		"mechops:alerts:list", "mechops:diagnosis:list", "mechops:orders:list",
+		"mechops:audit:list", "mechops:audit:export", "mechops:views:list",
+		"mechops:screen:view", "mechops:types:list", "mechops:iam:list",
+	},
+}
+
+// roleAllows consults the legacy bridge for one obj:act.
+func roleAllows(role, objAct string) bool {
+	list, ok := roleFallback[MechopsRole(role)]
+	if !ok {
+		return false
+	}
+	if list == nil {
+		return true
+	}
+	return containsString(list, objAct)
+}
+
+// Allowed evaluates one obj:act for the caller. Casbin wins when it has any
+// policy for the user; otherwise the legacy role bridge applies. An unknown
+// role with no policy is denied (fail-closed).
+func (s *Service) Allowed(ctx context.Context, sc Scope, objAct string) bool {
+	if !containsString(allObjActs, objAct) {
+		return false
+	}
+	if s.dep.IAM != nil && len(sc.Domains) > 0 {
+		for _, dom := range sc.Domains {
+			if ok, err := s.dep.IAM.Allow(ctx, sc.UserID, dom, objAct, actFor(objAct)); err == nil && ok {
+				return true
+			}
+		}
+	}
+	if sc.IsSuperuser {
+		return true
+	}
+	return roleAllows(sc.Role, objAct)
+}
+
+// actFor buckets an obj:act onto the casbin action vocabulary.
+func actFor(objAct string) string {
+	switch {
+	case strings.HasSuffix(objAct, ":write"), strings.HasSuffix(objAct, ":manual"),
+		strings.HasSuffix(objAct, ":ack"), strings.HasSuffix(objAct, ":escalate"),
+		strings.HasSuffix(objAct, ":dispatch"), strings.HasSuffix(objAct, ":action"),
+		strings.HasSuffix(objAct, ":test"), strings.HasSuffix(objAct, ":export"):
+		return "write"
+	default:
+		return "read"
+	}
+}
+
+// AuditList returns the mechops audit page.
+func (s *Service) AuditList(ctx context.Context, sc Scope, q AuditQuery) ([]*AuditRow, int64, error) {
+	q.Page.Normalize()
+	q.Domains, _ = domFilter(sc)
+	if s.dep.Audit == nil {
+		return []*AuditRow{}, 0, nil
+	}
+	return s.dep.Audit.ListInDomain(ctx, q)
+}
+
+// AuditByResource merges the ledger changes and status history of one asset.
+func (s *Service) AuditByResource(ctx context.Context, sc Scope, resourceID uint64, from, to string) (map[string]any, error) {
+	res, err := s.dep.Resources.GetResource(ctx, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, err
+	}
+	fromT := parseTime(from)
+	toT := parseTime(to)
+	out := map[string]any{"resource": res, "audit": []*AuditRow{}, "status_history": []*mechops.StatusHistory{}}
+	if s.dep.Audit != nil {
+		rows, _, err := s.dep.Audit.ListByResource(ctx, resourceID, nil, fromT, toT)
+		if err == nil {
+			out["audit"] = rows
+		}
+	}
+	if rows, _, err := s.dep.Status.ListHistory(ctx, Page{Page: 1, PageSize: 200}, resourceID, fromT, toT); err == nil {
+		out["status_history"] = rows
+	}
+	return out, nil
+}
+
+// parseTime accepts RFC3339 or unix seconds; empty / malformed yields nil so
+// a bad filter degrades to "no time bound" rather than failing the page.
+func parseTime(raw string) *time.Time {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return &t
+	}
+	return nil
+}

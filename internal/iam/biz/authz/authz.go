@@ -109,12 +109,120 @@ var rolePolicies = [][]string{
 	{"superuser", "*", "*", "*"},
 }
 
+// ---------------------------------------------------------------------------
+// Mechops domain roles (v0.9 S-11 / HLD 11.2.1)
+// ---------------------------------------------------------------------------
+//
+// The mechops domain gates its 78 routes with 28 `mechops:<domain>:<act>`
+// permission keys evaluated as (obj = the full key, act = read|write). Until
+// now casbin only carried the three generic org roles above, so every mechops
+// decision fell through to the caller-side role bridge and the 28×4 seeding
+// table of HLD 11.2.1 existed only on paper.
+//
+// The names are duplicated here (instead of importing biz/mechops) because the
+// iam BC must not depend on a business domain; they are a permission *table*,
+// and authz_mechops_test asserts the two stay in sync.
+
+// Mechops permission keys — the closed 28-entry surface of HLD 11.2.1.
+var mechopsPermissionMatrix = []struct{ Obj, Act string }{
+	{"mechops:types:list", "read"}, {"mechops:types:write", "write"},
+	{"mechops:sites:list", "read"}, {"mechops:sites:write", "write"},
+	{"mechops:resources:list", "read"}, {"mechops:resources:write", "write"},
+	{"mechops:resources:export", "write"},
+	{"mechops:collect:list", "read"}, {"mechops:collect:write", "write"},
+	{"mechops:collect:test", "write"}, {"mechops:collect:dispatch", "write"},
+	{"mechops:status:list", "read"}, {"mechops:status:export", "write"},
+	{"mechops:status:manual", "write"},
+	{"mechops:alerts:list", "read"}, {"mechops:alerts:write", "write"},
+	{"mechops:alerts:ack", "write"}, {"mechops:alerts:escalate", "write"},
+	{"mechops:diagnosis:list", "read"},
+	{"mechops:orders:list", "read"}, {"mechops:orders:write", "write"},
+	{"mechops:orders:action", "write"},
+	{"mechops:audit:list", "read"}, {"mechops:audit:export", "write"},
+	{"mechops:iam:list", "read"},
+	{"mechops:views:list", "read"}, {"mechops:views:write", "write"},
+	{"mechops:screen:view", "read"},
+}
+
+// Mechops role names, kept in lock-step with biz/mechops.Role*.
+const (
+	RoleMechopsAdmin    = "mechops_admin"
+	RoleMechopsOperator = "mechops_operator"
+	RoleMechopsViewer   = "mechops_viewer"
+	RoleMechopsAuditor  = "mechops_auditor"
+)
+
+// mechopsRoleGrants is the A/D/S/V matrix of HLD 11.2.1. nil = every key in
+// mechopsPermissionMatrix.
+var mechopsRoleGrants = map[string][]string{
+	RoleMechopsAdmin: nil,
+	RoleMechopsOperator: {
+		"mechops:sites:list", "mechops:resources:list", "mechops:resources:export",
+		"mechops:collect:list", "mechops:collect:test",
+		"mechops:status:list", "mechops:status:export", "mechops:status:manual",
+		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
+		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
+		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
+		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
+	},
+	RoleMechopsViewer: {
+		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
+		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
+		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
+		"mechops:screen:view", "mechops:types:list",
+	},
+	RoleMechopsAuditor: {
+		"mechops:resources:list", "mechops:sites:list", "mechops:status:list",
+		"mechops:alerts:list", "mechops:diagnosis:list", "mechops:orders:list",
+		"mechops:audit:list", "mechops:audit:export", "mechops:views:list",
+		"mechops:screen:view", "mechops:types:list", "mechops:iam:list",
+	},
+}
+
+// mechopsPolicies expands the matrix × roles into casbin p rows:
+// (role, domain=*, obj=<full obj:act key>, act=read|write).
+//
+// DESIGN NOTE (deliberate, ratified): these rows are ADDITIVE, not an
+// isolation mechanism. The generic org roles above keep their ("*","*",act)
+// wildcards, so org_admin/member/viewer are unaffected by this block; the
+// mechops_* roles exist to GRANT mechops access to non-superuser principals
+// (namespace isolation, per S-11 "与既有组织角色隔离" = name isolation).
+// Real cross-domain isolation is enforced by DomainsOf + requireDomain's dom
+// match, not here. Do not "fix" this by narrowing the wildcards: it would
+// change iam-wide behaviour for every BC.
+func mechopsPolicies() [][]string {
+	roles := []string{RoleMechopsAdmin, RoleMechopsOperator, RoleMechopsViewer, RoleMechopsAuditor}
+	out := make([][]string, 0, len(roles)*len(mechopsPermissionMatrix))
+	for _, role := range roles {
+		granted := mechopsRoleGrants[role]
+		for _, key := range mechopsPermissionMatrix {
+			if granted != nil && !containsString(granted, key.Obj) {
+				continue
+			}
+			out = append(out, []string{role, "*", key.Obj, key.Act})
+		}
+	}
+	return out
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
 // SeedRolePolicies idempotently inserts every row in rolePolicies.
 // Safe to call on every boot; AddPolicies is a no-op for duplicates.
 func (a *Enforcer) SeedRolePolicies(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, p := range rolePolicies {
+	rows := make([][]string, 0, len(rolePolicies)+len(mechopsPermissionMatrix)*4)
+	rows = append(rows, rolePolicies...)
+	rows = append(rows, mechopsPolicies()...)
+	for _, p := range rows {
 		ok, err := a.e.AddPolicy(p[0], p[1], p[2], p[3])
 		if err != nil {
 			return fmt.Errorf("authz: add policy %v: %w", p, err)
