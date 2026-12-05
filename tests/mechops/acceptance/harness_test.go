@@ -73,6 +73,12 @@ var (
 	viewer = caller{Name: "viewer", Tenant: &tenantctx.Tenant{
 		UserID: fixtures.UserViewer, Email: "viewer@example.test", Role: "viewer",
 	}}
+	// sectionAdmin is the S 路段管理员 (mechops_section) bound to dom A only.
+	// It carries the namespaced role so the caller-side bridge resolves the
+	// S column of HLD 11.2.1 instead of the legacy "user" → operator mapping.
+	sectionAdmin = caller{Name: "section-admin", Tenant: &tenantctx.Tenant{
+		UserID: fixtures.UserSectionA, Email: "section-admin@example.test", Role: "mechops_section",
+	}}
 	// dispatcher is the D 组调度 operator, bound to dom A.
 	dispatcher = caller{Name: "dispatcher", Tenant: &tenantctx.Tenant{
 		UserID: fixtures.UserDispatcher, Email: "dispatcher@example.test", Role: "user",
@@ -230,6 +236,8 @@ func tenantFor(name string) (tenantctx.Tenant, bool) {
 		return *sectionB.Tenant, true
 	case viewer.Name:
 		return *viewer.Tenant, true
+	case sectionAdmin.Name:
+		return *sectionAdmin.Tenant, true
 	case dispatcher.Name:
 		return *dispatcher.Tenant, true
 	default:

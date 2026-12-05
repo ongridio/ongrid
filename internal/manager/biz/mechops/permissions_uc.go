@@ -139,12 +139,14 @@ func (s *Service) CheckPermission(ctx context.Context, sc Scope, dom, obj, act s
 // Mechops role identifiers (S-11 / HLD 11.2.1). The casbin seeding matrix in
 // internal/iam/biz/authz and this bridge share these names, so a policy miss
 // (fresh install, stale casbin cache) degrades to the same answer casbin would
-// have given.
+// have given. The four names are the A/D/S/V set of the design doc: admin,
+// operator (the doc's `mechops_duty` — D 值班员), section (S 路段管理员) and
+// viewer.
 const (
 	RoleAdmin    = "mechops_admin"
 	RoleOperator = "mechops_operator"
+	RoleSection  = "mechops_section"
 	RoleViewer   = "mechops_viewer"
-	RoleAuditor  = "mechops_auditor"
 )
 
 // MechopsRole maps a caller's platform role onto the namespaced mechops role.
@@ -156,10 +158,10 @@ func MechopsRole(role string) string {
 		return RoleAdmin
 	case RoleOperator, "operator", "user", "member", "org_member":
 		return RoleOperator
+	case RoleSection, "section":
+		return RoleSection
 	case RoleViewer, "viewer":
 		return RoleViewer
-	case RoleAuditor, "auditor":
-		return RoleAuditor
 	default:
 		return role
 	}
@@ -180,18 +182,23 @@ var roleFallback = map[string][]string{
 		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
 		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
 	},
+	// Section: domain-scoped writes plus the exports, no config-class keys and
+	// no A/D-only triage keys (19 keys, HLD 11.2.1 S 列).
+	RoleSection: {
+		"mechops:sites:list", "mechops:sites:write",
+		"mechops:resources:list", "mechops:resources:write", "mechops:resources:export",
+		"mechops:collect:list",
+		"mechops:status:list", "mechops:status:export",
+		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
+		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
+		"mechops:audit:list", "mechops:audit:export",
+		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
+	},
 	RoleViewer: {
 		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
 		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
 		"mechops:screen:view", "mechops:types:list",
-	},
-	// Auditor: read-only plus the audit exports, and nothing that mutates.
-	RoleAuditor: {
-		"mechops:resources:list", "mechops:sites:list", "mechops:status:list",
-		"mechops:alerts:list", "mechops:diagnosis:list", "mechops:orders:list",
-		"mechops:audit:list", "mechops:audit:export", "mechops:views:list",
-		"mechops:screen:view", "mechops:types:list", "mechops:iam:list",
 	},
 }
 

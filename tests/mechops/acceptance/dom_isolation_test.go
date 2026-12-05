@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -255,6 +256,113 @@ func (h *harness) seedAuditRows(t *testing.T) {
 	if err := h.DB.Create(&rows).Error; err != nil {
 		t.Fatalf("seed audit rows: %v", err)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// HLD 11.2.1 S 列 — the section administrator writes inside its own section
+// ---------------------------------------------------------------------------
+
+// TestMechopsSectionRoleIsDomScoped covers the S (路段管理员, mechops_section)
+// row of the HLD 11.2.1 permission matrix, which the design doc grants
+// `mechops:resources:write`「域内」and nothing outside its section:
+//
+//  ① S 对**本路段**站点 POST /resources → 200，落库行的 dom/section_code 由站点
+//     派生为本路段（不是由调用方传入）；
+//  ② S 对**跨路段**站点做同一操作 → 403 mechops.forbidden + denied 审计 +1；
+//  ③ S 不持有 `mechops:iam:list`（配置类仅 A）→ GET /permissions/domains 403。
+//
+// The harness IAM is scripted to deny every casbin evaluation, which is the
+// "fresh install, mechops policy not seeded yet" shape: every allow/deny below
+// therefore comes from the role bridge (roleFallback[RoleSection]), so the test
+// fails if the S role is missing from the matrix — the exact defect this
+// change fixes (the role set used to be A/D/V + an undefined auditor).
+func TestMechopsSectionRoleIsDomScoped(t *testing.T) {
+	h := newHarnessWith(t, fixtures.SectionABOptions())
+
+	// No casbin mechops policy: force the role bridge.
+	h.IAM.AllowFunc = func(_ context.Context, _ uint64, _, _, _ string) (bool, error) {
+		return false, nil
+	}
+
+	foreignStationID := func() uint64 {
+		for _, s := range h.DS.Sites {
+			if s.Dom == fixtures.DomB && s.SiteType == "toll_station" {
+				return s.ID
+			}
+		}
+		return 0
+	}()
+	if foreignStationID == 0 {
+		t.Fatal("fixture has no dom B toll station")
+	}
+
+	t.Run("own section create is allowed", func(t *testing.T) {
+		before := h.auditCount("")
+		created := h.do(http.MethodPost, "/v1/mechops/resources", map[string]any{
+			"resource_code": "SECTION-OWN-0001",
+			"name":          "本路段新增设备",
+			"resource_type": "camera",
+			"subtype":       "bullet",
+			"site_id":       h.DS.DomAStationID,
+			"labels_json":   "{}",
+			"props_json":    "{}",
+		}, sectionAdmin)
+		if created.Status != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %.300s)", created.Status, created.Body)
+		}
+		var row mechops.Resource
+		created.JSON(t, &row)
+		if row.ID == 0 {
+			t.Fatal("create returned no id")
+		}
+		if row.Dom != fixtures.DomA || row.SectionCode != fixtures.SectionA {
+			t.Fatalf("created row dom/section = %q/%q, want %q/%q",
+				row.Dom, row.SectionCode, fixtures.DomA, fixtures.SectionA)
+		}
+		if got := h.auditCount("") - before; got != 1 {
+			t.Fatalf("audit rows +%d, want +1 (one success row)", got)
+		}
+	})
+
+	t.Run("foreign section create is forbidden", func(t *testing.T) {
+		before := h.deniedCount()
+		got := h.do(http.MethodPost, "/v1/mechops/resources", map[string]any{
+			"resource_code": "SECTION-FOREIGN-0001",
+			"name":          "跨路段越权新增",
+			"resource_type": "camera",
+			"subtype":       "bullet",
+			"site_id":       foreignStationID,
+			"labels_json":   "{}",
+			"props_json":    "{}",
+		}, sectionAdmin)
+		if got.Status != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body %.300s)", got.Status, got.Body)
+		}
+		var env errorEnvelope
+		got.JSON(t, &env)
+		if env.Code != "mechops.forbidden" {
+			t.Fatalf("code = %q, want mechops.forbidden", env.Code)
+		}
+		if got := h.deniedCount() - before; got != 1 {
+			t.Fatalf("denied audit rows +%d, want +1", got)
+		}
+		// The refused row must not have been persisted on the foreign side.
+		var n int64
+		if err := h.DB.Model(&mechops.Resource{}).
+			Where("resource_code = ?", "SECTION-FOREIGN-0001").Count(&n).Error; err != nil {
+			t.Fatalf("count refused resource: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("refused resource persisted (%d rows), want 0", n)
+		}
+	})
+
+	t.Run("iam surface stays admin-only", func(t *testing.T) {
+		got := h.do(http.MethodGet, "/v1/mechops/permissions/domains", nil, sectionAdmin)
+		if got.Status != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (S 不持有 mechops:iam:list；body %.200s)", got.Status, got.Body)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

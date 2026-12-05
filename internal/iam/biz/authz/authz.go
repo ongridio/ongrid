@@ -116,8 +116,13 @@ var rolePolicies = [][]string{
 // The mechops domain gates its 78 routes with 28 `mechops:<domain>:<act>`
 // permission keys evaluated as (obj = the full key, act = read|write). Until
 // now casbin only carried the three generic org roles above, so every mechops
-// decision fell through to the caller-side role bridge and the 28×4 seeding
-// table of HLD 11.2.1 existed only on paper.
+// decision fell through to the caller-side role bridge and the seeding table of
+// HLD 11.2.1 existed only on paper.
+//
+// The seeding table is 28 个权限键 × 4 个角色，按角色授权位展开 (not a full
+// cross product): every role grants a different subset, so the p rows below
+// total 28 (admin) + 20 (operator) + 19 (section) + 11 (viewer) = 78 rows —
+// identical to the endpoint count by construction, not by coincidence.
 //
 // The names are duplicated here (instead of importing biz/mechops) because the
 // iam BC must not depend on a business domain; they are a permission *table*,
@@ -145,11 +150,15 @@ var mechopsPermissionMatrix = []struct{ Obj, Act string }{
 }
 
 // Mechops role names, kept in lock-step with biz/mechops.Role*.
+//
+// The four roles are the A/D/S/V set of HLD 11.2.1: admin (A 运维管理员),
+// operator (D 值班员 — the doc's `mechops_duty`, named operator in code),
+// section (S 路段管理员) and viewer (V 只读).
 const (
 	RoleMechopsAdmin    = "mechops_admin"
 	RoleMechopsOperator = "mechops_operator"
+	RoleMechopsSection  = "mechops_section"
 	RoleMechopsViewer   = "mechops_viewer"
-	RoleMechopsAuditor  = "mechops_auditor"
 )
 
 // mechopsRoleGrants is the A/D/S/V matrix of HLD 11.2.1. nil = every key in
@@ -165,17 +174,25 @@ var mechopsRoleGrants = map[string][]string{
 		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
 		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
 	},
+	// Section 路段管理员 (S 列): 域内写类 + 导出类, minus the config-class keys
+	// (types:write / collect:write / collect:dispatch / alerts:write /
+	// views:write / iam:list) and minus the A/D-only triage keys
+	// (collect:test / status:manual / orders:action). 19 keys.
+	RoleMechopsSection: {
+		"mechops:sites:list", "mechops:sites:write",
+		"mechops:resources:list", "mechops:resources:write", "mechops:resources:export",
+		"mechops:collect:list",
+		"mechops:status:list", "mechops:status:export",
+		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
+		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
+		"mechops:audit:list", "mechops:audit:export",
+		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
+	},
 	RoleMechopsViewer: {
 		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
 		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
 		"mechops:screen:view", "mechops:types:list",
-	},
-	RoleMechopsAuditor: {
-		"mechops:resources:list", "mechops:sites:list", "mechops:status:list",
-		"mechops:alerts:list", "mechops:diagnosis:list", "mechops:orders:list",
-		"mechops:audit:list", "mechops:audit:export", "mechops:views:list",
-		"mechops:screen:view", "mechops:types:list", "mechops:iam:list",
 	},
 }
 
@@ -191,7 +208,7 @@ var mechopsRoleGrants = map[string][]string{
 // match, not here. Do not "fix" this by narrowing the wildcards: it would
 // change iam-wide behaviour for every BC.
 func mechopsPolicies() [][]string {
-	roles := []string{RoleMechopsAdmin, RoleMechopsOperator, RoleMechopsViewer, RoleMechopsAuditor}
+	roles := []string{RoleMechopsAdmin, RoleMechopsOperator, RoleMechopsSection, RoleMechopsViewer}
 	out := make([][]string, 0, len(roles)*len(mechopsPermissionMatrix))
 	for _, role := range roles {
 		granted := mechopsRoleGrants[role]

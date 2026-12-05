@@ -266,9 +266,11 @@ func mapError(err error) (int, string) {
 	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):
 		return http.StatusTooManyRequests, "mechops.rate_limited"
 	case errors.Is(err, errs.ErrEdgeOffline):
-		return http.StatusServiceUnavailable, "mechops.edge_offline"
+		// HLD 6.5 / SRS 5.3 name the 503 code `mechops.dependency_unavailable`
+		// (Edge 离线 / Prometheus 不可用 / 采集通道拥塞 share it).
+		return http.StatusServiceUnavailable, "mechops.dependency_unavailable"
 	case errors.Is(err, errs.ErrNotWiredYet):
-		return http.StatusNotImplemented, "mechops.not-wired"
+		return http.StatusNotImplemented, "mechops.not_wired"
 	default:
 		if errors.Is(err, biz.ErrStaleVersion) {
 			return http.StatusConflict, "mechops.stale_version"

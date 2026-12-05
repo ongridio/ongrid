@@ -14,7 +14,8 @@
 //     The legacy User.Role column is kept for backwards compat with the
 //     existing JWT, but is treated as advisory once memberships exist.
 //   - OrgMembership.Role is the casbin subject ("org_admin" | "member" |
-//     "viewer"). Membership rows are mirrored to casbin_rule via the biz
+//     "viewer", plus "mechops_section" for the mechops section-level business
+//     role). Membership rows are mirrored to casbin_rule via the biz
 //     layer's Authorizer on every mutation.
 package model
 
@@ -64,13 +65,29 @@ const (
 	MembershipRoleAdmin  = "org_admin" // can manage org + members
 	MembershipRoleMember = "member"    // can read + write resources
 	MembershipRoleViewer = "viewer"    // read-only
+	// MembershipRoleMechopsSection is the section-level business role of the
+	// mechops domain (S 路段管理员, HLD 11.2.1). It carries no org-management
+	// semantics: a row with this role only exists so that SyncMembership can
+	// write the matching casbin g row (`g, <uid>, mechops_section, dom:<section>`),
+	// whose third column pins the visible road section.
+	MembershipRoleMechopsSection = "mechops_section"
 )
 
 // IsValidMembershipRole returns true when r is one of the canonical
 // membership role constants.
+//
+// MembershipRoleMechopsSection is admitted alongside the three org-layer roles
+// because a section administrator is granted access exactly like any other
+// member: an org_memberships row + a mirrored casbin g row. The value is a
+// road-section business role only — its visible scope is constrained by the
+// `dom` bound on the g row (biz/mechops requireDomain reads it back through
+// IAMDomainPort.DomainsOf), so admitting it does NOT widen the org-layer role
+// semantics: org_admin / member / viewer keep their meaning untouched, and no
+// code path infers org management rights from a mechops_section row.
 func IsValidMembershipRole(r string) bool {
 	switch r {
-	case MembershipRoleAdmin, MembershipRoleMember, MembershipRoleViewer:
+	case MembershipRoleAdmin, MembershipRoleMember, MembershipRoleViewer,
+		MembershipRoleMechopsSection:
 		return true
 	default:
 		return false
@@ -127,10 +144,13 @@ func (Org) TableName() string { return "orgs" }
 // Same user can be in multiple orgs with different roles. The biz
 // layer's Authorizer mirrors every row into casbin's grouping table.
 type OrgMembership struct {
-	ID        uint64    `gorm:"primaryKey;autoIncrement"`
-	UserID    uint64    `gorm:"not null;column:user_id;uniqueIndex:idx_user_org,priority:1"`
-	OrgID     uint64    `gorm:"not null;column:org_id;uniqueIndex:idx_user_org,priority:2"`
-	Role      string    `gorm:"size:32;not null;check:role IN ('org_admin','member','viewer')"`
+	ID     uint64 `gorm:"primaryKey;autoIncrement"`
+	UserID uint64 `gorm:"not null;column:user_id;uniqueIndex:idx_user_org,priority:1"`
+	OrgID  uint64 `gorm:"not null;column:org_id;uniqueIndex:idx_user_org,priority:2"`
+	// Role is the casbin subject. mechops_section is the section-level business
+	// role (see MembershipRoleMechopsSection); it is allowed by the CHECK
+	// constraint for the same reason IsValidMembershipRole admits it.
+	Role      string `gorm:"size:32;not null;check:role IN ('org_admin','member','viewer','mechops_section')"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

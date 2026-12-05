@@ -110,7 +110,9 @@ func jsonUnmarshalMaps(raw string, out *[]map[string]any) error {
 var ErrStaleVersion = errors.New("mechops: stale version")
 
 func fmtErrNotImplemented() error {
-	return fmtErrorf(errs.ErrNotWiredYet, "mechops.not-wired")
+	// Slug style is snake_case across the whole HLD 6.5 table (see
+	// mapError in the server package).
+	return fmtErrorf(errs.ErrNotWiredYet, "mechops.not_wired")
 }
 
 func jsonTypeMatches(want string, v any) bool {

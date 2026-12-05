@@ -17,10 +17,10 @@ type WorkOrder struct {
 	ResourceIDsJSON   string                `gorm:"column:resource_ids_json;type:text;not null" json:"resource_ids_json"`
 	IncidentID        *uint64               `gorm:"column:incident_id;index:idx_order_incident" json:"incident_id,omitempty"`
 	LevelCode         string                `gorm:"column:level_code;size:8;not null;default:P3;index:idx_order_status,priority:2" json:"level_code"`
-	Status            string                `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1" json:"status"`
+	Status            string                `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1;index:idx_order_assignee,priority:2" json:"status"`
 	AssigneeID        *uint64               `gorm:"column:assignee_id;index:idx_order_assignee,priority:1" json:"assignee_id,omitempty"`
 	AssigneeTeam      string                `gorm:"column:assignee_team;size:64;not null;default:''" json:"assignee_team"`
-	SectionCode       string                `gorm:"column:section_code;size:64;not null;default:''" json:"section_code"`
+	SectionCode       string                `gorm:"column:section_code;size:64;not null;default:'';index:idx_order_dom,priority:2" json:"section_code"`
 	SiteCode          string                `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
 	Dom               string                `gorm:"column:dom;size:64;not null;default:'';index:idx_order_dom,priority:1" json:"dom"`
 	FaultStartedAt    *time.Time            `gorm:"column:fault_started_at;index:idx_order_fault" json:"fault_started_at,omitempty"`

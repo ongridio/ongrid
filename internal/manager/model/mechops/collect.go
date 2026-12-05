@@ -34,12 +34,12 @@ type CollectTarget struct {
 	ID               uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	ProfileID        uint64                `gorm:"column:profile_id;not null;uniqueIndex:uk_target,priority:1" json:"profile_id"`
 	ResourceID       *uint64               `gorm:"column:resource_id;uniqueIndex:uk_target,priority:2" json:"resource_id,omitempty"`
-	EdgeID           uint64                `gorm:"column:edge_id;not null;uniqueIndex:uk_target,priority:3;index:idx_target_edge,priority:1" json:"edge_id"`
+	EdgeID           uint64                `gorm:"column:edge_id;not null;uniqueIndex:uk_target,priority:3;index:idx_target_edge,priority:1;index:idx_target_gen,priority:1" json:"edge_id"`
 	TargetKey        string                `gorm:"column:target_key;size:128;not null;index:idx_target_key" json:"target_key"`
 	Endpoint         string                `gorm:"column:endpoint;size:255;not null;default:''" json:"endpoint"`
 	SpecOverrideJSON string                `gorm:"column:spec_override_json;type:text;not null" json:"spec_override_json"`
-	Enabled          bool                  `gorm:"column:enabled;not null;default:true;index:idx_target_edge,priority:2" json:"enabled"`
-	State            string                `gorm:"column:state;size:16;not null;default:stopped" json:"state"`
+	Enabled          bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	State            string                `gorm:"column:state;size:16;not null;default:stopped;index:idx_target_edge,priority:2" json:"state"`
 	Generation       int64                 `gorm:"column:generation;not null;default:0;index:idx_target_gen,priority:2" json:"generation"`
 	LastCollectAt    *time.Time            `gorm:"column:last_collect_at;index:idx_target_last" json:"last_collect_at,omitempty"`
 	AppliedAt        *time.Time            `gorm:"column:applied_at" json:"applied_at,omitempty"`
