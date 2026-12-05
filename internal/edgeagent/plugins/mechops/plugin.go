@@ -1,0 +1,518 @@
+package mechops
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"runtime/debug"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/ongridio/ongrid/internal/edgeagent/plugins"
+	"github.com/ongridio/ongrid/internal/pkg/tunnel"
+)
+
+// Name is the plugin registry key; it must match
+// model/edge.PluginNameMechOps.
+const Name = "mechops"
+
+const (
+	defaultPushTimeout = 15 * time.Second
+	maxConcurrent      = 20 // per-edge collection pool (SRS 3.10.1 采集预算)
+)
+
+// Pusher is the tunnel call surface (matches tunnel.Client).
+type Pusher interface {
+	Call(ctx context.Context, method string, req, resp any) error
+}
+
+// EdgeIDProvider returns the registered edge id.
+type EdgeIDProvider func() uint64
+
+// Plugin implements plugins.Plugin for the mechops adapters.
+type Plugin struct {
+	pusher  Pusher
+	edgeID  EdgeIDProvider
+	registry *Registry
+	log     *slog.Logger
+
+	buf      *edgeBuffer
+	flushMu  sync.Mutex
+	bufMetrics *bufferMetrics
+
+	mu          sync.Mutex
+	cfg         plugins.PluginConfig
+	wantRunning bool
+	cancelRun   context.CancelFunc
+	stoppedCh   chan struct{}
+	health      plugins.PluginHealth
+	targets     map[string]plugins.TargetHealth
+}
+
+// New builds the plugin with the built-in adapter registry.
+func New(pusher Pusher, edgeID EdgeIDProvider, log *slog.Logger) *Plugin {
+	if log == nil {
+		log = slog.Default()
+	}
+	if edgeID == nil {
+		edgeID = func() uint64 { return 0 }
+	}
+	return &Plugin{
+		pusher: pusher, edgeID: edgeID, registry: DefaultRegistry(),
+		buf: newEdgeBuffer(),
+		log: log.With(slog.String("plugin", Name)),
+		targets: map[string]plugins.TargetHealth{},
+		health: plugins.PluginHealth{
+			Name: Name, State: plugins.StateStopped, UpdatedAt: time.Now(),
+		},
+	}
+}
+
+// Name returns the registry key.
+func (p *Plugin) Name() string { return Name }
+
+// SetMetricsRegisterer exports the S-14 buffer counters on the edge process
+// registry. Optional: the plugin works without it (PluginHealth still reports
+// depth / overflow through the heartbeat).
+func (p *Plugin) SetMetricsRegisterer(reg prometheus.Registerer) error {
+	m, err := p.buf.registerOn(reg)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.bufMetrics = m
+	p.mu.Unlock()
+	return nil
+}
+
+
+
+// Registry exposes the adapter registry (diagnostics / tests).
+func (p *Plugin) Registry() *Registry { return p.registry }
+
+// Configure validates and stores the pushed target list.
+func (p *Plugin) Configure(cfg plugins.PluginConfig) error {
+	targets, err := parseSpec(cfg.Spec)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		adapter, ok := p.registry.Lookup(t.AdapterKey, t.Protocol)
+		if !ok {
+			return fmt.Errorf("mechops: no adapter for protocol %q (target %s)", t.Protocol, t.ID)
+		}
+		if err := adapter.Validate(t.Spec); err != nil {
+			return fmt.Errorf("mechops: target %s: %w", t.ID, err)
+		}
+	}
+	p.mu.Lock()
+	p.cfg = cfg
+	p.resetTargetsLocked(targets)
+	p.mu.Unlock()
+	return nil
+}
+
+// Start launches one goroutine per enabled target.
+func (p *Plugin) Start(ctx context.Context) error {
+	p.mu.Lock()
+	if p.wantRunning {
+		p.mu.Unlock()
+		return nil
+	}
+	p.wantRunning = true
+	runCtx, cancel := context.WithCancel(ctx)
+	p.cancelRun = cancel
+	p.stoppedCh = make(chan struct{})
+	stopped := p.stoppedCh
+	cfgCopy := p.cfg
+	p.mu.Unlock()
+
+	go p.run(runCtx, cfgCopy, stopped)
+	p.setState(plugins.StateRunning, nil)
+	return nil
+}
+
+// Stop cancels every target goroutine and waits for the round to drain.
+func (p *Plugin) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	if !p.wantRunning {
+		p.mu.Unlock()
+		return nil
+	}
+	p.wantRunning = false
+	cancel := p.cancelRun
+	stopped := p.stoppedCh
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		p.log.Warn("mechops stop timeout")
+	}
+	p.setState(plugins.StateStopped, nil)
+	return nil
+}
+
+// HealthSnapshot reports plugin state plus per-target health.
+func (p *Plugin) HealthSnapshot() plugins.PluginHealth {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.health
+	h.UpdatedAt = time.Now()
+	// S-14: buffer state travels with the heartbeat so the manager can show
+	// "this edge lost data" without a separate RPC.
+	h.BufferDepth = p.buf.Depth()
+	if _, overflowed := p.buf.Overflow(); overflowed {
+		h.BufferOverflow = true
+	}
+	h.Targets = make([]plugins.TargetHealth, 0, len(p.targets))
+	for _, th := range p.targets {
+		h.Targets = append(h.Targets, th)
+	}
+	sort.Slice(h.Targets, func(i, j int) bool { return h.Targets[i].ID < h.Targets[j].ID })
+	return h
+}
+
+func (p *Plugin) run(ctx context.Context, cfg plugins.PluginConfig, stopped chan struct{}) {
+	defer close(stopped)
+	defer func() {
+		if r := recover(); r != nil {
+			p.log.Error("mechops panic recovered",
+				slog.Any("panic", r), slog.String("stack", string(debug.Stack())))
+			p.setState(plugins.StateCrashed, fmt.Errorf("panic: %v", r))
+		}
+	}()
+	targets, err := parseSpec(cfg.Spec)
+	if err != nil {
+		p.setState(plugins.StateCrashed, err)
+		return
+	}
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		tt := t
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.runTarget(ctx, sem, tt)
+		}()
+	}
+	wg.Wait()
+}
+
+// runTarget collects immediately, then on the target's interval. A round that
+// overruns the interval is deferred to the next tick instead of piling up —
+// that "顺延" behaviour is what /collect/health reports as collect_lag_seconds.
+func (p *Plugin) runTarget(ctx context.Context, sem chan struct{}, t Target) {
+	interval := time.Duration(t.Interval) * time.Second
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	p.collectOnce(ctx, sem, t)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.collectOnce(ctx, sem, t)
+		}
+	}
+}
+
+func (p *Plugin) collectOnce(ctx context.Context, sem chan struct{}, t Target) {
+	adapter, ok := p.registry.Lookup(t.AdapterKey, t.Protocol)
+	if !ok {
+		p.markTarget(t, "failed", 0, fmt.Errorf("no adapter for %s", t.Protocol))
+		return
+	}
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return
+	}
+	// Jitter is applied by callers via Interval; the adapter itself runs with
+	// a hard timeout so a hung device cannot stall the pool.
+	rctx, cancel := context.WithTimeout(ctx, timeoutOf(t))
+	defer cancel()
+	samples, err := adapter.Collect(rctx, t)
+	// D-1: every round carries the collection-health flag so a round that
+	// yields nothing is still visible per resource. overdue=1 means "no
+	// accepted round for longer than 2× the interval"; the manager's
+	// collect_health rule alerts on it.
+	samples = append(samples, Sample{
+		Metric: metricName(t, "collect_overdue"),
+		Value:  p.overdueFlag(t),
+		Ts:     time.Now(),
+	})
+	if len(samples) > 0 {
+		if pushErr := p.push(ctx, t, samples); pushErr != nil {
+			p.log.Warn("mechops push failed", slog.String("target", t.ID), slog.Any("err", pushErr))
+			if err == nil {
+				err = pushErr
+			}
+		}
+	}
+	if err != nil {
+		p.markTarget(t, "failed", len(samples), err)
+		return
+	}
+	p.markTarget(t, "running", len(samples), nil)
+}
+
+func (p *Plugin) push(ctx context.Context, t Target, samples []Sample) error {
+	edgeID := p.edgeID()
+	if edgeID == 0 {
+		return fmt.Errorf("edge_id=0; waiting for register_edge")
+	}
+	labels := map[string]string{
+		"resource_id":   fmt.Sprintf("%d", t.ResourceID),
+		"resource_type": t.ResourceType,
+		"site_code":     t.SiteCode,
+		"section_code":  t.SectionCode,
+	}
+	out := make([]tunnel.PromSample, 0, len(samples))
+	for _, s := range samples {
+		l := make(map[string]string, len(labels))
+		for k, v := range labels {
+			l[k] = v
+		}
+		out = append(out, tunnel.PromSample{
+			Name: s.Metric, Labels: l, Value: s.Value, TsMs: s.Ts.UnixMilli(),
+		})
+	}
+
+	// S-14: replay the backlog before the fresh batch so a recovered tunnel
+	// delivers in observed order. Only one goroutine flushes at a time; the
+	// others proceed straight to their own push (the backlog is shared work,
+	// not per-target work).
+	p.flushBacklog(ctx)
+
+	err := p.sendSamples(ctx, out)
+	if err != nil {
+		// NFR-03「离线不丢」: keep the round instead of dropping it. The buffer
+		// is bounded, so a long outage evicts the oldest samples and raises the
+		// overflow flag rather than growing without limit.
+		p.buf.Enqueue(out)
+		return err
+	}
+	return nil
+}
+
+// PushRound drives one already-collected round through the SAME push path a
+// collect round takes (including the S-14 offline buffer).
+//
+// It exists because an out-of-process harness cannot reach the unexported
+// collectOnce/push pair, and driving real devices is not an option in CI. The
+// method adds no behaviour of its own — production never calls it; the
+// acceptance suite uses it with a fake Pusher to assert "断网期间产生的样本在
+// 恢复后一条不少、按 observed_at 升序送达" (#48).
+func (p *Plugin) PushRound(ctx context.Context, t Target, samples []Sample) error {
+	if p == nil {
+		return fmt.Errorf("mechops: nil plugin")
+	}
+	return p.push(ctx, t, samples)
+}
+
+// flushBacklog drains and sends the whole backlog in bounded batches. It is a
+// no-op when the buffer is empty or another goroutine is already flushing.
+func (p *Plugin) flushBacklog(ctx context.Context) {
+	if p.buf.Depth() == 0 {
+		return
+	}
+	if !p.flushMu.TryLock() {
+		return
+	}
+	defer p.flushMu.Unlock()
+	for {
+		batch := p.buf.Drain(bufferFlushBatch)
+		if len(batch) == 0 {
+			return
+		}
+		if err := p.sendSamples(ctx, batch); err != nil {
+			// Tunnel is still down: put the batch back at the HEAD so the ring
+			// stays chronological (D-23). Appending would rotate it and make
+			// the eviction head positional instead of oldest-first.
+			p.buf.EnqueueFront(batch)
+			return
+		}
+	}
+}
+
+// bufferFlushBatch bounds one replay call so a large backlog cannot produce an
+// oversized tunnel frame.
+const bufferFlushBatch = 5000
+
+// sendSamples performs one push_prom_samples call for already-labelled samples.
+func (p *Plugin) sendSamples(ctx context.Context, out []tunnel.PromSample) error {
+	if len(out) == 0 {
+		return nil
+	}
+	edgeID := p.edgeID()
+	if edgeID == 0 {
+		return fmt.Errorf("edge_id=0; waiting for register_edge")
+	}
+	pctx, cancel := context.WithTimeout(ctx, defaultPushTimeout)
+	defer cancel()
+	var resp tunnel.PushPromSamplesResponse
+	if err := p.pusher.Call(pctx, tunnel.MethodPushPromSamples, tunnel.PushPromSamplesRequest{
+		EdgeID: edgeID, Source: Name, Samples: out,
+	}, &resp); err != nil {
+		return err
+	}
+	if resp.Accepted == 0 {
+		// S-9: a host-device binding gap must be loud, not silent.
+		return fmt.Errorf("manager accepted 0/%d samples (host device binding missing)", len(out))
+	}
+	return nil
+}
+
+// overdueFlag reports 1 when this target has not produced an accepted round
+// within twice its collection interval (0 otherwise, and 0 before the first
+// success so a fresh edge does not page immediately).
+func (p *Plugin) overdueFlag(t Target) float64 {
+	interval := time.Duration(t.Interval) * time.Second
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	p.mu.Lock()
+	last := p.targets[t.ID].LastSuccessAt
+	p.mu.Unlock()
+	if last.IsZero() {
+		return 0
+	}
+	if time.Since(last) > 2*interval {
+		return 1
+	}
+	return 0
+}
+
+func (p *Plugin) markTarget(t Target, state string, samples int, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	th := p.targets[t.ID]
+	th.ID = t.ID
+	th.Name = fmt.Sprintf("%s/%d", t.ResourceType, t.ResourceID)
+	th.Kind = t.Protocol
+	th.State = state
+	th.Samples = samples
+	th.UpdatedAt = time.Now()
+	if err != nil {
+		th.LastError = err.Error()
+	} else {
+		th.LastError = ""
+		th.LastSuccessAt = time.Now()
+	}
+	p.targets[t.ID] = th
+	p.health.UpdatedAt = time.Now()
+}
+
+func (p *Plugin) resetTargetsLocked(targets []Target) {
+	p.targets = make(map[string]plugins.TargetHealth, len(targets))
+	for _, t := range targets {
+		p.targets[t.ID] = plugins.TargetHealth{
+			ID: t.ID, Name: fmt.Sprintf("%s/%d", t.ResourceType, t.ResourceID),
+			Kind: t.Protocol, State: "stopped", UpdatedAt: time.Now(),
+		}
+	}
+}
+
+func (p *Plugin) setState(state plugins.PluginState, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.health.State = state
+	p.health.UpdatedAt = time.Now()
+	if err != nil {
+		p.health.LastError = err.Error()
+	} else if state == plugins.StateRunning {
+		p.health.LastError = ""
+	}
+}
+
+// parseSpec decodes the manager-pushed spec into targets.
+func parseSpec(spec map[string]any) ([]Target, error) {
+	if spec == nil {
+		return nil, nil
+	}
+	raw, ok := spec["targets"]
+	if !ok {
+		return nil, nil
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("mechops: spec.targets must be an array")
+	}
+	out := make([]Target, 0, len(items))
+	seen := map[string]struct{}{}
+	for i, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("mechops: targets[%d] must be an object", i)
+		}
+		t := Target{
+			ID:           str(m, "id"),
+			ResourceID:   uintOf(m["resource_id"]),
+			ResourceType: str(m, "resource_type"),
+			SiteCode:     str(m, "site_code"),
+			SectionCode:  str(m, "section_code"),
+			ProfileID:    uintOf(m["profile_id"]),
+			Protocol:     str(m, "protocol"),
+			AdapterKey:   str(m, "adapter_key"),
+			Endpoint:     str(m, "endpoint"),
+			CredentialRef: str(m, "credential_ref"),
+		}
+		if t.ID == "" || t.Protocol == "" {
+			return nil, fmt.Errorf("mechops: targets[%d] missing id or protocol", i)
+		}
+		if _, dup := seen[t.ID]; dup {
+			return nil, fmt.Errorf("mechops: duplicate target id %q", t.ID)
+		}
+		seen[t.ID] = struct{}{}
+		t.Interval = intOf(m["interval_seconds"], 60)
+		t.TimeoutMS = intOf(m["timeout_ms"], 3000)
+		t.RetryMax = intOf(m["retry_max"], 1)
+		if s, ok := m["spec"].(map[string]any); ok {
+			t.Spec = s
+		} else {
+			t.Spec = map[string]any{}
+		}
+		if t.Interval < 5 {
+			t.Interval = 5
+		}
+		// ±10% jitter keeps 250 targets from synchronising on the same second.
+		jitter := time.Duration(rand.Int63n(int64(t.Interval))) * time.Second / 10
+		t.Interval = t.Interval + int(jitter.Seconds())
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func str(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func intOf(v any, def int) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return def
+}
+
+func uintOf(v any) uint64 {
+	if f, ok := v.(float64); ok && f >= 0 {
+		return uint64(f)
+	}
+	return 0
+}
