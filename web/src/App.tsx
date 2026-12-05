@@ -45,6 +45,17 @@ const FlowEditorPage = lazy(() => import('@/pages/FlowEditor'));
 const KnowledgePage = lazy(() => import('@/pages/Knowledge'));
 const KnowledgeReposPage = lazy(() => import('@/pages/KnowledgeRepos'));
 const TopologyPage = lazy(() => import('@/pages/Topology'));
+// 机电运维（模块代号 mechops）— 10 页面，大屏脱离 Layout 全屏。
+const MeChOpsScreenPage = lazy(() => import('@/pages/mechops/Screen'));
+const MeChOpsOverviewPage = lazy(() => import('@/pages/mechops/Overview'));
+const MeChOpsResourcesPage = lazy(() => import('@/pages/mechops/Resources'));
+const MeChOpsTypesPage = lazy(() => import('@/pages/mechops/Types'));
+const MeChOpsCollectPage = lazy(() => import('@/pages/mechops/Collect'));
+const MeChOpsAlertsPage = lazy(() => import('@/pages/mechops/Alerts'));
+const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
+const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
+const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
+const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -103,6 +114,15 @@ export default function App() {
           <PublicOnly>
             <LoginPage />
           </PublicOnly>
+        }
+      />
+      {/* 机电运维大屏：全屏、无 Layout（与 /bigscreen 同级）。 */}
+      <Route
+        path="/mechops/screen"
+        element={
+          <RequireAuth>
+            <MeChOpsScreenPage />
+          </RequireAuth>
         }
       />
       <Route
@@ -166,6 +186,16 @@ export default function App() {
         <Route path="/clusters" element={<ClustersPage />} />
         <Route path="/clusters/:clusterId" element={<ClusterDetailPage />} />
         <Route path="/topology" element={<TopologyPage />} />
+        <Route path="/mechops" element={<Navigate to="/mechops/overview" replace />} />
+        <Route path="/mechops/overview" element={<MeChOpsOverviewPage />} />
+        <Route path="/mechops/resources" element={<MeChOpsResourcesPage />} />
+        <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
+        <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />
+        <Route path="/mechops/alerts" element={<MeChOpsAlertsPage />} />
+        <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
+        <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
+        <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
+        <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
             unified page; the operator picks the type chip themselves. */}

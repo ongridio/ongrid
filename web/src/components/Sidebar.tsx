@@ -415,6 +415,26 @@ export function Sidebar() {
           ]}
         />
 
+        {/* 机电运维：高速公路机电统一监控（模块代号 mechops）。大屏走
+            /mechops/screen 独立全屏路由，但侧栏仍给出入口以免埋没。 */}
+        <CollapsibleSection
+          storageKey="mechops"
+          title={tr('机电运维', 'MechOps')}
+          defaultOpen={false}
+          items={[
+            { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('运维大屏', 'Ops screen') },
+            { key: 'mechops-overview', to: '/mechops/overview', icon: LayoutDashboard, label: tr('总览', 'Overview') },
+            { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
+            { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
+            { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集配置', 'Collection') },
+            { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警中心', 'MechOps alerts') },
+            { key: 'mechops-diagnosis', to: '/mechops/diagnosis', icon: Share2, label: tr('故障定位', 'Diagnosis') },
+            { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
+            { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
+            { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },
+          ]}
+        />
+
         <CollapsibleSection
           storageKey="operations"
           title={tr('日常', 'Daily')}
