@@ -6,7 +6,7 @@ import {
   diagnosisImpact, diagnosisTopology, investigation, listAlerts, listResources,
   type Incident, type MeResource,
 } from '@/api/mechops';
-import { InTableEmpty, LevelChip, MeTable, PageEmpty, StatusChip } from './_shared';
+import { InTableEmpty, LevelChip, MeTable, PageEmpty, StaleBanner, StatusChip, blockState } from './_shared';
 
 // Diagnosis — 故障定位：台账 + 拓扑 + 影响面 + AI 初始诊断（三键）。
 export default function MeChopsDiagnosis() {
@@ -52,6 +52,11 @@ export default function MeChopsDiagnosis() {
     }
   }, [resourceID, incidentID]);
 
+  // 本页是选择驱动的：三个区块的「空」是「尚未选择」，不是数据为空（HLD 8.5
+  // 已注明）。只有 error / forbidden 才整块替换内容区，其余状态照常渲染选择占位。
+  const hasResult = topo.nodes.length > 0 || affected.length > 0 || inv !== null;
+  const pageState = blockState({ error, rowCount: hasResult ? 1 : 0 });
+
   return (
     <div className="flex flex-col">
       <PageHeader
@@ -77,8 +82,14 @@ export default function MeChopsDiagnosis() {
       />
 
       <div className="space-y-4 px-6 py-4">
-        {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-
+        {pageState === 'ready' && error ? <StaleBanner error={error} /> : null}
+        {pageState === 'error' || pageState === 'forbidden' ? (
+          <PageEmpty
+            reason={pageState}
+            action={<Button onClick={() => void run()}>{tr('重试', 'Retry')}</Button>}
+          />
+        ) : (
+        <>
         <div className="grid gap-4 lg:grid-cols-3">
           <Card className="p-4 lg:col-span-2">
             <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('拓扑与传播路径', 'Topology & propagation')}</h2>
@@ -158,6 +169,8 @@ export default function MeChopsDiagnosis() {
             </div>
           )}
         </section>
+        </>
+        )}
       </div>
     </div>
   );

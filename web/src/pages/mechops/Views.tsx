@@ -3,14 +3,14 @@ import { Plus, RefreshCw } from 'lucide-react';
 import { Button, Card, PageHeader, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { createView, listViews, updateView, type ViewTemplate } from '@/api/mechops';
-import { InTableEmpty, MeTable, PageEmpty } from './_shared';
+import { MeTable, PageEmpty, StaleBanner, blockState } from './_shared';
 
 // Views — 视图模板（EP-4）。面板定义存 panel_defs_json，变更即时生效。
 export default function MeChopsViews() {
   const { tr } = useI18n();
   const [rows, setRows] = useState<ViewTemplate[]>([]);
   const [scope, setScope] = useState('screen');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<Partial<ViewTemplate>>({ scope: 'screen', template_code: '', name_zh: '' });
 
@@ -18,20 +18,24 @@ export default function MeChopsViews() {
     try {
       const res = await listViews({ scope: scope || undefined });
       setRows(res.items ?? []);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }, [scope]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // scope 的默认视图是 screen，只有切到别的作用域才算"用户筛选"。
+  const narrowed = scope !== 'screen';
+  const listState = blockState({ error, rowCount: rows.length, hasFilters: narrowed });
 
   async function toggle(v: ViewTemplate) {
     try {
       await updateView(v.id, { name_zh: v.name_zh, enabled: !v.enabled, layout_json: v.layout_json, panel_defs_json: v.panel_defs_json });
       await load();
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
@@ -58,7 +62,7 @@ export default function MeChopsViews() {
         }
       />
       <div className="space-y-3 px-6 py-4">
-        {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
+        {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
         {creating && (
           <Card className="space-y-2 p-4">
             <div className="grid gap-2 md:grid-cols-3">
@@ -73,17 +77,15 @@ export default function MeChopsViews() {
             <div className="flex gap-2">
               <Button onClick={async () => {
                 try { await createView(draft); setCreating(false); setDraft({ scope: 'screen' }); await load(); }
-                catch (err) { setError((err as Error).message); }
+                catch (err) { setError(err); }
               }}>{tr('创建', 'Create')}</Button>
               <Button variant="ghost" onClick={() => setCreating(false)}>{tr('取消', 'Cancel')}</Button>
             </div>
           </Card>
         )}
-        {rows.length === 0 ? (
-          <PageEmpty title={tr('该作用域暂无模板', 'No templates in this scope')} hint={tr('新建模板后大屏会立即使用它', 'A new template is picked up immediately')} />
-        ) : (
+        {listState === 'ready' ? (
           <MeTable head={[tr('模板', 'Template'), tr('作用域', 'Scope'), tr('资源类型', 'Resource type'), tr('刷新周期', 'Refresh'), tr('版本', 'Version'), tr('启用', 'Enabled')]}>
-            {rows.length === 0 ? <InTableEmpty title={tr('筛选无结果', 'No matches')} /> : rows.map((v) => (
+            {rows.map((v) => (
               <tr key={v.id} className="border-b border-zinc-800/40 last:border-0">
                 <td className="px-3 py-2"><div className="text-zinc-200">{v.name_zh}</div><div className="font-mono text-[11px] text-zinc-500">{v.template_code}</div></td>
                 <td className="px-3 py-2 text-zinc-300">{v.scope}</td>
@@ -98,6 +100,17 @@ export default function MeChopsViews() {
               </tr>
             ))}
           </MeTable>
+        ) : listState === 'loading' ? null : (
+          <PageEmpty
+            reason={listState}
+            title={listState === 'no-result' || listState === 'empty' ? tr('该作用域暂无模板', 'No templates in this scope') : undefined}
+            hint={listState === 'no-result'
+              ? tr('切换作用域后重试', 'Switch the scope and retry')
+              : listState === 'empty' ? tr('新建模板后大屏会立即使用它', 'A new template is picked up immediately') : undefined}
+            action={listState === 'error' || listState === 'forbidden'
+              ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+              : undefined}
+          />
         )}
       </div>
     </div>

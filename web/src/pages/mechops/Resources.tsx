@@ -7,7 +7,7 @@ import {
   listResources, listResourceTypes, resourcesExportUrl, deleteResource, createResource,
   RESOURCE_TYPE_LABELS, type MeResource, type ResourceType,
 } from '@/api/mechops';
-import { MeTable, InTableEmpty, PageEmpty, StatusChip, formatTime } from './_shared';
+import { MeTable, PageEmpty, StaleBanner, StatusChip, blockState, formatTime } from './_shared';
 
 // Resources — 资产台账。列表为 .og-resource-table + sticky 操作列。
 export default function MeChopsResources() {
@@ -21,7 +21,7 @@ export default function MeChopsResources() {
   const [type, setType] = useState('');
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<Partial<MeResource>>({ resource_type: 'camera', ip: '' });
 
@@ -34,9 +34,9 @@ export default function MeChopsResources() {
       });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     } finally {
       setLoading(false);
     }
@@ -52,6 +52,11 @@ export default function MeChopsResources() {
     [types, tr],
   );
 
+  // 三个筛选变量（关键字 / 类型 / 状态）任一非空即视为"已筛选"，空结果按
+  // no-result 呈现，而不是谎称台账为空（那样会提示用户去新增资产）。
+  const narrowed = q.trim() !== '' || type !== '' || status !== '';
+  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
+
   async function submit() {
     if (!draft.resource_code || !draft.name || !draft.site_id) {
       setError(tr('资产编号、名称、点位为必填项', 'resource_code, name and site_id are required'));
@@ -63,7 +68,7 @@ export default function MeChopsResources() {
       setDraft({ resource_type: 'camera', ip: '' });
       await load();
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
@@ -108,7 +113,7 @@ export default function MeChopsResources() {
       />
 
       <div className="space-y-3 px-6 py-4">
-        {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
+        {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
 
         {creating && (
           <Card className="p-4">
@@ -151,21 +156,13 @@ export default function MeChopsResources() {
           </Card>
         )}
 
-        {rows.length === 0 && !loading ? (
-          <PageEmpty
-            title={tr('暂无资产', 'No assets yet')}
-            hint={tr('新增单条资产，或从资产系统批量导入', 'Create one asset or import a batch from the asset system')}
-            action={<Button onClick={() => setCreating(true)}><Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}</Button>}
-          />
-        ) : (
+        {listState === 'ready' ? (
           <MeTable head={[
             tr('资产编号', 'Code'), tr('名称', 'Name'), tr('类型', 'Type'), tr('子类型', 'Subtype'),
             tr('点位', 'Site'), tr('桩号', 'Stake'), tr('状态', 'Status'), tr('最近采集', 'Last seen'),
             tr('操作', 'Actions'),
           ]}>
-            {rows.length === 0 ? (
-              <InTableEmpty title={tr('筛选无结果', 'No matches')} hint={tr('清除筛选条件后重试', 'Clear the filters and retry')} />
-            ) : rows.map((r) => {
+            {rows.map((r) => {
               const label = RESOURCE_TYPE_LABELS[r.resource_type] ?? [r.resource_type, r.resource_type];
               return (
                 <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
@@ -180,7 +177,7 @@ export default function MeChopsResources() {
                   <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
                     <Button variant="ghost" size="sm" onClick={async () => {
                       if (!window.confirm(tr('确认停用并退役该资产？', 'Retire this asset?'))) return;
-                      try { await deleteResource(r.id); await load(); } catch (err) { setError((err as Error).message); }
+                      try { await deleteResource(r.id); await load(); } catch (err) { setError(err); }
                     }}>
                       <Trash2 size={13} />
                     </Button>
@@ -189,6 +186,19 @@ export default function MeChopsResources() {
               );
             })}
           </MeTable>
+        ) : listState === 'loading' ? null : (
+          <PageEmpty
+            reason={listState}
+            title={listState === 'empty' ? tr('暂无资产', 'No assets yet') : undefined}
+            hint={listState === 'empty'
+              ? tr('新增单条资产，或从资产系统批量导入', 'Create one asset or import a batch from the asset system')
+              : listState === 'no-result' ? tr('清除筛选条件后重试', 'Clear the filters and retry') : undefined}
+            action={listState === 'error' || listState === 'forbidden'
+              ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+              : listState === 'empty'
+                ? <Button onClick={() => setCreating(true)}><Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}</Button>
+                : undefined}
+          />
         )}
 
         <PaginationFooter

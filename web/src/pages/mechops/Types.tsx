@@ -6,7 +6,7 @@ import {
   listMetricDefs, listResourceTypes, updateResourceType,
   type MetricDef, type ResourceType,
 } from '@/api/mechops';
-import { MeTable, InTableEmpty, PageEmpty } from './_shared';
+import { MeTable, InTableEmpty, PageEmpty, StaleBanner, blockState } from './_shared';
 
 // Types — 类型目录与指标字典（EP-1 载体）。内置类型只能停用，不能删除。
 export default function MeChopsTypes() {
@@ -50,6 +50,8 @@ export default function MeChopsTypes() {
   }
 
   const current = types.find((t) => t.name === active);
+  // 目录区没有筛选条件，只有 empty / forbidden / error / loading 四态。
+  const catalogState = blockState({ error, rowCount: types.length });
 
   return (
     <div className="flex flex-col">
@@ -60,10 +62,8 @@ export default function MeChopsTypes() {
       />
       <div className="grid gap-4 px-6 py-5 lg:grid-cols-[320px_1fr]">
         <div>
-          {error && <div className="mb-2 rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-          {types.length === 0 ? (
-            <PageEmpty title={tr('目录为空', 'Catalog is empty')} hint={tr('启动迁移会播种 9 类内置资源类型', 'Migration seeds the 9 built-in types')} />
-          ) : (
+          {catalogState === 'ready' && error ? <div className="mb-2"><StaleBanner error={error} /></div> : null}
+          {catalogState === 'ready' ? (
             <Card className="divide-y divide-zinc-800/60 p-0">
               {types.map((t) => (
                 <button
@@ -77,6 +77,15 @@ export default function MeChopsTypes() {
                 </button>
               ))}
             </Card>
+          ) : catalogState === 'loading' ? null : (
+            <PageEmpty
+              reason={catalogState}
+              title={catalogState === 'empty' ? tr('目录为空', 'Catalog is empty') : undefined}
+              hint={catalogState === 'empty' ? tr('启动迁移会播种 9 类内置资源类型', 'Migration seeds the 9 built-in types') : undefined}
+              action={catalogState === 'error' || catalogState === 'forbidden'
+                ? <Button onClick={() => void loadTypes()}>{tr('重试', 'Retry')}</Button>
+                : undefined}
+            />
           )}
         </div>
 
@@ -104,7 +113,10 @@ export default function MeChopsTypes() {
             <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('指标字典', 'Metric dictionary')}</h2>
             <MeTable head={[tr('指标全名', 'Metric'), tr('采集字段', 'Source field'), tr('类型', 'Type'), tr('单位', 'Unit'), tr('方向', 'Direction'), tr('启用', 'Enabled')]}>
               {metrics.length === 0 ? (
-                <InTableEmpty title={tr('该类型暂无指标', 'No metrics for this type')} />
+                <InTableEmpty
+                  reason={catalogState === 'error' || catalogState === 'forbidden' ? catalogState : 'empty'}
+                  title={catalogState === 'error' || catalogState === 'forbidden' ? undefined : tr('该类型暂无指标', 'No metrics for this type')}
+                />
               ) : metrics.map((m) => (
                 <tr key={m.id} className="border-b border-zinc-800/40 last:border-0">
                   <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-300">{m.metric_name}</td>

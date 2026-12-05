@@ -6,7 +6,7 @@ import {
   collectHealth, deleteProfile, dispatchCollect, listAdapters, listProfiles, listTargets, testTarget,
   type CollectHealth, type CollectProfile, type CollectTarget,
 } from '@/api/mechops';
-import { MeTable, InTableEmpty, formatTime } from './_shared';
+import { MeTable, InTableEmpty, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
 
 // Collect — 采集配置：模板 / 目标 / 健康 / Adapter 注册表。
 // 单 Edge 目标上限 250、并发 20 的背压在这里可见（健康页 collect_lag_seconds）。
@@ -17,10 +17,12 @@ export default function MeChopsCollect() {
   const [health, setHealth] = useState<CollectHealth[]>([]);
   const [adapters, setAdapters] = useState<{ key: string; protocols: string[] }[]>([]);
   const [edgeFilter, setEdgeFilter] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
+    setLoading(true);
     try {
       const edgeId = edgeFilter ? Number(edgeFilter) : undefined;
       const [p, t, h, a] = await Promise.all([
@@ -33,9 +35,11 @@ export default function MeChopsCollect() {
       setTargets(t.items ?? []);
       setHealth(h.items ?? []);
       setAdapters(a.items ?? []);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
+    } finally {
+      setLoading(false);
     }
   }, [edgeFilter]);
 
@@ -47,11 +51,20 @@ export default function MeChopsCollect() {
       await dispatchCollect(edgeId);
       await load();
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     } finally {
       setBusy(false);
     }
   }
+
+  // 四个列表共用一次并行拉取：失败时四块一起空，因此错误卡按页级处理；
+  // 目标列表另有 Edge 筛选，筛到 0 条是 no-result 而非 empty。
+  const pageState = blockState({
+    error,
+    rowCount: profiles.length + targets.length + health.length + adapters.length,
+    loading,
+    hasFilters: edgeFilter !== '',
+  });
 
   return (
     <div className="flex flex-col">
@@ -75,13 +88,22 @@ export default function MeChopsCollect() {
       />
 
       <div className="space-y-5 px-6 py-4">
-        {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-
+        {pageState === 'ready' && error ? <StaleBanner error={error} /> : null}
+        {pageState === 'error' || pageState === 'forbidden' ? (
+          <PageEmpty
+            reason={pageState}
+            action={<Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>}
+          />
+        ) : pageState === 'loading' ? null : (
+        <>
         <section>
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('采集模板', 'Profiles')}</h2>
           <MeTable head={[tr('模板', 'Profile'), tr('类型', 'Type'), tr('协议', 'Protocol'), tr('周期', 'Interval'), tr('超时', 'Timeout'), tr('重试', 'Retry'), tr('操作', 'Actions')]}>
             {profiles.length === 0 ? (
-              <InTableEmpty title={tr('暂无采集模板', 'No profiles')} hint={tr('迁移会播种 9 类默认模板', 'Migration seeds one default per type')} />
+              <InTableEmpty
+                title={tr('暂无采集模板', 'No profiles')}
+                hint={tr('迁移会播种 9 类默认模板', 'Migration seeds one default per type')}
+              />
             ) : profiles.map((p) => (
               <tr key={p.id} className="border-b border-zinc-800/40 last:border-0">
                 <td className="px-3 py-2"><div className="text-zinc-200">{p.name}</div><div className="font-mono text-[11px] text-zinc-500">{p.profile_code}</div></td>
@@ -93,7 +115,7 @@ export default function MeChopsCollect() {
                 <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
                   <Button size="sm" variant="ghost" onClick={async () => {
                     if (!window.confirm(tr('确认删除该模板？', 'Delete this profile?'))) return;
-                    try { await deleteProfile(p.id); await load(); } catch (err) { setError((err as Error).message); }
+                    try { await deleteProfile(p.id); await load(); } catch (err) { setError(err); }
                   }}><Trash2 size={13} /></Button>
                 </td>
               </tr>
@@ -105,7 +127,13 @@ export default function MeChopsCollect() {
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('采集目标', 'Targets')}</h2>
           <MeTable head={[tr('目标', 'Target'), tr('资源', 'Resource'), tr('Edge', 'Edge'), tr('端点', 'Endpoint'), tr('状态', 'State'), tr('代际', 'Generation'), tr('最近采集', 'Last collect'), tr('操作', 'Actions')]}>
             {targets.length === 0 ? (
-              <InTableEmpty title={tr('暂无采集目标', 'No targets')} hint={tr('在资产台账绑定模板与 Edge 后生成', 'Bind a profile and an edge in the asset ledger')} />
+              <InTableEmpty
+                reason={edgeFilter !== '' ? 'no-result' : 'empty'}
+                title={tr('暂无采集目标', 'No targets')}
+                hint={edgeFilter !== ''
+                  ? tr('切换或清除 Edge 筛选项后重试', 'Change or clear the edge filter and retry')
+                  : tr('在资产台账绑定模板与 Edge 后生成', 'Bind a profile and an edge in the asset ledger')}
+              />
             ) : targets.map((t) => (
               <tr key={t.id} className="border-b border-zinc-800/40 last:border-0">
                 <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">{t.target_key}</td>
@@ -122,7 +150,7 @@ export default function MeChopsCollect() {
                         const r = await testTarget(t.id);
                         setError(r.reachable ? '' : (r.error || tr('不可达', 'Unreachable')));
                         if (r.reachable) window.alert(tr(`可达，${r.latency_ms}ms`, `Reachable in ${r.latency_ms}ms`));
-                      } catch (err) { setError((err as Error).message); }
+                      } catch (err) { setError(err); }
                     }}><Play size={13} /></Button>
                     <Button size="sm" variant="ghost" disabled={busy} onClick={() => void dispatch(t.edge_id)}>
                       {tr('下发', 'Dispatch')}
@@ -164,6 +192,8 @@ export default function MeChopsCollect() {
             <p className="mt-2 text-[11px] text-zinc-600">{tr('新增协议 = 新增 Adapter 实现 + 注册表一行，不改 Manager。', 'A new protocol = one adapter + one registry line; the manager stays untouched.')}</p>
           </Card>
         </div>
+        </>
+        )}
       </div>
     </div>
   );

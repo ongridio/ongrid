@@ -7,7 +7,7 @@ import {
   listAlerts, listOrders, statusOverview, RESOURCE_TYPE_LABELS,
   type Incident, type Overview, type WorkOrder,
 } from '@/api/mechops';
-import { KpiCard, LevelChip, MeTable, InTableEmpty, StatusChip, OrderStatusChip, relativeTime, formatTime } from './_shared';
+import { KpiCard, LevelChip, MeTable, InTableEmpty, PageEmpty, StaleBanner, StatusChip, OrderStatusChip, blockState, relativeTime, formatTime } from './_shared';
 
 // Overview — 总览：KPI + 九类资源健康 + 最新告警 + 处置进度。
 // Reads /status/overview (the derived summary table), never the raw current
@@ -17,8 +17,9 @@ export default function MeChopsOverview() {
   const [data, setData] = useState<Overview | null>(null);
   const [alerts, setAlerts] = useState<Incident[]>([]);
   const [orders, setOrders] = useState<WorkOrder[]>([]);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const [section, setSection] = useState('');
+  const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     try {
@@ -30,9 +31,11 @@ export default function MeChopsOverview() {
       setData(ov);
       setAlerts(al.items ?? []);
       setOrders(od.items ?? []);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
+    } finally {
+      setLoading(false);
     }
   }, [section]);
 
@@ -40,6 +43,10 @@ export default function MeChopsOverview() {
   usePoll(load, 30000);
 
   const kpi = data?.kpi ?? {};
+  // KPI 卡在 data 为空时渲染 0，和 /mechops/screen 一样属于伪数据：首次拉取
+  // 失败时整块换成错误卡，轮询失败则保留上一轮真实数字并标注可能已过期。
+  const pageState = blockState({ error, rowCount: data ? 1 : 0, loading });
+
   return (
     <div className="flex flex-col">
       <PageHeader
@@ -60,8 +67,14 @@ export default function MeChopsOverview() {
       />
 
       <div className="space-y-4 px-6 py-5">
-        {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-
+        {pageState === 'ready' && error ? <StaleBanner error={error} /> : null}
+        {pageState === 'error' || pageState === 'forbidden' ? (
+          <PageEmpty
+            reason={pageState}
+            action={<Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>}
+          />
+        ) : pageState === 'loading' ? null : (
+        <>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <KpiCard label={tr('纳管资源', 'Managed assets')} value={Math.round(kpi.total ?? 0)} />
           <KpiCard label={tr('在线', 'Online')} value={Math.round(kpi.online ?? 0)} />
@@ -139,6 +152,8 @@ export default function MeChopsOverview() {
           {tr('说明：可用率分子为 online+degraded，maintenance / unknown / retired 不计入分母。',
             'Availability counts online+degraded as up; maintenance / unknown / retired are excluded from the denominator.')}
         </div>
+        </>
+        )}
       </div>
     </div>
   );
