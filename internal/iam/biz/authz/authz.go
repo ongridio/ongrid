@@ -161,6 +161,16 @@ const (
 	RoleMechopsViewer   = "mechops_viewer"
 )
 
+// REMOVED in v0.10: RoleMechopsAuditor ("mechops_auditor"). The design documents
+// only ever defined the A/D/S/V set, so the extra role — which also held the
+// admin-only mechops:iam:list key — was dropped. No g rows are cleaned up here
+// on purpose: deleting casbin_rule rows is a cross-domain destructive operation
+// and no deployment is known to use the role. OPERATIONAL NOTE: if a historical
+// environment still has `g, <uid>, mechops_auditor, <dom>` bindings, those users
+// now fail closed (they lose every mechops permission) and must be re-granted
+// one of the four roles above by hand. The operator SQL for that audit lives in
+// the project docs, not in this package.
+
 // mechopsRoleGrants is the A/D/S/V matrix of HLD 11.2.1. nil = every key in
 // mechopsPermissionMatrix.
 var mechopsRoleGrants = map[string][]string{
