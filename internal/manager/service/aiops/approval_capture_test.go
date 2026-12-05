@@ -62,6 +62,7 @@ func TestCloudBashCapturePreservesTruncationAndBlocksFullAnalysis(t *testing.T) 
 		sessions := &memSessions{sessions: map[string]*model.Session{sid: {ID: sid, UserID: 7}}}
 		results := toolresult.New(resultstore.New(db, t.TempDir()), sessions, []byte("test-key"), nil)
 		run := &captureTestRunner{result: runner.Result{Stdout: strings.Repeat("row\n", 2000), Truncated: truncated}}
+		results.SetStorageEnabled(func(context.Context) bool { return true })
 		results.SetAnalyzer(run)
 		uc := approval.NewUsecase(approvalstore.NewRepo(db), nil)
 		uc.SetToolResults(results)
@@ -104,7 +105,7 @@ func TestCloudBashCapturePreservesTruncationAndBlocksFullAnalysis(t *testing.T) 
 		}
 		args, _ := json.Marshal(map[string]any{"inputs": []resultanalysis.Source{{ID: row.ID, Format: "lines", Pointer: "/stdout"}}, "expression": "reduce inputs as $r (0; .+1)"})
 		found := false
-		for _, tool := range results.BindTools(scope, nil) {
+		for _, tool := range results.BindTools(t.Context(), scope, nil) {
 			info, err := tool.Info(ctx)
 			if err != nil {
 				t.Fatal(err)

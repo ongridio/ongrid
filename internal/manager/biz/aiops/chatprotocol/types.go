@@ -41,11 +41,15 @@ const (
 	EventApprovalPending EventType = "approval_pending"
 )
 
+const (
+	EventGenerationProgress EventType = "generation_progress"
+	EventContextUsage       EventType = "context_usage"
+)
+
 // Event is the streaming envelope. Exactly one of the optional pointer
 // fields is set, depending on Type.
-const EventContextUsage EventType = "context_usage"
-
 type Event struct {
+	Progress     *llm.GenerationProgress
 	ContextUsage *model.ContextUsage
 	Type         EventType
 	Assistant    *AssistantEvent

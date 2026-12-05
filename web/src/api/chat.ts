@@ -353,7 +353,15 @@ export type ApprovalPendingStreamEvent = {
 // Only a rejection before runtime dispatch guarantees that resubmission is safe.
 export class RejectedChatTurnError extends ApiError {}
 
+export type GenerationProgress = {
+  phase: 'reasoning' | 'text' | 'tool';
+  tool?: string;
+  bytes: number;
+  text?: string;
+};
+
 export type StreamCallbacks = {
+  onProgress?: (progress: GenerationProgress) => void;
   onContextUsage?: (usage: ContextUsage) => void;
   onAssistant?: (e: AssistantStreamEvent) => void;
   onToolStart?: (e: ToolStreamEvent) => void;
@@ -445,6 +453,9 @@ function dispatchFrame(raw: string, cbs: StreamCallbacks) {
     return;
   }
   switch (event) {
+    case 'generation_progress':
+      cbs.onProgress?.(payload as GenerationProgress);
+      break;
     case 'context_usage':
       cbs.onContextUsage?.(payload as ContextUsage);
       break;

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -30,8 +31,25 @@ type responsesHistory struct {
 // responsesTransport routes known native models and explicit provider rejections
 // to Responses. Its cache is scoped to one credential/base-URL SDK client.
 type responsesTransport struct {
-	base   http.RoundTripper
-	models sync.Map
+	base            http.RoundTripper
+	models          sync.Map
+	noStreamOptions sync.Map
+}
+
+func supportsZhipuToolStream(host, model string) bool {
+	if host != "open.bigmodel.cn" && host != "api.z.ai" {
+		return false
+	}
+	version, ok := strings.CutPrefix(strings.ToLower(model), "glm-")
+	if !ok {
+		return false
+	}
+	family, _, _ := strings.Cut(version, "-")
+	switch family {
+	case "4.6", "4.7", "5", "5.1", "5.2", "5.3":
+		return true
+	}
+	return false
 }
 
 func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -66,6 +84,15 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// A chat may switch providers. Never send opaque Responses state as a
 	// DeepSeek reasoning string (or as an unknown Chat Completions field).
 	clean := chat
+	stream := streamFrom(req)
+	if stream != nil {
+		clean.Stream = true
+		if _, unsupported := t.noStreamOptions.Load(chat.Model); unsupported {
+			clean.StreamOptions = nil
+		} else {
+			clean.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+		}
+	}
 	// Chat Completions rejects tool_choice without tools; Responses accepts
 	// it and uses it to forbid tools inferred from history.
 	if len(clean.Tools) == 0 {
@@ -79,8 +106,15 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	// Switch-only and hybrid providers must not receive an invented effort value.
 	var payload any = clean
+	// Zhipu buffers function arguments by default even when text is streamed.
+	if stream != nil && len(clean.Tools) > 0 && supportsZhipuToolStream(req.URL.Hostname(), clean.Model) {
+		payload = struct {
+			openai.ChatCompletionRequest
+			ToolStream bool `json:"tool_stream"`
+		}{clean, true}
+	}
 	if (capability.Mode == ReasoningThinkingMode || capability.Mode == ReasoningHybridMode || capability.Mode == ReasoningAdaptiveMode) && chat.ReasoningEffort != "" {
-		wire, err := json.Marshal(clean)
+		wire, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
@@ -114,32 +148,88 @@ func (t *responsesTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if needsDeepSeekReasoningCompatibility(clean) {
 		request = request.WithContext(context.WithValue(request.Context(), deepSeekReasoningKey{}, true))
 	}
-	resp, err := t.base.RoundTrip(request)
-	if err != nil || resp.StatusCode != http.StatusBadRequest {
+	retryStreamOptions := stream != nil && clean.StreamOptions != nil
+	for {
+		resp, err := t.base.RoundTrip(request)
 		if err != nil {
 			return resp, err
 		}
-		return preserveChatExtras(resp, chat.Model)
+		if resp.StatusCode != http.StatusBadRequest {
+			if stream != nil && resp.StatusCode == http.StatusOK && isEventStream(resp) {
+				if err := readChatStream(resp, stream); err != nil {
+					return nil, err
+				}
+			}
+			return preserveChatExtras(resp, chat.Model)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		var failure openai.ErrorResponse
+		decodeErr := json.Unmarshal(body, &failure)
+		if failure.Error == nil {
+			return resp, nil
+		}
+		if retryStreamOptions && decodeErr == nil && rejectsStreamOptions(failure.Error) {
+			// The upstream rejected a request option before producing any output.
+			request, err = omitStreamOptions(request, payload)
+			if err != nil {
+				return nil, err
+			}
+			t.noStreamOptions.Store(chat.Model, true)
+			retryStreamOptions = false
+			continue
+		}
+		message := strings.ToLower(failure.Error.Message)
+		if !strings.Contains(message, "/responses") || (!strings.Contains(message, "not supported") && !strings.Contains(message, "only supported")) {
+			return resp, nil
+		}
+		// The rejected request produced no model output or tool execution.
+		t.models.Store(chat.Model, true)
+		return t.roundTripResponses(req, chat)
 	}
-	body, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+}
+
+// Match message-only errors that name the rejected option next to the rejection.
+var streamOptionsRejection = regexp.MustCompile(
+	`\b(?:unknown|unsupported|unrecognized|unexpected)(?:\s+(?:request\s+)?(?:parameter|argument|field|keyword)(?:\s+supplied)?)?[\s:='"\x60]+stream_options\b` +
+		`|\bstream_options(?:\.include_usage)?['"\x60]?(?:\s+is)?\s+(?:not supported|unsupported|not allowed)\b`,
+)
+
+func rejectsStreamOptions(failure *openai.APIError) bool {
+	message := strings.ToLower(failure.Message)
+	if failure.Param == nil || strings.TrimSpace(*failure.Param) == "" {
+		return streamOptionsRejection.MatchString(message)
+	}
+	field := strings.ToLower(strings.TrimSpace(*failure.Param))
+	if field != "stream_options" && !strings.HasPrefix(field, "stream_options.") {
+		return false
+	}
+	switch failure.Code {
+	case "unsupported_parameter", "unknown_parameter", "unrecognized_request_argument":
+		return true
+	}
+	return strings.Contains(message, "unsupported") ||
+		strings.Contains(message, "not supported") ||
+		strings.Contains(message, "unknown") ||
+		strings.Contains(message, "unrecognized") ||
+		strings.Contains(message, "unexpected")
+}
+
+func omitStreamOptions(request *http.Request, payload any) (*http.Request, error) {
+	wire, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	var failure struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		return nil, err
 	}
-	_ = json.Unmarshal(body, &failure)
-	message := strings.ToLower(failure.Error.Message)
-	if !strings.Contains(message, "/responses") || (!strings.Contains(message, "not supported") && !strings.Contains(message, "only supported")) {
-		return resp, nil
-	}
-	// The rejected request produced no model output or tool execution.
-	t.models.Store(chat.Model, true)
-	return t.roundTripResponses(req, chat)
+	delete(fields, "stream_options")
+	return requestWithJSON(request, fields)
 }
 
 func requestWithJSON(original *http.Request, value any) (*http.Request, error) {
@@ -148,6 +238,9 @@ func requestWithJSON(original *http.Request, value any) (*http.Request, error) {
 		return nil, err
 	}
 	req := original.Clone(original.Context())
+	if streamFrom(original) != nil {
+		req.Header.Set("Accept", "text/event-stream, application/json")
+	}
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.ContentLength = int64(len(body))
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
@@ -202,6 +295,9 @@ func (t *responsesTransport) roundTripResponses(original *http.Request, chat ope
 		}
 	}
 	payload := map[string]any{"model": chat.Model, "input": input, "store": false, "include": []string{"reasoning.encrypted_content"}}
+	if streamFrom(original) != nil {
+		payload["stream"] = true
+	}
 	if limit := max(chat.MaxTokens, chat.MaxCompletionTokens); limit > 0 {
 		payload["max_output_tokens"] = limit
 	}
@@ -229,6 +325,11 @@ func (t *responsesTransport) roundTripResponses(original *http.Request, chat ope
 	resp, err := t.base.RoundTrip(request)
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, err
+	}
+	if stream := streamFrom(original); stream != nil && isEventStream(resp) {
+		if err := readResponsesStream(resp, stream); err != nil {
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	var result struct {

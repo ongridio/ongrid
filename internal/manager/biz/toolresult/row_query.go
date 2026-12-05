@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -122,18 +123,21 @@ type rowQuery struct {
 	Count       bool          `json:"count,omitempty"`
 	GroupBy     []string      `json:"group_by,omitempty"`
 	Filters     []TableFilter `json:"filters,omitempty"`
+	Start       *int          `json:"start,omitempty"`
 	Limit       *int          `json:"limit,omitempty"`
 }
 type rowAnswer struct {
-	ResultID         string           `json:"result_id"`
-	Source           int              `json:"source_rows"`
-	Matched          int              `json:"matched_rows"`
-	ExcludedByFilter []int            `json:"excluded_by_filter,omitempty"`
-	Groups           []fieldCounts    `json:"value_counts,omitempty"`
-	Samples          []map[string]any `json:"sample_rows,omitempty"`
-	SampleLimited    bool             `json:"sample_limited,omitempty"`
-	Categories       *categorySample  `json:"candidate_categories,omitempty"`
-	SelectionHint    string           `json:"selection_hint,omitempty"`
+	Analysis         *analysisEvidence `json:"analysis,omitempty"`
+	NextStart        *int              `json:"next_start,omitempty"`
+	ResultID         string            `json:"result_id"`
+	Source           int               `json:"source_rows"`
+	Matched          int               `json:"matched_rows"`
+	ExcludedByFilter []int             `json:"excluded_by_filter,omitempty"`
+	Groups           []fieldCounts     `json:"value_counts,omitempty"`
+	Samples          []map[string]any  `json:"sample_rows,omitempty"`
+	SampleLimited    bool              `json:"sample_limited,omitempty"`
+	Categories       *categorySample   `json:"candidate_categories,omitempty"`
+	SelectionHint    string            `json:"selection_hint,omitempty"`
 }
 
 const rowSelectionHint = "Treat broad search hits as candidates. Check each requested inclusion (entity type, scope) and exclusion against the source or row fields. Apply them together in table.filters. Separate field counts do not establish their intersection."
@@ -150,7 +154,10 @@ func (t *readerTool) queryRows(ctx context.Context, q rowQuery) (string, int64, 
 		if *q.Limit < 0 || *q.Limit > 200 {
 			return "", 0, fmt.Errorf("invalid rows sample limit")
 		}
-		limit = min(*q.Limit, 5)
+		limit = *q.Limit
+	}
+	if q.Start != nil && *q.Start < 0 {
+		return "", 0, fmt.Errorf("rows start must be nonnegative")
 	}
 	for _, paths := range [][]string{q.Fields, q.GroupBy} {
 		for i, p := range paths {
@@ -172,11 +179,28 @@ func (t *readerTool) queryRows(ctx context.Context, q rowQuery) (string, int64, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	rows, scanned, err := t.u.tableRows(ctx, t.scope, TableSpec{ResultID: q.ResultID, Selection: q.Selection, TextPointer: q.TextPointer}, ScanLimit)
+	meta, source, err := t.u.openRowSource(ctx, t.scope, q.ResultID, ScanLimit)
+	if err != nil {
+		return "", 0, err
+	}
+	defer source.Close()
+	scanned := meta.CapturedBytes
+	out := rowAnswer{ResultID: q.ResultID}
+	var rows []any
+	if meta.ToolName == "analyze_tool_results" {
+		rows, out.Analysis, err = analysisRows(io.LimitReader(source, scanned+1), q)
+		if q.Start == nil && limit > 5 {
+			q.Start = new(int)
+		}
+	} else {
+		rows, err = originalRows(source, meta, TableSpec{ResultID: q.ResultID, Selection: q.Selection, TextPointer: q.TextPointer})
+		if q.Start == nil {
+			limit = min(limit, 5) // Preserve the spread sample for original collection queries.
+		}
+	}
 	if err != nil {
 		return "", scanned, err
 	}
-	out := rowAnswer{ResultID: q.ResultID}
 	for _, p := range q.GroupBy {
 		out.Groups = append(out.Groups, fieldCounts{Field: p})
 	}
@@ -204,7 +228,10 @@ func (t *readerTool) queryRows(ctx context.Context, q rowQuery) (string, int64, 
 		if len(out.Samples) >= limit || out.SampleLimited {
 			return nil
 		}
-		if len(filters) == 0 && limit > 1 && matchedIndex != len(out.Samples)*(len(rows)-1)/(limit-1) {
+		if q.Start != nil && matchedIndex < *q.Start {
+			return nil
+		}
+		if q.Start == nil && len(filters) == 0 && limit > 1 && matchedIndex != len(out.Samples)*(len(rows)-1)/(limit-1) {
 			return nil
 		}
 		projected := map[string]any{}
@@ -248,7 +275,19 @@ func (t *readerTool) queryRows(ctx context.Context, q rowQuery) (string, int64, 
 	if out.Categories != nil {
 		out.SelectionHint = "Check the requested entity and scope against candidate_categories (sampled matching rows). For HTML, apply the supported inclusions and exclusions together in serve_page.table.filters. Query again only if a criterion is unclear."
 	}
+	if out.Analysis != nil && len(q.Fields) > 0 && len(out.Samples) > 0 && !slices.ContainsFunc(out.Samples, func(row map[string]any) bool { return len(row) > 0 }) {
+		out.SelectionHint = "The requested fields are missing from the sampled analysis output. Use mode=rows on the corresponding analysis.source_result_ids to read original records."
+	}
 	for {
+		if q.Start != nil && *q.Start < out.Matched && limit > 0 {
+			next := *q.Start + len(out.Samples)
+			if next < out.Matched {
+				if next == *q.Start {
+					return "", scanned, fmt.Errorf("row at start=%d exceeds the page budget or is not an object; select fewer fields or use a byte read", next)
+				}
+				out.NextStart = &next
+			}
+		}
 		b, err := json.Marshal(out)
 		if err != nil {
 			return "", scanned, err

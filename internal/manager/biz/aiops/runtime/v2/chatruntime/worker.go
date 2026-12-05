@@ -514,6 +514,11 @@ func (rt *Runtime) runWorker(ctx context.Context, agentDef *Agent, sessID, userT
 	// (which runs inside the worker graph) only returns tools the
 	// worker persona is allowed to see. ctx is per-request (each
 	// worker has its own), so concurrent workers don't race.
+	var resultScope toolresult.Scope
+	if session != nil {
+		resultScope = toolresult.Scope{SessionID: sessID, UserID: session.UserID}
+	}
+	workerTools = rt.cfg.Results.BindTools(ctx, resultScope, workerTools)
 	ctx = basetool.WithFilteredTools(ctx, workerTools)
 
 	systemPrompt := ComposeSystemPrompt(rt.cfg.BasePrompt, nil, agentDef)
@@ -567,9 +572,6 @@ func (rt *Runtime) runWorker(ctx context.Context, agentDef *Agent, sessID, userT
 		handlers = callbacks.NewDefaultHandlers(deps)
 	}
 	cfg.ToolPersistence = callbacks.EnableSynchronousToolPersistence(handlers)
-	if rt.cfg.Results != nil && session != nil {
-		workerTools = rt.cfg.Results.BindTools(toolresult.Scope{SessionID: sessID, UserID: session.UserID}, workerTools)
-	}
 	g, err := graph.BuildReActGraph(rt.cfg.ChatModel, workerTools, cfg)
 	if err != nil {
 		return "", fmt.Errorf("chatruntime: build worker graph: %w", err)

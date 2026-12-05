@@ -8,6 +8,8 @@ Manager 读取供应商模型目录中的总窗口、输入和输出限制。目
 
 自动档默认使用 256,000 token。模型或部署上限更小时按该上限使用。用户可以在已知上限内手动选择窗口，包括大于 256K 的档位。查不到容量时，界面会标明使用默认值。聊天用量和自动摘要使用同一预算。在输入输出共享的模型上，先扣除输出预留，再受独立输入限额约束。计数余量最多 4,000 token。独立输入配额单独计算。输入文本和工具定义采用本地估算，图片按尺寸估算。供应商返回的输入用量单列显示。
 
+输入预算最多预留 8,192 个输出 token，用于规划上下文和生成摘要。普通聊天按供应商默认值生成回复和工具参数。调用方显式指定输出上限时，按模型能力和共享窗口的剩余容量取小。手动选择、部署配置或供应商报错给出的共享窗口上限也会约束本次输出。模型明确报告输出截断时，聊天提示本轮未完成，截断的工具调用不会执行。
+
 Gemini 官方端点通过原生模型目录获取输入和输出上限。OpenAI 兼容端点读取目录提供的容量字段。OpenRouter 同时参考首选部署的上下文和输出限制。DeepSeek 官方端点支持通过当前型号查询旧版 Flash 别名的容量。参考 [Google 模型目录](https://aistudio.google.com/api-reference/models)、[OpenRouter 模型目录](https://openrouter.ai/docs/guides/overview/models)、[DeepSeek 型号别名](https://api-docs.deepseek.com/quick_start/pricing/)、[Kimi 窗口规格](https://platform.kimi.com/docs/pricing/chat) 和 [MiniMax M2.7 模型配置](https://huggingface.co/MiniMaxAI/MiniMax-M2.7/blob/main/config.json)。
 
 ## 压缩与恢复

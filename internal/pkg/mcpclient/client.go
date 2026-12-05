@@ -95,6 +95,20 @@ func (r *CallResult) TextContent() string {
 	return b.String()
 }
 
+// ModelContent preserves native MCP data when the model consumes the result directly.
+// A text-only response retains its original shape, including JSON encoded as text.
+func (r *CallResult) ModelContent(ctx context.Context) (string, error) {
+	text := r.TextContent()
+	if !toolcapture.InlineResults(ctx) || len(r.StructuredContent) == 0 || string(r.StructuredContent) == "null" || strings.TrimSpace(text) == string(r.StructuredContent) {
+		return text, nil
+	}
+	body, err := json.Marshal(struct {
+		Content    string          `json:"text"`
+		Structured json.RawMessage `json:"structuredContent"`
+	}{text, r.StructuredContent})
+	return string(body), err
+}
+
 // Initialize performs the MCP handshake and the required initialized
 // notification. Must be called before ListTools / CallTool.
 func (c *Client) Initialize(ctx context.Context) error {

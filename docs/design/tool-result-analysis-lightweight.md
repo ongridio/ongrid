@@ -55,7 +55,7 @@ gojq 反复更新不断增大的对象可能产生大量复制。真实模型验
 
 ## 运维与验证
 
-结果捕获和 Linux 分析始终开启，不增加部署服务或启停配置。表达式参数经既有 AutoMigrate 扩为 LONGTEXT，避免 JSON 转义后超过 TEXT 容量。来源和派生结果继续遵循现有保留期；删除会话尚不立即清除载荷。
+管理员在「设置 → 实验室 → 大结果存储」开启后，聊天启用结果捕获和 Linux 分析。默认直接返回完整结果。表达式参数经既有 AutoMigrate 扩为 LONGTEXT，避免 JSON 转义后超过 TEXT 容量。来源和派生结果继续遵循现有保留期；删除会话尚不立即清除载荷。
 
 保留数据库、LONGTEXT 列和结果卷；旧版本可能缩列，不能直接当作安全回滚目标。详细操作见[安装说明](../install/tool-results.md#streaming-result-analysis)。
 

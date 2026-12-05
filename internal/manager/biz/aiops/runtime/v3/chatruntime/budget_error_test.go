@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/graph/callbacks"
 	aiopsmodel "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
@@ -35,6 +36,31 @@ func TestGraphErrorBudgetClassification(t *testing.T) {
 				t.Fatalf("unrelated error classified as daily budget: %q", got)
 			}
 		})
+	}
+}
+
+func TestTruncatedReplyIsPersistedAndEmitted(t *testing.T) {
+	sess := &aiopsmodel.Session{ID: "output-limit", UserID: 1}
+	store := newMemSessions(sess)
+	truncated := schema.AssistantMessage("", nil)
+	truncated.ReasoningContent = "private reasoning"
+	truncated.ResponseMeta = &schema.ResponseMeta{FinishReason: "length", Usage: &schema.TokenUsage{CompletionTokens: 8192}}
+	rt, err := NewRuntime(Config{Sessions: store, ChatModel: newScriptedChatModel(truncated)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visible string
+	reply, err := rt.Handle(t.Context(), &Request{SessionID: sess.ID, UserID: 1, UserText: "生成报告", Emit: func(ev Event) {
+		if ev.Type == EventAssistant && ev.Assistant != nil {
+			visible = ev.Assistant.Content
+		}
+	}})
+	if err != nil || reply.Message.Content == nil || !strings.Contains(visible, "单次输出额度") || visible != *reply.Message.Content {
+		t.Fatalf("visible=%q reply=%+v err=%v", visible, reply, err)
+	}
+	last := store.messages[len(store.messages)-1]
+	if last.Content == nil || *last.Content != visible || strings.Contains(visible, truncated.ReasoningContent) {
+		t.Fatal("missing durable output-limit notice")
 	}
 }
 

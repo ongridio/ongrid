@@ -242,7 +242,7 @@ message PostMessageResponse {
     uint32 iterations = 5 [json_name = "iterations"]; // agent loop 实际轮次
 }
 
-// StreamChunk StreamMessage 下发的单个片段；四种互斥形态。
+// StreamChunk 表示 StreamMessage 下发的单个事件。
 message StreamChunk {
     oneof payload {
         // 新增一截 assistant 文本。
@@ -254,7 +254,16 @@ message StreamChunk {
         // 整个会话收敛完毕，携带最终用量。
         Done done = 4;
         ContextUsage context_usage = 5;
+        GenerationProgress generation_progress = 6;
     }
+}
+
+// Transient provider progress. Tool arguments and private reasoning are never included.
+message GenerationProgress {
+    string phase = 1 [json_name = "phase"];
+    string tool = 2 [json_name = "tool"];
+    uint64 bytes = 3 [json_name = "bytes"];
+    string text = 4 [json_name = "text"]; // incremental visible assistant text
 }
 
 message ContentDelta {

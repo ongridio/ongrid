@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,6 +17,7 @@ import (
 	approvalstore "github.com/ongridio/ongrid/internal/manager/data/approval/store"
 	session "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 	"gorm.io/gorm"
 )
 
@@ -31,6 +35,7 @@ func TestApprovalRecoveryNeverRepeatsExecution(t *testing.T) {
 	sid := uuid.NewString()
 	results := biz.New(r, ownerSession{sid}, []byte("cursor-key"), nil)
 	approvals := approval.NewUsecase(approvalstore.NewRepo(r.db), nil)
+	results.SetStorageEnabled(func(context.Context) bool { return true })
 	approvals.SetToolResults(results)
 	approvals.RequireAuthorization(approval.AuthorizerFunc(func(context.Context, uint64) error { return nil }))
 	executions := 0
@@ -122,7 +127,9 @@ func TestRecoveryRefreshesTerminalApprovalWithoutChangingExecution(t *testing.T)
 		}
 		sid := uuid.NewString()
 		uc := approval.NewUsecase(approvalstore.NewRepo(r.db), nil)
-		uc.SetToolResults(biz.New(r, ownerSession{sid}, []byte("key"), nil))
+		results := biz.New(r, ownerSession{sid}, []byte("key"), nil)
+		results.SetStorageEnabled(func(context.Context) bool { return true })
+		uc.SetToolResults(results)
 		uc.RequireAuthorization(approval.AuthorizerFunc(func(context.Context, uint64) error { return nil }))
 		calls := 0
 		uc.RegisterExecutor("test", func(context.Context, string) (string, error) {
@@ -194,5 +201,76 @@ func TestRecoveryRefreshesTerminalApprovalWithoutChangingExecution(t *testing.T)
 		if err != nil || *got.ResultJSON != pending {
 			t.Fatalf("unrelated result overwritten: %+v %v", got, err)
 		}
+	}
+}
+
+func TestApprovalKeepsOriginatingResultMode(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			r := testRepo(t)
+			r.root = filepath.Join(t.TempDir(), "tool-results")
+			if _, err := r.Recover(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := approvalstore.Migrate(r.db); err != nil {
+				t.Fatal(err)
+			}
+			sid := uuid.NewString()
+			results := biz.New(r, ownerSession{sid}, []byte("key"), nil)
+			current := enabled
+			results.SetStorageEnabled(func(context.Context) bool { return current })
+			uc := approval.NewUsecase(approvalstore.NewRepo(r.db), nil)
+			uc.SetToolResults(results)
+			uc.RequireAuthorization(approval.AuthorizerFunc(func(context.Context, uint64) error { return nil }))
+			body := strings.Repeat("full tool output ", 10000)
+			calls := 0
+			uc.RegisterExecutor("test", func(ctx context.Context, _ string) (string, error) {
+				calls++
+				if toolcapture.InlineResults(ctx) == enabled {
+					t.Fatal("wrong execution mode")
+				}
+				return body, nil
+			})
+			if !enabled {
+				r.quota = 1
+			} // A full result store must never block direct delivery.
+			a, err := uc.Propose(toolcapture.WithStorageMode(t.Context(), enabled), approval.ProposeInput{Kind: "test", Title: "test", Source: "agent", SessionID: sid, ProposedBy: 7})
+			if err != nil {
+				t.Fatal(err)
+			}
+			current = !enabled
+			a, err = uc.Approve(t.Context(), 9, a.ID)
+			if err != nil || calls != 1 || a.ResultJSON == nil {
+				t.Fatalf("approval calls=%d err=%v", calls, err)
+			}
+			var rows int64
+			if err := r.db.Table("tool_results").Count(&rows).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !enabled {
+				if *a.ResultJSON != body || a.ResultID != "" || rows != 0 {
+					t.Fatal("default result was captured or changed")
+				}
+				if _, err := os.Stat(r.root); !os.IsNotExist(err) {
+					t.Fatalf("unexpected default capture directory: %v", err)
+				}
+				return
+			}
+			if rows != 1 || a.ResultID == "" || len(*a.ResultJSON) >= len(body) {
+				t.Fatal("missing bounded stored result")
+			}
+			meta, err := r.Get(t.Context(), a.ResultID)
+			if err != nil || meta.StorageKey == "" {
+				t.Fatalf("missing saved file: %v", err)
+			}
+			reader, err := r.Open(t.Context(), meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(reader)
+			if err = errors.Join(err, reader.Close()); err != nil || string(got) != body {
+				t.Fatalf("historical data after disable: %v", err)
+			}
+		})
 	}
 }

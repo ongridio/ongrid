@@ -14,13 +14,24 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
-// BindTools is called after persona filtering, so every run can retrieve its
-// own evidence. Result readers are not wrapped in capture (no recursive files).
-func (u *Usecase) BindTools(scope Scope, tools []basetool.BaseTool) []basetool.BaseTool {
+// BindTools selects a single delivery mode after persona filtering. Saved-result
+// readers are available only to a storage-enabled run with an owning session.
+func (u *Usecase) BindTools(ctx context.Context, scope Scope, tools []basetool.BaseTool) []basetool.BaseTool {
+	if scope.SessionID == "" || !u.StorageEnabled(ctx) {
+		out := make([]basetool.BaseTool, 0, len(tools))
+		for _, t := range tools {
+			if t != nil {
+				out = append(out, inlineResultTool{t})
+			}
+		}
+		return out
+	}
 	out := make([]basetool.BaseTool, 0, len(tools)+2)
 	pageSource := new(atomic.Pointer[string])
 	for _, t := range tools {
-		out = append(out, &capturedTool{BaseTool: t, u: u, scope: scope, pageSource: pageSource})
+		if t != nil {
+			out = append(out, &capturedTool{BaseTool: t, u: u, scope: scope, pageSource: pageSource})
+		}
 	}
 	budget := &readBudget{}
 	out = append(out, &readerTool{u: u, scope: scope, budget: budget}, &readerTool{u: u, scope: scope, budget: budget, query: true})
@@ -28,6 +39,20 @@ func (u *Usecase) BindTools(scope Scope, tools []basetool.BaseTool) []basetool.B
 		out = append(out, &analysisTool{u: u, scope: scope})
 	}
 	return out
+}
+
+// Bind the same delivery mode to schema discovery and execution. The graph
+// asks for tool schemas with a separate context before executing the turn.
+type inlineResultTool struct{ basetool.BaseTool }
+
+func (t inlineResultTool) Info(ctx context.Context) (*basetool.ToolInfo, error) {
+	return t.BaseTool.Info(toolcapture.WithStorageMode(ctx, false))
+}
+func (t inlineResultTool) InvokableRun(ctx context.Context, args string, opts ...basetool.InvokeOption) (string, error) {
+	if basetool.ArtifactSourceFromContext(ctx) == "" {
+		ctx = basetool.WithArtifactSource(ctx, basetool.ArtifactSourceChat)
+	}
+	return t.BaseTool.InvokableRun(toolcapture.WithStorageMode(ctx, false), args, opts...)
 }
 
 type pageSourceKey struct{}
@@ -47,6 +72,7 @@ type capturedTool struct {
 }
 
 func (t *capturedTool) InvokableRun(ctx context.Context, args string, opts ...basetool.InvokeOption) (string, error) {
+	ctx = toolcapture.WithStorageMode(ctx, true)
 	info, err := t.Info(ctx)
 	if err != nil {
 		return "", err
@@ -121,8 +147,8 @@ func (t *readerTool) Info(context.Context) (*basetool.ToolInfo, error) {
 		name = "query_tool_result"
 		desc = "Search saved tool evidence using literal contains or exact JSON field equality. Scan is bounded; count describes only scan_start..scan_end. Continue with cursor only when more evidence is needed."
 	}
-	desc += " In structure mode an optional pointer lists just that subtree. Use mode=rows with result_id alone to sample decoded business records. For field distributions use query_tool_result with group_by (field names or JSON Pointers); multiple groups are independent distributions. Supply serve_page-style filters for exact matched_rows and fields for projected samples. No jq or wrapper pointers are needed for a unique array."
-	return &basetool.ToolInfo{Name: name, Class: "read", Description: desc, Parameters: json.RawMessage(`{"type":"object","properties":{"result_id":{"type":"string"},"mode":{"type":"string","enum":["bytes","lines","json","structure","rows"]},"start":{"type":"integer","minimum":0},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows mode returns at most 5 sample rows; counts cover all matching rows"},"collection_pointer":{"type":"string","description":"JSON Pointer to an indexed array; empty for root array"},"pointer":{"type":"string","description":"Alias for collection_pointer. Supplying either selects JSON mode by default."},"rows_pointer":{"type":"string","description":"Rows mode: select one of multiple candidate arrays. collection_pointer and pointer are accepted aliases."},"text_pointer":{"type":"string","description":"Rows mode: optional outer JSON string location"},"group_by":{"type":"array","items":{"type":"string"},"maxItems":8,"description":"Rows mode: independent value counts for these fields over all matching rows"},"filters":` + TableFiltersSchema + `,"fields":{"type":"array","items":{"type":"string"},"maxItems":32},"contains":{"type":"string","maxLength":512},"filter_pointer":{"type":"string"},"equals_json":{"type":"string","description":"Exact JSON literal for filter_pointer, encoded as text to preserve large integers","maxLength":1024},"count":{"type":"boolean"}},"required":["result_id"],"additionalProperties":false}`)}, nil
+	desc += " In structure mode an optional pointer lists just that subtree. Use mode=rows with result_id alone to sample decoded business records. For field distributions use query_tool_result with group_by (field names or JSON Pointers); multiple groups are independent distributions. Supply serve_page-style filters for exact matched_rows and fields for projected samples. An analysis result returns its emitted records and original source IDs. Use those original IDs for source inventories. For consecutive matching records set start=0 and repeat with next_start."
+	return &basetool.ToolInfo{Name: name, Class: "read", Description: desc, Parameters: json.RawMessage(`{"type":"object","properties":{"result_id":{"type":"string"},"mode":{"type":"string","enum":["bytes","lines","json","structure","rows"]},"start":{"type":"integer","minimum":0},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Rows mode samples up to 5 rows unless start is set. On saved analysis output, a larger limit also starts consecutive paging. Continue with start=next_start within the output budget."},"collection_pointer":{"type":"string","description":"JSON Pointer to an indexed array; empty for root array"},"pointer":{"type":"string","description":"Alias for collection_pointer. Supplying either selects JSON mode by default."},"rows_pointer":{"type":"string","description":"Rows mode: select one of multiple candidate arrays. collection_pointer and pointer are accepted aliases."},"text_pointer":{"type":"string","description":"Rows mode: optional outer JSON string location"},"group_by":{"type":"array","items":{"type":"string"},"maxItems":8,"description":"Rows mode: independent value counts for these fields over all matching rows"},"filters":` + TableFiltersSchema + `,"fields":{"type":"array","items":{"type":"string"},"maxItems":32},"contains":{"type":"string","maxLength":512},"filter_pointer":{"type":"string"},"equals_json":{"type":"string","description":"Exact JSON literal for filter_pointer, encoded as text to preserve large integers","maxLength":1024},"count":{"type":"boolean"}},"required":["result_id"],"additionalProperties":false}`)}, nil
 }
 func (t *readerTool) InvokableRun(ctx context.Context, args string, _ ...basetool.InvokeOption) (string, error) {
 	var op struct {

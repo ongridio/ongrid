@@ -70,6 +70,11 @@ type ToolEvent struct {
 	ResultJSON string
 }
 
+const (
+	EventGenerationProgress EventType = "generation_progress"
+	EventContextUsage       EventType = "context_usage"
+)
+
 // Event is the streaming envelope. Mirrors legacy agent.Event so the
 // service-layer adapter can copy fields one-to-one without a switch.
 //
@@ -77,9 +82,8 @@ type ToolEvent struct {
 // Type == EventTaskNotification and a background worker reaches a
 // terminal state. The SPA / SSE adapter renders it as a separate frame
 // type next to assistant / tool / done.
-const EventContextUsage EventType = "context_usage"
-
 type Event struct {
+	Progress     *llm.GenerationProgress
 	ContextUsage *aiopsmodel.ContextUsage
 	Type         EventType
 	Assistant    *AssistantEvent

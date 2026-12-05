@@ -78,7 +78,7 @@ func (t Tool) ChatInputSchema() json.RawMessage {
 	if json.Unmarshal(schema, &s) != nil || json.Unmarshal(s["properties"], &props) != nil {
 		return schema
 	}
-	props[AllPagesArgument] = json.RawMessage(`{"type":"object","description":"For a complete list or count, pass {} on the first query. Ongrid follows pages of a unique record array and saves it at /structuredContent/rows. Omit for a single page. Use the returned candidate paths if the source is ambiguous.","properties":{"rows_pointer":{"type":"string","description":"Explicit array path relative to structuredContent or a decoded JSON text block. Use an empty string for the document root."},"text_pointer":{"type":"string","description":"Select a specific /content/N/text block when multiple blocks carry the requested rows."},"total_pointer":{"type":"string","description":"Upstream total if nonstandard; total, totalCount and total_count are detected"},"next_pointer":{"type":"string","description":"Upstream continuation if nonstandard; nextCursor, next_cursor and nextPageToken are detected"},"id_pointer":{"type":"string","description":"Unique row identifier within each record, when known"}},"additionalProperties":false}`)
+	props[AllPagesArgument] = json.RawMessage(`{"type":"object","description":"For a complete list or count, pass {} on the first query. Ongrid follows pages of a unique record array and returns the records at /structuredContent/rows. Omit for a single page. Use the returned candidate paths if the source is ambiguous.","properties":{"rows_pointer":{"type":"string","description":"Explicit array path relative to structuredContent or a decoded JSON text block. Use an empty string for the document root."},"text_pointer":{"type":"string","description":"Select a specific /content/N/text block when multiple blocks carry the requested rows."},"total_pointer":{"type":"string","description":"Upstream total if nonstandard; total, totalCount and total_count are detected"},"next_pointer":{"type":"string","description":"Upstream continuation if nonstandard; nextCursor, next_cursor and nextPageToken are detected"},"id_pointer":{"type":"string","description":"Unique row identifier within each record, when known"}},"additionalProperties":false}`)
 	s["properties"], _ = json.Marshal(props)
 	out, _ := json.Marshal(s)
 	return out
@@ -216,6 +216,9 @@ func (s *collectedRows) capture(ctx context.Context, cause error) (string, error
 	body, err := json.Marshal(map[string]any{"content": []ContentBlock{{Type: "text", Text: summary}}, "structuredContent": data})
 	if err != nil {
 		return "", err
+	}
+	if toolcapture.InlineResults(ctx) {
+		return string(body), cause
 	}
 	toolcapture.Raw(ctx, body, cause != nil)
 	return summary, cause

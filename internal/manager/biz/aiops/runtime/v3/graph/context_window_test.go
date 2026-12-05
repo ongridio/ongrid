@@ -24,6 +24,87 @@ func currentContextMessage() *schema.Message {
 	return m
 }
 
+func TestChatOutputLimitIndependentOfInputReserve(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		size, maximum, requested, want int
+	}{
+		{"short reply uses provider default", 100, 131072, 0, 0},
+		{"large result uses provider default", 60000, 131072, 0, 0},
+		{"unknown deployment uses provider default", 60000, 0, 0, 0},
+		{"explicit small limit", 100, 131072, 2048, 2048},
+		{"explicit long reply", 100, 131072, 64000, 64000},
+		{"explicit reply respects model capacity", 100, 12000, 64000, 12000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := windowModel{window: &ContextWindow{Capability: llm.WindowCapability{Total: 256000, Output: tc.maximum}}}
+			in := []*schema.Message{currentContextMessage(), schema.ToolMessage(strings.Repeat("a", tc.size), "inventory")}
+			var options []model.Option
+			if tc.requested > 0 {
+				options = append(options, model.WithMaxTokens(tc.requested))
+			}
+			got, opts, usage, err := m.prepare(t.Context(), in, options)
+			if err != nil || len(got) != len(in) || got[1] != in[1] || usage.OutputReserve > 8192 {
+				t.Fatalf("usage=%+v err=%v", usage, err)
+			}
+			limit := model.GetCommonOptions(&model.Options{}, opts...).MaxTokens
+			if tc.want == 0 && limit != nil || tc.want > 0 && (limit == nil || *limit != tc.want) {
+				t.Fatalf("max_tokens=%v want %d (zero means omitted)", limit, tc.want)
+			}
+		})
+	}
+}
+
+func TestIncompleteModelTurnCannotDispatchTool(t *testing.T) {
+	call := schema.ToolCall{ID: "page", Function: schema.FunctionCall{Name: "serve_page", Arguments: "{}"}}
+	for _, tc := range []struct {
+		reason, content string
+		calls           []schema.ToolCall
+		want            error
+	}{
+		{"length", "partial", []schema.ToolCall{call}, ErrOutputLimit},
+		{"stop", "", nil, ErrEmptyReply},
+		{"", "", nil, ErrEmptyReply},
+		{"tool_calls", "", []schema.ToolCall{call}, nil},
+		{"stop", "ok", nil, nil},
+	} {
+		msg := schema.AssistantMessage(tc.content, tc.calls)
+		msg.ResponseMeta = &schema.ResponseMeta{FinishReason: tc.reason, Usage: &schema.TokenUsage{CompletionTokens: 8192}}
+		raw := newScriptedChatModel(msg, msg)
+		m := windowModel{inner: raw, raw: raw, window: &ContextWindow{}}
+		input := []*schema.Message{currentContextMessage()}
+		got, err := m.Generate(t.Context(), input)
+		if !errors.Is(err, tc.want) || (got == nil) != (tc.want != nil) {
+			t.Fatalf("%q: %v, %v", tc.reason, got, err)
+		}
+		stream, err := m.Stream(t.Context(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = stream.Recv()
+		stream.Close()
+		if !errors.Is(err, tc.want) || (got == nil) != (tc.want != nil) {
+			t.Fatalf("stream %q: %v, %v", tc.reason, got, err)
+		}
+	}
+}
+
+func TestSelectedWindowConstrainsOutputOnlyWhenShared(t *testing.T) {
+	for _, independent := range []bool{false, true} {
+		capability := llm.WindowCapability{Total: 256000, Output: 131072}
+		if independent {
+			capability.Total, capability.Input = 0, 256000
+		}
+		m := windowModel{window: &ContextWindow{Capability: capability, Selected: 32000}}
+		in := []*schema.Message{currentContextMessage(), schema.ToolMessage(strings.Repeat("a", 6000), "inventory")}
+		_, options, u, err := m.prepare(t.Context(), in, nil)
+		limit := model.GetCommonOptions(&model.Options{}, options...).MaxTokens
+		if err != nil || independent && limit != nil || !independent && (limit == nil || *limit <= u.OutputReserve || *limit+u.Estimated > u.Window) {
+			t.Fatalf("independent=%v max_tokens=%v usage=%+v err=%v", independent, limit, u, err)
+		}
+	}
+}
+
 type interruptedSummary struct {
 	*scriptedChatModel
 	failures int
@@ -102,7 +183,7 @@ func TestContextCompactsOnceAcrossModelSteps(t *testing.T) {
 	if err != nil || saves != 1 || u.Estimated > u.InputBudget || u.Before <= u.Estimated || len(view) >= len(in) {
 		t.Fatalf("prepare: usage=%+v saves=%d err=%v", u, saves, err)
 	}
-	if model.GetCommonOptions(&model.Options{}, opts...).MaxTokens == nil || view[0].Role != schema.System || view[len(view)-1] != in[len(in)-1] {
+	if model.GetCommonOptions(&model.Options{}, opts...).MaxTokens != nil || view[0].Role != schema.System || view[len(view)-1] != in[len(in)-1] {
 		t.Fatal("lost current turn or output reserve")
 	}
 	for _, batch := range raw.st.inputsLog {
@@ -374,12 +455,12 @@ func TestExplicitLimitRetriesShortInputWithSmallerOutput(t *testing.T) {
 	calls := 0
 	got, u, err := windowCall(t.Context(), m, input, nil, func(_ context.Context, msgs []*schema.Message, opts ...model.Option) (string, error) {
 		calls++
-		out := *model.GetCommonOptions(&model.Options{}, opts...).MaxTokens
+		out := model.GetCommonOptions(&model.Options{}, opts...).MaxTokens
 		if calls == 1 {
 			return "", &openai.APIError{HTTPStatusCode: 400, Code: "context_length_exceeded", Message: "maximum context length is 4096 tokens"}
 		}
-		if len(msgs) != len(input) || out != 512 {
-			t.Fatalf("retry: %d messages, %d output tokens", len(msgs), out)
+		if len(msgs) != len(input) || out == nil || *out <= 512 || *out >= 4096 {
+			t.Fatalf("retry: %d messages, output limit %v", len(msgs), out)
 		}
 		return "ok", nil
 	})

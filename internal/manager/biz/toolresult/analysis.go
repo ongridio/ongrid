@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	"github.com/ongridio/ongrid/internal/pkg/resultanalysis"
+	"github.com/ongridio/ongrid/internal/pkg/resultfile"
+	"github.com/ongridio/ongrid/internal/pkg/resultset"
 	"github.com/ongridio/ongrid/internal/pkg/runner"
 	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
@@ -111,6 +115,14 @@ type analysisReport struct {
 	Stderr          string           `json:"stderr,omitempty"`
 	DurationMS      int64            `json:"duration_ms"`
 	Expression      string           `json:"expression"`
+}
+
+func (r *analysisReport) sourceIDs() []string {
+	ids := make([]string, 0, len(r.Sources))
+	for _, source := range r.Sources {
+		ids = append(ids, source.ID)
+	}
+	return ids
 }
 
 func (t *analysisTool) InvokableRun(ctx context.Context, args string, _ ...basetool.InvokeOption) (string, error) {
@@ -213,4 +225,58 @@ func (t *analysisTool) InvokableRun(ctx context.Context, args string, _ ...baset
 	}
 	toolcapture.Raw(ctx, body, result.Truncated)
 	return t.u.Capture(ctx, t.scope, uuid.NewString(), "analyze_tool_results", string(body), nil, nil), nil
+}
+
+// Analysis counts describe the saved expression output. Coverage separately
+// describes how much of each original input the expression consumed.
+type analysisEvidence struct {
+	SourceIDs []string                  `json:"source_result_ids"`
+	Coverage  []resultanalysis.Coverage `json:"coverage"`
+}
+
+func analysisRows(source io.Reader, q rowQuery) ([]any, *analysisEvidence, error) {
+	var report analysisReport
+	if err := json.NewDecoder(source).Decode(&report); err != nil {
+		return nil, nil, fmt.Errorf("decode saved analysis: %w", err)
+	}
+	info := &analysisEvidence{SourceIDs: report.sourceIDs()}
+	if report.Status != "success" || report.OutputTruncated || report.ExitCode != 0 {
+		return nil, nil, fmt.Errorf("analysis did not complete; read the original result IDs %v", info.SourceIDs)
+	}
+	var out struct {
+		Values   json.RawMessage           `json:"values"`
+		Coverage []resultanalysis.Coverage `json:"coverage"`
+	}
+	if err := json.Unmarshal([]byte(report.Stdout), &out); err != nil {
+		return nil, nil, fmt.Errorf("decode analysis stdout, original result IDs %v: %w", info.SourceIDs, err)
+	}
+	info.Coverage = out.Coverage
+	if (q.TextPointer != "" && q.TextPointer != "/stdout") || q.Total != "" || q.Next != "" {
+		return nil, nil, fmt.Errorf("select a row array under /values in analysis stdout, or read the original result IDs %v", info.SourceIDs)
+	}
+	values, err := resultset.Decode(bytes.NewReader(out.Values))
+	if err != nil {
+		return nil, nil, fmt.Errorf("decode analysis values, original result IDs %v: %w", info.SourceIDs, err)
+	}
+	var selected any
+	switch {
+	case q.Rows == "" || q.Rows == "/values":
+		selected = values
+		// jq [inputs | ...] produces a single array, inputs | ... a stream of values.
+		if emitted, ok := values.([]any); ok && len(emitted) == 1 {
+			if array, ok := emitted[0].([]any); ok {
+				selected = array
+			}
+		}
+	case strings.HasPrefix(q.Rows, "/values/"):
+		selected, _ = resultfile.Pointer(values, strings.TrimPrefix(q.Rows, "/values"))
+	}
+	rows, ok := selected.([]any)
+	if !ok || slices.ContainsFunc(rows, func(row any) bool {
+		_, object := row.(map[string]any)
+		return !object
+	}) {
+		return nil, nil, fmt.Errorf("analysis output at %q is not a record array; select a record array under /values using rows_pointer, or use mode=rows on the original result IDs %v", q.Rows, info.SourceIDs)
+	}
+	return rows, info, nil
 }

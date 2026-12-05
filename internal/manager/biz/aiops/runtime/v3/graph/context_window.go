@@ -152,10 +152,36 @@ func (m *windowModel) measured(ctx context.Context, u aiops.ContextUsage, msg *s
 
 func (m *windowModel) Generate(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	msg, u, err := windowCall(ctx, m, in, opts, m.inner.Generate)
-	if err == nil {
-		m.measured(ctx, u, msg)
+	if err != nil {
+		return nil, err
 	}
-	return msg, err
+	m.measured(ctx, u, msg)
+	if err := completionError(msg, hasAssistantOutput(msg)); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+var (
+	ErrOutputLimit = errors.New("model reached its output token limit")
+	ErrEmptyReply  = errors.New("model returned neither a visible reply nor a tool call")
+)
+
+func hasAssistantOutput(msg *schema.Message) bool {
+	return msg != nil && (strings.TrimSpace(msg.Content) != "" || len(msg.ToolCalls) > 0)
+}
+
+func completionError(msg *schema.Message, hasOutput bool) error {
+	if msg != nil && msg.ResponseMeta != nil {
+		meta := msg.ResponseMeta
+		if meta.FinishReason == "length" {
+			return ErrOutputLimit
+		}
+	}
+	if !hasOutput {
+		return ErrEmptyReply
+	}
+	return nil
 }
 
 func (m *windowModel) Stream(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
@@ -163,8 +189,15 @@ func (m *windowModel) Stream(ctx context.Context, in []*schema.Message, opts ...
 	if err != nil {
 		return nil, err
 	}
+	hasOutput := false
 	return schema.StreamReaderWithConvert(sr, func(msg *schema.Message) (*schema.Message, error) {
 		m.measured(ctx, u, msg)
+		hasOutput = hasOutput || hasAssistantOutput(msg)
+		if msg != nil && msg.ResponseMeta != nil && (msg.ResponseMeta.FinishReason != "" || msg.ResponseMeta.Usage != nil) {
+			if err := completionError(msg, hasOutput); err != nil {
+				return nil, err
+			}
+		}
 		return msg, nil
 	}), nil
 }
@@ -200,14 +233,17 @@ func windowCall[T any](ctx context.Context, m *windowModel, in []*schema.Message
 			m.window.retryBudget = 0
 		}
 	}
-	next, options, nextUsage, prepareErr := m.prepare(ctx, in, opts)
+	next, retryOptions, nextUsage, prepareErr := m.prepare(ctx, in, opts)
 	if prepareErr != nil {
 		return zero, nextUsage, prepareErr
 	}
-	if nextUsage.Estimated >= u.Estimated && nextUsage.OutputReserve >= u.OutputReserve {
+	before := model.GetCommonOptions(&model.Options{}, options...).MaxTokens
+	after := model.GetCommonOptions(&model.Options{}, retryOptions...).MaxTokens
+	smallerOutput := after != nil && (before == nil || *after < *before)
+	if nextUsage.Estimated >= u.Estimated && !smallerOutput {
 		return result, u, err
 	}
-	result, err = call(ctx, next, options...)
+	result, err = call(ctx, next, retryOptions...)
 	return result, nextUsage, err
 }
 
@@ -435,13 +471,34 @@ func (m *windowModel) prepare(ctx context.Context, in []*schema.Message, opts []
 		m.observe(ctx, u)
 		return nil, nil, u, fmt.Errorf("context window exceeded: estimated input %d, available %d (instructions %d, tools %d, tool results %d)", u.Estimated, budget, u.Instructions, u.Tools, u.ToolResults)
 	}
+	// Input planning reserves room for a reply. Only constrain generation when
+	// the caller requested a limit or a local shared-window limit applies.
+	shared := w.Capability.Total > 0 || w.Capability.Input == 0
+	localLimit := shared && (w.Selected > 0 || w.Capability.Source == "configuration" || w.Capability.Source == "provider_error")
+	if common.MaxTokens != nil && *common.MaxTokens > 0 || localLimit {
+		limit := w.Capability.Output
+		if common.MaxTokens != nil && *common.MaxTokens > 0 {
+			limit = *common.MaxTokens
+			if w.Capability.Output > 0 {
+				limit = min(limit, w.Capability.Output)
+			}
+		}
+		if shared {
+			// A separate input quota can be smaller than the total window.
+			room := window - u.Estimated - min(4000, (window-out)/16)
+			if limit <= 0 || room < limit {
+				limit = max(1, room)
+			}
+		}
+		opts = append(opts, model.WithMaxTokens(limit))
+	}
 	m.observe(ctx, u)
 	if w.Checker != nil {
 		if e := w.Checker.Check(ctx, w.BudgetUser, u.Estimated); e != nil {
 			return nil, nil, u, e
 		}
 	}
-	return msgs, append(opts, model.WithMaxTokens(out)), u, nil
+	return msgs, opts, u, nil
 }
 
 func (m *windowModel) compact(ctx context.Context, part []*schema.Message, offset *int, previous *string, historical, canRead bool, u *aiops.ContextUsage, out int, opts []model.Option, count func(*schema.Message) int) error {
