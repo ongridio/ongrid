@@ -27,8 +27,14 @@ var documentedIndexes = []indexSpec{
 	{"mechops_resources", "idx_res_subtype", []string{"resource_type", "subtype", "status"}},
 	{"mechops_resources", "idx_res_section", []string{"section_code", "status"}},
 	{"mechops_resources", "idx_res_stake", []string{"section_code", "stake_number"}},
-	// mechops_collect_targets (5.1.7)
-	{"mechops_collect_targets", "idx_target_edge", []string{"edge_id", "state"}},
+	// mechops_collect_targets (5.1.6 field table)
+	//
+	// idx_target_edge deliberately carries (edge_id, enabled), not the
+	// (edge_id, state) of the 5.1.6 field table: the index has to serve the
+	// dispatch query documented in HLD 5.4
+	// (`WHERE edge_id=? AND enabled=1 AND generation>?`). Where 5.1.6 and 5.4
+	// contradict each other, the query pattern wins.
+	{"mechops_collect_targets", "idx_target_edge", []string{"edge_id", "enabled"}},
 	{"mechops_collect_targets", "idx_target_gen", []string{"edge_id", "generation"}},
 	// mechops_status_history (5.1.9)
 	{"mechops_status_history", "idx_sh_res_time", []string{"resource_id", "observed_at"}},
@@ -83,7 +89,7 @@ func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
 // TestMigrateDoesNotIndexRetiredColumns is the negative half of the same
 // guard: the two columns that used to be mis-indexed under idx_target_edge /
 // idx_sh_res_time must no longer appear in those indexes, and the columns the
-// document requires must.
+// documented query patterns require must.
 func TestMigrateDoesNotIndexRetiredColumns(t *testing.T) {
 	db := testDB(t)
 	if err := Migrate(db, false); err != nil {
@@ -93,7 +99,9 @@ func TestMigrateDoesNotIndexRetiredColumns(t *testing.T) {
 		index   string
 		retired string
 	}{
-		{"idx_target_edge", "enabled"},
+		// idx_target_edge serves `WHERE edge_id=? AND enabled=1`, so `state`
+		// must not be part of it (5.1.6 filed it there by mistake).
+		{"idx_target_edge", "state"},
 		{"idx_sh_res_time", "to_status"},
 	} {
 		cols, err := indexColumns(db, tc.index)
