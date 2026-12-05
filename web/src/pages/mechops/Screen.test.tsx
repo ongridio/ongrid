@@ -67,8 +67,12 @@ describe('mechops screen error semantics', () => {
   });
 
   it('shows the loading state instead of zeros before the first response', async () => {
+    // The loading window must outlive a slow first React commit: with a short
+    // delay a loaded CI box can deliver the payload before the assertion runs
+    // and the test turns flaky. 250ms keeps the window comfortably open while
+    // still finishing well inside the default 5s timeout.
     server.use(http.get(SCREEN_URL, async () => {
-      await delay(50);
+      await delay(250);
       return HttpResponse.json(payload);
     }));
 
@@ -76,6 +80,9 @@ describe('mechops screen error semantics', () => {
 
     expect(await screen.findByText('正在加载大屏数据…')).toBeInTheDocument();
     expect(screen.queryByText('纳管')).not.toBeInTheDocument();
+    // And the loading line is replaced once the payload lands.
+    expect(await screen.findByText('纳管', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.queryByText('正在加载大屏数据…')).not.toBeInTheDocument();
   });
 
   it('renders the real KPI values once the payload arrives', async () => {

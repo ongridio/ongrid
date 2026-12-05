@@ -161,8 +161,12 @@ export default function MeChOpsOrders() {
           ) : listState === 'loading' ? null : (
             <PageEmpty
               reason={listState}
-              title={listState === 'no-result' || listState === 'empty' ? tr('暂无工单', 'No work orders') : undefined}
-              hint={listState === 'no-result' || listState === 'empty' ? tr('从告警详情人工建单', 'Create one from an alert detail') : undefined}
+              title={listState === 'no-result'
+                ? tr('筛选无结果', 'No matches')
+                : listState === 'empty' ? tr('暂无工单', 'No work orders') : undefined}
+              hint={listState === 'no-result'
+                ? tr('清除筛选条件后重试', 'Clear the filters and retry')
+                : listState === 'empty' ? tr('从告警详情人工建单', 'Create one from an alert detail') : undefined}
               action={listState === 'error' || listState === 'forbidden'
                 ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
                 : undefined}

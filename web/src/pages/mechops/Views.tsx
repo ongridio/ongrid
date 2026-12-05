@@ -12,15 +12,19 @@ export default function MeChopsViews() {
   const [scope, setScope] = useState('screen');
   const [error, setError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState<Partial<ViewTemplate>>({ scope: 'screen', template_code: '', name_zh: '' });
 
   const load = useCallback(async () => {
+    setLoading(true);
     try {
       const res = await listViews({ scope: scope || undefined });
       setRows(res.items ?? []);
       setError(null);
     } catch (err) {
       setError(err);
+    } finally {
+      setLoading(false);
     }
   }, [scope]);
 
@@ -28,7 +32,7 @@ export default function MeChopsViews() {
 
   // scope 的默认视图是 screen，只有切到别的作用域才算"用户筛选"。
   const narrowed = scope !== 'screen';
-  const listState = blockState({ error, rowCount: rows.length, hasFilters: narrowed });
+  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
   async function toggle(v: ViewTemplate) {
     try {

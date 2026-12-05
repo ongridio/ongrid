@@ -14,16 +14,20 @@ export default function MeChopsTypes() {
   const [types, setTypes] = useState<ResourceType[]>([]);
   const [metrics, setMetrics] = useState<MetricDef[]>([]);
   const [active, setActive] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
+  const [loading, setLoading] = useState(true);
 
   const loadTypes = useCallback(async () => {
+    setLoading(true);
     try {
       const res = await listResourceTypes({ page: 1, page_size: 50 });
       setTypes(res.items ?? []);
       if (!active && res.items?.length) setActive(res.items[0].name);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
+    } finally {
+      setLoading(false);
     }
   }, [active]);
 
@@ -33,7 +37,7 @@ export default function MeChopsTypes() {
       const res = await listMetricDefs({ resource_type: active, page: 1, page_size: 100 });
       setMetrics(res.items ?? []);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }, [active]);
 
@@ -45,13 +49,13 @@ export default function MeChopsTypes() {
       await updateResourceType(t.name, { enabled: !t.enabled });
       await loadTypes();
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
   const current = types.find((t) => t.name === active);
   // 目录区没有筛选条件，只有 empty / forbidden / error / loading 四态。
-  const catalogState = blockState({ error, rowCount: types.length });
+  const catalogState = blockState({ error, rowCount: types.length, loading });
 
   return (
     <div className="flex flex-col">

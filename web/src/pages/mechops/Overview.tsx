@@ -43,9 +43,11 @@ export default function MeChopsOverview() {
   usePoll(load, 30000);
 
   const kpi = data?.kpi ?? {};
+  // 路段筛选会同时收窄 KPI 与三张子表，是这一页唯一的筛选维度（空值 = 全部路段）。
+  const filtered = section !== '';
   // KPI 卡在 data 为空时渲染 0，和 /mechops/screen 一样属于伪数据：首次拉取
   // 失败时整块换成错误卡，轮询失败则保留上一轮真实数字并标注可能已过期。
-  const pageState = blockState({ error, rowCount: data ? 1 : 0, loading });
+  const pageState = blockState({ error, rowCount: data ? 1 : 0, loading, hasFilters: filtered });
 
   return (
     <div className="flex flex-col">
@@ -91,7 +93,9 @@ export default function MeChopsOverview() {
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('九类资源健康', 'Health by asset class')}</h2>
           <MeTable head={[tr('资源类型', 'Type'), tr('合计', 'Total'), tr('在线', 'Online'), tr('降级', 'Degraded'), tr('离线', 'Offline'), tr('未知', 'Unknown')]}>
             {(data?.by_type ?? []).length === 0 ? (
-              <InTableEmpty title={tr('暂无状态汇总', 'No summary yet')} hint={tr('状态判定 worker 完成首轮汇总后展示', 'Shown after the first summary pass')} />
+              <SubEmpty filtered={filtered}
+                title={tr('暂无状态汇总', 'No summary yet')}
+                hint={tr('状态判定 worker 完成首轮汇总后展示', 'Shown after the first summary pass')} />
             ) : (
               (data?.by_type ?? []).map((row) => {
                 const label = RESOURCE_TYPE_LABELS[row.resource_type] ?? [row.resource_type, row.resource_type];
@@ -115,7 +119,7 @@ export default function MeChopsOverview() {
             <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('实时告警', 'Live alerts')}</h2>
             <MeTable head={[tr('级别', 'Level'), tr('标题', 'Title'), tr('状态', 'Status'), tr('最近触发', 'Last fired')]}>
               {alerts.length === 0 ? (
-                <InTableEmpty title={tr('当前无未关闭告警', 'No open alerts')} />
+                <SubEmpty filtered={filtered} title={tr('当前无未关闭告警', 'No open alerts')} />
               ) : alerts.map((a) => {
                 const lv = (() => {
                   try { return JSON.parse(a.labels_json)?.mechops_priority as string | undefined; } catch { return undefined; }
@@ -136,7 +140,9 @@ export default function MeChopsOverview() {
             <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('处置进度', 'Dispatch progress')}</h2>
             <MeTable head={[tr('工单号', 'Order'), tr('级别', 'Level'), tr('状态', 'Status'), tr('创建', 'Created')]}>
               {orders.length === 0 ? (
-                <InTableEmpty title={tr('暂无工单', 'No work orders')} hint={tr('值班员在告警详情人工建单', 'Created manually from an alert')} />
+                <SubEmpty filtered={filtered}
+                  title={tr('暂无工单', 'No work orders')}
+                  hint={tr('值班员在告警详情人工建单', 'Created manually from an alert')} />
               ) : orders.map((o) => (
                 <tr key={o.id} className="border-b border-zinc-800/40 last:border-0">
                   <td className="px-3 py-2 font-mono text-xs text-zinc-300">{o.order_no}</td>
@@ -157,4 +163,15 @@ export default function MeChopsOverview() {
       </div>
     </div>
   );
+}
+
+/**
+ * SubEmpty renders one table's empty row. Within a ready page only two states
+ * apply: no-result when the section filter is active, empty otherwise — the
+ * page-level error/forbidden/loading states replace the whole content area
+ * before any table renders, so they never reach here.
+ */
+function SubEmpty({ filtered, title, hint }: { filtered: boolean; title: string; hint?: string }) {
+  if (filtered) return <InTableEmpty reason="no-result" />;
+  return <InTableEmpty reason="empty" title={title} hint={hint} />;
 }
