@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { relativeTime } from './_shared';
+import { blockState, emptyReasonFor, isForbidden, relativeTime } from './_shared';
 
 // relativeTime feeds the alert feeds on /mechops/alerts, /mechops/overview and
 // /mechops/screen. The units used to be hard-coded Chinese, so switching the UI
@@ -56,5 +56,48 @@ describe('mechops relativeTime', () => {
     expect(relativeTime(ago(3), en)).toBe('3 min ago');
     expect(relativeTime(ago(0.5), en)).toBe('Just now');
     expect(relativeTime(ago(3))).toBe('3 分钟前');
+  });
+});
+
+// The four HLD 8.5 states are decided by these two pure helpers, so the page
+// components only have to render what they return. Keeping the decision here is
+// what stops the ten pages from drifting (one of them used to show "暂无数据"
+// under a 500 banner).
+describe('mechops block-state helpers', () => {
+  const forbidden = { status: 403, code: 'mechops.forbidden', message: 'HTTP 403' };
+  const serverError = { status: 500, message: 'HTTP 500' };
+
+  it('recognises the mechops 403 by status or by code', () => {
+    expect(isForbidden(forbidden)).toBe(true);
+    expect(isForbidden({ status: 403 })).toBe(true);
+    expect(isForbidden({ code: 'mechops.forbidden' })).toBe(true);
+    expect(isForbidden(serverError)).toBe(false);
+    expect(isForbidden(null)).toBe(false);
+    expect(isForbidden(undefined)).toBe(false);
+  });
+
+  it('lets an error win over the empty copy', () => {
+    expect(emptyReasonFor(forbidden)).toBe('forbidden');
+    expect(emptyReasonFor(serverError)).toBe('error');
+    // Even with a filter active, a failure is never reported as "no matches".
+    expect(emptyReasonFor(serverError, true)).toBe('error');
+    expect(emptyReasonFor(null, true)).toBe('no-result');
+    expect(emptyReasonFor(null, false)).toBe('empty');
+    expect(emptyReasonFor(undefined)).toBe('empty');
+  });
+
+  it('collapses rows/error/loading/filters into one state', () => {
+    // Rows win: a stale table stays visible when a poll refresh fails.
+    expect(blockState({ error: serverError, rowCount: 3 })).toBe('ready');
+    expect(blockState({ error: null, rowCount: 3, loading: true })).toBe('ready');
+    // No rows: error, then loading, then empty/no-result.
+    expect(blockState({ error: forbidden, rowCount: 0 })).toBe('forbidden');
+    expect(blockState({ error: serverError, rowCount: 0 })).toBe('error');
+    expect(blockState({ error: null, rowCount: 0, loading: true })).toBe('loading');
+    expect(blockState({ error: null, rowCount: 0, loading: false })).toBe('empty');
+    expect(blockState({ error: null, rowCount: 0, hasFilters: true })).toBe('no-result');
+    // A first load that has not finished yet must not be labelled "no matches",
+    // which is what `rows.length === 0 && !loading` used to do on the table.
+    expect(blockState({ error: null, rowCount: 0, loading: true, hasFilters: true })).toBe('loading');
   });
 });

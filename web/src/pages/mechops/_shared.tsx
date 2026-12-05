@@ -2,7 +2,9 @@
 // chips and the table shell here stops the ten pages from drifting apart
 // (见 docs/design/frontend-design-language.md).
 import type { ReactNode } from 'react';
+import { AlertTriangle, Inbox, SearchX, ShieldAlert } from 'lucide-react';
 import { tr as translate, useI18n } from '@/i18n/locale';
+import type { IconType } from '@/lib/icon';
 import { cn } from '@/lib/cn';
 import { EmptyState, EmptyStateCard } from '@/components/ui';
 import { STATUS_LABELS, LEVEL_LABELS, ORDER_STATUS_LABELS } from '@/api/mechops';
@@ -90,19 +92,160 @@ export function MeTable({
   );
 }
 
-/** InTableEmpty keeps the header visible while showing the empty state. */
-export function InTableEmpty({ title, hint }: { title: string; hint?: string }) {
+// ---------------------------------------------------------------------------
+// Four-state data regions (HLD 8.5)
+//
+// Every data region distinguishes:
+//   empty     首次无数据        first run, nothing recorded yet
+//   no-result 筛选无结果        a filter is active and hides everything
+//   forbidden 无权限            the caller has no grant for this section (403)
+//   error     失败              the request failed
+// One generic "no data" card for all four was the bug: a 403 or a 500 used to
+// render "暂无工单" under the error banner, and a filtered 0-hit list claimed the
+// ledger itself was empty.
+// ---------------------------------------------------------------------------
+
+/** EmptyReason is the state of a data region that has no rows to draw. */
+export type EmptyReason = 'empty' | 'no-result' | 'forbidden' | 'error';
+
+/**
+ * BlockState is the full render decision for one data region: the four HLD 8.5
+ * states plus the two states a region also needs — still loading, or ready to
+ * draw rows.
+ */
+export type BlockState = EmptyReason | 'loading' | 'ready';
+
+/** isForbidden reports whether err is the mechops 403 (ApiError from @/api/client). */
+export function isForbidden(err: unknown): boolean {
+  const e = err as { status?: number; code?: string } | null | undefined;
+  return Boolean(e) && (e?.status === 403 || e?.code === 'mechops.forbidden');
+}
+
+/** errorText narrows an unknown fetch error to its message. */
+export function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return err == null ? '' : String(err);
+}
+
+/**
+ * emptyReasonFor picks the state of a region with no rows. An error always wins
+ * over the empty copy (a failed fetch must never claim "no data"), and an active
+ * filter turns a plain empty region into no-result.
+ */
+export function emptyReasonFor(err: unknown, hasFilters = false): EmptyReason {
+  if (err) return isForbidden(err) ? 'forbidden' : 'error';
+  return hasFilters ? 'no-result' : 'empty';
+}
+
+/**
+ * blockState collapses the condition every page used to inline
+ * (`rows.length === 0 && !loading`) into one decision:
+ *
+ *   rows > 0                       -> ready   (a stale table stays visible when a
+ *                                              poll refresh fails; the page keeps
+ *                                              its inline warning banner)
+ *   no rows + error                -> forbidden | error
+ *   no rows + first load in flight -> loading (deliberately no skeleton: the
+ *                                              design language forbids placeholder
+ *                                              shapes, so the region stays blank
+ *                                              instead of flashing a wrong label)
+ *   no rows otherwise              -> no-result | empty
+ */
+export function blockState(opts: {
+  error: unknown;
+  rowCount: number;
+  loading?: boolean;
+  hasFilters?: boolean;
+}): BlockState {
+  if (opts.rowCount > 0) return 'ready';
+  if (opts.error) return emptyReasonFor(opts.error, opts.hasFilters);
+  if (opts.loading) return 'loading';
+  return opts.hasFilters ? 'no-result' : 'empty';
+}
+
+/** Pair is one tr('中文','English') pair. */
+type Pair = [string, string];
+
+/** emptyReasonMeta is the icon and default copy of each state. */
+const emptyReasonMeta: Record<EmptyReason, { icon: IconType; title: Pair; hint: Pair }> = {
+  empty: {
+    icon: Inbox,
+    title: ['暂无数据', 'No data yet'],
+    hint: ['该数据块还没有任何记录', 'Nothing has been recorded in this block yet'],
+  },
+  'no-result': {
+    icon: SearchX,
+    title: ['筛选无结果', 'No matches'],
+    hint: ['清除筛选条件后重试', 'Clear the filters and retry'],
+  },
+  forbidden: {
+    icon: ShieldAlert,
+    title: ['无权查看', 'Access denied'],
+    hint: [
+      '当前账号没有该路段的权限（403）。请联系管理员授予 mechops_section 或以上角色。',
+      'This account has no grant for the section (403). Ask an administrator for the mechops_section role or above.',
+    ],
+  },
+  error: {
+    icon: AlertTriangle,
+    title: ['加载失败', 'Failed to load'],
+    hint: [
+      '接口调用失败，请稍后重试；若持续失败请查看 Manager 日志。',
+      'The request failed. Retry shortly; if it persists, check the Manager log.',
+    ],
+  },
+};
+
+/** InTableEmpty keeps the header visible while showing a region state. */
+export function InTableEmpty({
+  title,
+  hint,
+  reason = 'empty',
+}: {
+  title?: string;
+  hint?: string;
+  reason?: EmptyReason;
+}) {
+  const { tr } = useI18n();
+  const meta = emptyReasonMeta[reason];
   return (
     <tr>
       <td colSpan={99}>
-        <EmptyState title={title} hint={hint} />
+        <EmptyState icon={meta.icon} title={title ?? tr(...meta.title)} hint={hint ?? tr(...meta.hint)} />
       </td>
     </tr>
   );
 }
 
-export function PageEmpty({ title, hint, action }: { title: string; hint?: string; action?: ReactNode }) {
-  return <EmptyStateCard title={title} hint={hint} action={action} />;
+export function PageEmpty({
+  title,
+  hint,
+  action,
+  reason = 'empty',
+}: {
+  title?: string;
+  hint?: string;
+  action?: ReactNode;
+  reason?: EmptyReason;
+}) {
+  const { tr } = useI18n();
+  const meta = emptyReasonMeta[reason];
+  return <EmptyStateCard icon={meta.icon} title={title ?? tr(...meta.title)} hint={hint ?? tr(...meta.hint)} action={action} />;
+}
+
+/**
+ * StaleBanner is the inline warning above rows that are still on screen from the
+ * last successful load while the latest poll failed. Keeping the rows visible is
+ * deliberate (a blip must not wipe the console), but they are labelled as stale
+ * so the operator never mistakes them for current values.
+ */
+export function StaleBanner({ error }: { error: unknown }) {
+  const { tr } = useI18n();
+  return (
+    <div role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+      {tr('刷新失败，以下为上一次成功加载的数据：', 'Refresh failed; showing the last successful load:')} {errorText(error)}
+    </div>
+  );
 }
 
 /** formatTime renders an ISO timestamp in the operator's local time. */
