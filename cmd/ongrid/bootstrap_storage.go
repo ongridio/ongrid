@@ -15,6 +15,7 @@ import (
 	managerbizskill "github.com/ongridio/ongrid/internal/manager/biz/skill"
 	manageraiopsdata "github.com/ongridio/ongrid/internal/manager/data/aiops/store"
 	manageralertdata "github.com/ongridio/ongrid/internal/manager/data/alert/store"
+	mechopsdata "github.com/ongridio/ongrid/internal/manager/data/mechops/store"
 	managerapprovaldata "github.com/ongridio/ongrid/internal/manager/data/approval/store"
 	manageraudtdata "github.com/ongridio/ongrid/internal/manager/data/audit/store"
 	managerdevicedata "github.com/ongridio/ongrid/internal/manager/data/device/store"
@@ -78,6 +79,7 @@ func bootstrapStorage(rootCtx context.Context, cfg *config.Config, log *slog.Log
 		managersecretdata.Migrate,
 		managermcpdata.Migrate,
 		managerapprovaldata.Migrate,
+		mechopsdata.MigrateFromConfig(cfg.MechOps.MigrateSeedCatalogs, log),
 		managermonitordata.Migrate,
 		managerwebshelldata.Migrate,
 		manageraudtdata.Migrate,

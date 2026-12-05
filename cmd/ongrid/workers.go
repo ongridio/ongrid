@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, notifyRouter *notify.Router, storage *storageModule, settings *settingsModule, devices *devicesModule, alerts *alertsModule, telemetry *telemetryModule, aiops *aiopsModule, runtime *runtimeModule, automation *automationModule, http *httpModule, external *externalMCPModule) error {
+func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, notifyRouter *notify.Router, storage *storageModule, settings *settingsModule, devices *devicesModule, alerts *alertsModule, telemetry *telemetryModule, aiops *aiopsModule, runtime *runtimeModule, automation *automationModule, http *httpModule, external *externalMCPModule, mechops *mechopsModule) error {
 	eg, egCtx := errgroup.WithContext(rootCtx)
 	if external.engine != nil {
 		eg.Go(func() error { return external.engine.Run(egCtx) })
@@ -129,6 +129,29 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			Log:         log.With(slog.String("comp", "alert-retry")),
 		})
 		eg.Go(func() error { return retryWorker.Loop(egCtx) })
+	}
+
+	if mechops != nil && mechops.enabled && mechops.domainSvc != nil {
+		// Read-path workers (scope projection + sample ingestion) run on every
+		// instance: projection is idempotent by incident-id watermark.
+		eg.Go(func() error { return mechops.domainSvc.RunProjectionLoop(egCtx) })
+		if mechops.sampleTap != nil {
+			eg.Go(func() error { return mechops.sampleTap.Run(egCtx) })
+		}
+		// Stateful workers (state machine, summary rebuild, evaluator, cleanup)
+		// run on exactly one instance (S-8), guarded by a session-scoped
+		// advisory lock; other instances idle and take over after a crash.
+		eg.Go(func() error {
+			if !mechops.waitForWorkerLock(egCtx) {
+				return nil
+			}
+			wg, wctx := errgroup.WithContext(egCtx)
+			wg.Go(func() error { return mechops.domainSvc.RunStatusLoop(wctx) })
+			wg.Go(func() error { return mechops.domainSvc.RunSummaryLoop(wctx, 30*time.Second) })
+			wg.Go(func() error { return mechops.domainSvc.RunCleanupLoop(wctx) })
+			wg.Go(func() error { return mechops.domainSvc.RunEvaluatorLoop(wctx) })
+			return wg.Wait()
+		})
 	}
 
 	// Optional crons: wire when ready to enable (leave commented for now).
