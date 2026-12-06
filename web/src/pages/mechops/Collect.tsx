@@ -16,6 +16,7 @@ import { MeTable, InTableEmpty, PageEmpty, StaleBanner, blockState, errorText, f
 //
 // 链路第一环是「模板 + 资产 + Edge → 目标」：没有目标资产就不会被采集。
 // 因此本页同时承担模板 CRUD 与目标创建的入口（FR-201 / FR-202）。
+// 页面根的类名约束与横向溢出的判定口径见 _shared.tsx「页面根与横向溢出」。
 
 /** ProfileDraft keeps every numeric field as a string so an emptied input is not read as 0. */
 type ProfileDraft = {

@@ -4,6 +4,7 @@
 // exist without a site_id (biz/mechops/resource_uc.go CreateResource), so this
 // page is the first entry of the mechops 主流程. Layout follows the two-pane
 // console pattern used elsewhere: tree on the left, detail/form on the right.
+// 页面根的类名约束与横向溢出的判定口径见 _shared.tsx「页面根与横向溢出」。
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, X } from 'lucide-react';
 import { Button, Card, Input, Label, PageHeader, Select } from '@/components/ui';

@@ -16,6 +16,7 @@ import { MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, for
 // 本页承担台账的三条写入路径：单条新增（POST）、单条修改（PATCH）、批量
 // 导入（POST /resources/import）。导入是一次性搬运 73k 量级资产清单的入口
 // （FR-104），所以后端只接受 JSON 行数组 —— 文件在这里解析，不上传 multipart。
+// 页面根的类名约束与横向溢出的判定口径见 _shared.tsx「页面根与横向溢出」。
 
 /** Draft keeps every field as a string; numbers are converted once on submit. */
 type Draft = {
