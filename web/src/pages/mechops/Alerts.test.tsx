@@ -99,6 +99,24 @@ describe('mechops alerts four-state rendering', () => {
     expect(screen.getAllByRole('button', { name: '重试' })).toHaveLength(1);
   });
 
+  it('invalid argument: the server sentence replaces the retry advice', async () => {
+    // 400 是确定性拒绝：服务端已经说明原因，重试只会被再拒一次。
+    const refusal = 'invalid argument: level_code "P9" is not a known alert level';
+    server.use(http.get(ALERTS_URL, () => HttpResponse.json(
+      { error: refusal, code: 'mechops.invalid_argument' }, { status: 400 },
+    )));
+
+    renderAlerts();
+
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+    expect(screen.getByText('请求被拒绝')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(refusal);
+    expect(screen.queryByText(/请稍后重试/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+    // 失败也不能被报成「没有告警」。
+    expect(screen.queryByText('暂无告警')).not.toBeInTheDocument();
+  });
+
   it('recovers: retry after a failure renders the rows again', async () => {
     let fail = true;
     server.use(http.get(ALERTS_URL, () => (fail

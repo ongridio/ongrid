@@ -572,3 +572,66 @@ export const RESOURCE_TYPE_LABELS: Record<string, [string, string]> = {
   network_device: ['网络设备', 'Network Device'],
   datacenter_env: ['机房动环', 'Data Center'],
 };
+
+// SUBTYPE_LABELS is the display name of every subtype key declared in the
+// seeded resource-type catalog (internal/manager/data/mechops/store/
+// seed_catalog.go, seedTypes[].subtypes). The catalog itself only carries the
+// machine key, so a picker that prints the key raw would show "co_vi" and
+// "lane_indicator" to an operator. The catalog stays the authority for which
+// keys exist — this table only renames the ones we know, and callers fall back
+// to the raw key for a subtype added later.
+export const SUBTYPE_LABELS: Record<string, [string, string]> = {
+  // server
+  physical: ['物理机', 'Physical'],
+  virtual: ['虚拟机', 'Virtual'],
+  industrial_pc: ['工控机', 'Industrial PC'],
+  // database
+  mysql: ['MySQL', 'MySQL'],
+  postgresql: ['PostgreSQL', 'PostgreSQL'],
+  redis: ['Redis', 'Redis'],
+  mongodb: ['MongoDB', 'MongoDB'],
+  domestic: ['国产数据库', 'Domestic'],
+  // middleware
+  message_queue: ['消息队列', 'Message queue'],
+  web_server: ['Web 服务器', 'Web server'],
+  cache: ['缓存', 'Cache'],
+  api_gateway: ['API 网关', 'API gateway'],
+  // business_app
+  wmbrain: ['智慧大脑', 'WM Brain'],
+  wmhuhang: ['沪杭系统', 'WM Huhang'],
+  smart_tunnel: ['智慧隧道', 'Smart tunnel'],
+  wmrescue: ['救援系统', 'WM Rescue'],
+  wmejia: ['E 家系统', 'WM Ejia'],
+  toll_system: ['收费系统', 'Toll system'],
+  // camera
+  bullet: ['枪机', 'Bullet'],
+  dome: ['球机', 'Dome'],
+  anpr: ['车牌识别', 'ANPR'],
+  event_detect: ['事件检测', 'Event detection'],
+  // vms
+  gantry_vms: ['门架情报板', 'Gantry VMS'],
+  lane_indicator: ['车道指示器', 'Lane indicator'],
+  speed_limit: ['限速标志', 'Speed limit sign'],
+  toll_display: ['收费显示', 'Toll display'],
+  // tunnel_device
+  ventilation: ['通风', 'Ventilation'],
+  lighting: ['照明', 'Lighting'],
+  fire: ['消防', 'Fire'],
+  plc: ['PLC', 'PLC'],
+  co_vi: ['CO/VI 检测', 'CO/VI detection'],
+  emergency_phone: ['紧急电话', 'Emergency phone'],
+  // network_device
+  switch: ['交换机', 'Switch'],
+  router: ['路由器', 'Router'],
+  optical_transceiver: ['光模块', 'Optical transceiver'],
+  firewall: ['防火墙', 'Firewall'],
+  industrial_ring: ['工业环网', 'Industrial ring'],
+  // datacenter_env
+  temperature_humidity: ['温湿度', 'Temperature/humidity'],
+  ups: ['UPS', 'UPS'],
+  precision_ac: ['精密空调', 'Precision AC'],
+  access_control: ['门禁', 'Access control'],
+  water_leak: ['漏水检测', 'Water leak'],
+  smoke: ['烟感', 'Smoke'],
+  power_distribution: ['配电', 'Power distribution'],
+};

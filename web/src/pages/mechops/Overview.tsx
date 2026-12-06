@@ -73,6 +73,7 @@ export default function MeChopsOverview() {
         {pageState === 'error' || pageState === 'forbidden' ? (
           <PageEmpty
             reason={pageState}
+            error={error}
             action={<Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>}
           />
         ) : pageState === 'loading' ? null : (

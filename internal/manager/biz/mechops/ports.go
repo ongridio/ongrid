@@ -74,7 +74,23 @@ type SiteRepo interface {
 	GetSite(ctx context.Context, id uint64) (*mechops.Site, error)
 	ListSites(ctx context.Context, p Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error)
 	AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error)
+	// SiteParentIndex is the light projection of AllSites: id, parent_id and
+	// site_code only. Subtree resolution needs nothing but the shape of the
+	// tree, and the ledger's list endpoint resolves one on every poll while a
+	// tunnel filter is active (GET /resources + usePoll 30s, per user), so
+	// reading the full row — props_json is text, and the tree pages do not pay
+	// this cost — is not acceptable there. AllSites stays as it is for SiteTree,
+	// which renders every field.
+	SiteParentIndex(ctx context.Context, domains []string) ([]SiteParentRow, error)
 	CountSiteChildren(ctx context.Context, id uint64) (int64, error)
+}
+
+// SiteParentRow is one row of SiteRepo.SiteParentIndex. Field names follow the
+// column names so the store can scan straight into it without a second struct.
+type SiteParentRow struct {
+	ID       uint64
+	ParentID *uint64
+	SiteCode string
 }
 
 // ResourceRepo owns mechops_resources.
@@ -117,11 +133,20 @@ type ResourceQuery struct {
 	ResourceType string
 	Subtype      string
 	Status       string
-	SiteCode     string
-	SectionCode  string
-	Keyword      string
-	SortBy       string
-	Order        string
+	// SiteCode is the caller-facing filter: a site code from GET /sites/tree.
+	// It means "this site and everything under it" — tunnel devices hang off
+	// the stakes / lanes / cabinets inside the tunnel, not off the tunnel row —
+	// so the use case resolves it into SiteIDs before the query reaches a repo.
+	SiteCode string
+	// SiteIDs is the resolved form of SiteCode: the site itself plus every
+	// descendant. Repos filter `site_id IN (...)`. Leave it empty and set
+	// SiteCode instead when constructing a query by hand; the repo falls back
+	// to an exact site_code match for that case.
+	SiteIDs     []uint64
+	SectionCode string
+	Keyword     string
+	SortBy      string
+	Order       string
 }
 
 // CollectRepo owns mechops_collect_profiles / mechops_collect_targets.

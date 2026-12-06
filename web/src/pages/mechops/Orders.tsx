@@ -161,6 +161,7 @@ export default function MeChOpsOrders() {
           ) : listState === 'loading' ? null : (
             <PageEmpty
               reason={listState}
+              error={error}
               title={listState === 'no-result'
                 ? tr('筛选无结果', 'No matches')
                 : listState === 'empty' ? tr('暂无工单', 'No work orders') : undefined}

@@ -30,7 +30,99 @@ func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) 
 	if q.Status != "" && !mechops.IsValidStatus(q.Status) {
 		return nil, 0, invalid("invalid status")
 	}
+	empty, err := s.expandSiteSubtree(ctx, &q)
+	if err != nil {
+		return nil, 0, err
+	}
+	if empty {
+		// 站点不存在（或不在调用者的域内）：0 条。绝不能退化成「不加条件」
+		// —— 那会把整个台账当成「这个隧道里的设备」返回。
+		return []*mechops.Resource{}, 0, nil
+	}
 	return s.dep.Resources.ListResources(ctx, q)
+}
+
+// expandSiteSubtree turns q.SiteCode into q.SiteIDs — the site plus every
+// descendant — so filtering by a tunnel returns the devices mounted on the
+// stakes, lanes and cabinets inside it. `site_code = ?` alone matched only the
+// assets whose own site happened to be the tunnel, i.e. almost none of them.
+//
+// It reports empty=true when the code matched no visible site, which the two
+// callers turn into "no rows" rather than into "no filter".
+func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empty bool, err error) {
+	if q.SiteCode == "" {
+		return false, nil
+	}
+	ids, found, err := s.siteSubtreeIDs(ctx, q.Domains, q.SiteCode)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, nil
+	}
+	// 拒绝而不是截断：截断会让「这条隧道有 2.5 万台」变成一个看起来很正常的
+	// 错误数字，比报错更糟。判断发生在资源查询之前 —— 走到 resources DAO 时
+	// 这条 `site_id IN (...)` 才会撞上绑定变量上限，驱动报错原文（含表名/列名）
+	// 会经 500 透给前端。注意此时 SiteParentIndex 已经查过了（数量就是它算出来
+	// 的），被挡住的是资源查询本身。
+	if len(ids) > s.cfg.MaxSiteFilterIDs {
+		return false, invalid(
+			"site filter %q matches %d sites, above the %d limit; narrow it with section, resource_type or subtype",
+			q.SiteCode, len(ids), s.cfg.MaxSiteFilterIDs)
+	}
+	q.SiteIDs, q.SiteCode = ids, ""
+	return false, nil
+}
+
+// siteSubtreeIDs resolves one site code to the id set of that site plus all of
+// its descendants (breadth-first over parent_id).
+//
+// It reads the light site projection (SiteRepo.SiteParentIndex — id, parent_id
+// and site_code only) instead of the full rows: the ledger resolves one of
+// these on every 30s poll while a tunnel filter is active, and the columns it
+// does not read are the expensive ones (props_json is text). One scan beats a
+// query per tree level, and doing the BFS in memory keeps the store layer free
+// of new SQL. `WITH RECURSIVE` would compile on both dialects (SQLite 3.8.3+ and
+// MySQL 8 agree on the syntax), so it stays an option if subtrees keep growing:
+// it would drop the id list — and with it the bind-variable ceiling that
+// expandSiteSubtree guards against.
+//
+// site_code carries a unique index, so at most one non-deleted row can match
+// even when the caller can see several domains.
+func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode string) ([]uint64, bool, error) {
+	sites, err := s.dep.Sites.SiteParentIndex(ctx, domains)
+	if err != nil {
+		return nil, false, err
+	}
+	var rootID uint64
+	children := make(map[uint64][]uint64, len(sites))
+	for _, site := range sites {
+		if site.SiteCode == siteCode && rootID == 0 {
+			rootID = site.ID
+		}
+		if site.ParentID != nil {
+			children[*site.ParentID] = append(children[*site.ParentID], site.ID)
+		}
+	}
+	if rootID == 0 {
+		return nil, false, nil
+	}
+	ids := make([]uint64, 0, 16)
+	seen := map[uint64]bool{rootID: true}
+	queue := []uint64{rootID}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		ids = append(ids, id)
+		for _, child := range children[id] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			queue = append(queue, child)
+		}
+	}
+	return ids, true, nil
 }
 
 // GetResource loads one ledger row with a domain check.
@@ -300,6 +392,15 @@ func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery
 	q.Page = Page{Page: 1, PageSize: 200}
 	q.Domains, _ = domFilter(sc)
 	out := []ExportRow{}
+	// 与列表同一套口径：导出必须按同样的子树过滤，否则导出文件和列表内容
+	// 对不上（这个接口和 listResources 读的是同一批 query 参数）。
+	empty, err := s.expandSiteSubtree(ctx, &q)
+	if err != nil {
+		return nil, err
+	}
+	if empty {
+		return out, nil
+	}
 	for {
 		batch, total, err := s.dep.Resources.ListResources(ctx, q)
 		if err != nil {
