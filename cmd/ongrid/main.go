@@ -103,7 +103,14 @@ func run() (runErr error) {
 	// #59 EP-6 action skills: the skill service is owned by aiops, which is
 	// assembled after mechops (aiops needs tunnel, tunnel needs mechops), so
 	// the port is attached here instead of inside bootstrapMechOps.
-	mechops.domainSvc.SetSkillPort(newSkillAdapter(aiops.skillSvc))
+	//
+	// Guarded: bootstrapMechOps returns an empty module when
+	// ONGRID_MECHOPS_ENABLED=false, so domainSvc is nil in the default
+	// configuration. Calling the setter unconditionally dereferences the nil
+	// receiver and panics at boot (hit on the 10.7.30.47 rollout).
+	if mechops.domainSvc != nil {
+		mechops.domainSvc.SetSkillPort(newSkillAdapter(aiops.skillSvc))
+	}
 	knowledge := bootstrapKnowledge(rootCtx, cfg, log, storage, settings, telemetry, aiops)
 	runtime := bootstrapRuntime(rootCtx, cfg, log, reg, tracing, models, devices, telemetry, tunnel, aiops, settings)
 	automation := bootstrapAutomation(rootCtx, cfg, log, reg, notifyRouter, &cleanup, storage, settings, models, alerts, telemetry, aiops, runtime)
