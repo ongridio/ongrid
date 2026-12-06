@@ -45,7 +45,7 @@ const FlowEditorPage = lazy(() => import('@/pages/FlowEditor'));
 const KnowledgePage = lazy(() => import('@/pages/Knowledge'));
 const KnowledgeReposPage = lazy(() => import('@/pages/KnowledgeRepos'));
 const TopologyPage = lazy(() => import('@/pages/Topology'));
-// 机电运维（模块代号 mechops）— 11 页面，大屏脱离 Layout 全屏。
+// 机电运维（模块代号 mechops）— 12 页面，大屏脱离 Layout 全屏。
 const MeChOpsScreenPage = lazy(() => import('@/pages/mechops/Screen'));
 const MeChOpsOverviewPage = lazy(() => import('@/pages/mechops/Overview'));
 const MeChOpsSitesPage = lazy(() => import('@/pages/mechops/Sites'));
@@ -53,6 +53,7 @@ const MeChOpsResourcesPage = lazy(() => import('@/pages/mechops/Resources'));
 const MeChOpsTypesPage = lazy(() => import('@/pages/mechops/Types'));
 const MeChOpsCollectPage = lazy(() => import('@/pages/mechops/Collect'));
 const MeChOpsAlertsPage = lazy(() => import('@/pages/mechops/Alerts'));
+const MeChOpsRuleTemplatesPage = lazy(() => import('@/pages/mechops/RuleTemplates'));
 const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
 const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
 const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
@@ -195,6 +196,8 @@ export default function App() {
         <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
         <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />
         <Route path="/mechops/alerts" element={<MeChOpsAlertsPage />} />
+        {/* 告警规则紧挨告警中心：前者定义告警从哪来，后者处置已经来的。 */}
+        <Route path="/mechops/rules" element={<MeChOpsRuleTemplatesPage />} />
         <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
         <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
         <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />

@@ -72,48 +72,152 @@ func (s *Service) GetRuleTemplate(ctx context.Context, id uint64) (*mechops.Rule
 	return s.dep.Alerts.GetRuleTemplate(ctx, id)
 }
 
+// RuleTemplatePatch is the PATCH /rule-templates/{id} body.
+//
+// Every field is a POINTER on purpose. The template windows and the JSON
+// columns all accept a legal zero value, so "absent" and "explicitly set to
+// zero" have to be distinguishable:
+//
+//   - eval_window_seconds / for_duration_seconds / debounce_seconds accept 0,
+//     meaning "this window is off" (validateTemplateWindows: 0 or 60..86400).
+//     With a value-typed field the old code read a 0 as "not supplied" and the
+//     operator could never turn a window back off.
+//   - the JSON columns accept "" as "clear this column" (normalised to {} / []
+//     below), and name_zh / name_en / runbook_ref accept "" as a real clear.
+//   - enabled is a bool, so a value-typed field could not express "leave it
+//     alone" either; the old code compared it against the stored value and a
+//     PATCH that simply omitted the key silently disabled a running template.
+//
+// Deliberately absent: template_code and resource_type (see UpdateRuleTemplate),
+// plus the server-owned columns — id, mapped_severity, generated_rule_id,
+// version, created_by, timestamps — which the handler must never be able to
+// set from a request body.
+type RuleTemplatePatch struct {
+	NameZh               *string `json:"name_zh"`
+	NameEn               *string `json:"name_en"`
+	LevelCode            *string `json:"level_code"`
+	MetricName           *string `json:"metric_name"`
+	ExprTemplate         *string `json:"expr_template"`
+	ConditionJSON        *string `json:"condition_json"`
+	EvalWindowSeconds    *int    `json:"eval_window_seconds"`
+	ForDurationSeconds   *int    `json:"for_duration_seconds"`
+	DebounceSeconds      *int    `json:"debounce_seconds"`
+	JoinMode             *string `json:"join_mode"`
+	SuppressKey          *string `json:"suppress_key"`
+	ScopeType            *string `json:"scope_type"`
+	NotifyChannelIDsJSON *string `json:"notify_channel_ids_json"`
+	AnnotationsJSON      *string `json:"annotations_json"`
+	RunbookRef           *string `json:"runbook_ref"`
+	DefaultActionsJSON   *string `json:"default_actions_json"`
+	Enabled              *bool   `json:"enabled"`
+}
+
 // UpdateRuleTemplate patches a template; enabling triggers an automatic
 // re-instantiation when mechops.alert.auto_instantiate is on (default true).
-func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *mechops.RuleTemplate) (*mechops.RuleTemplate, error) {
+//
+// Every column an operator can see in the editor is writable here. The two
+// exceptions are immutable by design and are ignored even when the body carries
+// them:
+//
+//   - template_code: Compile builds RuleKey as "mechops_"+template_code, and
+//     that key is what alert_rules rows and fired incidents are identified by.
+//     Renaming the code would orphan every already-dispatched rule and every
+//     incident that references the old key.
+//   - resource_type: decides which metrics are queried and which scope/profile
+//     the rule belongs to, and it seeds the default suppress_key. Moving it is
+//     semantically "a different rule", so it has to be a new template.
+//
+// Everything else — including condition_json, the eval/for windows, join_mode,
+// suppress_key, scope_type and default_actions_json — is applied. Those six
+// plus the debounce window were previously read out of the body and thrown
+// away, so a 200 response could leave the row untouched.
+//
+// Validation is unchanged: Compile still runs on the merged row, so
+// validateTemplateWindows (0 or 60..86400), the placeholder rules in
+// NormalizeExpr and the level-code check all still gate the write.
+func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *RuleTemplatePatch) (*mechops.RuleTemplate, error) {
 	cur, err := s.dep.Alerts.GetRuleTemplate(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if patch.NameZh != "" {
-		cur.NameZh = patch.NameZh
+	if patch == nil {
+		patch = &RuleTemplatePatch{}
 	}
-	if patch.NameEn != "" {
-		cur.NameEn = patch.NameEn
+
+	if patch.NameZh != nil {
+		cur.NameZh = *patch.NameZh
 	}
-	if patch.LevelCode != "" {
-		if !mechops.IsValidLevelCode(patch.LevelCode) {
+	if patch.NameEn != nil {
+		cur.NameEn = *patch.NameEn
+	}
+	if patch.LevelCode != nil {
+		if !mechops.IsValidLevelCode(*patch.LevelCode) {
 			return nil, invalid("invalid level_code")
 		}
-		cur.LevelCode = patch.LevelCode
-		cur.MappedSeverity = mechops.SeverityForLevel(patch.LevelCode)
+		cur.LevelCode = *patch.LevelCode
+		// mapped_severity is derived, never taken from the body.
+		cur.MappedSeverity = mechops.SeverityForLevel(*patch.LevelCode)
 	}
-	if patch.ExprTemplate != "" {
-		cur.ExprTemplate = patch.ExprTemplate
+	if patch.ExprTemplate != nil {
+		cur.ExprTemplate = *patch.ExprTemplate
 	}
-	if patch.MetricName != "" {
-		cur.MetricName = patch.MetricName
+	if patch.MetricName != nil {
+		cur.MetricName = *patch.MetricName
 	}
-	if patch.DebounceSeconds != 0 {
-		cur.DebounceSeconds = patch.DebounceSeconds
+	if patch.ConditionJSON != nil {
+		cur.ConditionJSON = jsonOrEmpty(*patch.ConditionJSON)
 	}
-	if patch.NotifyChannelIDsJSON != "" {
-		cur.NotifyChannelIDsJSON = patch.NotifyChannelIDsJSON
+	if patch.EvalWindowSeconds != nil {
+		cur.EvalWindowSeconds = *patch.EvalWindowSeconds
 	}
-	if patch.AnnotationsJSON != "" {
-		cur.AnnotationsJSON = patch.AnnotationsJSON
+	if patch.ForDurationSeconds != nil {
+		cur.ForDurationSeconds = *patch.ForDurationSeconds
 	}
-	if patch.RunbookRef != "" {
-		cur.RunbookRef = patch.RunbookRef
+	if patch.DebounceSeconds != nil {
+		cur.DebounceSeconds = *patch.DebounceSeconds
 	}
-	if patch.Enabled != cur.Enabled {
-		cur.Enabled = patch.Enabled
+	if patch.JoinMode != nil {
+		// An explicit empty value means "back to the create-time default"
+		// rather than "store an empty string", matching SaveRuleTemplate.
+		if *patch.JoinMode == "" {
+			cur.JoinMode = "all"
+		} else {
+			cur.JoinMode = *patch.JoinMode
+		}
+	}
+	if patch.SuppressKey != nil {
+		if *patch.SuppressKey == "" {
+			cur.SuppressKey = cur.ResourceType + ":" + cur.TemplateCode
+		} else {
+			cur.SuppressKey = *patch.SuppressKey
+		}
+	}
+	if patch.ScopeType != nil {
+		if *patch.ScopeType == "" {
+			cur.ScopeType = "global"
+		} else {
+			cur.ScopeType = *patch.ScopeType
+		}
+	}
+	if patch.NotifyChannelIDsJSON != nil {
+		cur.NotifyChannelIDsJSON = jsonOrEmptyArray(*patch.NotifyChannelIDsJSON)
+	}
+	if patch.AnnotationsJSON != nil {
+		cur.AnnotationsJSON = jsonOrEmpty(*patch.AnnotationsJSON)
+	}
+	if patch.RunbookRef != nil {
+		cur.RunbookRef = *patch.RunbookRef
+	}
+	if patch.DefaultActionsJSON != nil {
+		cur.DefaultActionsJSON = jsonOrEmptyArray(*patch.DefaultActionsJSON)
+	}
+	if patch.Enabled != nil && *patch.Enabled != cur.Enabled {
+		cur.Enabled = *patch.Enabled
 	}
 	cur.Version++
+	// Compile is the validator as well as the compiler: it re-checks the level
+	// code, the placeholders and the three windows on the merged row, so a
+	// rejected patch returns 400 before anything is written.
 	if _, err := Compile(*cur); err != nil {
 		return nil, err
 	}

@@ -146,6 +146,12 @@ export type AlertLevel = {
   enabled: boolean;
 };
 
+// RuleTemplate mirrors model/mechops/alert.go:RuleTemplate field for field.
+// The @/api type used to carry only the subset the alert console read, which
+// left the rule-template editor unable to round-trip condition_json,
+// join_mode, suppress_key, scope_type, notify_channel_ids_json,
+// default_actions_json and runbook_ref — the seven fields that decide how the
+// compiled rule notifies and de-duplicates.
 export type RuleTemplate = {
   id: number;
   template_code: string;
@@ -155,12 +161,20 @@ export type RuleTemplate = {
   level_code: string;
   metric_name: string;
   expr_template: string;
+  condition_json: string;
   eval_window_seconds: number;
   for_duration_seconds: number;
   debounce_seconds: number;
+  join_mode: string;
+  suppress_key: string;
   mapped_severity: string;
+  notify_channel_ids_json: string;
   annotations_json: string;
-  generated_rule_id?: number;
+  runbook_ref: string;
+  default_actions_json: string;
+  scope_type: string;
+  /** Set by POST /rule-templates/{id}/instantiate; nil means "never dispatched". */
+  generated_rule_id?: number | null;
   enabled: boolean;
   version: number;
 };

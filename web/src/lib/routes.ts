@@ -53,6 +53,7 @@ const ROUTE_DEFS: RouteDef[] = [
   { path: '/mechops/types', zh: '机电运维 / 类型与指标', en: 'MechOps / Types', keywords: ['mechops', 'types', 'metrics', '指标'], group: '机电运维' },
   { path: '/mechops/collect', zh: '机电运维 / 采集配置', en: 'MechOps / Collection', keywords: ['mechops', 'collect', 'adapter', '采集'], group: '机电运维' },
   { path: '/mechops/alerts', zh: '机电运维 / 告警中心', en: 'MechOps / Alerts', keywords: ['mechops', 'alerts', '告警'], group: '机电运维' },
+  { path: '/mechops/rules', zh: '机电运维 / 告警规则', en: 'MechOps / Alert rules', keywords: ['mechops', 'rules', 'alert', '规则', '模板'], group: '机电运维' },
   { path: '/mechops/diagnosis', zh: '机电运维 / 故障定位', en: 'MechOps / Diagnosis', keywords: ['mechops', 'diagnosis', '定位'], group: '机电运维' },
   { path: '/mechops/orders', zh: '机电运维 / 处置工单', en: 'MechOps / Work orders', keywords: ['mechops', 'orders', '工单'], group: '机电运维' },
   { path: '/mechops/audit', zh: '机电运维 / 日志留痕', en: 'MechOps / Audit', keywords: ['mechops', 'audit', '审计'], group: '机电运维' },

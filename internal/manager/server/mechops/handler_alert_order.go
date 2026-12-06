@@ -66,13 +66,17 @@ func (h *Handler) createRuleTemplate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// updateRuleTemplate applies a partial edit. The body binds to
+// biz.RuleTemplatePatch rather than the model so that "field absent" and
+// "field explicitly set to its zero value" stay distinguishable — see the
+// pointer rationale on that type.
 func (h *Handler) updateRuleTemplate(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
-	var in mechops.RuleTemplate
+	var in biz.RuleTemplatePatch
 	if err := decode(r, &in); err != nil {
 		writeErr(w, r, err)
 		return

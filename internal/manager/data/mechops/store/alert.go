@@ -23,12 +23,23 @@ func (r *Repo) CreateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) 
 	return r.createHonoringEnabled(ctx, t, t.Enabled)
 }
 
+// UpdateRuleTemplate writes back every column the editor can change.
+//
+// The Select list is the authoritative "what a PATCH may write" set, so it has
+// to stay in step with biz.RuleTemplatePatch. join_mode and scope_type used to
+// be missing here even after the biz layer started copying them, which would
+// have turned a fixed bug into a silent no-op one layer lower.
+//
+// template_code, resource_type and created_by are intentionally absent: they are
+// the rule's identity (see biz.UpdateRuleTemplate), and omitting them here means
+// even a mistaken caller cannot move them.
 func (r *Repo) UpdateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) error {
 	return r.ctx(ctx).Model(&mechops.RuleTemplate{}).Where("id = ? AND delete_marker = 0", t.ID).
 		Select("name_zh", "name_en", "level_code", "metric_name", "expr_template",
 			"condition_json", "eval_window_seconds", "for_duration_seconds", "debounce_seconds",
-			"suppress_key", "mapped_severity", "notify_channel_ids_json", "annotations_json",
-			"runbook_ref", "default_actions_json", "generated_rule_id", "enabled", "version", "updated_at").
+			"join_mode", "suppress_key", "mapped_severity", "notify_channel_ids_json", "annotations_json",
+			"runbook_ref", "default_actions_json", "scope_type", "generated_rule_id", "enabled",
+			"version", "updated_at").
 		Updates(t).Error
 }
 
