@@ -204,6 +204,26 @@ describe('mechops asset ledger tunnel split', () => {
     expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
   });
 
+  it('trims the keyword once for the list, the empty state and the export', async () => {
+    const calls: URLSearchParams[] = [];
+    // 只有 trim 之后的关键字才命中：列表若把「  风机  」原样发出去，这里会
+    // 返回空页，页面就会显示「筛选无结果」，而导出（本来就 trim）却有行。
+    server.use(...handlers(calls, (params) => {
+      const keyword = params.get('q');
+      return keyword === null || keyword === '风机' ? ROWS : [];
+    }));
+
+    await renderPage();
+    expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
+
+    const box = screen.getByRole('textbox', { name: '搜索名称 / 资产编号' });
+    await act(async () => { await userEvent.type(box, '  风机  {Enter}'); });
+
+    await waitFor(() => expect(calls.at(-1)?.get('q')).toBe('风机'));
+    expect(screen.queryByText('筛选无结果')).not.toBeInTheDocument();
+    expect(screen.getByText('射流风机 1#')).toBeInTheDocument();
+  });
+
   it('groups the current page by tunnel and counts each group', async () => {
     const calls: URLSearchParams[] = [];
     server.use(...handlers(calls));

@@ -174,6 +174,25 @@ func (r *Repo) AllSites(ctx context.Context, domains []string) ([]*mechops.Site,
 	return out, nil
 }
 
+// SiteParentIndex is the three-column projection used by subtree resolution
+// (see biz SiteRepo.SiteParentIndex). It exists as a separate method rather
+// than a flag on AllSites because the two callers want different things:
+// SiteTree renders every field of every node, while the ledger's site filter
+// only walks parent_id and matches site_code — and the ledger pays this cost
+// on every poll of every online operator that has a tunnel filter set, so the
+// text columns (props_json, name_zh, geo_json) must stay in the database.
+func (r *Repo) SiteParentIndex(ctx context.Context, domains []string) ([]biz.SiteParentRow, error) {
+	q := r.ctx(ctx).Table("mechops_sites").Select("id", "parent_id", "site_code").Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	var out []biz.SiteParentRow
+	if err := q.Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *Repo) CountSiteChildren(ctx context.Context, id uint64) (int64, error) {
 	var n int64
 	err := r.ctx(ctx).Model(&mechops.Site{}).Where("parent_id = ? AND delete_marker = 0", id).Count(&n).Error

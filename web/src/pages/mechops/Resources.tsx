@@ -87,13 +87,14 @@ function flattenSites(nodes: Site[], prefix = '', out: FlatSite[] = []): FlatSit
 // ---------------------------------------------------------------------------
 // 隧道筛选与分组
 //
-// 后端 GET /resources 的 site_code 过滤是 `site_code = ?` 精确匹配
-// (data/mechops/store/resource.go ListResources)，只命中「点位编码恰好等于该
-// 隧道编码」的资产，不会带上隧道下面的车道 / 桩号 / 机柜。所以：
-//   1. 下拉只列 site_type='tunnel' 的节点（选项语义与后端过滤一致，不给出
-//      会查到 0 条的选项）。
-//   2. 分组按「资产的 site_code 往上找到的第一个隧道祖先」归并，这样挂在车道
-//      上的设备也能落进所属隧道那一组，而不是散成一行一个点位。
+// 后端 GET /resources 的 site_code 过滤是「该点位及其整棵子树」：
+// biz/resource_uc.go 的 expandSiteSubtree 把 code 解析成「站点 + 全部后代」
+// 的 id 集合，DAO 再按 `site_id IN (...)` 查，所以按隧道能筛出挂在隧道下面
+// 桩号 / 车道 / 机柜上的设备。据此：
+//   1. 下拉仍然只列 site_type='tunnel' 的节点 —— 这不是后端限制，而是让选项
+//      语义单一：这个下拉回答的是「哪条隧道」，不是通用点位选择器。
+//   2. 分组按「资产的 site_code 往上找到的第一个隧道祖先」归并，与筛选口径
+//      一致：子树里的每一行都落回它所属的那条隧道。
 // ---------------------------------------------------------------------------
 
 /** TunnelOption is one choice of the tunnel filter. */
@@ -532,7 +533,11 @@ export default function MeChopsResources() {
     setLoading(true);
     try {
       const res = await listResources({
-        page: page + 1, page_size: pageSize, q: q || undefined,
+        // q is trimmed here, in the export URL and in `narrowed` below: an
+        // untrimmed value made the list return 0 rows for " 风机" while the
+        // export returned matches, and the empty state then claimed
+        // 「筛选无结果」 for a filter the export silently applied.
+        page: page + 1, page_size: pageSize, q: q.trim() || undefined,
         resource_type: type || undefined, status: status || undefined,
         // The manager reads exactly `subtype` / `site_code` off the query
         // string (server/mechops/handler_resource.go listResources), so the

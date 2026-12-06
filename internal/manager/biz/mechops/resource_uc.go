@@ -67,20 +67,23 @@ func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empt
 // siteSubtreeIDs resolves one site code to the id set of that site plus all of
 // its descendants (breadth-first over parent_id).
 //
-// It reads the flat site list (SiteRepo.AllSites, one query, domain-scoped)
-// instead of walking the tree node by node: the site table is 万级 rows and a
-// single scan is cheaper than a query per level. There is deliberately no new
-// recursive SQL — SQLite and MySQL would need different syntax for it.
+// It reads the light site projection (SiteRepo.SiteParentIndex — id, parent_id
+// and site_code only) instead of the full rows: the ledger resolves one of
+// these on every 30s poll while a tunnel filter is active, and the columns it
+// does not read are the expensive ones (props_json is text). One scan beats a
+// query per tree level, and there is deliberately no recursive SQL — SQLite and
+// MySQL would spell it differently.
+//
+// site_code carries a unique index, so at most one non-deleted row can match
+// even when the caller can see several domains.
 func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode string) ([]uint64, bool, error) {
-	sites, err := s.dep.Sites.AllSites(ctx, domains)
+	sites, err := s.dep.Sites.SiteParentIndex(ctx, domains)
 	if err != nil {
 		return nil, false, err
 	}
 	var rootID uint64
 	children := make(map[uint64][]uint64, len(sites))
 	for _, site := range sites {
-		// First match wins; site_code is unique per deployment, and the domain
-		// scope already limits the candidate set to what this caller may see.
 		if site.SiteCode == siteCode && rootID == 0 {
 			rootID = site.ID
 		}
