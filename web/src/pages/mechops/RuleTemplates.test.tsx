@@ -255,10 +255,11 @@ describe('mechops rule template expression validation', () => {
   });
 
   /**
-   * 覆盖 validateTemplateWindows：0 或 60..86400。30 秒是非法区间，必须在
-   * 前端拦下，否则会白丢一次 round trip 和整个表单。
+   * 覆盖 validateTemplateWindows：0 或 60..86400。评测窗口现在是只读冻结字段
+   * （不参与运行），能编辑且同样受此约束的是「持续时间」。30 秒是非法区间，必须
+   * 在前端拦下，否则会白丢一次 round trip 和整个表单。
    */
-  it('rejects a 30-second eval window before the request leaves the browser', async () => {
+  it('keeps the eval window read-only and rejects a 30-second for-duration', async () => {
     const posts: unknown[] = [];
     server.use(
       ...catalogHandlers(),
@@ -280,10 +281,15 @@ describe('mechops rule template expression validation', () => {
       await user.paste('fan_running{site_code=~"{{site_code}}"} == 0');
     });
 
+    // 评测窗口只读：值可见但不可输入。
     const evalWindow = screen.getByLabelText('评测窗口（秒）');
+    expect(evalWindow).toHaveAttribute('readonly');
+
+    const duration = screen.getByLabelText('持续时间（秒）');
+    expect(duration).toBeEnabled();
     await act(async () => {
-      await user.clear(evalWindow);
-      await user.type(evalWindow, '30');
+      await user.clear(duration);
+      await user.type(duration, '30');
     });
 
     expect(await screen.findByText('只能是 0（表示不启用）或 60~86400 秒')).toBeInTheDocument();
@@ -292,8 +298,8 @@ describe('mechops rule template expression validation', () => {
 
     // 60 是闭区间下界，必须放行。
     await act(async () => {
-      await user.clear(evalWindow);
-      await user.type(evalWindow, '60');
+      await user.clear(duration);
+      await user.type(duration, '60');
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '创建模板' })).toBeEnabled());
   });
@@ -306,12 +312,12 @@ describe('mechops rule template create', () => {
   });
 
   /**
-   * 新建要一次把 22 个字段里可编辑的部分都带上：POST /rule-templates 走的是
-   * SaveRuleTemplate，它读 resource_type / condition_json / 两个时窗 /
-   * join_mode / scope_type，这些在 PATCH 里会被丢掉，所以只在新建这一次有机会
-   * 写进去。enabled 不发 —— SaveRuleTemplate 把它钉成 true。
+   * 新建只发可编辑的列。六个冻结字段（condition_json / eval_window_seconds /
+   * join_mode / scope_type / suppress_key / default_actions_json）不发，交给
+   * SaveRuleTemplate 的默认值。enabled 不发 —— SaveRuleTemplate 把它钉成 true。
+   * 持续时间仍可编辑，故照常出现在新建体里。
    */
-  it('posts every create-only column and leaves enabled to the back end', async () => {
+  it('posts the editable columns on create and omits every frozen field', async () => {
     let posted: Record<string, unknown> | null = null;
     server.use(
       ...catalogHandlers(),
@@ -326,6 +332,18 @@ describe('mechops rule template create', () => {
     await renderPage();
     await waitFor(() => expect(screen.getAllByRole('button', { name: '新建规则模板' }).length).toBeGreaterThan(0));
     await openCreateFromHeader(user);
+
+    // 冻结字段在新建表单里也是禁用态，值可见但不可编辑。
+    expect(screen.getByLabelText('条件 JSON')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('评测窗口（秒）')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('抑制键')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('默认处置动作')).toHaveAttribute('readonly');
+    // join_mode / scope_type 是 Select：只读即禁用。
+    expect(screen.getByRole('combobox', { name: '关联模式' })).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: '作用域' })).toBeDisabled();
+    // 可编辑的窗口仍在。
+    expect(screen.getByLabelText('持续时间（秒）')).toBeEnabled();
+    expect(screen.getByLabelText('去抖窗口（秒）')).toBeEnabled();
 
     await act(async () => {
       await user.type(screen.getByLabelText('模板码'), 'tunnel_fan_fault');
@@ -351,17 +369,23 @@ describe('mechops rule template create', () => {
       resource_type: 'tunnel_device',
       level_code: 'P3',
       expr_template: 'fan_running{site_code=~"{{site_code}}"} == 0',
-      condition_json: '{}',
-      eval_window_seconds: 0,
       for_duration_seconds: 0,
       debounce_seconds: 0,
-      join_mode: 'all',
-      scope_type: 'global',
       notify_channel_ids_json: '[]',
       annotations_json: '{}',
-      default_actions_json: '[]',
     });
-    expect(Object.keys(posted ?? {})).not.toContain('enabled');
+    const sent = (posted ?? {}) as Record<string, unknown>;
+    for (const frozen of [
+      'condition_json',
+      'eval_window_seconds',
+      'join_mode',
+      'scope_type',
+      'suppress_key',
+      'default_actions_json',
+    ]) {
+      expect(Object.keys(sent)).not.toContain(frozen);
+    }
+    expect(Object.keys(sent)).not.toContain('enabled');
     expect(await screen.findByText(/规则模板已创建并默认启用/)).toBeInTheDocument();
   });
 });
@@ -458,12 +482,11 @@ describe('mechops rule template update', () => {
   });
 
   /**
-   * PATCH 以前只写 10 个字段，其余 9 个（含两个时窗、join、抑制键、作用域、
-   * condition_json、default_actions_json）静默丢弃：接口 200、值没落库。后端
-   * 修好后这些列重新可编辑，这里断言两件事：编辑态确实不再是只读，且请求体会
-   * 带上新值 —— 尤其是 0（合法配置，不能因为「看起来像空」被省略）。
+   * 六个冻结字段在编辑态是只读的，且 PATCH 请求体里一个都不带 ——
+   * 「界面上不能改、请求里却带着」本身就是另一种不一致。同时验证只读说明文案
+   * 可见，以及唯一可编辑的窗口 for_duration 仍会随请求发出。
    */
-  it('keeps the previously-dropped columns editable and patches them', async () => {
+  it('renders the frozen columns read-only, never patches them, but still patches for_duration', async () => {
     let patched: Record<string, unknown> | null = null;
     server.use(
       ...catalogHandlers(),
@@ -485,22 +508,31 @@ describe('mechops rule template update', () => {
 
     // 身份列仍然只读。
     expect(await screen.findByLabelText('模板码')).toHaveAttribute('readonly');
-    // 修复后恢复可编辑的列。
-    const evalWindow = screen.getByLabelText('评测窗口（秒）');
-    const duration = screen.getByLabelText('持续时间（秒）');
-    const condition = screen.getByLabelText('条件 JSON');
-    expect(evalWindow).toBeEnabled();
-    expect(duration).toBeEnabled();
-    expect(condition).toBeEnabled();
 
+    // 六个冻结字段：值可见但不可编辑。
+    expect(screen.getByLabelText('条件 JSON')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('评测窗口（秒）')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('抑制键')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('默认处置动作')).toHaveAttribute('readonly');
+    expect(screen.getByRole('combobox', { name: '关联模式' })).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: '作用域' })).toBeDisabled();
+
+    // 只读说明文案可见（断言关键短语，不用 className）。
+    expect(screen.getByText(/仅作文档记录：编译时会被/)).toBeInTheDocument();
+    expect(screen.getByText(/不参与运行：查询窗口请直接写在表达式里/)).toBeInTheDocument();
+    expect(screen.getByText(/不参与运行：当前每条规则只有一个表达式/)).toBeInTheDocument();
+    expect(screen.getByText(/不参与运行：生成的告警固定按资源粒度/)).toBeInTheDocument();
+    expect(screen.getByText(/暂未接入：告警削峰按去重键分组/)).toBeInTheDocument();
+    expect(screen.getByText(/暂未接入：告警触发自动建单尚未接线/)).toBeInTheDocument();
+
+    // for_duration 可编辑，带「当前版本不生效」徽章与替代写法说明。
+    expect(screen.getByText('当前版本不生效')).toBeInTheDocument();
+    expect(screen.getByText(/min_over_time\(\(mechops_fan_running == 0\)\[5m:\]\) == 1/)).toBeInTheDocument();
+    const duration = screen.getByLabelText('持续时间（秒）');
+    expect(duration).toBeEnabled();
     await act(async () => {
-      await user.clear(evalWindow);
-      await user.type(evalWindow, '0');
       await user.clear(duration);
       await user.type(duration, '600');
-      await user.clear(condition);
-      // 合法 JSON 才能提交（前端先拦，后端也校验）。
-      await user.paste('{"for":"10m"}');
     });
 
     await act(async () => {
@@ -509,16 +541,22 @@ describe('mechops rule template update', () => {
 
     await waitFor(() => expect(patched).not.toBeNull());
     expect(patched).toMatchObject({
-      eval_window_seconds: 0,
       for_duration_seconds: 600,
-      condition_json: '{"for":"10m"}',
-      join_mode: 'all',
-      scope_type: 'global',
-      suppress_key: 'tunnel_device:tunnel_fan_fault',
-      default_actions_json: '[]',
+      debounce_seconds: 60,
     });
-    expect(Object.keys(patched ?? {})).not.toContain('template_code');
-    expect(Object.keys(patched ?? {})).not.toContain('resource_type');
+    const sent = (patched ?? {}) as Record<string, unknown>;
+    for (const frozen of [
+      'condition_json',
+      'eval_window_seconds',
+      'join_mode',
+      'scope_type',
+      'suppress_key',
+      'default_actions_json',
+    ]) {
+      expect(Object.keys(sent)).not.toContain(frozen);
+    }
+    expect(Object.keys(sent)).not.toContain('template_code');
+    expect(Object.keys(sent)).not.toContain('resource_type');
   });
 
   /**

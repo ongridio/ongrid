@@ -261,7 +261,8 @@ type MechOpsConfig struct {
 	// AlertStormWindowSeconds is the storm-shaping window.
 	// env: ONGRID_MECHOPS_ALERT_STORM_WINDOW_SECONDS; default 60.
 	AlertStormWindowSeconds int
-	// AlertStormMaxPerWindow caps new incidents per window and suppress_key.
+	// AlertStormMaxPerWindow caps how many new incidents are admitted per
+	// storm window; the evaluator groups the suppressed tail by dedupe_key.
 	// env: ONGRID_MECHOPS_ALERT_STORM_MAX_PER_WINDOW; default 50.
 	AlertStormMaxPerWindow int
 	// MaxCollectTargetsPerEdge is the per-edge backpressure ceiling.

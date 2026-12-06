@@ -9,17 +9,24 @@
 //   阈值与时窗 condition JSON and the three "0 or 60..86400" windows
 //   通知与高级 channels, annotations, join/suppress/scope, enable
 //
-// Two of the 22 columns are not editable and one is derived; all three are
-// still visible, with the reason written next to them:
+// Columns that are not editable, all still visible with the reason beside them:
 //
 //   template_code      immutable — it becomes alert_rules.rule_key
 //   resource_type      immutable — it decides metric coverage and scope
 //   mapped_severity    derived from level_code by SeverityForLevel
+//   the FROZEN_FIELDS  stored but never reach a compiled rule — see below
 //
-// Read-only-in-edit handling is driven by `isPatchable`: both columns above are
-// missing from PATCHABLE_FIELDS and are ignored by the manager even if a body
-// carries them, so the form disables them instead of accepting an edit that
-// would silently do nothing.
+// Read-only handling is driven by two predicates:
+//   * `isFrozen`   — always read-only, in create and edit. The evaluator only
+//                    uses `compiled.Expr` and re-reads the template every tick,
+//                    so these six columns cannot change what fires. Editing them
+//                    would be a lie, so they render read-only with a factual
+//                    reason and are never sent.
+//   * `isPatchable` — read-only only in edit; these two are the rule identity
+//                    and the manager ignores them even if a body carries them.
+//
+// `for_duration_seconds` is the exception among the windows: it stays editable
+// (a plausible future) but carries a "not active in this version" badge.
 import { useRef, type ReactNode } from 'react';
 import { Plus, TriangleAlert, X } from 'lucide-react';
 import { Button, Card, Input, Label, Select, Switch, Textarea } from '@/components/ui';
@@ -27,6 +34,7 @@ import { useI18n } from '@/i18n/locale';
 import type { AlertLevel, ResourceType } from '@/api/mechops';
 import {
   PLACEHOLDER_SNIPPETS,
+  isFrozen,
   isPatchable,
   issueCount,
   type DraftField,
@@ -78,6 +86,37 @@ type FieldProps = {
   disabled: boolean;
 };
 
+/** MUTED_BADGE / WARN_BADGE are the two status pills a field label can carry. */
+const MUTED_BADGE = 'rounded border border-zinc-700 bg-zinc-800/40 px-1 py-0.5 text-[10px] text-zinc-400';
+const WARN_BADGE = 'rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0.5 text-[10px] text-amber-300';
+
+/**
+ * LOCKED_CLASS dims a read-only / disabled control. The theme already mutes a
+ * [readonly] input's text, but a frozen field has to read as non-editable at a
+ * glance, not merely as slightly grey text — so opacity + not-allowed cursor
+ * gives it the same disabled affordance as a real disabled control, in both
+ * light and dark themes (opacity is theme-agnostic; a fixed zinc fill is not).
+ */
+const LOCKED_CLASS = ' opacity-60 cursor-not-allowed';
+
+/** lockedClass appends the read-only affordance when a control is locked. */
+function lockedClass(base: string, locked: boolean): string {
+  return locked ? base + LOCKED_CLASS : base;
+}
+
+/**
+ * describedByIds mirrors the hint/error ids FieldShell renders, so a control can
+ * point its own aria-describedby at the same elements. Keeping the association on
+ * the focusable control (not the wrapper) is what lets a screen reader announce
+ * both the value and its status for a read-only field.
+ */
+function describedByIds(id: string, hasHint: boolean, hasError: boolean): string | undefined {
+  const ids: string[] = [];
+  if (hasHint) ids.push(`${id}-hint`);
+  if (hasError) ids.push(`${id}-error`);
+  return ids.length > 0 ? ids.join(' ') : undefined;
+}
+
 /** FieldShell renders one labelled control with its hint and error line. */
 function FieldShell({
   id,
@@ -85,6 +124,8 @@ function FieldShell({
   hint,
   error,
   readOnly,
+  badge,
+  badgeTone = 'muted',
   className,
   children,
 }: {
@@ -93,21 +134,25 @@ function FieldShell({
   hint?: string;
   error?: string;
   readOnly?: boolean;
+  /** badge is an extra status pill beside the label (e.g. "not active yet"). */
+  badge?: string;
+  badgeTone?: 'muted' | 'warn';
   className?: string;
   children: ReactNode;
 }) {
   const { tr } = useI18n();
   const hintId = hint ? `${id}-hint` : undefined;
   const errorId = error ? `${id}-error` : undefined;
-  const describedBy = [hintId, errorId].filter(Boolean).join(' ') || undefined;
+  const describedBy = describedByIds(id, Boolean(hint), Boolean(error));
   return (
     <div className={className}>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Label htmlFor={id}>{label}</Label>
         {readOnly ? (
-          <span className="rounded border border-zinc-700 bg-zinc-800/40 px-1 py-0.5 text-[10px] text-zinc-400">
-            {tr('只读', 'Read-only')}
-          </span>
+          <span className={MUTED_BADGE}>{tr('只读', 'Read-only')}</span>
+        ) : null}
+        {badge ? (
+          <span className={badgeTone === 'warn' ? WARN_BADGE : MUTED_BADGE}>{badge}</span>
         ) : null}
       </div>
       <div className="mt-1" aria-describedby={describedBy}>
@@ -135,11 +180,12 @@ function TextField({
     >
       <Input
         id={id}
-        className={mono ? 'w-full font-mono' : 'w-full'}
+        className={lockedClass(mono ? 'w-full font-mono' : 'w-full', disabled)}
         value={draft[field]}
         readOnly={disabled}
         placeholder={placeholder}
         aria-invalid={patch ? true : undefined}
+        aria-describedby={describedByIds(id, Boolean(hint), Boolean(patch))}
         onChange={(event) => onChange({ ...draft, [field]: event.target.value })}
       />
     </FieldShell>
@@ -162,11 +208,12 @@ function JsonField({
     >
       <Textarea
         id={id}
-        className="w-full font-mono text-[12px]"
+        className={lockedClass('w-full font-mono text-[12px]', disabled)}
         rows={rows}
         value={draft[field]}
         readOnly={disabled}
         aria-invalid={patch ? true : undefined}
+        aria-describedby={describedByIds(id, Boolean(hint), Boolean(patch))}
         onChange={(event) => onChange({ ...draft, [field]: event.target.value })}
       />
     </FieldShell>
@@ -175,17 +222,27 @@ function JsonField({
 
 /** WindowField is one "0 or 60..86400" seconds input. */
 function WindowField({
-  field, id, label, draft, onChange, issues, disabled,
-}: FieldProps & { id: string; label: string }) {
+  field, id, label, hint, badge, badgeTone, draft, onChange, issues, disabled,
+}: FieldProps & {
+  id: string;
+  label: string;
+  /** hint overrides the default "0 or 60..86400" wording per field. */
+  hint?: string;
+  badge?: string;
+  badgeTone?: 'muted' | 'warn';
+}) {
   const { tr } = useI18n();
   const patch = issues[field];
-  const windowHint = tr('0 表示不启用；否则必须是 60~86400 秒', '0 means off; otherwise 60..86400 seconds');
+  const windowHint = hint
+    ?? tr('0 表示不启用；否则必须是 60~86400 秒', '0 means off; otherwise 60..86400 seconds');
   return (
     <FieldShell
       id={id}
       label={label}
       hint={windowHint}
       readOnly={disabled}
+      badge={badge}
+      badgeTone={badgeTone}
       error={patch ? issueCopy(patch, tr) : undefined}
     >
       <Input
@@ -195,10 +252,11 @@ function WindowField({
         max={86400}
         step={1}
         inputMode="numeric"
-        className="w-full"
+        className={lockedClass('w-full', disabled)}
         value={draft[field]}
         readOnly={disabled}
         aria-invalid={patch ? true : undefined}
+        aria-describedby={describedByIds(id, Boolean(windowHint), Boolean(patch))}
         onChange={(event) => onChange({ ...draft, [field]: event.target.value })}
       />
     </FieldShell>
@@ -258,7 +316,9 @@ export function RuleTemplateForm({
   const exprRef = useRef<HTMLTextAreaElement | null>(null);
   const blocking = issueCount(issues) > 0;
   const editing = mode === 'update';
-  const lock = (field: DraftField): boolean => editing && !isPatchable(field);
+  // Frozen metadata is read-only in every mode; identity columns only lock once
+  // the row exists.
+  const lock = (field: DraftField): boolean => isFrozen(field) || (editing && !isPatchable(field));
 
   const levelOptions = levels.map((level) => ({
     value: level.level_code,
@@ -317,8 +377,8 @@ export function RuleTemplateForm({
         <p className="mt-1 text-[11px] text-zinc-500">
           {editing
             ? tr(
-              '除模板码与资源类型（规则身份，决定 rule_key 与指标归属）外都可修改。保存只写模板；已下发的告警规则不会自动跟着变，需要重新下发。',
-              'Everything but the template code and resource type is editable — those two are the rule identity (they decide rule_key and which metrics it covers). Saving only writes the template; an already-dispatched alert rule does not follow automatically and needs a fresh dispatch.',
+              '模板码与资源类型是规则身份（决定 rule_key 与指标归属），创建后不可改；标「只读」的字段只是记录值，改了也不影响运行。保存只写模板；已下发的告警规则不会自动跟着变，需要重新下发。',
+              'Template code and resource type are the rule identity (they decide rule_key and which metrics it covers) and cannot change after creation; fields marked Read-only are records only and do not affect the running rule. Saving only writes the template; an already-dispatched alert rule does not follow automatically and needs a fresh dispatch.',
             )
             : tr(
               '模板只是一份编译源：先保存，再用「预览」看编译出的 PromQL，用「下发」写入告警规则。',
@@ -352,13 +412,13 @@ export function RuleTemplateForm({
           label={tr('资源类型', 'resource_type')}
           readOnly={lock('resource_type')}
           hint={tr(
-            '规则身份的一部分（决定指标归属与作用域），创建后不可修改；用于筛选与默认抑制键',
-            'Part of the rule identity (it decides metric coverage and scope) and fixed after creation; also used for filtering and the default suppress key',
+            '规则身份的一部分（决定指标归属与作用域），创建后不可修改；也用于列表筛选',
+            'Part of the rule identity (it decides metric coverage and scope) and fixed after creation; also used for list filtering',
           )}
         >
           <Select
             id="rule-template-resource-type"
-            className="w-full"
+            className={lockedClass('w-full', lock('resource_type'))}
             value={draft.resource_type}
             disabled={lock('resource_type')}
             onValueChange={(value) => setDraft({ ...draft, resource_type: value })}
@@ -451,26 +511,36 @@ export function RuleTemplateForm({
       <Section
         title={tr('阈值与时窗', 'Thresholds and windows')}
         description={tr(
-          '条件 JSON 与三个时窗都会存进模板；当前编译结果只带走去抖窗口（notify_window_seconds），评测与持续时间已校验但暂未写进规则，条件 JSON 会被编译时的 {"expr": …} 覆盖。',
-          'The condition JSON and the three windows are stored on the template; only the debounce window currently reaches the compiled rule (notify_window_seconds) — eval and for are validated but not emitted, and the condition JSON is overwritten with {"expr": …} at compile time.',
+          '条件 JSON 与评测窗口是只读的记录值：评测器只用编译出的表达式，这两个字段再怎么改也不会改变什么会告警。去抖窗口会写进编译结果（notify_window_seconds）。持续时间可录入，但当前版本还没有生效路径。',
+          'The condition JSON and eval window are read-only records: the evaluator only uses the compiled expression, so changing either cannot change what fires. The debounce window reaches the compiled rule (notify_window_seconds). The for-duration can be entered, but nothing applies it yet in this version.',
         )}
       >
         <div className="md:col-span-2 xl:col-span-3">
           <JsonField
             field="condition_json" id="rule-template-condition" label={tr('条件 JSON', 'condition_json')}
             hint={tr(
-              '会存进模板；编译时被 {"expr": …} 覆盖，暂不参与下发',
-              'Stored on the template but overwritten with {"expr": …} at compile time, so it does not affect the dispatched rule yet',
+              '仅作文档记录：编译时会被 {"expr": …} 覆盖（共享告警引擎要求该字段携带表达式）',
+              'Documentation only: compilation overwrites it with {"expr": …} (the shared alert engine requires that field to carry the expression)',
             )}
             rows={3} draft={draft} onChange={setDraft} issues={issues} disabled={lock('condition_json')}
           />
         </div>
         <WindowField
           field="eval_window_seconds" id="rule-template-eval-window" label={tr('评测窗口（秒）', 'eval_window_seconds')}
+          hint={tr(
+            '不参与运行：查询窗口请直接写在表达式里（如 rate(x[5m])）',
+            'Does not affect evaluation: write the look-back window into the expression itself (e.g. rate(x[5m]))',
+          )}
           draft={draft} onChange={setDraft} issues={issues} disabled={lock('eval_window_seconds')}
         />
         <WindowField
           field="for_duration_seconds" id="rule-template-for-duration" label={tr('持续时间（秒）', 'for_duration_seconds')}
+          badge={tr('当前版本不生效', 'Not active in this version')}
+          badgeTone="warn"
+          hint={tr(
+            '当前版本不生效，可先录入。需要「持续 N 秒才告警」请写在表达式里，例如 min_over_time((mechops_fan_running == 0)[5m:]) == 1',
+            'Not applied in this version; you may record it now. For "sustained for N seconds before firing", write it into the expression, e.g. min_over_time((mechops_fan_running == 0)[5m:]) == 1',
+          )}
           draft={draft} onChange={setDraft} issues={issues} disabled={lock('for_duration_seconds')}
         />
         <WindowField
@@ -482,8 +552,8 @@ export function RuleTemplateForm({
       <Section
         title={tr('通知与高级', 'Notification and advanced')}
         description={tr(
-          '通知渠道、注解与 Runbook 会随规则一起下发；join 模式与作用域会存进模板，但当前编译固定输出 all / global，抑制键与默认动作暂无消费方。',
-          'Channels, annotations and the runbook travel with the rule; join mode and scope are stored on the template but compilation currently emits all / global, and nothing consumes the suppress key or the default actions yet.',
+          '通知渠道、注解与 Runbook 会随规则一起下发。关联模式、作用域、抑制键与默认动作是只读的记录值，当前都不改变运行结果。',
+          'Channels, annotations and the runbook travel with the rule. Join mode, scope, suppress key and default actions are read-only records that do not change the outcome today.',
         )}
       >
         <div className="md:col-span-2 xl:col-span-3">
@@ -504,8 +574,8 @@ export function RuleTemplateForm({
           <JsonField
             field="default_actions_json" id="rule-template-actions" label={tr('默认处置动作', 'default_actions_json')}
             hint={tr(
-              '数组，留空表示没有预置动作；当前暂无消费方',
-              'An array; blank means no preset actions. Nothing consumes it yet',
+              '暂未接入：告警触发自动建单尚未接线',
+              'Not wired up yet: alert-triggered ticket creation is not connected',
             )}
             rows={2} draft={draft} onChange={setDraft} issues={issues} disabled={lock('default_actions_json')}
           />
@@ -520,13 +590,13 @@ export function RuleTemplateForm({
           label={tr('关联模式', 'join_mode')}
           readOnly={lock('join_mode')}
           hint={tr(
-            '会存进模板；当前编译固定输出 all，暂不影响下发结果',
-            'Stored on the template; compilation currently emits all, so it does not change the dispatched rule yet',
+            '不参与运行：当前每条规则只有一个表达式，没有可拼接的多条件',
+            'Does not affect evaluation: each rule has a single expression, so there are no multiple conditions to join',
           )}
         >
           <Select
             id="rule-template-join-mode"
-            className="w-full"
+            className={lockedClass('w-full', lock('join_mode'))}
             value={draft.join_mode}
             disabled={lock('join_mode')}
             onValueChange={(value) => setDraft({ ...draft, join_mode: value })}
@@ -540,8 +610,8 @@ export function RuleTemplateForm({
         <TextField
           field="suppress_key" id="rule-template-suppress" label={tr('抑制键', 'suppress_key')}
           hint={tr(
-            '留空则按「资源类型:模板码」生成；当前暂无消费方',
-            'Blank builds resource_type:template_code; nothing consumes it yet',
+            '暂未接入：告警削峰按去重键分组，本字段尚未参与',
+            'Not wired up yet: alert storm-shaping groups by dedupe key, and this field does not take part',
           )}
           mono draft={draft} onChange={setDraft} issues={issues} disabled={lock('suppress_key')}
         />
@@ -550,13 +620,13 @@ export function RuleTemplateForm({
           label={tr('作用域', 'scope_type')}
           readOnly={lock('scope_type')}
           hint={tr(
-            '会存进模板；当前编译固定输出 global，暂不影响下发结果',
-            'Stored on the template; compilation currently emits global, so it does not change the dispatched rule yet',
+            '不参与运行：生成的告警固定按资源粒度，路段可见性由资源归属决定',
+            'Does not affect evaluation: raised alerts are always per-resource, and section visibility follows resource ownership',
           )}
         >
           <Select
             id="rule-template-scope"
-            className="w-full"
+            className={lockedClass('w-full', lock('scope_type'))}
             value={draft.scope_type}
             disabled={lock('scope_type')}
             onValueChange={(value) => setDraft({ ...draft, scope_type: value })}
@@ -574,7 +644,7 @@ export function RuleTemplateForm({
           readOnly
           hint={tr('由后端按级别推导，不接受前端输入', 'Derived from the level by the back end; the client cannot set it')}
         >
-          <Input id="rule-template-severity" className="w-full font-mono" value={derivedSeverity || '—'} readOnly />
+          <Input id="rule-template-severity" className={lockedClass('w-full font-mono', true)} value={derivedSeverity || '—'} readOnly />
         </FieldShell>
         <FieldShell
           id="rule-template-enabled"
