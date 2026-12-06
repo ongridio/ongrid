@@ -28,6 +28,18 @@ var placeholderAnywhere = regexp.MustCompile(`\{\{[a-zA-Z0-9_]+\}\}`)
 // placeholder normalisation ({{site_code}} / {{section_code}} -> .*). No
 // window wrapping, no aggregation injection, no AST rewriting.
 func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
+	return compileTemplate(t, true)
+}
+
+// compileTemplate is Compile with an opt-out for the window check.
+//
+// checkWindows=false is used by UpdateRuleTemplate: it validates only the
+// windows a patch actually writes, and must not be blocked by a legacy stored
+// value (e.g. eval_window_seconds=30 written before the field was frozen) that
+// the operator cannot see an editor for and cannot send. The compiled output is
+// byte-identical either way — the eval/for metadata windows never reach it, and
+// a legacy debounce value is carried through unchanged, never "corrected".
+func compileTemplate(t mechops.RuleTemplate, checkWindows bool) (mechops.CompiledRule, error) {
 	code := strings.TrimSpace(t.TemplateCode)
 	if code == "" {
 		return mechops.CompiledRule{}, invalid("template_code is required")
@@ -42,8 +54,10 @@ func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
 	if err != nil {
 		return mechops.CompiledRule{}, err
 	}
-	if err := validateTemplateWindows(t); err != nil {
-		return mechops.CompiledRule{}, err
+	if checkWindows {
+		if err := validateTemplateWindows(t); err != nil {
+			return mechops.CompiledRule{}, err
+		}
 	}
 
 	level := t.LevelCode
@@ -120,19 +134,30 @@ func NormalizeExpr(raw string) (string, error) {
 	return out, nil
 }
 
+// validateWindow enforces "0 or 60..86400" for one window column. 0 is a legal
+// "this window is off"; anything else must sit in the closed 60..86400 range.
+func validateWindow(name string, v int) error {
+	if v == 0 {
+		return nil
+	}
+	if v < 60 || v > 86400 {
+		return invalid("%s must be 0 or within 60..86400", name)
+	}
+	return nil
+}
+
 // validateTemplateWindows enforces "0 or 60..86400" for the two metadata
-// windows and the debounce value (HLD 5.1.10.1 steps 3-4).
+// windows and the debounce value (HLD 5.1.10.1 steps 3-4). It is the
+// whole-row gate used on CREATE (and instantiate/preview); the PATCH path
+// validates only the windows it actually writes — see UpdateRuleTemplate.
 func validateTemplateWindows(t mechops.RuleTemplate) error {
 	for name, v := range map[string]int{
-		"eval_window_seconds":   t.EvalWindowSeconds,
-		"for_duration_seconds":  t.ForDurationSeconds,
-		"debounce_seconds":      t.DebounceSeconds,
+		"eval_window_seconds":  t.EvalWindowSeconds,
+		"for_duration_seconds": t.ForDurationSeconds,
+		"debounce_seconds":     t.DebounceSeconds,
 	} {
-		if v == 0 {
-			continue
-		}
-		if v < 60 || v > 86400 {
-			return invalid("%s must be 0 or within 60..86400", name)
+		if err := validateWindow(name, v); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -151,21 +176,21 @@ func CompiledRuleJSON(c mechops.CompiledRule) map[string]any {
 	_ = json.Unmarshal([]byte(c.LabelsJSON), &labels)
 	_ = json.Unmarshal([]byte(c.AnnotationsJSON), &annotations)
 	return map[string]any{
-		"rule_key":                 c.RuleKey,
-		"kind":                     c.Kind,
-		"name":                     c.Name,
-		"source_type":              c.SourceType,
-		"join_mode":                c.JoinMode,
-		"expr":                     c.Expr,
-		"conditions_json":          cond,
-		"severity":                 c.Severity,
-		"labels_json":              labels,
-		"annotations_json":         annotations,
-		"notify_channel_ids_json":  c.NotifyChannelIDsJSON,
-		"notify_window_seconds":    c.NotifyWindowSeconds,
-		"notify_min_fires":         c.NotifyMinFires,
-		"scope_type":               c.ScopeType,
-		"enabled":                  c.Enabled,
-		"runbook_url":              c.RunbookURL,
+		"rule_key":                c.RuleKey,
+		"kind":                    c.Kind,
+		"name":                    c.Name,
+		"source_type":             c.SourceType,
+		"join_mode":               c.JoinMode,
+		"expr":                    c.Expr,
+		"conditions_json":         cond,
+		"severity":                c.Severity,
+		"labels_json":             labels,
+		"annotations_json":        annotations,
+		"notify_channel_ids_json": c.NotifyChannelIDsJSON,
+		"notify_window_seconds":   c.NotifyWindowSeconds,
+		"notify_min_fires":        c.NotifyMinFires,
+		"scope_type":              c.ScopeType,
+		"enabled":                 c.Enabled,
+		"runbook_url":             c.RunbookURL,
 	}
 }

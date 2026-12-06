@@ -358,6 +358,10 @@ describe('mechops rule template create', () => {
       await user.click(await screen.findByRole('option', { name: '隧道机电' }));
     });
 
+    // suppress_key 是只读派生值：新建时显示的就是后端将落库的 <type>:<code>，
+    // 而不是一个与真实保存结果不一致的空框。
+    expect(screen.getByLabelText('抑制键')).toHaveValue('tunnel_device:tunnel_fan_fault');
+
     const submit = screen.getByRole('button', { name: '创建模板' });
     expect(submit).toBeEnabled();
     await act(async () => { await user.click(submit); });
@@ -522,8 +526,8 @@ describe('mechops rule template update', () => {
     expect(screen.getByText(/不参与运行：查询窗口请直接写在表达式里/)).toBeInTheDocument();
     expect(screen.getByText(/不参与运行：当前每条规则只有一个表达式/)).toBeInTheDocument();
     expect(screen.getByText(/不参与运行：生成的告警固定按资源粒度/)).toBeInTheDocument();
-    expect(screen.getByText(/暂未接入：告警削峰按去重键分组/)).toBeInTheDocument();
-    expect(screen.getByText(/暂未接入：告警触发自动建单尚未接线/)).toBeInTheDocument();
+    expect(screen.getByText(/告警削峰按去重键分组/)).toBeInTheDocument();
+    expect(screen.getByText(/告警触发自动建单尚未接线/)).toBeInTheDocument();
 
     // for_duration 可编辑，带「当前版本不生效」徽章与替代写法说明。
     expect(screen.getByText('当前版本不生效')).toBeInTheDocument();

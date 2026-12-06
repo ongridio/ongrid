@@ -132,9 +132,16 @@ type RuleTemplatePatch struct {
 // plus the debounce window were previously read out of the body and thrown
 // away, so a 200 response could leave the row untouched.
 //
-// Validation is unchanged: Compile still runs on the merged row, so
-// validateTemplateWindows (0 or 60..86400), the placeholder rules in
-// NormalizeExpr and the level-code check all still gate the write.
+// Window validation is scoped to the windows THIS patch writes. The eval / for
+// windows are read-only in the editor, so a legacy stored value (e.g.
+// eval_window_seconds=30 from before the field was frozen) can never be resent
+// by the client; validating the whole merged row would 400 an update that only
+// touched name_zh, blaming a column the operator did not change. So each
+// window is checked only when the patch carries it (`!= nil`), and the compile
+// step runs with the whole-row window check disabled. A newly supplied illegal
+// value is still refused, and CREATE still validates the whole row
+// (SaveRuleTemplate → Compile). The expression placeholder rules and the
+// level-code check still gate the write via Compile.
 func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *RuleTemplatePatch) (*mechops.RuleTemplate, error) {
 	cur, err := s.dep.Alerts.GetRuleTemplate(ctx, id)
 	if err != nil {
@@ -214,11 +221,31 @@ func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *Rule
 	if patch.Enabled != nil && *patch.Enabled != cur.Enabled {
 		cur.Enabled = *patch.Enabled
 	}
+	// Validate only the windows this patch writes. A window the patch leaves
+	// absent keeps whatever the row already holds (including a legacy illegal
+	// value the operator cannot edit), and must not block the write.
+	if patch.EvalWindowSeconds != nil {
+		if err := validateWindow("eval_window_seconds", *patch.EvalWindowSeconds); err != nil {
+			return nil, err
+		}
+	}
+	if patch.ForDurationSeconds != nil {
+		if err := validateWindow("for_duration_seconds", *patch.ForDurationSeconds); err != nil {
+			return nil, err
+		}
+	}
+	if patch.DebounceSeconds != nil {
+		if err := validateWindow("debounce_seconds", *patch.DebounceSeconds); err != nil {
+			return nil, err
+		}
+	}
 	cur.Version++
-	// Compile is the validator as well as the compiler: it re-checks the level
-	// code, the placeholders and the three windows on the merged row, so a
-	// rejected patch returns 400 before anything is written.
-	if _, err := Compile(*cur); err != nil {
+	// Compile is the validator as well as the compiler for everything except the
+	// windows (checked above against the patched values): it re-checks the level
+	// code and the placeholders, so a rejected patch returns 400 before anything
+	// is written. The window check is skipped here on purpose — it would read the
+	// merged row and trip on a legacy value that was never part of this patch.
+	if _, err := compileTemplate(*cur, false); err != nil {
 		return nil, err
 	}
 	if err := s.dep.Alerts.UpdateRuleTemplate(ctx, cur); err != nil {
@@ -295,11 +322,11 @@ func (s *Service) ListAlerts(ctx context.Context, sc Scope, q IncidentQuery) ([]
 
 // AlertDetail bundles the incident with its resource and work orders.
 type AlertDetail struct {
-	Incident *IncidentRow            `json:"incident"`
-	Resource *mechops.Resource       `json:"resource,omitempty"`
-	Scope    *mechops.AlertScope     `json:"scope,omitempty"`
-	Orders   []*mechops.WorkOrder    `json:"orders"`
-	Events   []*AlertEventRow        `json:"events"`
+	Incident *IncidentRow         `json:"incident"`
+	Resource *mechops.Resource    `json:"resource,omitempty"`
+	Scope    *mechops.AlertScope  `json:"scope,omitempty"`
+	Orders   []*mechops.WorkOrder `json:"orders"`
+	Events   []*AlertEventRow     `json:"events"`
 }
 
 // GetAlert loads one incident after a domain re-check on the linked resource.

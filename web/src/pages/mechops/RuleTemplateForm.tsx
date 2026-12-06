@@ -334,6 +334,16 @@ export function RuleTemplateForm({
   // catalog value keeps the operator informed without offering a wrong picker.
   const derivedSeverity = levels.find((level) => level.level_code === draft.level_code)?.mapped_severity ?? '';
 
+  // suppress_key has no editor: SaveRuleTemplate builds resource_type + ":" +
+  // template_code when the column is blank (alert_uc.go). Showing the stored
+  // value, or — on create — the exact string the manager will generate, means
+  // the read-only field matches what actually lands in the row instead of an
+  // empty box that lies about the saved state.
+  const generatedSuppressKey = draft.resource_type && draft.template_code
+    ? `${draft.resource_type}:${draft.template_code}`
+    : '';
+  const effectiveSuppressKey = draft.suppress_key.trim() || generatedSuppressKey;
+
   /**
    * insertSnippet drops one placeholder fragment at the caret (or at the end
    * when the textarea was never focused), then parks the caret after it so a
@@ -607,14 +617,23 @@ export function RuleTemplateForm({
             aria-label={tr('关联模式', 'join_mode')}
           />
         </FieldShell>
-        <TextField
-          field="suppress_key" id="rule-template-suppress" label={tr('抑制键', 'suppress_key')}
+        <FieldShell
+          id="rule-template-suppress"
+          label={tr('抑制键', 'suppress_key')}
+          readOnly
           hint={tr(
-            '暂未接入：告警削峰按去重键分组，本字段尚未参与',
-            'Not wired up yet: alert storm-shaping groups by dedupe key, and this field does not take part',
+            '保存时自动生成 resource_type:template_code；不参与运行：告警削峰按去重键分组，本字段尚未参与',
+            'Generated on save as resource_type:template_code; does not affect evaluation: alert storm-shaping groups by dedupe key, so this field does not take part',
           )}
-          mono draft={draft} onChange={setDraft} issues={issues} disabled={lock('suppress_key')}
-        />
+        >
+          <Input
+            id="rule-template-suppress"
+            className={lockedClass('w-full font-mono', true)}
+            value={effectiveSuppressKey || '—'}
+            readOnly
+            aria-describedby="rule-template-suppress-hint"
+          />
+        </FieldShell>
         <FieldShell
           id="rule-template-scope"
           label={tr('作用域', 'scope_type')}

@@ -65,7 +65,9 @@ export type EditorMode = 'create' | 'update';
  * them: no value the operator could type would reach a running rule, and
  * "disabled on screen but present in the request" would be its own lie. On
  * create the manager's own defaults apply (join_mode=all, scope_type=global,
- * condition_json={}, default_actions_json=[], suppress_key="", eval_window=0).
+ * condition_json={}, default_actions_json=[], eval_window=0, and suppress_key is
+ * generated as "<resource_type>:<template_code>" — see alert_uc.go line ~51 and
+ * the read-only preview shown next to that field).
  *
  * `for_duration_seconds` is deliberately NOT here: it is the one window with
  * real business meaning and a plausible future, so the editor keeps it editable
