@@ -34,9 +34,12 @@ var placeholderAnywhere = regexp.MustCompile(`\{\{[a-zA-Z0-9_]+\}\}`)
 // for_duration_seconds are metadata that never enter the output, so Compile
 // does NOT validate them — a legacy out-of-range value (e.g. eval=30 written
 // before those fields were frozen) must not turn preview/instantiate into a 400
-// on a column the operator cannot edit. Their range check lives on the write
-// path instead (SaveRuleTemplate / UpdateRuleTemplate), so a NEW illegal value
-// can never be stored.
+// on a column the operator cannot edit. Their range check lives at the call
+// sites instead: SaveRuleTemplate validates all three on create,
+// UpdateRuleTemplate validates the windows a patch writes, and
+// PreviewRuleTemplate validates a window the request body explicitly sets — so
+// a NEW illegal value is always refused, while an untouched legacy value never
+// blocks an unrelated operation.
 func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
 	code := strings.TrimSpace(t.TemplateCode)
 	if code == "" {
@@ -164,10 +167,31 @@ func validateTemplateWindows(t mechops.RuleTemplate) error {
 	return nil
 }
 
-// Preview returns the compiled rule for an unsaved template edit. It reuses
-// Compile so preview ≡ instantiate by construction.
-func (s *Service) PreviewRuleTemplate(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
-	return Compile(t)
+// PreviewRuleTemplate compiles an unsaved edit: the stored template (merged)
+// with the request body's overrides applied. It reuses Compile so preview ≡
+// instantiate by construction, but adds one guard Compile cannot see.
+//
+// The request body's window semantics (handler_alert_order.go) are "override if
+// non-zero", so a non-zero value in `overrides` is exactly "the operator
+// explicitly supplied this window". eval_window_seconds / for_duration_seconds
+// never reach the compiled rule, but an explicit illegal value in the body is
+// the operator actively submitting bad input and must be refused (SRS #19 ③).
+// A stored legacy value the request did not touch (overrides == 0) is NOT
+// validated — it is unrelated to this preview and would otherwise deadlock a
+// template the read-only editor forbids editing. debounce_seconds is validated
+// by Compile on the merged row instead, because it does reach the output.
+func (s *Service) PreviewRuleTemplate(merged, overrides mechops.RuleTemplate) (mechops.CompiledRule, error) {
+	if overrides.EvalWindowSeconds != 0 {
+		if err := validateWindow("eval_window_seconds", overrides.EvalWindowSeconds); err != nil {
+			return mechops.CompiledRule{}, err
+		}
+	}
+	if overrides.ForDurationSeconds != 0 {
+		if err := validateWindow("for_duration_seconds", overrides.ForDurationSeconds); err != nil {
+			return mechops.CompiledRule{}, err
+		}
+	}
+	return Compile(merged)
 }
 
 // CompiledRuleJSON is the JSON shape returned by preview / instantiate.

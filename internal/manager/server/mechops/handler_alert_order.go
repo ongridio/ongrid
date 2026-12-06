@@ -151,7 +151,10 @@ func (h *Handler) previewRuleTemplate(w http.ResponseWriter, r *http.Request) {
 	if in.AnnotationsJSON != "" {
 		merged.AnnotationsJSON = in.AnnotationsJSON
 	}
-	compiled, err := h.svc.Domain().PreviewRuleTemplate(merged)
+	// Pass the raw body too: PreviewRuleTemplate validates any window the request
+	// explicitly set (non-zero) even though eval/for never reach the output, while
+	// leaving an untouched stored legacy value alone.
+	compiled, err := h.svc.Domain().PreviewRuleTemplate(merged, in)
 	if err != nil {
 		writeErr(w, r, err)
 		return
@@ -191,7 +194,7 @@ func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items, total, err := h.svc.Domain().ListAlerts(r.Context(), sc, biz.IncidentQuery{
-		Page: svc.Page(q.Get("page"), q.Get("page_size")),
+		Page:      svc.Page(q.Get("page"), q.Get("page_size")),
 		LevelCode: q.Get("level_code"), Status: q.Get("status"),
 		SectionCode: q.Get("section_code"), ResourceType: q.Get("resource_type"),
 		From: from, To: to,
@@ -533,7 +536,7 @@ func (h *Handler) auditQuery(r *http.Request) (biz.AuditQuery, error) {
 		return biz.AuditQuery{}, err
 	}
 	return biz.AuditQuery{
-		Page: svc.Page(q.Get("page"), q.Get("page_size")),
+		Page:    svc.Page(q.Get("page"), q.Get("page_size")),
 		ActorID: actor, Obj: q.Get("obj"), From: from, To: to,
 	}, nil
 }

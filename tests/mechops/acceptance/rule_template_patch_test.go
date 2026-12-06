@@ -487,12 +487,15 @@ func TestRuleTemplatePreviewAllowsLegacyInvalidEvalWindow(t *testing.T) {
 	tpl := h.createTemplate(t, baseTemplate())
 	h.seedLegacyWindow(t, tpl.ID, "eval_window_seconds", 30)
 
-	status, expr := h.previewExpr(t, tpl.ID, map[string]any{})
-	if status != http.StatusOK {
-		t.Fatalf("preview status = %d, want 200 (eval=30 is metadata, not compiled)", status)
+	got := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/preview", map[string]any{}, super)
+	t.Logf("dirty stored eval=30, body {} -> %d %s", got.Status, got.Body)
+	if got.Status != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200 (eval=30 is metadata, not compiled)", got.Status)
 	}
+	var compiled map[string]any
+	got.JSON(t, &compiled)
 	const wantExpr = `cam_stream_up{site_code=~".*"} == 0`
-	if expr != wantExpr {
+	if expr, _ := compiled["expr"].(string); expr != wantExpr {
 		t.Errorf("expr = %q, want %q", expr, wantExpr)
 	}
 }
@@ -514,6 +517,24 @@ func TestRuleTemplateInstantiateAllowsLegacyInvalidEvalWindow(t *testing.T) {
 	}
 	if row := h.loadTemplate(t, tpl.ID); row.GeneratedRuleID == nil {
 		t.Error("generated_rule_id = nil, want it back-filled after instantiate")
+	}
+}
+
+// TestRuleTemplatePreviewRejectsExplicitIllegalEvalWindow is the other side of
+// the line: eval_window_seconds never reaches the compiled rule, but when the
+// preview BODY explicitly sets an illegal 30 the operator is actively submitting
+// bad input — that must be a 400. Contrast with
+// TestRuleTemplatePreviewAllowsLegacyInvalidEvalWindow, where the dirty 30 is
+// only in the stored row and the body does not touch it.
+func TestRuleTemplatePreviewRejectsExplicitIllegalEvalWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate()) // stored eval = 300 (clean)
+
+	got := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/preview",
+		map[string]any{"eval_window_seconds": 30}, super)
+	t.Logf("explicit eval=30 in body -> %d %s", got.Status, got.Body)
+	if got.Status != http.StatusBadRequest {
+		t.Fatalf("preview with explicit eval_window_seconds=30: status = %d, want 400 (body %s)", got.Status, got.Body)
 	}
 }
 
