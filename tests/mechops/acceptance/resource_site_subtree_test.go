@@ -1,11 +1,15 @@
 package acceptance
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
+	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+
+	"github.com/ongridio/ongrid/tests/mechops/fixtures"
 )
 
 // ---------------------------------------------------------------------------
@@ -163,6 +167,81 @@ func TestSiteCodeFiltersWholeSubtree(t *testing.T) {
 		page := decodeAs[resourceListOf[siteSubtreeRow]](t, got)
 		if page.Total != 0 {
 			t.Fatalf("dom B caller saw %d rows of a dom A tunnel (items=%+v)", page.Total, page.Items)
+		}
+	})
+}
+
+// TestSiteSubtreeLimitRefusesInsteadOfLeaking covers the capacity guard on the
+// resolved id set: `site_id IN (...)` spends one bind variable per site, and the
+// drivers cap that (SQLite 32766, MySQL 65535). Over the cap the request must be
+// refused with 400 mechops.invalid_argument — not truncated (a wrong but
+// plausible count) and not forwarded to the DAO, whose driver error
+// ("SQL logic error: too many SQL variables") would reach the client verbatim
+// through writeErr's 500 body.
+//
+// The limit is injected through Config so three sites are enough to cross it;
+// seeding 20001 rows to reach the production default would make the suite slow
+// for no extra coverage.
+func TestSiteSubtreeLimitRefusesInsteadOfLeaking(t *testing.T) {
+	// buildOversized seeds one tunnel with four stakes under it: 5 sites.
+	buildOversized := func(t *testing.T, limit int) *harness {
+		t.Helper()
+		h := newHarnessWithConfig(t, fixtures.DefaultOptions(), bizmechops.Config{
+			Enabled: true, SeedCatalogs: true, MaxSiteFilterIDs: limit,
+		})
+		tunnelID := h.createSite(t, "SUB-BIG", "大树隧道", "tunnel", h.DS.DomASectionID)
+		for i := 0; i < 4; i++ {
+			h.createSite(t, fmt.Sprintf("SUB-BIG-L%d", i), fmt.Sprintf("大树隧道 %d 号桩", i), "stake", tunnelID)
+		}
+		h.createTunnelDevice(t, "SUB-BIG-DEV", tunnelID)
+		return h
+	}
+
+	t.Run("over the limit is a 400 with no SQL text", func(t *testing.T) {
+		h := buildOversized(t, 3) // subtree is 5
+		got := h.do(http.MethodGet, "/v1/mechops/resources?site_code=SUB-BIG&page_size=200", nil, super)
+		if got.Status != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body %.300s)", got.Status, got.Body)
+		}
+		var env errorEnvelope
+		got.JSON(t, &env)
+		if env.Code != "mechops.invalid_argument" {
+			t.Errorf("code = %q, want mechops.invalid_argument", env.Code)
+		}
+		body := string(got.Body)
+		for _, leak := range []string{"SQL logic error", "too many SQL variables", "SELECT", "mechops_resources", "mechops_sites"} {
+			if strings.Contains(body, leak) {
+				t.Errorf("response body leaks %q: %s", leak, body)
+			}
+		}
+		// 报文要说清「匹配了多少、上限多少」，否则运维无从判断该缩哪个条件。
+		if !strings.Contains(body, "matches 5 sites") || !strings.Contains(body, "above the 3 limit") {
+			t.Errorf("body should name the resolved size and the limit, got %s", body)
+		}
+	})
+
+	t.Run("the same filter returns rows once the limit allows it", func(t *testing.T) {
+		// 对照组：数据与上一组完全相同，只有上限不同。它拿到 200 + 1 行，说明
+		// 上一组是「在进入 DAO 之前就被拒了」，而不是「数据本身查不出来」。
+		h := buildOversized(t, 100)
+		got := h.do(http.MethodGet, "/v1/mechops/resources?site_code=SUB-BIG&page_size=200", nil, super)
+		if got.Status != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %.300s)", got.Status, got.Body)
+		}
+		page := decodeAs[resourceListOf[siteSubtreeRow]](t, got)
+		if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ResourceCode != "SUB-BIG-DEV" {
+			t.Fatalf("items = %+v total = %d, want the one asset under the tunnel", page.Items, page.Total)
+		}
+	})
+
+	t.Run("the export refuses on the same condition", func(t *testing.T) {
+		h := buildOversized(t, 3)
+		got := h.do(http.MethodGet, "/v1/mechops/resources/export?site_code=SUB-BIG", nil, super)
+		if got.Status != http.StatusBadRequest {
+			t.Fatalf("export status = %d, want 400 (body %.300s)", got.Status, got.Body)
+		}
+		if body := string(got.Body); strings.Contains(body, "too many SQL variables") {
+			t.Errorf("export body leaks the driver error: %s", body)
 		}
 	})
 }

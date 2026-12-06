@@ -11,7 +11,8 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
-// Config carries the 19 ONGRID_MECHOPS_* startup settings that biz needs.
+// Config carries the 19 ONGRID_MECHOPS_* startup settings that biz needs, plus
+// capacity guards that ship with a fixed default of their own (MaxSiteFilterIDs).
 // It is a plain value type so biz never imports internal/pkg/config.
 type Config struct {
 	Enabled                  bool
@@ -30,6 +31,7 @@ type Config struct {
 	ScreenRefreshSeconds     int
 	ScreenRoute              string
 	ImpactMaxDepth           int
+	MaxSiteFilterIDs         int // 0 → defaultMaxSiteFilterIDs; see that constant
 	MetricLabelAllowlist     []string
 	SeedCatalogs             bool
 	FeatureFlags             []string
@@ -143,6 +145,18 @@ func (s *Service) SetSkillPort(p SkillPort) {
 	s.dep.Skills = p
 }
 
+// defaultMaxSiteFilterIDs bounds a site_code filter's subtree expansion.
+//
+// The resolved ids travel as bind variables (`site_id IN (...)`), and the
+// drivers cap how many a statement may carry: SQLite refuses above
+// SQLITE_MAX_VARIABLE_NUMBER = 32766 (modernc/go-sqlite, 3.4x) and MySQL above
+// 65535. 20000 stays clear of both, of the packet size a `%d,%d,...` list
+// implies, and of anything this deployment has today — the whole mechops_sites
+// table is 万级 rows, so a single subtree is far below it. A filter that does
+// cross it is refused (see expandSiteSubtree); it is never truncated, because a
+// truncated id set would return a plausible number that is simply wrong.
+const defaultMaxSiteFilterIDs = 20000
+
 // New builds the domain service and applies defensive defaults.
 func New(opts Options) *Service {
 	if opts.Log == nil {
@@ -195,6 +209,9 @@ func New(opts Options) *Service {
 	}
 	if cfg.ImpactMaxDepth <= 0 {
 		cfg.ImpactMaxDepth = 6
+	}
+	if cfg.MaxSiteFilterIDs <= 0 {
+		cfg.MaxSiteFilterIDs = defaultMaxSiteFilterIDs
 	}
 	projectionTick := opts.Tuning.ProjectionTick
 	if projectionTick <= 0 {

@@ -60,6 +60,14 @@ func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empt
 	if !found {
 		return true, nil
 	}
+	// 拒绝而不是截断：截断会让「这条隧道有 2.5 万台」变成一个看起来很正常的
+	// 错误数字，比报错更糟。也绝不把请求放进 DAO —— 触发绑定变量上限时驱动
+	// 会返回原文（含表名/列名），而 handler 的 500 会把它透给前端。
+	if len(ids) > s.cfg.MaxSiteFilterIDs {
+		return false, invalid(
+			"site filter %q matches %d sites, above the %d limit; narrow it with section, resource_type or subtype",
+			q.SiteCode, len(ids), s.cfg.MaxSiteFilterIDs)
+	}
 	q.SiteIDs, q.SiteCode = ids, ""
 	return false, nil
 }
