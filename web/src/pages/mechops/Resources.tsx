@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import { Button, Card, Input, Label, PageHeader, PaginationFooter, SearchInput, Select, Textarea } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
@@ -7,7 +7,7 @@ import {
   listResources, listResourceTypes, resourcesExportUrl, deleteResource, createResource,
   updateResource, importResources, siteTree,
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
-  RESOURCE_TYPE_LABELS, type MeResource, type ResourceType, type Site,
+  RESOURCE_TYPE_LABELS, SUBTYPE_LABELS, type MeResource, type ResourceType, type Site,
 } from '@/api/mechops';
 import { MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, formatTime, isConflict } from './_shared';
 
@@ -82,6 +82,79 @@ function flattenSites(nodes: Site[], prefix = '', out: FlatSite[] = []): FlatSit
     flattenSites(node.children ?? [], label, out);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// 隧道筛选与分组
+//
+// 后端 GET /resources 的 site_code 过滤是 `site_code = ?` 精确匹配
+// (data/mechops/store/resource.go ListResources)，只命中「点位编码恰好等于该
+// 隧道编码」的资产，不会带上隧道下面的车道 / 桩号 / 机柜。所以：
+//   1. 下拉只列 site_type='tunnel' 的节点（选项语义与后端过滤一致，不给出
+//      会查到 0 条的选项）。
+//   2. 分组按「资产的 site_code 往上找到的第一个隧道祖先」归并，这样挂在车道
+//      上的设备也能落进所属隧道那一组，而不是散成一行一个点位。
+// ---------------------------------------------------------------------------
+
+/** TunnelOption is one choice of the tunnel filter. */
+type TunnelOption = { code: string; label: string };
+
+/** SITE_TYPE_TUNNEL mirrors mechops.SiteTypeTunnel on the backend. */
+const SITE_TYPE_TUNNEL = 'tunnel';
+
+/**
+ * collectTunnels flattens the site tree into tunnel options, keeping the full
+ * ancestor path in the label — two tunnels called 「云台山隧道」 on different
+ * expressways are otherwise indistinguishable in a dropdown.
+ */
+function collectTunnels(nodes: Site[], prefix = '', out: TunnelOption[] = []): TunnelOption[] {
+  for (const node of nodes) {
+    const label = prefix ? `${prefix} / ${node.name_zh}` : node.name_zh;
+    if (node.site_type === SITE_TYPE_TUNNEL) out.push({ code: node.site_code, label });
+    collectTunnels(node.children ?? [], label, out);
+  }
+  return out;
+}
+
+/**
+ * tunnelIndexBySite maps every site_code in the tree to the nearest tunnel
+ * ancestor (or the node itself when it is a tunnel), labelled with the full
+ * ancestor path — the same label the tunnel filter shows, so a group header and
+ * its filter option read identically. A site that sits outside any tunnel is
+ * absent from the map, so callers can fall back instead of inventing a group.
+ */
+function tunnelIndexBySite(
+  nodes: Site[],
+  owner: TunnelOption | null = null,
+  prefix = '',
+  out: Map<string, TunnelOption> = new Map(),
+): Map<string, TunnelOption> {
+  for (const node of nodes) {
+    const path = prefix ? `${prefix} / ${node.name_zh}` : node.name_zh;
+    const current: TunnelOption | null = node.site_type === SITE_TYPE_TUNNEL
+      ? { code: node.site_code, label: path }
+      : owner;
+    if (current) out.set(node.site_code, current);
+    tunnelIndexBySite(node.children ?? [], current, path, out);
+  }
+  return out;
+}
+
+/**
+ * parseSubtypeDefs decodes `resource_type.subtype_defs_json` (a plain JSON
+ * string array in the seed catalog) into the option list of the subtype
+ * picker. A malformed column degrades to "no subtypes" instead of throwing:
+ * one bad catalog row must not take the whole ledger page down.
+ */
+function parseSubtypeDefs(raw?: string): string[] {
+  if (!raw) return [];
+  try {
+    const decoded: unknown = JSON.parse(raw);
+    if (!Array.isArray(decoded)) return [];
+    return decoded.filter((v): v is string => typeof v === 'string' && v.trim() !== '');
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -426,12 +499,19 @@ export default function MeChopsResources() {
   const [rows, setRows] = useState<MeResource[]>([]);
   const [total, setTotal] = useState(0);
   const [types, setTypes] = useState<ResourceType[]>([]);
-  const [sites, setSites] = useState<FlatSite[]>([]);
+  /** Raw site tree — one fetch feeds the form picker, the tunnel filter and the grouping. */
+  const [tree, setTree] = useState<Site[]>([]);
   const [page, setPage] = useState(0);
   const [pageSize] = useState(20);
   const [q, setQ] = useState('');
   const [type, setType] = useState('');
   const [status, setStatus] = useState('');
+  const [subtype, setSubtype] = useState('');
+  const [siteCode, setSiteCode] = useState('');
+  /** groupBy only affects rendering of the current page, never the request. */
+  const [groupBy, setGroupBy] = useState<'none' | 'tunnel'>('none');
+  /** collapsedTunnels holds the group keys the operator folded away. */
+  const [collapsedTunnels, setCollapsedTunnels] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
@@ -454,6 +534,10 @@ export default function MeChopsResources() {
       const res = await listResources({
         page: page + 1, page_size: pageSize, q: q || undefined,
         resource_type: type || undefined, status: status || undefined,
+        // The manager reads exactly `subtype` / `site_code` off the query
+        // string (server/mechops/handler_resource.go listResources), so the
+        // snake_case names here are the endpoint's contract, not a convention.
+        subtype: subtype || undefined, site_code: siteCode || undefined,
       });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
@@ -463,7 +547,7 @@ export default function MeChopsResources() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, q, type, status]);
+  }, [page, pageSize, q, type, status, subtype, siteCode]);
 
   useEffect(() => {
     void listResourceTypes({ page_size: 50 })
@@ -472,14 +556,19 @@ export default function MeChopsResources() {
   }, []);
 
   // 点位候选：新建/编辑表单要选点位，而 site_id 是后端必填项。取不到时表单
-  // 退化为手填 ID，不让一次失败把整页变成错误态。
+  // 退化为手填 ID，不让一次失败把整页变成错误态。同一份树同时供隧道筛选与
+  // 分组使用 —— 三者共用一次 HTTP 请求，不为了多一个下拉再打一遍。
   useEffect(() => {
     void siteTree(false)
-      .then((r) => setSites(flattenSites(r.items ?? [])))
-      .catch(() => setSites([]));
+      .then((r) => setTree(r.items ?? []))
+      .catch(() => setTree([]));
   }, []);
 
-  useEffect(() => { setPage(0); }, [q, type, status]);
+  const sites = useMemo(() => flattenSites(tree), [tree]);
+  const tunnelOptions = useMemo(() => collectTunnels(tree), [tree]);
+  const tunnelOfSite = useMemo(() => tunnelIndexBySite(tree), [tree]);
+
+  useEffect(() => { setPage(0); }, [q, type, status, subtype, siteCode]);
   useEffect(() => { void load(); }, [load]);
   const polling = formMode === null && !importOpen;
   usePoll(load, 30000, polling);
@@ -489,10 +578,78 @@ export default function MeChopsResources() {
     [types, tr],
   );
 
-  // 三个筛选变量（关键字 / 类型 / 状态）任一非空即视为"已筛选"，空结果按
-  // no-result 呈现，而不是谎称台账为空（那样会提示用户去新增资产）。
-  const narrowed = q.trim() !== '' || type !== '' || status !== '';
+  // 子类型清单联动所选资源类型：catalog 里每个类型自带 subtype_defs_json，
+  // 取回来只换显示名，选项集合本身以后端 catalog 为准。
+  const subtypeKeys = useMemo(() => {
+    const picked = types.find((t) => t.name === type);
+    return parseSubtypeDefs(picked?.subtype_defs_json);
+  }, [types, type]);
+
+  const subtypeOptions = useMemo(
+    () => subtypeKeys.map((key) => {
+      const pair = SUBTYPE_LABELS[key];
+      return { value: key, label: pair ? tr(pair[0], pair[1]) : key };
+    }),
+    [subtypeKeys, tr],
+  );
+
+  const tunnelFilterOptions = useMemo(
+    () => tunnelOptions.map((t) => ({ value: t.code, label: `${t.label} (${t.code})` })),
+    [tunnelOptions],
+  );
+
+  /**
+   * changeType resets the subtype with the type. Keeping a stale `ventilation`
+   * while the type flips to `network_device` would query a pair the catalog
+   * never declared and silently return 0 rows.
+   */
+  function changeType(next: string) {
+    setType(next);
+    setSubtype('');
+  }
+
+  /** clearFilters resets all five filters the way the empty state promises. */
+  function clearFilters() {
+    setQ('');
+    setType('');
+    setStatus('');
+    setSubtype('');
+    setSiteCode('');
+  }
+
+  // 五个筛选变量（关键字 / 类型 / 状态 / 子类型 / 隧道）任一非空即视为"已
+  // 筛选"，空结果按 no-result 呈现，而不是谎称台账为空（那样会提示用户去
+  // 新增资产）。
+  const narrowed = q.trim() !== '' || type !== '' || status !== '' || subtype !== '' || siteCode !== '';
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
+
+  // 分组只对**当前页**生效：后端分页、前端拿不到全量，所以说「本页按隧道
+  // 分组」。组的顺序按组内第一台设备的出现顺序，不重排后端给的顺序。
+  const tunnelGroups = useMemo(() => {
+    if (groupBy !== 'tunnel') return [];
+    const groups: { key: string; label: string; rows: MeResource[] }[] = [];
+    const index = new Map<string, number>();
+    for (const row of rows) {
+      const owner = tunnelOfSite.get(row.site_code);
+      const key = owner?.code ?? '';
+      let at = index.get(key);
+      if (at === undefined) {
+        at = groups.length;
+        index.set(key, at);
+        groups.push({
+          key,
+          label: owner?.label ?? tr(`未归属隧道 · ${row.site_code}`, `No tunnel · ${row.site_code}`),
+          rows: [],
+        });
+      }
+      groups[at].rows.push(row);
+    }
+    return groups;
+  }, [groupBy, rows, tunnelOfSite, tr]);
+
+  function toggleTunnelGroup(key: string) {
+    setCollapsedTunnels((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
 
   function openCreate() {
     setFormMode('create');
@@ -628,6 +785,43 @@ export default function MeChopsResources() {
    */
   const importFromCsv = importName.toLowerCase().endsWith('.csv');
 
+  const resourceHead = [
+    tr('资产编号', 'Code'), tr('名称', 'Name'), tr('类型', 'Type'), tr('子类型', 'Subtype'),
+    tr('点位', 'Site'), tr('桩号', 'Stake'), tr('状态', 'Status'), tr('最近采集', 'Last seen'),
+    tr('操作', 'Actions'),
+  ];
+
+  /** renderResourceRow draws one asset row; grouping needs it for every group. */
+  function renderResourceRow(r: MeResource) {
+    const label = RESOURCE_TYPE_LABELS[r.resource_type] ?? [r.resource_type, r.resource_type];
+    // 子类型显示成中文名；catalog 里新加的未登记子类型退回原始 key，不吞掉。
+    const subtypePair = SUBTYPE_LABELS[r.subtype];
+    return (
+      <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
+        <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>
+        <td className="max-w-[220px] truncate px-3 py-2 text-zinc-200" title={r.name}>{r.name}</td>
+        <td className="whitespace-nowrap px-3 py-2 text-zinc-300">{tr(label[0], label[1])}</td>
+        <td className="whitespace-nowrap px-3 py-2 text-zinc-400">
+          {r.subtype ? (subtypePair ? tr(subtypePair[0], subtypePair[1]) : r.subtype) : '—'}
+        </td>
+        <td className="px-3 py-2 text-zinc-400">{r.site_code}</td>
+        <td className="px-3 py-2 text-zinc-400">{r.stake_number || '—'}</td>
+        <td className="px-3 py-2"><StatusChip status={r.status} /></td>
+        <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(r.last_seen_at)}</td>
+        <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
+          <div className="flex gap-1">
+            <Button variant="ghost" size="sm" aria-label={tr('编辑资产', 'Edit asset')} onClick={() => openEdit(r)}>
+              <Pencil size={13} />
+            </Button>
+            <Button variant="ghost" size="sm" aria-label={tr('停用并退役', 'Retire')} onClick={() => void remove(r)}>
+              <Trash2 size={13} />
+            </Button>
+          </div>
+        </td>
+      </tr>
+    );
+  }
+
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
@@ -635,7 +829,15 @@ export default function MeChopsResources() {
         subtitle={tr('设备即监控对象：点位、厂商、质保、采集归属', 'Every asset is a monitored object: site, vendor, warranty, edge binding')}
         actions={
           <>
-            <Button variant="ghost" onClick={() => { window.location.href = resourcesExportUrl({ resource_type: type || undefined }); }}>
+            <Button variant="ghost" onClick={() => {
+              window.location.href = resourcesExportUrl({
+                resource_type: type || undefined,
+                subtype: subtype || undefined,
+                status: status || undefined,
+                site_code: siteCode || undefined,
+                q: q.trim() || undefined,
+              });
+            }}>
               {tr('导出 CSV', 'Export CSV')}
             </Button>
             <Button variant="ghost" onClick={() => void load()}>
@@ -652,7 +854,19 @@ export default function MeChopsResources() {
         extra={
           <div className="flex flex-wrap items-center gap-2">
             <SearchInput value={q} onChange={setQ} label={tr('搜索名称 / 资产编号', 'Search name or code')} />
-            <Select value={type} onValueChange={setType} options={[{ value: '', label: tr('全部类型', 'All types') }, ...typeOptions]} className="w-40" aria-label={tr('类型', 'Type')} />
+            <Select value={type} onValueChange={changeType} options={[{ value: '', label: tr('全部类型', 'All types') }, ...typeOptions]} className="w-40" aria-label={tr('类型', 'Type')} />
+            {/* 子类型选项跟着类型走：没有选类型时禁用，避免出现一张所有类型
+                子类型混在一起的下拉（后端也不接受跨类型的子类型过滤）。 */}
+            <Select
+              value={subtype}
+              onValueChange={setSubtype}
+              disabled={!type || subtypeOptions.length === 0}
+              options={type
+                ? [{ value: '', label: tr('全部子类型', 'All subtypes') }, ...subtypeOptions]
+                : [{ value: '', label: tr('请先选择类型', 'Pick a type first') }]}
+              className="w-40"
+              aria-label={tr('子类型', 'Subtype')}
+            />
             <Select
               value={status}
               onValueChange={setStatus}
@@ -667,6 +881,22 @@ export default function MeChopsResources() {
               className="w-36"
               aria-label={tr('状态', 'Status')}
             />
+            {/* 隧道选项带层级路径：不同路段上的同名隧道靠前缀区分。 */}
+            <Select
+              value={siteCode}
+              onValueChange={setSiteCode}
+              disabled={tunnelFilterOptions.length === 0}
+              options={[{ value: '', label: tr('全部隧道', 'All tunnels') }, ...tunnelFilterOptions]}
+              className="w-56"
+              aria-label={tr('隧道', 'Tunnel')}
+            />
+            {/* 只在真的有结果时提供快捷清除；筛到 0 条时由空态卡片接手，
+                同屏不出现两个同名的「清除筛选」。 */}
+            {narrowed && listState === 'ready' ? (
+              <Button variant="ghost" size="sm" onClick={clearFilters}>
+                <X size={13} className="mr-1" />{tr('清除筛选', 'Clear filters')}
+              </Button>
+            ) : null}
           </div>
         }
       />
@@ -797,37 +1027,68 @@ export default function MeChopsResources() {
           </Card>
         ) : null}
 
+        {/* 分组只重排**当前页**：后端分页，前端手上没有全量，所以每种分组
+            样式都在同一行里写明「本页」，避免被当成全量已分组。 */}
         {listState === 'ready' ? (
-          <MeTable stickyActions head={[
-            tr('资产编号', 'Code'), tr('名称', 'Name'), tr('类型', 'Type'), tr('子类型', 'Subtype'),
-            tr('点位', 'Site'), tr('桩号', 'Stake'), tr('状态', 'Status'), tr('最近采集', 'Last seen'),
-            tr('操作', 'Actions'),
-          ]}>
-            {rows.map((r) => {
-              const label = RESOURCE_TYPE_LABELS[r.resource_type] ?? [r.resource_type, r.resource_type];
-              return (
-                <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
-                  <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>
-                  <td className="max-w-[220px] truncate px-3 py-2 text-zinc-200" title={r.name}>{r.name}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-zinc-300">{tr(label[0], label[1])}</td>
-                  <td className="px-3 py-2 text-zinc-400">{r.subtype || '—'}</td>
-                  <td className="px-3 py-2 text-zinc-400">{r.site_code}</td>
-                  <td className="px-3 py-2 text-zinc-400">{r.stake_number || '—'}</td>
-                  <td className="px-3 py-2"><StatusChip status={r.status} /></td>
-                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(r.last_seen_at)}</td>
-                  <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
-                    <div className="flex gap-1">
-                      <Button variant="ghost" size="sm" aria-label={tr('编辑资产', 'Edit asset')} onClick={() => openEdit(r)}>
-                        <Pencil size={13} />
-                      </Button>
-                      <Button variant="ghost" size="sm" aria-label={tr('停用并退役', 'Retire')} onClick={() => void remove(r)}>
-                        <Trash2 size={13} />
-                      </Button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <p className="min-w-0 flex-1 text-[11px] text-zinc-600">
+              {groupBy === 'tunnel'
+                ? tr(
+                  `本页按隧道分组：共 ${tunnelGroups.length} 组、本页 ${rows.length} 台；分组与计数只统计当前页，翻页会重新分组。`,
+                  `Grouped by tunnel for this page only: ${tunnelGroups.length} groups across the ${rows.length} rows shown; paging re-groups.`,
+                )
+                : tr('列表受路段域过滤，越权资源不会出现在结果中。', 'Rows are filtered by section domain; cross-section assets never appear.')}
+            </p>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="text-[11px] text-zinc-500">{tr('分组', 'Group')}</span>
+              <Select
+                value={groupBy}
+                onValueChange={(v) => setGroupBy(v === 'tunnel' ? 'tunnel' : 'none')}
+                options={[
+                  { value: 'none', label: tr('不分组', 'No grouping') },
+                  { value: 'tunnel', label: tr('按隧道', 'By tunnel') },
+                ]}
+                className="w-32"
+                aria-label={tr('分组方式', 'Group by')}
+              />
+            </div>
+          </div>
+        ) : null}
+
+        {listState === 'ready' ? (
+          <MeTable stickyActions head={resourceHead}>
+            {groupBy === 'tunnel'
+              ? tunnelGroups.map((group) => {
+                const folded = collapsedTunnels[group.key] === true;
+                return (
+                  <Fragment key={group.key === '' ? '__no-tunnel__' : group.key}>
+                    <tr className="border-b border-zinc-800/60 bg-zinc-900/60">
+                      <td colSpan={resourceHead.length} className="px-3 py-2">
+                        {/* 名字和台数都靠左挤在一起：表格 min-w-[720px]，把台数
+                            推到行尾会让 390/1280 下都要横向滚动才看得到，
+                            分组标题就只剩半个信息。 */}
+                        <button
+                          type="button"
+                          aria-expanded={!folded}
+                          aria-label={tr(`折叠或展开 ${group.label}`, `Toggle the ${group.label} group`)}
+                          className="flex w-full min-w-0 items-center gap-2 text-left"
+                          onClick={() => toggleTunnelGroup(group.key)}
+                        >
+                          {folded
+                            ? <ChevronRight size={14} className="shrink-0 text-zinc-500" />
+                            : <ChevronDown size={14} className="shrink-0 text-zinc-500" />}
+                          <span className="min-w-0 max-w-[16rem] truncate text-xs font-medium text-zinc-200" title={group.label}>{group.label}</span>
+                          <span className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-zinc-500">
+                            {tr(`本页 ${group.rows.length} 台`, `${group.rows.length} on this page`)}
+                          </span>
+                        </button>
+                      </td>
+                    </tr>
+                    {folded ? null : group.rows.map(renderResourceRow)}
+                  </Fragment>
+                );
+              })
+              : rows.map(renderResourceRow)}
           </MeTable>
         ) : listState === 'loading' ? null : (
           <PageEmpty
@@ -840,7 +1101,9 @@ export default function MeChopsResources() {
               ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
               : listState === 'empty'
                 ? <Button onClick={openCreate}><Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}</Button>
-                : undefined}
+                : listState === 'no-result'
+                  ? <Button onClick={clearFilters}>{tr('清除筛选', 'Clear filters')}</Button>
+                  : undefined}
           />
         )}
 
@@ -852,9 +1115,6 @@ export default function MeChopsResources() {
           loading={loading}
           onPageChange={setPage}
         />
-        <div className="flex items-center gap-2 text-[11px] text-zinc-600">
-          <Search size={12} />{tr('列表受路段域过滤，越权资源不会出现在结果中。', 'Rows are filtered by section domain; cross-section assets never appear.')}
-        </div>
       </div>
     </div>
   );

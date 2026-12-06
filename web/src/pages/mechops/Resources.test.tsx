@@ -1,0 +1,228 @@
+import { http, HttpResponse } from 'msw';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { server } from '@/test/msw-server';
+import { selectOption } from '@/test/select-option';
+import MeChopsResources from './Resources';
+
+// 资产台账的「按子类型 / 按隧道」拆分。断言落在渲染出的文案和真实请求参数
+// 上，不用 className —— 类名在换主题后会失效，也证明不了运维实际看到什么、
+// 后端实际收到什么。
+//
+// 后端参数名以 server/mechops/handler_resource.go listResources 为准：
+// 它读的是 query 里的 `subtype` 与 `site_code`（下划线），不是驼峰。
+
+const TYPES_URL = '/api/v1/mechops/resource-types';
+const TREE_URL = '/api/v1/mechops/sites/tree';
+const RESOURCES_URL = '/api/v1/mechops/resources';
+
+const TYPES = [
+  {
+    id: 7, name: 'tunnel_device', display_name_zh: '隧道机电', display_name_en: 'Tunnel Device',
+    category: 'field_device', icon_key: 'tunnel', status_source: 'edge_sample', spec_schema_json: '{}',
+    subtype_defs_json: '["ventilation","lighting","fire","plc","co_vi","lane_indicator","emergency_phone"]',
+    builtin: true, enabled: true, sort_order: 70,
+  },
+  {
+    id: 8, name: 'network_device', display_name_zh: '网络设备', display_name_en: 'Network Device',
+    category: 'it_infra', icon_key: 'network', status_source: 'snmp', spec_schema_json: '{}',
+    subtype_defs_json: '["switch","router","optical_transceiver","firewall","industrial_ring"]',
+    builtin: true, enabled: true, sort_order: 80,
+  },
+];
+
+// 两个不同路段上的同名隧道：下拉必须能靠前缀区分它们。
+const TREE = [
+  {
+    id: 1, site_code: 'G3', name_zh: 'G3 京台高速', name_en: 'G3 expressway', site_type: 'section',
+    section_code: 'G3', dom: 'dom:G3', stake_number: '', enabled: true,
+    children: [
+      {
+        id: 2, site_code: 'G3-YTS', name_zh: '云台山隧道', name_en: 'Yuntai tunnel', site_type: 'tunnel',
+        parent_id: 1, section_code: 'G3', dom: 'dom:G3', stake_number: 'K12', enabled: true,
+        children: [
+          {
+            id: 3, site_code: 'G3-YTS-L1', name_zh: '左洞车道', name_en: 'Left bore lane', site_type: 'lane',
+            parent_id: 2, section_code: 'G3', dom: 'dom:G3', stake_number: 'K12+100', enabled: true,
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: 4, site_code: 'G25', name_zh: 'G25 长深高速', name_en: 'G25 expressway', site_type: 'section',
+    section_code: 'G25', dom: 'dom:G25', stake_number: '', enabled: true,
+    children: [
+      {
+        id: 5, site_code: 'G25-YTS', name_zh: '云台山隧道', name_en: 'Yuntai tunnel', site_type: 'tunnel',
+        parent_id: 4, section_code: 'G25', dom: 'dom:G25', stake_number: 'K88', enabled: true,
+      },
+    ],
+  },
+];
+
+type Row = {
+  id: number; resource_code: string; name: string; resource_type: string; subtype: string;
+  site_code: string; stake_number: string; status: string; last_seen_at: string | null;
+};
+
+function row(
+  id: number, code: string, name: string, subtype: string, siteCode: string,
+): Row {
+  return {
+    id,
+    resource_code: code,
+    name,
+    resource_type: 'tunnel_device',
+    subtype,
+    site_code: siteCode,
+    stake_number: '',
+    status: 'online',
+    last_seen_at: null,
+  };
+}
+
+const ROWS: Row[] = [
+  row(1, 'TD-G3-001', '射流风机 1#', 'ventilation', 'G3-YTS'),
+  row(2, 'TD-G3-002', '左洞 1# 灯', 'lighting', 'G3-YTS-L1'),
+];
+
+/**
+ * handlers wires the three lists the page reads on mount and records every
+ * /resources query so a test can assert what the backend actually received.
+ */
+function handlers(
+  calls: URLSearchParams[],
+  pick: (params: URLSearchParams) => Row[] = () => ROWS,
+) {
+  return [
+    http.get(TYPES_URL, () => HttpResponse.json({ items: TYPES, total: TYPES.length })),
+    http.get(TREE_URL, () => HttpResponse.json({ items: TREE })),
+    http.get(RESOURCES_URL, ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      calls.push(params);
+      const items = pick(params);
+      return HttpResponse.json({ items, total: items.length });
+    }),
+  ];
+}
+
+// renderPage mounts the ledger and lets the mount-time fetches settle inside
+// act, so the "not wrapped in act(...)" noise does not bury real warnings.
+async function renderPage() {
+  await act(async () => { render(<MeChopsResources />); });
+}
+
+describe('mechops asset ledger tunnel split', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+  });
+
+  it('lists the seven tunnel subtypes once 隧道机电 is picked', async () => {
+    const calls: URLSearchParams[] = [];
+    server.use(...handlers(calls));
+
+    await renderPage();
+
+    // 未选类型时子类型下拉禁用，并说明原因 —— 不给出跨类型混排的选项。
+    const subtypeTrigger = screen.getByRole('combobox', { name: '子类型' });
+    expect(subtypeTrigger).toBeDisabled();
+    expect(subtypeTrigger).toHaveTextContent('请先选择类型');
+
+    await selectOption(screen.getByRole('combobox', { name: '类型' }), '隧道机电');
+
+    const enabled = screen.getByRole('combobox', { name: '子类型' });
+    expect(enabled).not.toBeDisabled();
+    await act(async () => { await userEvent.click(enabled); });
+
+    for (const name of ['通风', '照明', '消防', 'PLC', 'CO/VI 检测', '车道指示器', '紧急电话']) {
+      expect(await screen.findByRole('option', { name })).toBeInTheDocument();
+    }
+    // 7 个子类型 + 「全部子类型」，没有混进别的类型的子类型。
+    expect(screen.getAllByRole('option')).toHaveLength(8);
+    expect(screen.queryByRole('option', { name: '交换机' })).not.toBeInTheDocument();
+  });
+
+  it('clears the chosen subtype when the resource type changes', async () => {
+    const calls: URLSearchParams[] = [];
+    server.use(...handlers(calls));
+
+    await renderPage();
+
+    await selectOption(screen.getByRole('combobox', { name: '类型' }), '隧道机电');
+    await selectOption(screen.getByRole('combobox', { name: '子类型' }), '通风');
+    await waitFor(() => expect(calls.some((p) => p.get('subtype') === 'ventilation')).toBe(true));
+
+    await selectOption(screen.getByRole('combobox', { name: '类型' }), '网络设备');
+
+    // 选了「网络设备」还留着 ventilation 只会查出 0 条且没人知道为什么。
+    expect(screen.getByRole('combobox', { name: '子类型' })).toHaveTextContent('全部子类型');
+    await waitFor(() => expect(calls.at(-1)?.get('resource_type')).toBe('network_device'));
+    expect(calls.at(-1)?.get('subtype')).toBeNull();
+  });
+
+  it('sends subtype and site_code together when both filters are set', async () => {
+    const calls: URLSearchParams[] = [];
+    server.use(...handlers(calls));
+
+    await renderPage();
+
+    await selectOption(screen.getByRole('combobox', { name: '类型' }), '隧道机电');
+    await selectOption(screen.getByRole('combobox', { name: '子类型' }), '通风');
+    // 隧道选项带层级路径，同名的两个云台山隧道靠路段前缀区分。
+    expect(await screen.findByRole('combobox', { name: '隧道' })).toBeInTheDocument();
+    await selectOption(screen.getByRole('combobox', { name: '隧道' }), 'G3 京台高速 / 云台山隧道 (G3-YTS)');
+
+    await waitFor(() => expect(calls.at(-1)?.get('site_code')).toBe('G3-YTS'));
+    const last = calls.at(-1);
+    expect(last?.get('resource_type')).toBe('tunnel_device');
+    expect(last?.get('subtype')).toBe('ventilation');
+  });
+
+  it('renders 筛选无结果 instead of 暂无资产 when the filters hide everything', async () => {
+    const calls: URLSearchParams[] = [];
+    // 过滤条件一上手就查不到：subtype 存在时返回空页。
+    server.use(...handlers(calls, (params) => (params.get('subtype') ? [] : ROWS)));
+
+    await renderPage();
+    expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
+
+    await selectOption(screen.getByRole('combobox', { name: '类型' }), '隧道机电');
+    await selectOption(screen.getByRole('combobox', { name: '子类型' }), '消防');
+
+    expect(await screen.findByText('筛选无结果')).toBeInTheDocument();
+    expect(screen.getByText('清除筛选条件后重试')).toBeInTheDocument();
+    // 不能谎称台账为空 —— 那会把用户推去新增一台其实不存在的「空台账」。
+    expect(screen.queryByText('暂无资产')).not.toBeInTheDocument();
+
+    // 清除筛选按钮把新增的两个筛选也一起重置。
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '清除筛选' })); });
+    await waitFor(() => expect(calls.at(-1)?.get('subtype')).toBeNull());
+    expect(calls.at(-1)?.get('resource_type')).toBeNull();
+    expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
+  });
+
+  it('groups the current page by tunnel and counts each group', async () => {
+    const calls: URLSearchParams[] = [];
+    server.use(...handlers(calls));
+
+    await renderPage();
+    expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
+
+    await selectOption(screen.getByRole('combobox', { name: '分组方式' }), '按隧道');
+
+    // 挂在车道上的设备归到它所属的隧道组，而不是自成一组。
+    expect(await screen.findByText(/本页按隧道分组/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '折叠或展开 G3 京台高速 / 云台山隧道' })).toBeInTheDocument();
+    expect(screen.getByText('本页 2 台')).toBeInTheDocument();
+
+    // 折叠后组内行消失，标题仍在。
+    await act(async () => {
+      await userEvent.click(screen.getByRole('button', { name: '折叠或展开 G3 京台高速 / 云台山隧道' }));
+    });
+    expect(screen.queryByText('射流风机 1#')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '折叠或展开 G3 京台高速 / 云台山隧道' })).toBeInTheDocument();
+  });
+});
