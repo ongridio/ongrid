@@ -182,6 +182,20 @@ export function isConflict(err: unknown): boolean {
   return Boolean(e) && (e?.status === 409 || e?.code === 'mechops.conflict');
 }
 
+/**
+ * isInvalidArgument reports whether err is a deterministic 400 — the server
+ * looked at the request and refused it ("site filter matches 25000 sites, above
+ * the 20000 limit; narrow it with section, resource_type or subtype"). It is
+ * the opposite of a transient failure: retrying the same request will be
+ * refused the same way, so the UI must show the server's own sentence and must
+ * NOT offer a retry button. Same duck typing as isForbidden so a plain object
+ * from a test works.
+ */
+export function isInvalidArgument(err: unknown): boolean {
+  const e = err as { status?: number; code?: string } | null | undefined;
+  return Boolean(e) && (e?.status === 400 || e?.code === 'mechops.invalid_argument');
+}
+
 /** errorText narrows an unknown fetch error to its message. */
 export function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -283,15 +297,37 @@ export function PageEmpty({
   hint,
   action,
   reason = 'empty',
+  error,
 }: {
   title?: string;
   hint?: string;
   action?: ReactNode;
   reason?: EmptyReason;
+  /**
+   * The failure behind reason="error"/"forbidden". Passing it lets the card tell
+   * a refusal from a transient failure; without it the card renders the generic
+   * copy and whatever action the caller passed.
+   */
+  error?: unknown;
 }) {
   const { tr } = useI18n();
   const meta = emptyReasonMeta[reason];
-  return <EmptyStateCard icon={meta.icon} title={title ?? tr(...meta.title)} hint={hint ?? tr(...meta.hint)} action={action} />;
+  // 400 invalid_argument is a refusal, not an outage: the server already said
+  // what is wrong and retrying cannot change the answer. Show that sentence in
+  // place of the 「请稍后重试」 hint (which would be advice that cannot work) and
+  // drop the retry button (every caller passes a retry for reason="error").
+  const refused = reason === 'error' && isInvalidArgument(error);
+  return (
+    <EmptyStateCard
+      // The failure card is the only announcement a screen reader gets when the
+      // region has no rows; without a live role the refusal would be silent.
+      role={reason === 'error' ? 'alert' : undefined}
+      icon={meta.icon}
+      title={refused ? tr('请求被拒绝', 'Request rejected') : title ?? tr(...meta.title)}
+      hint={refused ? errorText(error) : hint ?? tr(...meta.hint)}
+      action={refused ? undefined : action}
+    />
+  );
 }
 
 /**
@@ -302,9 +338,17 @@ export function PageEmpty({
  */
 export function StaleBanner({ error }: { error: unknown }) {
   const { tr } = useI18n();
+  const refused = isInvalidArgument(error);
   return (
     <div role="status" className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-      {tr('刷新失败，以下为上一次成功加载的数据：', 'Refresh failed; showing the last successful load:')} {errorText(error)}
+      {tr('刷新失败，以下为上一次成功加载的数据：', 'Refresh failed; showing the last successful load:')}
+      {refused ? (
+        // 服务端原文是一整句英文，直接接在中文提示后面会读成中英夹生；独占
+        // 一行并用 <code> 标出「这是后端原话」，读屏也按块读。
+        <code className="mt-1 block break-words font-mono text-[11px]">{errorText(error)}</code>
+      ) : (
+        <span> {errorText(error)}</span>
+      )}
     </div>
   );
 }

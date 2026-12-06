@@ -61,8 +61,10 @@ func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empt
 		return true, nil
 	}
 	// 拒绝而不是截断：截断会让「这条隧道有 2.5 万台」变成一个看起来很正常的
-	// 错误数字，比报错更糟。也绝不把请求放进 DAO —— 触发绑定变量上限时驱动
-	// 会返回原文（含表名/列名），而 handler 的 500 会把它透给前端。
+	// 错误数字，比报错更糟。判断发生在资源查询之前 —— 走到 resources DAO 时
+	// 这条 `site_id IN (...)` 才会撞上绑定变量上限，驱动报错原文（含表名/列名）
+	// 会经 500 透给前端。注意此时 SiteParentIndex 已经查过了（数量就是它算出来
+	// 的），被挡住的是资源查询本身。
 	if len(ids) > s.cfg.MaxSiteFilterIDs {
 		return false, invalid(
 			"site filter %q matches %d sites, above the %d limit; narrow it with section, resource_type or subtype",
@@ -79,8 +81,11 @@ func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empt
 // and site_code only) instead of the full rows: the ledger resolves one of
 // these on every 30s poll while a tunnel filter is active, and the columns it
 // does not read are the expensive ones (props_json is text). One scan beats a
-// query per tree level, and there is deliberately no recursive SQL — SQLite and
-// MySQL would spell it differently.
+// query per tree level, and doing the BFS in memory keeps the store layer free
+// of new SQL. `WITH RECURSIVE` would compile on both dialects (SQLite 3.8.3+ and
+// MySQL 8 agree on the syntax), so it stays an option if subtrees keep growing:
+// it would drop the id list — and with it the bind-variable ceiling that
+// expandSiteSubtree guards against.
 //
 // site_code carries a unique index, so at most one non-deleted row can match
 // even when the caller can see several domains.

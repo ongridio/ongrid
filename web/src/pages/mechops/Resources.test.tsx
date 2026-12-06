@@ -224,6 +224,75 @@ describe('mechops asset ledger tunnel split', () => {
     expect(screen.getByText('射流风机 1#')).toBeInTheDocument();
   });
 
+  it('shows a refusal in the server\'s own words and offers no retry', async () => {
+    // 400 invalid_argument 是确定性拒绝（例如子树超过上限）：重试一万次还是 400，
+    // 所以既不能宣传「请稍后重试」，也不该摆一个点了没用的重试按钮。
+    const refusal = 'invalid argument: site filter "G3-YTS" matches 25000 sites, '
+      + 'above the 20000 limit; narrow it with section, resource_type or subtype';
+    server.use(
+      http.get(TYPES_URL, () => HttpResponse.json({ items: TYPES, total: TYPES.length })),
+      http.get(TREE_URL, () => HttpResponse.json({ items: TREE })),
+      http.get(RESOURCES_URL, () => HttpResponse.json(
+        { error: refusal, code: 'mechops.invalid_argument' },
+        { status: 400 },
+      )),
+    );
+
+    await renderPage();
+
+    // 后端原话必须被看见（旧实现只显示通用文案，用户一个字都读不到）。
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+    expect(screen.getByText('请求被拒绝')).toBeInTheDocument();
+    expect(screen.queryByText('加载失败')).not.toBeInTheDocument();
+    // 错误文案仍然可被读屏读到（失败卡片是空区域里唯一的信息）。
+    expect(screen.getByRole('alert')).toHaveTextContent(refusal);
+    // 「请稍后重试」是错误建议，重试按钮是死路 —— 两者都不能出现。
+    expect(screen.queryByText(/请稍后重试/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the retry affordance for a transient failure', async () => {
+    // 500 是瞬时失败：这里必须保持「请稍后重试」+ 重试按钮，两类错误不能混掉。
+    server.use(
+      http.get(TYPES_URL, () => HttpResponse.json({ items: TYPES, total: TYPES.length })),
+      http.get(TREE_URL, () => HttpResponse.json({ items: TREE })),
+      http.get(RESOURCES_URL, () => new HttpResponse('boom', { status: 500 })),
+    );
+
+    await renderPage();
+
+    expect(await screen.findByText('加载失败')).toBeInTheDocument();
+    expect(screen.getByText(/接口调用失败，请稍后重试/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
+    expect(screen.queryByText('请求被拒绝')).not.toBeInTheDocument();
+  });
+
+  it('puts a refusal on its own line when stale rows are still on screen', async () => {
+    // rows>0 时失败走 StaleBanner：行要留着，但服务端原文不能糊在中文提示
+    // 后面读成中英夹生，所以单独成块（<code>）并标出「这是后端原话」。
+    const refusal = 'invalid argument: site filter "G3-YTS" matches 25000 sites, above the 20000 limit';
+    let refuse = false;
+    server.use(
+      http.get(TYPES_URL, () => HttpResponse.json({ items: TYPES, total: TYPES.length })),
+      http.get(TREE_URL, () => HttpResponse.json({ items: TREE })),
+      http.get(RESOURCES_URL, () => (refuse
+        ? HttpResponse.json({ error: refusal, code: 'mechops.invalid_argument' }, { status: 400 })
+        : HttpResponse.json({ items: ROWS, total: ROWS.length }))),
+    );
+
+    await renderPage();
+    expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
+
+    refuse = true;
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '刷新' })); });
+
+    const body = await screen.findByText(refusal);
+    expect(body.tagName).toBe('CODE');
+    expect(screen.getByText('刷新失败，以下为上一次成功加载的数据：')).toBeInTheDocument();
+    // 旧数据仍在屏幕上，不会被一次失败清空。
+    expect(screen.getByText('射流风机 1#')).toBeInTheDocument();
+  });
+
   it('groups the current page by tunnel and counts each group', async () => {
     const calls: URLSearchParams[] = [];
     server.use(...handlers(calls));

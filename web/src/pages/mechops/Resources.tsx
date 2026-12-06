@@ -1098,6 +1098,9 @@ export default function MeChopsResources() {
         ) : listState === 'loading' ? null : (
           <PageEmpty
             reason={listState}
+            // 让卡片能区分「确定性拒绝」（400，服务端已说明原因，重试无用）与
+            // 「暂时失败」；拒绝时卡片自己换成服务端原文并去掉重试按钮。
+            error={error}
             title={listState === 'empty' ? tr('暂无资产', 'No assets yet') : undefined}
             hint={listState === 'empty'
               ? tr('新增单条资产，或从资产系统批量导入', 'Create one asset or import a batch from the asset system')
