@@ -64,8 +64,8 @@ export default function MeChopsTypes() {
         subtitle={tr('新增一类设备只改目录数据，不改 Go 代码（EP-1）', 'Adding a device class edits catalog data only — zero Go changes (EP-1)')}
         actions={<Button variant="ghost" onClick={() => void loadTypes()}><RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}</Button>}
       />
-      <div className="grid gap-4 px-6 py-5 lg:grid-cols-[320px_1fr]">
-        <div>
+      <div className="grid gap-4 px-6 py-5 lg:grid-cols-[320px_minmax(0,1fr)]">
+        <div className="min-w-0">
           {catalogState === 'ready' && error ? <div className="mb-2"><StaleBanner error={error} /></div> : null}
           {catalogState === 'ready' ? (
             <Card className="divide-y divide-zinc-800/60 p-0">
@@ -93,7 +93,7 @@ export default function MeChopsTypes() {
           )}
         </div>
 
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           {current && (
             <Card className="p-4">
               <div className="grid gap-3 text-xs text-zinc-400 md:grid-cols-3">

@@ -620,6 +620,13 @@ export default function MeChopsResources() {
     }
   }
 
+  /**
+   * importFromCsv decides how a failed row is labelled: a CSV owns a header
+   * line, so its file line is the data index + 1; a JSON array has no header
+   * and keeps the raw index the manager reported.
+   */
+  const importFromCsv = importName.toLowerCase().endsWith('.csv');
+
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
@@ -745,23 +752,32 @@ export default function MeChopsResources() {
                           className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded border border-red-500/20 bg-red-500/5 px-2 py-1"
                         >
                           {/* The manager numbers rows inside the submitted array
-                              (resource_uc.go ImportResources: Row = i+1). For a
-                              CSV the table header owns file line 1, so the line
-                              the operator should look at is one further down. */}
+                              (resource_uc.go ImportResources: Row = i+1). A CSV
+                              header owns file line 1, so only for a CSV does the
+                              operator's line number sit one further down; a JSON
+                              array has no header and keeps the raw index. */}
                           <span className="tabular-nums text-xs text-zinc-300">
-                            {tr(`第 ${e.row + 1} 行`, `Row ${e.row + 1}`)}
+                            {importFromCsv
+                              ? tr(`第 ${e.row + 1} 行`, `Row ${e.row + 1}`)
+                              : tr(`第 ${e.row} 条`, `Entry ${e.row}`)}
                           </span>
-                          <span className="font-mono text-[11px] text-zinc-500">{e.field}</span>
+                          {/* ImportRowError.Field is a constant "row" today, so
+                              rendering it only adds noise next to the line number. */}
+                          {e.field && e.field !== 'row' ? (
+                            <span className="font-mono text-[11px] text-zinc-500">{e.field}</span>
+                          ) : null}
                           <span className="min-w-0 break-words text-xs text-red-300">{e.message}</span>
                         </li>
                       ))}
                     </ul>
-                    <p className="text-[11px] text-zinc-600">
-                      {tr(
-                        '行号按原文件计算：CSV 第 1 行是表头，因此失败行的行号 = 数据序号 + 1。',
-                        'Row numbers follow the source file: line 1 of a CSV is the header, so a failed row is its data index + 1.',
-                      )}
-                    </p>
+                    {importFromCsv ? (
+                      <p className="text-[11px] text-zinc-600">
+                        {tr(
+                          '行号按 CSV 原文件计算：第 1 行是表头，因此失败行的行号 = 数据序号 + 1。',
+                          'Row numbers follow the CSV source file: line 1 is the header, so a failed row is its data index + 1.',
+                        )}
+                      </p>
+                    ) : null}
                   </>
                 ) : (
                   <p className="text-xs text-emerald-300">{tr('没有失败行。', 'No failed rows.')}</p>

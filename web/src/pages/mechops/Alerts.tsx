@@ -122,8 +122,8 @@ export default function MeChopsAlerts() {
         }
       />
 
-      <div className="grid gap-4 px-6 py-4 lg:grid-cols-[1fr_420px]">
-        <div className="space-y-3">
+      <div className="grid gap-4 px-6 py-4 lg:grid-cols-[minmax(0,1fr)_420px]">
+        <div className="min-w-0 space-y-3">
           {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
           {listState === 'ready' ? (
             <MeTable head={[tr('级别', 'Level'), tr('标题', 'Title'), tr('状态', 'Status'), tr('次数', 'Count'), tr('最近触发', 'Last fired')]}>
@@ -155,7 +155,7 @@ export default function MeChopsAlerts() {
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
         </div>
 
-        <div>
+        <div className="min-w-0">
           {!selected ? (
             <Card className="p-4 text-xs text-zinc-500">{tr('选择一条告警查看事件链与投递记录', 'Select an alert to inspect its event chain and deliveries')}</Card>
           ) : (

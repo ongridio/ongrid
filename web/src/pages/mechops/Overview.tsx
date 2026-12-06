@@ -89,7 +89,7 @@ export default function MeChopsOverview() {
           />
         </div>
 
-        <section>
+        <section className="min-w-0">
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('九类资源健康', 'Health by asset class')}</h2>
           <MeTable head={[tr('资源类型', 'Type'), tr('合计', 'Total'), tr('在线', 'Online'), tr('降级', 'Degraded'), tr('离线', 'Offline'), tr('未知', 'Unknown')]}>
             {(data?.by_type ?? []).length === 0 ? (
@@ -115,7 +115,7 @@ export default function MeChopsOverview() {
         </section>
 
         <div className="grid gap-4 lg:grid-cols-2">
-          <section>
+          <section className="min-w-0">
             <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('实时告警', 'Live alerts')}</h2>
             <MeTable head={[tr('级别', 'Level'), tr('标题', 'Title'), tr('状态', 'Status'), tr('最近触发', 'Last fired')]}>
               {alerts.length === 0 ? (
@@ -136,7 +136,7 @@ export default function MeChopsOverview() {
             </MeTable>
           </section>
 
-          <section>
+          <section className="min-w-0">
             <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('处置进度', 'Dispatch progress')}</h2>
             <MeTable head={[tr('工单号', 'Order'), tr('级别', 'Level'), tr('状态', 'Status'), tr('创建', 'Created')]}>
               {orders.length === 0 ? (
