@@ -166,6 +166,12 @@ describe('mechops rule template list', () => {
     // 启用状态按后端字段渲染，不按 generated_rule_id 推断。
     expect(screen.getByText('已启用')).toBeInTheDocument();
     expect(screen.getByText('已停用')).toBeInTheDocument();
+
+    // 九列在 1280 下要放下，级别列因此只渲染级别码（颜色 + 码），完整名称在
+    // title 里；断言这一点，免得有人换成完整 label 又把英文表头挤出容器。
+    // 两个夹具模板都是 P2，所以两行各一个紧凑 chip。
+    expect(screen.getAllByTitle('P2 严重')).toHaveLength(2);
+    expect(screen.queryByText('P2 严重')).not.toBeInTheDocument();
   });
 
   it('sends resource_type and level_code to the list endpoint and no unsupported filter', async () => {

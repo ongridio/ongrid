@@ -354,7 +354,11 @@ export default function MeChopsRuleTemplates() {
   const head = [
     tr('模板码', 'Code'),
     tr('名称', 'Name'),
-    tr('资源类型', 'Resource type'),
+    // 「类型」/「Type」 matches the other mechops tables (Resources, Collect,
+    // Diagnosis) and Overview's 资源类型/Type pair, so this header is a
+    // consistency fix as much as a width one — the column's width is driven by
+    // the type name in the cell, not by these four words.
+    tr('资源类型', 'Type'),
     tr('级别', 'Level'),
     tr('指标', 'Metric'),
     tr('表达式', 'Expression'),
@@ -501,28 +505,38 @@ export default function MeChopsRuleTemplates() {
                         「是否已下发」 behind the sticky action column at 1280.
                         The truncating div bounds the cell for real. */}
                     <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">
-                      <div className="max-w-[132px] truncate 2xl:max-w-[200px]" title={row.template_code}>{row.template_code}</div>
+                      <div className="max-w-[116px] truncate 2xl:max-w-[200px]" title={row.template_code}>{row.template_code}</div>
                     </td>
                     <td className="px-3 py-2 text-zinc-200">
-                      <div className="max-w-[108px] truncate 2xl:max-w-[260px]" title={row.name_zh || row.template_code}>
+                      <div className="max-w-[88px] truncate 2xl:max-w-[260px]" title={row.name_zh || row.template_code}>
                         {row.name_zh || row.template_code}
                       </div>
                       {row.name_en ? (
-                        <div className="max-w-[108px] truncate text-[11px] text-zinc-500 2xl:max-w-[260px]" title={row.name_en}>{row.name_en}</div>
+                        <div className="max-w-[88px] truncate text-[11px] text-zinc-500 2xl:max-w-[260px]" title={row.name_en}>{row.name_en}</div>
                       ) : null}
                     </td>
-                    <td className="whitespace-nowrap px-3 py-2 text-zinc-300">
-                      {typePair ? tr(typePair[0], typePair[1]) : (row.resource_type || '—')}
+                    <td className="px-3 py-2 text-zinc-300">
+                      {/* The type name is the widest untruncated text column in
+                          English ("Tunnel device" vs 隧道机电) and it was what
+                          pushed the table past 998px at 1280. Capped like the
+                          other free-text columns, whole value on hover. */}
+                      <div
+                        className="max-w-[96px] truncate 2xl:max-w-[180px]"
+                        title={typePair ? tr(typePair[0], typePair[1]) : (row.resource_type || '')}
+                      >
+                        {typePair ? tr(typePair[0], typePair[1]) : (row.resource_type || '—')}
+                      </div>
                     </td>
-                    <td className="whitespace-nowrap px-3 py-2"><LevelChip level={row.level_code} /></td>
+                    {/* Compact chip: the code plus its colour, full label on hover. */}
+                    <td className="whitespace-nowrap px-3 py-2"><LevelChip level={row.level_code} compact /></td>
                     <td className="px-3 py-2 font-mono text-[11px] text-zinc-400">
-                      <div className="max-w-[92px] truncate 2xl:max-w-[160px]" title={row.metric_name}>{row.metric_name || '—'}</div>
+                      <div className="max-w-[76px] truncate 2xl:max-w-[160px]" title={row.metric_name}>{row.metric_name || '—'}</div>
                     </td>
                     {/* The expression is the one column an operator must be able
                         to read in full, so it truncates with the whole value on
                         hover rather than widening the table. */}
                     <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
-                      <div className="max-w-[148px] truncate 2xl:max-w-[320px]" title={row.expr_template}>{row.expr_template}</div>
+                      <div className="max-w-[112px] truncate 2xl:max-w-[320px]" title={row.expr_template}>{row.expr_template}</div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-xs">
                       <span className={row.enabled ? 'text-emerald-300' : 'text-zinc-500'}>

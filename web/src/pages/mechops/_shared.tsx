@@ -37,12 +37,26 @@ const levelTone: Record<string, string> = {
   P4: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
 };
 
-export function LevelChip({ level }: { level: string }) {
+/**
+ * LevelChip renders the alert level. `compact` keeps only the level code and
+ * moves the word («P2 严重» / «P2 Major») into the title.
+ *
+ * The nine-column rule-template table needs it: at 1280px the English chip
+ * «P1 Critical» costs ~37px more than the Chinese one, and that alone decided
+ * whether the table fitted. The colour already encodes the level and the code
+ * is the identifier, so slimming the chip costs no meaning — the word stays on
+ * hover. The default (full label) is unchanged for every other mechops page.
+ */
+export function LevelChip({ level, compact = false }: { level: string; compact?: boolean }) {
   const { tr } = useI18n();
   const pair = LEVEL_LABELS[level] ?? [level, level];
+  const full = tr(pair[0], pair[1]);
   return (
-    <span className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]', levelTone[level] ?? levelTone.P3)}>
-      {tr(pair[0], pair[1])}
+    <span
+      className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]', levelTone[level] ?? levelTone.P3)}
+      title={compact ? full : undefined}
+    >
+      {compact ? level : full}
     </span>
   );
 }

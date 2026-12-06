@@ -133,12 +133,12 @@ func TestRuleTemplatePatchPersistsEveryEditableColumn(t *testing.T) {
 	if got.MetricName != "cam_stream_up_v2" {
 		t.Errorf("metric_name = %q, want cam_stream_up_v2", got.MetricName)
 	}
-	if want := `cam_stream_up{section_code=~".*"} == 0`; got.ExprTemplate != `cam_stream_up{section_code=~"{{section_code}}"} == 0` {
-		// The stored column keeps the template form; only the compiled rule is
-		// normalised. Assert the raw value so a future "normalise on save"
-		// change cannot silently destroy the placeholder.
-		t.Errorf("expr_template = %q, want the placeholder form %q", got.ExprTemplate, tpl.ExprTemplate)
-		_ = want
+	// The stored column keeps the template form; only the compiled rule is
+	// normalised. Assert the raw value so a future "normalise on save" change
+	// cannot silently destroy the placeholder.
+	const wantExpr = `cam_stream_up{section_code=~"{{section_code}}"} == 0`
+	if got.ExprTemplate != wantExpr {
+		t.Errorf("expr_template = %q, want %q", got.ExprTemplate, wantExpr)
 	}
 	if got.DebounceSeconds != 120 {
 		t.Errorf("debounce_seconds = %d, want 120", got.DebounceSeconds)

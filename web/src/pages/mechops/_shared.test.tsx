@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { blockState, emptyReasonFor, isForbidden, relativeTime } from './_shared';
+import { render } from '@testing-library/react';
+import { LevelChip, blockState, emptyReasonFor, isForbidden, relativeTime } from './_shared';
 
 // relativeTime feeds the alert feeds on /mechops/alerts, /mechops/overview and
 // /mechops/screen. The units used to be hard-coded Chinese, so switching the UI
@@ -99,5 +100,32 @@ describe('mechops block-state helpers', () => {
     // A first load that has not finished yet must not be labelled "no matches",
     // which is what `rows.length === 0 && !loading` used to do on the table.
     expect(blockState({ error: null, rowCount: 0, loading: true, hasFilters: true })).toBe('loading');
+  });
+});
+
+// LevelChip's `compact` mode exists for the nine-column rule-template table:
+// at 1280px the English chip «P1 Critical» is ~37px wider than the Chinese one
+// and that alone decided whether the table fitted. Compact keeps the code and
+// the colour and moves the word into the title, so nothing is lost on hover.
+describe('mechops LevelChip', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('keeps the full label by default so other pages are unchanged', () => {
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    const { container } = render(<LevelChip level="P2" />);
+    const chip = container.firstElementChild as HTMLElement;
+    expect(chip.textContent).toBe('P2 严重');
+    expect(chip.getAttribute('title')).toBeNull();
+  });
+
+  it('shows only the code plus the full label as title when compact', () => {
+    localStorage.setItem('ongrid-locale', 'en-US');
+    const { container } = render(<LevelChip level="P1" compact />);
+    const chip = container.firstElementChild as HTMLElement;
+    expect(chip.textContent).toBe('P1');
+    // The word is still available, just not as width.
+    expect(chip.getAttribute('title')).toBe('P1 Critical');
   });
 });
