@@ -214,8 +214,12 @@ func TestPermissionsMePayload(t *testing.T) {
 			}
 			var p payload
 			got.JSON(t, &p)
-			if len(p.Menu) != 10 {
-				t.Fatalf("menu items = %d, want 10", len(p.Menu))
+			// 12 entries: the ten original pages plus /mechops/sites and
+			// /mechops/rules, which the SPA sidebar already linked to while
+			// /permissions/me still omitted them (so those two entries could
+			// never be filtered and the client had to guess).
+			if len(p.Menu) != 12 {
+				t.Fatalf("menu items = %d, want 12", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {
@@ -223,6 +227,28 @@ func TestPermissionsMePayload(t *testing.T) {
 				}
 				if !contains(fixtures.ObjActs, m.ObjAct) {
 					t.Fatalf("menu %s gates on unknown obj:act %q", m.Key, m.ObjAct)
+				}
+			}
+			// The two late entries must be present with the same obj:act their
+			// route guard evaluates (routes.go: sites → mechops:sites:list,
+			// rule-templates → mechops:alerts:list). A path the payload omits
+			// is a menu entry the SPA cannot gate at all.
+			for path, wantObjAct := range map[string]string{
+				"/mechops/sites": "mechops:sites:list",
+				"/mechops/rules": "mechops:alerts:list",
+			} {
+				found := false
+				for _, m := range p.Menu {
+					if m.Path != path {
+						continue
+					}
+					found = true
+					if m.ObjAct != wantObjAct {
+						t.Fatalf("menu %s gates on %q, want %q", path, m.ObjAct, wantObjAct)
+					}
+				}
+				if !found {
+					t.Fatalf("menu is missing %s", path)
 				}
 			}
 			if len(p.Objs) != tc.wantObjs {
