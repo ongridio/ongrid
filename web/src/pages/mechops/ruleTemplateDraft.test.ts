@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import type { RuleTemplate } from '@/api/mechops';
 import {
-  bodyFromDraft, draftFromTemplate, emptyDraft, exprPlaceholderIssue, jsonIssue,
-  previewBodyFromDraft, validateDraft, windowIssue,
+  FROZEN_FIELDS, PATCHABLE_FIELDS, bodyFromDraft, draftFromTemplate, emptyDraft,
+  exprPlaceholderIssue, isFrozen, isPatchable, jsonIssue, previewBodyFromDraft,
+  validateDraft, windowIssue,
 } from './ruleTemplateDraft';
+
+/** The six columns that are stored but never reach a compiled rule. */
+const FROZEN_KEYS = [
+  'condition_json',
+  'eval_window_seconds',
+  'join_mode',
+  'suppress_key',
+  'scope_type',
+  'default_actions_json',
+] as const;
 
 // 这些断言直接锁住后端的编译与 PATCH 契约，和界面无关：
 //   * biz/mechops/rule_compile.go NormalizeExpr —— 两种占位符
@@ -36,6 +47,23 @@ const STORED: RuleTemplate = {
   enabled: true,
   version: 2,
 };
+
+describe('frozen vs patchable fields', () => {
+  it('freezes exactly the six metadata columns, keeping for_duration patchable', () => {
+    expect([...FROZEN_FIELDS].sort()).toEqual([...FROZEN_KEYS].sort());
+    // for_duration_seconds 是七个里唯一有业务价值、未来可能实现的窗口，保留可编辑。
+    expect(isFrozen('for_duration_seconds')).toBe(false);
+    expect(isPatchable('for_duration_seconds')).toBe(true);
+  });
+
+  it('never lists a frozen field as patchable', () => {
+    for (const key of FROZEN_KEYS) {
+      expect(isFrozen(key)).toBe(true);
+      expect(isPatchable(key)).toBe(false);
+      expect(PATCHABLE_FIELDS).not.toContain(key);
+    }
+  });
+});
 
 describe('exprPlaceholderIssue', () => {
   it('accepts both legal matcher forms', () => {
@@ -136,57 +164,70 @@ describe('validateDraft', () => {
     expect(validateDraft(draft, 'update').template_code).toBeUndefined();
   });
 
-  it('reports every failing field at once', () => {
+  it('reports every failing editable field at once', () => {
     const draft = {
       ...emptyDraft(),
       template_code: '',
       expr_template: 'fan_running{{oops}}',
-      eval_window_seconds: '30',
+      // for_duration 仍可编辑且仍按 0 或 60..86400 校验（eval_window 已只读、不再校验）。
+      for_duration_seconds: '30',
       notify_channel_ids_json: '{"a":1}',
     };
     const issues = validateDraft(draft, 'create');
     expect(issues.template_code).toBe('template-code-required');
     expect(issues.expr_template).toBe('expr-placeholder');
-    expect(issues.eval_window_seconds).toBe('window-range');
+    expect(issues.for_duration_seconds).toBe('window-range');
     expect(issues.notify_channel_ids_json).toBe('json-array');
+  });
+
+  it('never validates a frozen field, so a legacy stored value cannot block save', () => {
+    // 只读字段直接回显库里的值：即便历史数据不合规（例如 condition_json 是数组、
+    // eval_window 是 30），也没有输入框能改它，报错只会把保存键永久按死。
+    const draft = {
+      ...draftFromTemplate(STORED),
+      condition_json: '[]',
+      eval_window_seconds: '30',
+      default_actions_json: '{}',
+    };
+    expect(validateDraft(draft, 'update')).toEqual({});
   });
 });
 
 describe('bodyFromDraft', () => {
-  it('sends the whole template on create', () => {
+  it('sends the editable template on create and omits every frozen field', () => {
     const body = bodyFromDraft(draftFromTemplate(STORED), 'create');
     expect(body.template_code).toBe('tunnel_fan_fault');
     expect(body.resource_type).toBe('tunnel_device');
-    expect(body.condition_json).toBe('{"for":"5m"}');
-    expect(body.eval_window_seconds).toBe(300);
-    expect(body.join_mode).toBe('all');
-    expect(body.scope_type).toBe('global');
-    expect(body.default_actions_json).toBe('[]');
+    // for_duration 是可编辑的，新建时照常发送（让提前录入的值落库）。
+    expect(body.for_duration_seconds).toBe(120);
+    expect(body.debounce_seconds).toBe(60);
+    // 六个冻结字段一个都不发，交给 SaveRuleTemplate 的默认值。
+    for (const frozen of FROZEN_KEYS) {
+      expect(frozen in body).toBe(false);
+    }
     // SaveRuleTemplate pins enabled=true ("bool zero value == omitted; create
     // enables"), so sending it could only mislead a reader of the request log.
     expect('enabled' in body).toBe(false);
   });
 
-  it('sends every editable column on update, dropping only the two identity columns', () => {
+  it('sends every editable column on update, dropping identity and frozen fields', () => {
     const body = bodyFromDraft(draftFromTemplate(STORED), 'update');
     expect(body.name_zh).toBe('射流风机故障');
     expect(body.name_en).toBe('Jet fan fault');
     expect(body.level_code).toBe('P2');
     expect(body.metric_name).toBe('fan_running');
     expect(body.expr_template).toBe(STORED.expr_template);
-    expect(body.condition_json).toBe('{"for":"5m"}');
-    expect(body.eval_window_seconds).toBe(300);
     expect(body.for_duration_seconds).toBe(120);
     expect(body.debounce_seconds).toBe(60);
-    expect(body.join_mode).toBe('all');
-    expect(body.suppress_key).toBe('tunnel_device:tunnel_fan_fault');
-    expect(body.scope_type).toBe('global');
     expect(body.notify_channel_ids_json).toBe('[1]');
     expect(body.annotations_json).toBe('{}');
     expect(body.runbook_ref).toBe('docs/runbook/fan.md');
-    expect(body.default_actions_json).toBe('[]');
     expect(body.enabled).toBe(true);
 
+    // 只读字段不出现在请求里：界面上改不了，请求里带着就是另一种不一致。
+    for (const frozen of FROZEN_KEYS) {
+      expect(frozen in body).toBe(false);
+    }
     // 规则身份：template_code 变成 alert_rules.rule_key，resource_type 决定
     // 指标归属；后端即使收到也会忽略，前端干脆不发。
     for (const dropped of ['template_code', 'resource_type', 'mapped_severity'] as const) {
@@ -194,12 +235,12 @@ describe('bodyFromDraft', () => {
     }
   });
 
-  it('carries an explicit zero window so the operator can turn a window off', () => {
-    // 0 是合法配置（validateTemplateWindows：0 或 60..86400），所以必须出现在
-    // 请求体里；省略就等于「改不回 0」，这正是修掉的坑。
-    const body = bodyFromDraft({ ...draftFromTemplate(STORED), eval_window_seconds: '0' }, 'update');
-    expect(body.eval_window_seconds).toBe(0);
-    expect('eval_window_seconds' in body).toBe(true);
+  it('carries an explicit zero for_duration so the operator can turn it off', () => {
+    // 0 是合法配置（validateTemplateWindows：0 或 60..86400），且 for_duration 仍
+    // 可编辑，所以它必须出现在请求体里；省略就等于「改不回 0」。
+    const body = bodyFromDraft({ ...draftFromTemplate(STORED), for_duration_seconds: '0' }, 'update');
+    expect(body.for_duration_seconds).toBe(0);
+    expect('for_duration_seconds' in body).toBe(true);
   });
 
   it('carries an explicit empty string so a column can be cleared', () => {
@@ -228,12 +269,12 @@ describe('bodyFromDraft', () => {
 });
 
 describe('previewBodyFromDraft', () => {
-  it('only carries the columns previewRuleTemplate merges', () => {
+  it('only carries the columns previewRuleTemplate merges, skipping the frozen eval window', () => {
     const body = previewBodyFromDraft(draftFromTemplate(STORED));
+    // eval_window_seconds 是只读冻结字段，预览处理器本就保留库里那行，不必覆盖。
     expect(Object.keys(body).sort()).toEqual([
       'annotations_json',
       'debounce_seconds',
-      'eval_window_seconds',
       'expr_template',
       'for_duration_seconds',
       'level_code',

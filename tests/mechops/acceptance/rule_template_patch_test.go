@@ -321,6 +321,104 @@ func TestRuleTemplatePatchCannotClearRequiredColumns(t *testing.T) {
 	}
 }
 
+// seedLegacyEvalWindow writes an out-of-range eval_window_seconds straight into
+// the row, bypassing the API. Create would 400 on it, so this is the only way to
+// simulate a value stored before the window semantics tightened — exactly the
+// legacy data that must not block an unrelated update.
+func (h *harness) seedLegacyEvalWindow(t *testing.T, id uint64, value int) {
+	t.Helper()
+	if err := h.DB.Model(&mechops.RuleTemplate{}).Where("id = ?", id).
+		Update("eval_window_seconds", value).Error; err != nil {
+		t.Fatalf("seed legacy eval_window_seconds=%d: %v", value, err)
+	}
+	if got := h.loadTemplate(t, id).EvalWindowSeconds; got != value {
+		t.Fatalf("precondition: eval_window_seconds = %d, want %d", got, value)
+	}
+}
+
+// TestRuleTemplatePatchAllowsUpdateOnLegacyInvalidWindow is the regression this
+// change exists for.
+//
+// The eval / for windows are read-only in the editor now, so a legacy illegal
+// value (eval_window_seconds=30) can never be sent by the browser. Validating
+// the whole merged row would 400 an update that only touched name_zh, blaming a
+// column the operator did not change — "save looks possible, actually fails",
+// which is worse than the original "save is disabled". Update must succeed and
+// leave the legacy value exactly as it was.
+func TestRuleTemplatePatchAllowsUpdateOnLegacyInvalidWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyEvalWindow(t, tpl.ID, 30)
+
+	got := h.do(http.MethodPatch, ruleTemplatePatchPath(tpl.ID), map[string]any{
+		"name_zh": "改名不碰窗口",
+	}, super)
+	if got.Status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (an unrelated update must not be blocked by a legacy window; body %s)", got.Status, got.Body)
+	}
+
+	row := h.loadTemplate(t, tpl.ID)
+	if row.NameZh != "改名不碰窗口" {
+		t.Errorf("name_zh = %q, want 改名不碰窗口", row.NameZh)
+	}
+	if row.EvalWindowSeconds != 30 {
+		t.Errorf("eval_window_seconds = %d, want the untouched legacy 30 (must not be corrected or cleared)", row.EvalWindowSeconds)
+	}
+}
+
+// TestRuleTemplatePatchStillRejectsNewIllegalWindow is the other half: skipping
+// validation for UNTOUCHED windows must not open a hole for a value the patch
+// actually writes. A newly supplied 45s window is still a 400 and writes nothing.
+func TestRuleTemplatePatchStillRejectsNewIllegalWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyEvalWindow(t, tpl.ID, 30)
+
+	got := h.do(http.MethodPatch, ruleTemplatePatchPath(tpl.ID), map[string]any{
+		"eval_window_seconds": 45,
+	}, super)
+	if got.Status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a newly supplied 45s window (body %s)", got.Status, got.Body)
+	}
+	if row := h.loadTemplate(t, tpl.ID); row.EvalWindowSeconds != 30 {
+		t.Errorf("eval_window_seconds = %d, want the legacy 30 (a rejected patch must not write)", row.EvalWindowSeconds)
+	}
+}
+
+// TestRuleTemplatePatchCanRepairLegacyInvalidWindow: a legal value supplied by
+// the patch is written, so the operator can fix the legacy row once (e.g. from a
+// future editor or API client). 100 is inside 60..86400.
+func TestRuleTemplatePatchCanRepairLegacyInvalidWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyEvalWindow(t, tpl.ID, 30)
+
+	h.patchTemplate(t, tpl.ID, map[string]any{"eval_window_seconds": 100})
+
+	if row := h.loadTemplate(t, tpl.ID); row.EvalWindowSeconds != 100 {
+		t.Errorf("eval_window_seconds = %d, want 100 (a legal patch repairs the legacy value)", row.EvalWindowSeconds)
+	}
+}
+
+// TestRuleTemplateCreateStillValidatesWindows pins CREATE: the preview/compile
+// leniency and the per-field PATCH leniency are scoped to their paths. A
+// brand-new template may not be created with ANY out-of-range window — the
+// write path (SaveRuleTemplate) validates all three.
+func TestRuleTemplateCreateStillValidatesWindows(t *testing.T) {
+	for _, col := range []string{"eval_window_seconds", "for_duration_seconds", "debounce_seconds"} {
+		t.Run(col, func(t *testing.T) {
+			h := newHarness(t)
+			body := baseTemplate()
+			body[col] = 30
+
+			got := h.do(http.MethodPost, "/v1/mechops/rule-templates", body, super)
+			if got.Status != http.StatusBadRequest {
+				t.Fatalf("create with %s=30: status = %d, want 400 (body %s)", col, got.Status, got.Body)
+			}
+		})
+	}
+}
+
 // TestRuleTemplatePatchClearsJSONColumnsWithEmptyString checks the normalisation
 // path: an empty JSON column would otherwise be written verbatim and blow up
 // the first consumer that calls json.Unmarshal on it.
@@ -352,5 +450,116 @@ func TestRuleTemplatePatchClearsJSONColumnsWithEmptyString(t *testing.T) {
 	}
 	if row.ConditionJSON != "{}" {
 		t.Errorf("condition_json = %q, want {} after clearing", row.ConditionJSON)
+	}
+}
+
+// seedLegacyWindow writes an out-of-range value for one window column straight
+// into the row, bypassing the API (create would 400 on it). It simulates data
+// stored before the window semantics tightened.
+func (h *harness) seedLegacyWindow(t *testing.T, id uint64, column string, value int) {
+	t.Helper()
+	if err := h.DB.Model(&mechops.RuleTemplate{}).Where("id = ?", id).
+		Update(column, value).Error; err != nil {
+		t.Fatalf("seed legacy %s=%d: %v", column, value, err)
+	}
+}
+
+// compileExprFor reads back the expr a preview produces for one stored template.
+func (h *harness) previewExpr(t *testing.T, id uint64, body map[string]any) (int, string) {
+	t.Helper()
+	got := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(id)+"/preview", body, super)
+	if got.Status != http.StatusOK {
+		return got.Status, ""
+	}
+	var compiled map[string]any
+	got.JSON(t, &compiled)
+	expr, _ := compiled["expr"].(string)
+	return got.Status, expr
+}
+
+// TestRuleTemplatePreviewAllowsLegacyInvalidEvalWindow is the preview half of
+// the deadlock fix. eval_window_seconds never reaches the compiled rule (QA: the
+// compile output is identical with eval=30), and it is read-only in the editor,
+// so a legacy 30 must not turn Preview into a 400 on a column the operator
+// cannot edit. Preview succeeds and produces the normal, normalised expr.
+func TestRuleTemplatePreviewAllowsLegacyInvalidEvalWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyWindow(t, tpl.ID, "eval_window_seconds", 30)
+
+	got := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/preview", map[string]any{}, super)
+	t.Logf("dirty stored eval=30, body {} -> %d %s", got.Status, got.Body)
+	if got.Status != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200 (eval=30 is metadata, not compiled)", got.Status)
+	}
+	var compiled map[string]any
+	got.JSON(t, &compiled)
+	const wantExpr = `cam_stream_up{site_code=~".*"} == 0`
+	if expr, _ := compiled["expr"].(string); expr != wantExpr {
+		t.Errorf("expr = %q, want %q", expr, wantExpr)
+	}
+}
+
+// TestRuleTemplateInstantiateAllowsLegacyInvalidEvalWindow is the instantiate
+// half: a legacy illegal eval must not stop the row from being dispatched, and
+// generated_rule_id must be back-filled.
+func TestRuleTemplateInstantiateAllowsLegacyInvalidEvalWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyWindow(t, tpl.ID, "eval_window_seconds", 30)
+	if row := h.loadTemplate(t, tpl.ID); row.GeneratedRuleID != nil {
+		t.Fatalf("precondition: generated_rule_id = %v, want nil before instantiate", *row.GeneratedRuleID)
+	}
+
+	got := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/instantiate", nil, super)
+	if got.Status != http.StatusOK {
+		t.Fatalf("instantiate status = %d, want 200 (eval=30 is metadata; body %s)", got.Status, got.Body)
+	}
+	if row := h.loadTemplate(t, tpl.ID); row.GeneratedRuleID == nil {
+		t.Error("generated_rule_id = nil, want it back-filled after instantiate")
+	}
+}
+
+// TestRuleTemplatePreviewRejectsExplicitIllegalEvalWindow is the other side of
+// the line: eval_window_seconds never reaches the compiled rule, but when the
+// preview BODY explicitly sets an illegal 30 the operator is actively submitting
+// bad input — that must be a 400. Contrast with
+// TestRuleTemplatePreviewAllowsLegacyInvalidEvalWindow, where the dirty 30 is
+// only in the stored row and the body does not touch it.
+func TestRuleTemplatePreviewRejectsExplicitIllegalEvalWindow(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate()) // stored eval = 300 (clean)
+
+	got := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/preview",
+		map[string]any{"eval_window_seconds": 30}, super)
+	t.Logf("explicit eval=30 in body -> %d %s", got.Status, got.Body)
+	if got.Status != http.StatusBadRequest {
+		t.Fatalf("preview with explicit eval_window_seconds=30: status = %d, want 400 (body %s)", got.Status, got.Body)
+	}
+}
+
+// TestRuleTemplatePreviewAllowsLegacyInvalidForDuration: for_duration is metadata
+// too, so a legacy 45 must not block preview either.
+func TestRuleTemplatePreviewAllowsLegacyInvalidForDuration(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyWindow(t, tpl.ID, "for_duration_seconds", 45)
+
+	if status, _ := h.previewExpr(t, tpl.ID, map[string]any{}); status != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200 (for_duration=45 is metadata, not compiled)", status)
+	}
+}
+
+// TestRuleTemplatePreviewRejectsLegacyInvalidDebounce is the guard the other
+// direction: debounce_seconds DOES reach the compiled rule (notify_window_seconds),
+// so an out-of-range 30 must still be refused on preview.
+func TestRuleTemplatePreviewRejectsLegacyInvalidDebounce(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.seedLegacyWindow(t, tpl.ID, "debounce_seconds", 30)
+
+	status, _ := h.previewExpr(t, tpl.ID, map[string]any{})
+	if status != http.StatusBadRequest {
+		t.Fatalf("preview status = %d, want 400 (debounce=30 would emit notify_window_seconds=30)", status)
 	}
 }

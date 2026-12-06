@@ -27,6 +27,19 @@ var placeholderAnywhere = regexp.MustCompile(`\{\{[a-zA-Z0-9_]+\}\}`)
 // The only transformation applied to ExprTemplate is the restricted
 // placeholder normalisation ({{site_code}} / {{section_code}} -> .*). No
 // window wrapping, no aggregation injection, no AST rewriting.
+//
+// Window validation here is scoped to the ONE window that actually reaches the
+// compiled rule: debounce_seconds becomes notify_window_seconds (and its
+// min-fires), so an out-of-range debounce is refused. eval_window_seconds and
+// for_duration_seconds are metadata that never enter the output, so Compile
+// does NOT validate them — a legacy out-of-range value (e.g. eval=30 written
+// before those fields were frozen) must not turn preview/instantiate into a 400
+// on a column the operator cannot edit. Their range check lives at the call
+// sites instead: SaveRuleTemplate validates all three on create,
+// UpdateRuleTemplate validates the windows a patch writes, and
+// PreviewRuleTemplate validates a window the request body explicitly sets — so
+// a NEW illegal value is always refused, while an untouched legacy value never
+// blocks an unrelated operation.
 func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
 	code := strings.TrimSpace(t.TemplateCode)
 	if code == "" {
@@ -42,7 +55,9 @@ func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
 	if err != nil {
 		return mechops.CompiledRule{}, err
 	}
-	if err := validateTemplateWindows(t); err != nil {
+	// Only the debounce window reaches the output (notify_window_seconds), so it
+	// is the only window Compile validates.
+	if err := validateWindow("debounce_seconds", t.DebounceSeconds); err != nil {
 		return mechops.CompiledRule{}, err
 	}
 
@@ -120,28 +135,63 @@ func NormalizeExpr(raw string) (string, error) {
 	return out, nil
 }
 
-// validateTemplateWindows enforces "0 or 60..86400" for the two metadata
-// windows and the debounce value (HLD 5.1.10.1 steps 3-4).
+// validateWindow enforces "0 or 60..86400" for one window column. 0 is a legal
+// "this window is off"; anything else must sit in the closed 60..86400 range.
+func validateWindow(name string, v int) error {
+	if v == 0 {
+		return nil
+	}
+	if v < 60 || v > 86400 {
+		return invalid("%s must be 0 or within 60..86400", name)
+	}
+	return nil
+}
+
+// validateTemplateWindows enforces "0 or 60..86400" for all three windows. It
+// is the whole-row gate used on CREATE (SaveRuleTemplate) so a brand-new
+// template can never store an out-of-range value. Compile no longer calls it —
+// Compile only guards the debounce window it actually emits — and the PATCH
+// path validates only the windows it writes (see UpdateRuleTemplate). The two
+// read-only metadata windows (eval/for) are therefore admitted when they are
+// only being carried, not written.
 func validateTemplateWindows(t mechops.RuleTemplate) error {
 	for name, v := range map[string]int{
-		"eval_window_seconds":   t.EvalWindowSeconds,
-		"for_duration_seconds":  t.ForDurationSeconds,
-		"debounce_seconds":      t.DebounceSeconds,
+		"eval_window_seconds":  t.EvalWindowSeconds,
+		"for_duration_seconds": t.ForDurationSeconds,
+		"debounce_seconds":     t.DebounceSeconds,
 	} {
-		if v == 0 {
-			continue
-		}
-		if v < 60 || v > 86400 {
-			return invalid("%s must be 0 or within 60..86400", name)
+		if err := validateWindow(name, v); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// Preview returns the compiled rule for an unsaved template edit. It reuses
-// Compile so preview ≡ instantiate by construction.
-func (s *Service) PreviewRuleTemplate(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
-	return Compile(t)
+// PreviewRuleTemplate compiles an unsaved edit: the stored template (merged)
+// with the request body's overrides applied. It reuses Compile so preview ≡
+// instantiate by construction, but adds one guard Compile cannot see.
+//
+// The request body's window semantics (handler_alert_order.go) are "override if
+// non-zero", so a non-zero value in `overrides` is exactly "the operator
+// explicitly supplied this window". eval_window_seconds / for_duration_seconds
+// never reach the compiled rule, but an explicit illegal value in the body is
+// the operator actively submitting bad input and must be refused (SRS #19 ③).
+// A stored legacy value the request did not touch (overrides == 0) is NOT
+// validated — it is unrelated to this preview and would otherwise deadlock a
+// template the read-only editor forbids editing. debounce_seconds is validated
+// by Compile on the merged row instead, because it does reach the output.
+func (s *Service) PreviewRuleTemplate(merged, overrides mechops.RuleTemplate) (mechops.CompiledRule, error) {
+	if overrides.EvalWindowSeconds != 0 {
+		if err := validateWindow("eval_window_seconds", overrides.EvalWindowSeconds); err != nil {
+			return mechops.CompiledRule{}, err
+		}
+	}
+	if overrides.ForDurationSeconds != 0 {
+		if err := validateWindow("for_duration_seconds", overrides.ForDurationSeconds); err != nil {
+			return mechops.CompiledRule{}, err
+		}
+	}
+	return Compile(merged)
 }
 
 // CompiledRuleJSON is the JSON shape returned by preview / instantiate.
@@ -151,21 +201,21 @@ func CompiledRuleJSON(c mechops.CompiledRule) map[string]any {
 	_ = json.Unmarshal([]byte(c.LabelsJSON), &labels)
 	_ = json.Unmarshal([]byte(c.AnnotationsJSON), &annotations)
 	return map[string]any{
-		"rule_key":                 c.RuleKey,
-		"kind":                     c.Kind,
-		"name":                     c.Name,
-		"source_type":              c.SourceType,
-		"join_mode":                c.JoinMode,
-		"expr":                     c.Expr,
-		"conditions_json":          cond,
-		"severity":                 c.Severity,
-		"labels_json":              labels,
-		"annotations_json":         annotations,
-		"notify_channel_ids_json":  c.NotifyChannelIDsJSON,
-		"notify_window_seconds":    c.NotifyWindowSeconds,
-		"notify_min_fires":         c.NotifyMinFires,
-		"scope_type":               c.ScopeType,
-		"enabled":                  c.Enabled,
-		"runbook_url":              c.RunbookURL,
+		"rule_key":                c.RuleKey,
+		"kind":                    c.Kind,
+		"name":                    c.Name,
+		"source_type":             c.SourceType,
+		"join_mode":               c.JoinMode,
+		"expr":                    c.Expr,
+		"conditions_json":         cond,
+		"severity":                c.Severity,
+		"labels_json":             labels,
+		"annotations_json":        annotations,
+		"notify_channel_ids_json": c.NotifyChannelIDsJSON,
+		"notify_window_seconds":   c.NotifyWindowSeconds,
+		"notify_min_fires":        c.NotifyMinFires,
+		"scope_type":              c.ScopeType,
+		"enabled":                 c.Enabled,
+		"runbook_url":             c.RunbookURL,
 	}
 }

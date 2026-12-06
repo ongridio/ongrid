@@ -104,7 +104,6 @@ func TestCompileRejectsBadInput(t *testing.T) {
 		{"empty expr", func(t *mechops.RuleTemplate) { t.ExprTemplate = "" }},
 		{"bad level", func(t *mechops.RuleTemplate) { t.LevelCode = "P9" }},
 		{"debounce below floor", func(t *mechops.RuleTemplate) { t.DebounceSeconds = 30 }},
-		{"eval window above ceiling", func(t *mechops.RuleTemplate) { t.EvalWindowSeconds = 90000 }},
 		{"placeholder in metric name", func(t *mechops.RuleTemplate) {
 			t.ExprTemplate = `mechops_{{site_code}}_online == 0`
 		}},
@@ -117,6 +116,44 @@ func TestCompileRejectsBadInput(t *testing.T) {
 				t.Fatal("expected an error")
 			}
 		})
+	}
+}
+
+// TestCompileIgnoresMetadataWindows pins the split that fixed the preview /
+// instantiate deadlock.
+//
+// eval_window_seconds and for_duration_seconds are metadata that never reach the
+// compiled rule — the output is byte-identical to a clean template (this is the
+// property QA verified with DeepEqual). So Compile must tolerate a legacy
+// out-of-range value for them instead of 400-ing preview/instantiate on a
+// read-only column. The write path (validateTemplateWindows) still refuses them,
+// so a NEW illegal value can never be stored. debounce_seconds is the one window
+// Compile still validates, because it becomes notify_window_seconds.
+func TestCompileIgnoresMetadataWindows(t *testing.T) {
+	clean, err := Compile(baseTemplate())
+	if err != nil {
+		t.Fatalf("Compile clean: %v", err)
+	}
+
+	dirty := baseTemplate()
+	dirty.EvalWindowSeconds = 30
+	dirty.ForDurationSeconds = 45
+	got, err := Compile(dirty)
+	if err != nil {
+		t.Fatalf("Compile with dirty eval/for windows: %v (metadata windows must not be validated)", err)
+	}
+	if got != clean {
+		t.Fatalf("dirty eval/for changed the compiled rule:\n dirty %+v\n clean %+v", got, clean)
+	}
+
+	if err := validateTemplateWindows(dirty); err == nil {
+		t.Fatal("validateTemplateWindows must still reject an out-of-range eval/for window (write path)")
+	}
+
+	dirtyDebounce := baseTemplate()
+	dirtyDebounce.DebounceSeconds = 30
+	if _, err := Compile(dirtyDebounce); err == nil {
+		t.Fatal("Compile must reject an out-of-range debounce_seconds (it becomes notify_window_seconds)")
 	}
 }
 

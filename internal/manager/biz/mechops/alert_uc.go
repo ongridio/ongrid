@@ -54,6 +54,13 @@ func (s *Service) SaveRuleTemplate(ctx context.Context, actorID uint64, in *mech
 	in.AnnotationsJSON = jsonOrEmpty(in.AnnotationsJSON)
 	in.DefaultActionsJSON = jsonOrEmptyArray(in.DefaultActionsJSON)
 	in.ConditionJSON = jsonOrEmpty(in.ConditionJSON)
+	// CREATE validates all three windows here. Compile no longer does (it only
+	// guards the debounce it emits), so this is what stops a brand-new template
+	// from storing an out-of-range eval/for window. The PATCH path validates
+	// only the windows a patch actually writes.
+	if err := validateTemplateWindows(*in); err != nil {
+		return nil, err
+	}
 	if _, err := Compile(*in); err != nil {
 		return nil, err
 	}
@@ -132,9 +139,20 @@ type RuleTemplatePatch struct {
 // plus the debounce window were previously read out of the body and thrown
 // away, so a 200 response could leave the row untouched.
 //
-// Validation is unchanged: Compile still runs on the merged row, so
-// validateTemplateWindows (0 or 60..86400), the placeholder rules in
-// NormalizeExpr and the level-code check all still gate the write.
+// Window validation is scoped to the windows THIS patch writes. The eval / for
+// windows are read-only in the editor, so a legacy stored value (e.g.
+// eval_window_seconds=30 from before the field was frozen) can never be resent
+// by the client; validating the merged row against it would 400 an update that
+// only touched name_zh, blaming a column the operator did not change. So the
+// eval / for windows are checked here only when the patch carries them
+// (`!= nil`). The debounce window is different — it is editable AND reaches the
+// compiled rule (notify_window_seconds), so Compile (called below on the merged
+// row) still gates it; a legacy illegal debounce therefore still blocks, which
+// is correct because it would otherwise emit notify_window_seconds:30.
+//
+// CREATE still validates all three windows (SaveRuleTemplate →
+// validateTemplateWindows). The expression placeholder rules and the level-code
+// check still gate the write via Compile.
 func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *RuleTemplatePatch) (*mechops.RuleTemplate, error) {
 	cur, err := s.dep.Alerts.GetRuleTemplate(ctx, id)
 	if err != nil {
@@ -214,10 +232,26 @@ func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *Rule
 	if patch.Enabled != nil && *patch.Enabled != cur.Enabled {
 		cur.Enabled = *patch.Enabled
 	}
+	// Validate the metadata windows only when this patch writes them. A value
+	// the patch leaves absent keeps whatever the row already holds (including a
+	// legacy illegal eval/for value the operator cannot edit) and must not block
+	// the write. debounce_seconds is handled by Compile below, because it is
+	// editable and actually reaches the compiled rule.
+	if patch.EvalWindowSeconds != nil {
+		if err := validateWindow("eval_window_seconds", *patch.EvalWindowSeconds); err != nil {
+			return nil, err
+		}
+	}
+	if patch.ForDurationSeconds != nil {
+		if err := validateWindow("for_duration_seconds", *patch.ForDurationSeconds); err != nil {
+			return nil, err
+		}
+	}
 	cur.Version++
-	// Compile is the validator as well as the compiler: it re-checks the level
-	// code, the placeholders and the three windows on the merged row, so a
-	// rejected patch returns 400 before anything is written.
+	// Compile re-checks the level code, the placeholders and the debounce window
+	// (the only window it emits), so a rejected patch returns 400 before anything
+	// is written. It does NOT check eval/for on the merged row — those were
+	// validated above when supplied and are otherwise carried unchanged.
 	if _, err := Compile(*cur); err != nil {
 		return nil, err
 	}
@@ -225,6 +259,17 @@ func (s *Service) UpdateRuleTemplate(ctx context.Context, id uint64, patch *Rule
 		return nil, err
 	}
 	if cur.Enabled && cur.GeneratedRuleID == nil {
+		// KNOWN DEBT (silent failure): auto-instantiate runs after the row is
+		// already written, so the PATCH has returned 200 by the time this can
+		// fail for any reason other than the (now lenient) windows — e.g. an
+		// illegal expression. The error is only logged; the HTTP response stays
+		// 200 and generated_rule_id stays nil, leaving the operator on a
+		// template the UI calls "saved" but that never got a mirror rule. This
+		// is intentionally NOT surfaced as a 4xx here: failing a field edit
+		// because the compiled rule is unrelated to that edit would be the
+		// wrong direction. Fixing it properly needs a non-fatal field in the
+		// PATCH response (currently the response body IS the RuleTemplate, so
+		// that is a contract change) — tracked as follow-up, not done here.
 		if _, err := s.InstantiateRuleTemplate(ctx, cur.ID); err != nil {
 			s.log.Warn("mechops: auto instantiate failed", "template", cur.TemplateCode, "err", err)
 		}
@@ -295,11 +340,11 @@ func (s *Service) ListAlerts(ctx context.Context, sc Scope, q IncidentQuery) ([]
 
 // AlertDetail bundles the incident with its resource and work orders.
 type AlertDetail struct {
-	Incident *IncidentRow            `json:"incident"`
-	Resource *mechops.Resource       `json:"resource,omitempty"`
-	Scope    *mechops.AlertScope     `json:"scope,omitempty"`
-	Orders   []*mechops.WorkOrder    `json:"orders"`
-	Events   []*AlertEventRow        `json:"events"`
+	Incident *IncidentRow         `json:"incident"`
+	Resource *mechops.Resource    `json:"resource,omitempty"`
+	Scope    *mechops.AlertScope  `json:"scope,omitempty"`
+	Orders   []*mechops.WorkOrder `json:"orders"`
+	Events   []*AlertEventRow     `json:"events"`
 }
 
 // GetAlert loads one incident after a domain re-check on the linked resource.

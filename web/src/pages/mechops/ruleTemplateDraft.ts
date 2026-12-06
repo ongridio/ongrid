@@ -55,16 +55,51 @@ export type RuleTemplateDraft = Record<DraftField, string> & { enabled: boolean 
 export type EditorMode = 'create' | 'update';
 
 /**
+ * FROZEN_FIELDS are the six columns that are stored on the template but change
+ * nothing about how a rule is evaluated. They are part of a frozen contract
+ * (SRS acceptance #19 / HLD 5.1.10.1): the evaluator never reads alert_rules,
+ * it re-reads the template every tick and uses only `compiled.Expr`, so editing
+ * these would look like it took effect when it cannot.
+ *
+ * The editor therefore renders them read-only in BOTH modes and never sends
+ * them: no value the operator could type would reach a running rule, and
+ * "disabled on screen but present in the request" would be its own lie. On
+ * create the manager's own defaults apply (join_mode=all, scope_type=global,
+ * condition_json={}, default_actions_json=[], eval_window=0, and suppress_key is
+ * generated as "<resource_type>:<template_code>" — see alert_uc.go line ~51 and
+ * the read-only preview shown next to that field).
+ *
+ * `for_duration_seconds` is deliberately NOT here: it is the one window with
+ * real business meaning and a plausible future, so the editor keeps it editable
+ * (allowing an early value) while flagging it as not-yet-effective.
+ */
+export const FROZEN_FIELDS: readonly DraftField[] = [
+  'condition_json',
+  'eval_window_seconds',
+  'join_mode',
+  'suppress_key',
+  'scope_type',
+  'default_actions_json',
+];
+
+const FROZEN = new Set<DraftField>(FROZEN_FIELDS);
+
+/** isFrozen reports whether a column is metadata that never affects evaluation. */
+export function isFrozen(field: DraftField): boolean {
+  return FROZEN.has(field);
+}
+
+/**
  * PATCHABLE_FIELDS is the set of columns PATCH persists.
  *
  * Read off biz/mechops/alert_uc.go RuleTemplatePatch + UpdateRuleTemplate:
- * every column the editor shows is writable except the two that form the rule's
- * identity, and data/mechops/store/alert.go UpdateRuleTemplate's Select list is
- * kept in step with this set.
+ * every column the editor lets an operator edit is writable except the two that
+ * form the rule's identity, and data/mechops/store/alert.go UpdateRuleTemplate's
+ * Select list is kept in step with this set.
  *
- * The list used to be ten entries short because the manager silently dropped
- * the rest; the fix landed with the backend change, so the form now offers all
- * of them again.
+ * The FROZEN_FIELDS are excluded on purpose: the form shows them read-only, so
+ * sending them on PATCH would persist a value the operator cannot change and
+ * that never reaches a compiled rule anyway.
  */
 export const PATCHABLE_FIELDS: readonly DraftField[] = [
   'name_zh',
@@ -72,17 +107,11 @@ export const PATCHABLE_FIELDS: readonly DraftField[] = [
   'level_code',
   'metric_name',
   'expr_template',
-  'condition_json',
-  'eval_window_seconds',
   'for_duration_seconds',
   'debounce_seconds',
-  'join_mode',
-  'suppress_key',
-  'scope_type',
   'notify_channel_ids_json',
   'annotations_json',
   'runbook_ref',
-  'default_actions_json',
 ];
 
 const PATCHABLE = new Set<DraftField>(PATCHABLE_FIELDS);
@@ -291,12 +320,17 @@ export function validateDraft(draft: RuleTemplateDraft, mode: EditorMode): Draft
   // the same key (PageEmpty-style banner copy differs by code).
   if (exprIssue) issues.expr_template = exprIssue;
 
+  // Only fields the operator can actually fix are validated. A FROZEN_FIELD is
+  // read-only and shown straight from the stored row, so flagging it here could
+  // only disable the save button for a value there is no input to correct.
   for (const field of ['eval_window_seconds', 'for_duration_seconds', 'debounce_seconds'] as const) {
+    if (isFrozen(field)) continue;
     const issue = windowIssue(draft[field]);
     if (issue) issues[field] = issue;
   }
 
   for (const [field, shape] of Object.entries(JSON_SHAPES) as [DraftField, JsonShape][]) {
+    if (isFrozen(field)) continue;
     const issue = jsonIssue(draft[field], shape);
     if (issue) issues[field] = issue;
   }
@@ -341,6 +375,10 @@ function optionalText(raw: string, mode: EditorMode): string | undefined {
  * identity (template_code becomes alert_rules.rule_key) and the manager ignores
  * them regardless.
  *
+ * The FROZEN_FIELDS are dropped in BOTH modes. The editor shows them read-only,
+ * so there is no edit to persist; on create the manager's defaults apply, and on
+ * update the stored metadata is left untouched rather than echoed back.
+ *
  * `enabled` is sent on update and omitted on create: SaveRuleTemplate pins
  * `in.Enabled = true` ("bool zero value == omitted; create enables"), so a
  * create body carrying false would be discarded, while an update that omitted
@@ -351,7 +389,7 @@ export function bodyFromDraft(
   mode: EditorMode,
 ): Partial<RuleTemplate> {
   const body: Partial<RuleTemplate> = {};
-  const honour = (field: DraftField): boolean => mode === 'create' || isPatchable(field);
+  const honour = (field: DraftField): boolean => !isFrozen(field) && (mode === 'create' || isPatchable(field));
 
   if (honour('template_code')) {
     const code = draft.template_code.trim();
@@ -381,30 +419,14 @@ export function bodyFromDraft(
     const value = optionalText(draft.expr_template, mode);
     if (value !== undefined) body.expr_template = value;
   }
-  if (honour('condition_json')) {
-    const value = optionalText(draft.condition_json, mode);
-    if (value !== undefined) body.condition_json = value;
-  }
-  if (honour('eval_window_seconds')) {
-    body.eval_window_seconds = secondsFromInput(draft.eval_window_seconds);
-  }
+  // condition_json / eval_window_seconds / join_mode / suppress_key /
+  // scope_type / default_actions_json are FROZEN_FIELDS: read-only on screen and
+  // never sent, so there is deliberately no branch for them here.
   if (honour('for_duration_seconds')) {
     body.for_duration_seconds = secondsFromInput(draft.for_duration_seconds);
   }
   if (honour('debounce_seconds')) {
     body.debounce_seconds = secondsFromInput(draft.debounce_seconds);
-  }
-  if (honour('join_mode')) {
-    const value = optionalText(draft.join_mode, mode);
-    if (value !== undefined) body.join_mode = value;
-  }
-  if (honour('suppress_key')) {
-    const value = optionalText(draft.suppress_key, mode);
-    if (value !== undefined) body.suppress_key = value;
-  }
-  if (honour('scope_type')) {
-    const value = optionalText(draft.scope_type, mode);
-    if (value !== undefined) body.scope_type = value;
   }
   if (honour('notify_channel_ids_json')) {
     const value = optionalText(draft.notify_channel_ids_json, mode);
@@ -418,10 +440,6 @@ export function bodyFromDraft(
     const value = optionalText(draft.runbook_ref, mode);
     if (value !== undefined) body.runbook_ref = value;
   }
-  if (honour('default_actions_json')) {
-    const value = optionalText(draft.default_actions_json, mode);
-    if (value !== undefined) body.default_actions_json = value;
-  }
 
   if (mode === 'update') body.enabled = draft.enabled;
   return body;
@@ -431,21 +449,19 @@ export function bodyFromDraft(
  * previewBodyFromDraft builds the merge body for the preview endpoint.
  *
  * The merge list is exactly what handler_alert_order.go previewRuleTemplate
- * copies onto the stored template — expr_template, level_code, the three
- * windows, notify_channel_ids_json and annotations_json. Anything else in the
- * body would be decoded and ignored, so the request stays limited to these
- * seven columns.
+ * copies onto the stored template — expr_template, level_code, the windows,
+ * notify_channel_ids_json and annotations_json. Anything else in the body would
+ * be decoded and ignored, so the request stays limited to those columns.
+ *
+ * `eval_window_seconds` is not among them: it is a FROZEN_FIELD shown read-only
+ * from the stored row, so the preview handler would keep the stored value
+ * anyway. Only the editable for / debounce windows are forwarded.
  */
 export function previewBodyFromDraft(draft: RuleTemplateDraft): Partial<RuleTemplate> {
   const body: Partial<RuleTemplate> = {};
   const expr = draft.expr_template.trim();
   if (expr !== '') body.expr_template = expr;
   if (draft.level_code.trim() !== '') body.level_code = draft.level_code.trim();
-  // The preview handler skips zero values (`if in.EvalWindowSeconds != 0`), so a
-  // window the operator cleared cannot be previewed back to 0 — it stays at the
-  // stored value. Sending it anyway is harmless and keeps the request honest
-  // about what the form shows.
-  body.eval_window_seconds = secondsFromInput(draft.eval_window_seconds);
   body.for_duration_seconds = secondsFromInput(draft.for_duration_seconds);
   body.debounce_seconds = secondsFromInput(draft.debounce_seconds);
   const notify = draft.notify_channel_ids_json.trim();
