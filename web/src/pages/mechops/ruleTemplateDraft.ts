@@ -24,6 +24,9 @@ import type { RuleTemplate } from '@/api/mechops';
  *     mechops.SeverityForLevel and ignore whatever the client sent), so the
  *     editor renders the derived value instead of offering a picker that
  *     could disagree with the compiled rule.
+ *
+ * `template_code` and `resource_type` are in the draft (the create form needs
+ * them) but are not in PATCHABLE_FIELDS: they are the rule's identity.
  */
 export type DraftField =
   | 'template_code'
@@ -52,17 +55,16 @@ export type RuleTemplateDraft = Record<DraftField, string> & { enabled: boolean 
 export type EditorMode = 'create' | 'update';
 
 /**
- * PATCHABLE_FIELDS is the subset the manager's PATCH actually persists.
+ * PATCHABLE_FIELDS is the set of columns PATCH persists.
  *
- * Read off biz/mechops/alert_uc.go UpdateRuleTemplate: it copies name_zh,
- * name_en, level_code, expr_template, metric_name, debounce_seconds,
- * notify_channel_ids_json, annotations_json, runbook_ref and enabled onto the
- * stored row and then writes the whole row back. Everything else in the patch
- * body — template_code, resource_type, condition_json, eval_window_seconds,
- * for_duration_seconds, join_mode, suppress_key, scope_type,
- * default_actions_json — is silently dropped. The editor therefore renders
- * those fields read-only once a template exists; offering an input whose value
- * never reaches the database would be a lie.
+ * Read off biz/mechops/alert_uc.go RuleTemplatePatch + UpdateRuleTemplate:
+ * every column the editor shows is writable except the two that form the rule's
+ * identity, and data/mechops/store/alert.go UpdateRuleTemplate's Select list is
+ * kept in step with this set.
+ *
+ * The list used to be ten entries short because the manager silently dropped
+ * the rest; the fix landed with the backend change, so the form now offers all
+ * of them again.
  */
 export const PATCHABLE_FIELDS: readonly DraftField[] = [
   'name_zh',
@@ -70,10 +72,17 @@ export const PATCHABLE_FIELDS: readonly DraftField[] = [
   'level_code',
   'metric_name',
   'expr_template',
+  'condition_json',
+  'eval_window_seconds',
+  'for_duration_seconds',
   'debounce_seconds',
+  'join_mode',
+  'suppress_key',
+  'scope_type',
   'notify_channel_ids_json',
   'annotations_json',
   'runbook_ref',
+  'default_actions_json',
 ];
 
 const PATCHABLE = new Set<DraftField>(PATCHABLE_FIELDS);
@@ -309,10 +318,12 @@ export function secondsFromInput(raw: string): number {
 }
 
 /**
- * blankToUndefined keeps an untouched optional text field out of the payload.
- * The manager treats "" as "leave alone" on PATCH, so sending it adds nothing.
+ * optionalText keeps an untouched optional text field out of a CREATE body, so
+ * the manager's own defaults apply. On UPDATE an empty value is meaningful (it
+ * clears the column), so update bodies pass empty strings through.
  */
-function blankToUndefined(raw: string): string | undefined {
+function optionalText(raw: string, mode: EditorMode): string | undefined {
+  if (mode === 'update') return raw.trim();
   const trimmed = raw.trim();
   return trimmed === '' ? undefined : trimmed;
 }
@@ -320,15 +331,20 @@ function blankToUndefined(raw: string): string | undefined {
 /**
  * bodyFromDraft converts the draft into the request body.
  *
- * In `update` mode the body is trimmed down to PATCHABLE_FIELDS so the request
- * says exactly what the manager will honour. `enabled` is the one flag always
- * sent, because the boolean cannot express "untouched": the manager toggles
- * whenever the incoming value differs from the stored one, so an editor that
- * omitted it could never turn a running template off.
+ * Both modes send a field the operator can see, because the manager's patch
+ * DTO is pointer-based: a key that is present is a value to write (including
+ * "" and 0), a key that is absent is "leave the stored value alone". That is
+ * what lets the editor clear a runbook reference and turn an eval window back
+ * to 0 — the two things the old value-typed body could not express.
  *
- * In `create` mode `enabled` is deliberately omitted: SaveRuleTemplate pins
- * `in.Enabled = true` ("bool zero value == omitted; create enables"), so
- * sending false would be discarded and mislead the reader of the request log.
+ * `template_code` and `resource_type` are dropped on update: they are the rule's
+ * identity (template_code becomes alert_rules.rule_key) and the manager ignores
+ * them regardless.
+ *
+ * `enabled` is sent on update and omitted on create: SaveRuleTemplate pins
+ * `in.Enabled = true` ("bool zero value == omitted; create enables"), so a
+ * create body carrying false would be discarded, while an update that omitted
+ * it could never turn a running template off.
  */
 export function bodyFromDraft(
   draft: RuleTemplateDraft,
@@ -342,31 +358,31 @@ export function bodyFromDraft(
     if (code !== '') body.template_code = code;
   }
   if (honour('name_zh')) {
-    const value = blankToUndefined(draft.name_zh);
+    const value = optionalText(draft.name_zh, mode);
     if (value !== undefined) body.name_zh = value;
   }
   if (honour('name_en')) {
-    const value = blankToUndefined(draft.name_en);
+    const value = optionalText(draft.name_en, mode);
     if (value !== undefined) body.name_en = value;
   }
   if (honour('resource_type')) {
-    const value = blankToUndefined(draft.resource_type);
+    const value = optionalText(draft.resource_type, mode);
     if (value !== undefined) body.resource_type = value;
   }
   if (honour('level_code')) {
-    const value = blankToUndefined(draft.level_code);
+    const value = optionalText(draft.level_code, mode);
     if (value !== undefined) body.level_code = value;
   }
   if (honour('metric_name')) {
-    const value = blankToUndefined(draft.metric_name);
+    const value = optionalText(draft.metric_name, mode);
     if (value !== undefined) body.metric_name = value;
   }
   if (honour('expr_template')) {
-    const value = blankToUndefined(draft.expr_template);
+    const value = optionalText(draft.expr_template, mode);
     if (value !== undefined) body.expr_template = value;
   }
   if (honour('condition_json')) {
-    const value = blankToUndefined(draft.condition_json);
+    const value = optionalText(draft.condition_json, mode);
     if (value !== undefined) body.condition_json = value;
   }
   if (honour('eval_window_seconds')) {
@@ -379,31 +395,31 @@ export function bodyFromDraft(
     body.debounce_seconds = secondsFromInput(draft.debounce_seconds);
   }
   if (honour('join_mode')) {
-    const value = blankToUndefined(draft.join_mode);
+    const value = optionalText(draft.join_mode, mode);
     if (value !== undefined) body.join_mode = value;
   }
   if (honour('suppress_key')) {
-    const value = blankToUndefined(draft.suppress_key);
+    const value = optionalText(draft.suppress_key, mode);
     if (value !== undefined) body.suppress_key = value;
   }
   if (honour('scope_type')) {
-    const value = blankToUndefined(draft.scope_type);
+    const value = optionalText(draft.scope_type, mode);
     if (value !== undefined) body.scope_type = value;
   }
   if (honour('notify_channel_ids_json')) {
-    const value = blankToUndefined(draft.notify_channel_ids_json);
+    const value = optionalText(draft.notify_channel_ids_json, mode);
     if (value !== undefined) body.notify_channel_ids_json = value;
   }
   if (honour('annotations_json')) {
-    const value = blankToUndefined(draft.annotations_json);
+    const value = optionalText(draft.annotations_json, mode);
     if (value !== undefined) body.annotations_json = value;
   }
   if (honour('runbook_ref')) {
-    const value = blankToUndefined(draft.runbook_ref);
+    const value = optionalText(draft.runbook_ref, mode);
     if (value !== undefined) body.runbook_ref = value;
   }
   if (honour('default_actions_json')) {
-    const value = blankToUndefined(draft.default_actions_json);
+    const value = optionalText(draft.default_actions_json, mode);
     if (value !== undefined) body.default_actions_json = value;
   }
 

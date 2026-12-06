@@ -445,6 +445,131 @@ describe('mechops rule template preview', () => {
   });
 });
 
+describe('mechops rule template update', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+  });
+
+  /**
+   * PATCH 以前只写 10 个字段，其余 9 个（含两个时窗、join、抑制键、作用域、
+   * condition_json、default_actions_json）静默丢弃：接口 200、值没落库。后端
+   * 修好后这些列重新可编辑，这里断言两件事：编辑态确实不再是只读，且请求体会
+   * 带上新值 —— 尤其是 0（合法配置，不能因为「看起来像空」被省略）。
+   */
+  it('keeps the previously-dropped columns editable and patches them', async () => {
+    let patched: Record<string, unknown> | null = null;
+    server.use(
+      ...catalogHandlers(),
+      http.get(TEMPLATES_URL, () => HttpResponse.json({ items: [TEMPLATE_DISPATCHED], total: 1 })),
+      http.patch(`${TEMPLATES_URL}/3`, async ({ request }) => {
+        patched = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(TEMPLATE_DISPATCHED);
+      }),
+    );
+
+    const user = userEvent.setup();
+    await renderPage();
+    expect(await screen.findByText('tunnel_fan_fault')).toBeInTheDocument();
+
+    await openRowMenu(user);
+    await act(async () => {
+      await user.click(screen.getByRole('menuitem', { name: '编辑模板' }));
+    });
+
+    // 身份列仍然只读。
+    expect(await screen.findByLabelText('模板码')).toHaveAttribute('readonly');
+    // 修复后恢复可编辑的列。
+    const evalWindow = screen.getByLabelText('评测窗口（秒）');
+    const duration = screen.getByLabelText('持续时间（秒）');
+    const condition = screen.getByLabelText('条件 JSON');
+    expect(evalWindow).toBeEnabled();
+    expect(duration).toBeEnabled();
+    expect(condition).toBeEnabled();
+
+    await act(async () => {
+      await user.clear(evalWindow);
+      await user.type(evalWindow, '0');
+      await user.clear(duration);
+      await user.type(duration, '600');
+      await user.clear(condition);
+      // 合法 JSON 才能提交（前端先拦，后端也校验）。
+      await user.paste('{"for":"10m"}');
+    });
+
+    await act(async () => {
+      await user.click(screen.getByRole('button', { name: '保存' }));
+    });
+
+    await waitFor(() => expect(patched).not.toBeNull());
+    expect(patched).toMatchObject({
+      eval_window_seconds: 0,
+      for_duration_seconds: 600,
+      condition_json: '{"for":"10m"}',
+      join_mode: 'all',
+      scope_type: 'global',
+      suppress_key: 'tunnel_device:tunnel_fan_fault',
+      default_actions_json: '[]',
+    });
+    expect(Object.keys(patched ?? {})).not.toContain('template_code');
+    expect(Object.keys(patched ?? {})).not.toContain('resource_type');
+  });
+
+  /**
+   * 保存只写模板。已下发的模板改完若不重新下发，alert_rules 里跑的还是旧编译
+   * 结果，所以保存成功必须同时说清「需要重新下发」，不能只报一个 绿色的
+   * 「已保存」。
+   */
+  it('warns that a dispatched rule needs re-dispatching after a save', async () => {
+    server.use(
+      ...catalogHandlers(),
+      http.get(TEMPLATES_URL, () => HttpResponse.json({ items: [TEMPLATE_DISPATCHED], total: 1 })),
+      http.patch(`${TEMPLATES_URL}/3`, () => HttpResponse.json(TEMPLATE_DISPATCHED)),
+    );
+
+    const user = userEvent.setup();
+    await renderPage();
+    expect(await screen.findByText('tunnel_fan_fault')).toBeInTheDocument();
+
+    await openRowMenu(user);
+    await act(async () => {
+      await user.click(screen.getByRole('menuitem', { name: '编辑模板' }));
+    });
+    await act(async () => {
+      await user.click(await screen.findByRole('button', { name: '保存' }));
+    });
+
+    expect(await screen.findByText(/仍在跑旧的编译结果：请重新下发才会生效/)).toBeInTheDocument();
+    expect(screen.getByText(/mechops_tunnel_fan_fault/)).toBeInTheDocument();
+  });
+
+  /**
+   * 未下发的模板保存后不该出现「重新下发」的告警——那是假消息。
+   */
+  it('does not claim a stale rule when the template was never dispatched', async () => {
+    server.use(
+      ...catalogHandlers(),
+      http.get(TEMPLATES_URL, () => HttpResponse.json({ items: [TEMPLATE_DRAFTED], total: 1 })),
+      http.patch(`${TEMPLATES_URL}/4`, () => HttpResponse.json(TEMPLATE_DRAFTED)),
+    );
+
+    const user = userEvent.setup();
+    await renderPage();
+    expect(await screen.findByText('camera_offline')).toBeInTheDocument();
+
+    await openRowMenu(user);
+    await act(async () => {
+      await user.click(screen.getByRole('menuitem', { name: '编辑模板' }));
+    });
+    await act(async () => {
+      await user.click(await screen.findByRole('button', { name: '保存' }));
+    });
+
+    expect(await screen.findByText(/该模板尚未下发，可以先预览编译结果再下发/)).toBeInTheDocument();
+    expect(screen.queryByText(/仍在跑旧的编译结果/)).not.toBeInTheDocument();
+  });
+});
+
 describe('mechops rule template delete', () => {
   beforeEach(() => {
     localStorage.clear();

@@ -66,9 +66,9 @@ type PreviewState = {
   error: unknown;
 };
 
-/** ruleKeyOf renders the deterministic rule key a template compiles to. */
-function ruleKeyOf(template: RuleTemplate): string {
-  return `mechops_${template.template_code}`;
+/** ruleKeyOf renders the deterministic rule key a template code compiles to. */
+function ruleKeyOf(templateCode: string): string {
+  return `mechops_${templateCode}`;
 }
 
 /** actionError explains a mutation failure; a 409 becomes a readable sentence. */
@@ -98,6 +98,10 @@ export default function MeChopsRuleTemplates() {
 
   const [mode, setMode] = useState<EditorMode | null>(null);
   const [editId, setEditId] = useState<number | null>(null);
+  // editDispatched records whether the template being edited already has an
+  // alert_rules row. Saving only writes the template, so the operator has to be
+  // told that the dispatched rule still runs the previous compile.
+  const [editDispatched, setEditDispatched] = useState(false);
   const [draft, setDraft] = useState<RuleTemplateDraft>(emptyDraft());
   const [formError, setFormError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -190,6 +194,7 @@ export default function MeChopsRuleTemplates() {
   function openCreate() {
     setMode('create');
     setEditId(null);
+    setEditDispatched(false);
     setDraft(emptyDraft());
     setFormError('');
     setNotice(null);
@@ -197,8 +202,10 @@ export default function MeChopsRuleTemplates() {
   }
 
   function openEdit(row: RuleTemplate) {
+    const dispatched = row.generated_rule_id !== undefined && row.generated_rule_id !== null;
     setMode('update');
     setEditId(row.id);
+    setEditDispatched(dispatched);
     setDraft(draftFromTemplate(row));
     setFormError('');
     setNotice(null);
@@ -208,6 +215,7 @@ export default function MeChopsRuleTemplates() {
   function closeForm() {
     setMode(null);
     setEditId(null);
+    setEditDispatched(false);
     setFormError('');
     resetPreview();
   }
@@ -220,13 +228,23 @@ export default function MeChopsRuleTemplates() {
       const body = bodyFromDraft(draft, mode);
       if (mode === 'update' && editId !== null) {
         await updateRuleTemplate(editId, body);
-        setNotice({
-          tone: 'ok',
-          text: tr(
-            '规则模板已保存。改了表达式或时窗的话，请在列表行的「更多操作」里重新下发，以同步告警规则。',
-            'Template saved. If you changed the expression or windows, dispatch again from the row menu so the alert rule picks it up.',
-          ),
-        });
+        // A dispatched template does not push its edits into alert_rules:
+        // instantiate is a separate call, and UpdateRuleTemplate only
+        // auto-instantiates a template that has never been dispatched. So the
+        // save is successful AND the live rule is now stale — say both.
+        setNotice(editDispatched
+          ? {
+            tone: 'warn',
+            text: tr(
+              `规则已修改，但已下发的告警规则 ${ruleKeyOf(draft.template_code)} 仍在跑旧的编译结果：请重新下发才会生效。`,
+              `Rule updated, but the dispatched alert rule ${ruleKeyOf(draft.template_code)} still runs the previous compile — dispatch it again to apply the change.`,
+            ),
+          }
+          : {
+            tone: 'ok',
+            text: tr('规则模板已保存；该模板尚未下发，可以先预览编译结果再下发。',
+              'Template saved. It has never been dispatched, so preview the compiled rule before dispatching it.'),
+          });
         await load();
         closeForm();
       } else {
@@ -274,8 +292,8 @@ export default function MeChopsRuleTemplates() {
 
   async function dispatch(row: RuleTemplate) {
     const approved = await confirmAction(tr(
-      `确认下发模板「${row.name_zh || row.template_code}」？\n会在告警规则中创建或更新 ${ruleKeyOf(row)} 这一条真实规则，本域评测器将按它产生告警。`,
-      `Dispatch "${row.name_en || row.template_code}"?\nThis creates or updates the real alert rule ${ruleKeyOf(row)}; this domain's evaluator will raise alerts from it.`,
+      `确认下发模板「${row.name_zh || row.template_code}」？\n会在告警规则中创建或更新 ${ruleKeyOf(row.template_code)} 这一条真实规则，本域评测器将按它产生告警。`,
+      `Dispatch "${row.name_en || row.template_code}"?\nThis creates or updates the real alert rule ${ruleKeyOf(row.template_code)}; this domain's evaluator will raise alerts from it.`,
     ));
     if (!approved) return;
     setBusy(true);
@@ -307,8 +325,8 @@ export default function MeChopsRuleTemplates() {
     const dispatched = row.generated_rule_id !== undefined && row.generated_rule_id !== null;
     const approved = await confirmAction(dispatched
       ? tr(
-        `确认删除模板「${row.name_zh || row.template_code}」？\n该模板已下发过规则：删除会先把 ${ruleKeyOf(row)} 置为停用（规则行保留在告警规则里，不再参与评测），然后删除模板本身。`,
-        `Delete "${row.name_en || row.template_code}"?\nIts rule was already dispatched: deletion first disables ${ruleKeyOf(row)} (the rule row stays in the catalog, switched off and no longer evaluated) and then removes the template.`,
+        `确认删除模板「${row.name_zh || row.template_code}」？\n该模板已下发过规则：删除会先把 ${ruleKeyOf(row.template_code)} 置为停用（规则行保留在告警规则里，不再参与评测），然后删除模板本身。`,
+        `Delete "${row.name_en || row.template_code}"?\nIts rule was already dispatched: deletion first disables ${ruleKeyOf(row.template_code)} (the rule row stays in the catalog, switched off and no longer evaluated) and then removes the template.`,
       )
       : tr(
         `确认删除模板「${row.name_zh || row.template_code}」？\n该模板尚未下发，删除后不会留下任何告警规则。`,
@@ -519,7 +537,7 @@ export default function MeChopsRuleTemplates() {
                         // badge alone answers the question the column asks.
                         <span
                           className="whitespace-nowrap text-emerald-300"
-                          title={tr(`已下发为告警规则 ${ruleKeyOf(row)}`, `Dispatched as alert rule ${ruleKeyOf(row)}`)}
+                          title={tr(`已下发为告警规则 ${ruleKeyOf(row.template_code)}`, `Dispatched as alert rule ${ruleKeyOf(row.template_code)}`)}
                         >
                           {tr('已下发', 'Dispatched')}
                         </span>

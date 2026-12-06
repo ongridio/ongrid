@@ -13,12 +13,13 @@
 // still visible, with the reason written next to them:
 //
 //   template_code      immutable — it becomes alert_rules.rule_key
-//   resource_type      PATCH drops it (see PATCHABLE_FIELDS)
+//   resource_type      immutable — it decides metric coverage and scope
 //   mapped_severity    derived from level_code by SeverityForLevel
 //
-// Read-only-in-edit handling is driven by `isPatchable`, so the day the
-// manager starts honouring one of those columns the form only needs that one
-// list updated.
+// Read-only-in-edit handling is driven by `isPatchable`: both columns above are
+// missing from PATCHABLE_FIELDS and are ignored by the manager even if a body
+// carries them, so the form disables them instead of accepting an edit that
+// would silently do nothing.
 import { useRef, type ReactNode } from 'react';
 import { Plus, TriangleAlert, X } from 'lucide-react';
 import { Button, Card, Input, Label, Select, Switch, Textarea } from '@/components/ui';
@@ -316,8 +317,8 @@ export function RuleTemplateForm({
         <p className="mt-1 text-[11px] text-zinc-500">
           {editing
             ? tr(
-              '保存只写入名称、级别、指标、表达式、去抖、通知渠道、注解、Runbook 与启用状态；标了「只读」的字段创建后固定，要改请新建模板后删除旧的。',
-              'Saving writes the names, level, metric, expression, debounce, channels, annotations, runbook and enabled flag. Fields marked “Read-only” are fixed after creation; create a new template and delete the old one to change them.',
+              '除模板码与资源类型（规则身份，决定 rule_key 与指标归属）外都可修改。保存只写模板；已下发的告警规则不会自动跟着变，需要重新下发。',
+              'Everything but the template code and resource type is editable — those two are the rule identity (they decide rule_key and which metrics it covers). Saving only writes the template; an already-dispatched alert rule does not follow automatically and needs a fresh dispatch.',
             )
             : tr(
               '模板只是一份编译源：先保存，再用「预览」看编译出的 PromQL，用「下发」写入告警规则。',
@@ -350,9 +351,10 @@ export function RuleTemplateForm({
           id="rule-template-resource-type"
           label={tr('资源类型', 'resource_type')}
           readOnly={lock('resource_type')}
-          hint={lock('resource_type')
-            ? tr('后端 PATCH 不会更新该字段', 'PATCH does not persist this column')
-            : tr('用于筛选与默认抑制键', 'Used for filtering and the default suppress key')}
+          hint={tr(
+            '规则身份的一部分（决定指标归属与作用域），创建后不可修改；用于筛选与默认抑制键',
+            'Part of the rule identity (it decides metric coverage and scope) and fixed after creation; also used for filtering and the default suppress key',
+          )}
         >
           <Select
             id="rule-template-resource-type"
@@ -449,14 +451,17 @@ export function RuleTemplateForm({
       <Section
         title={tr('阈值与时窗', 'Thresholds and windows')}
         description={tr(
-          '条件 JSON 与三个时窗都会被编译进告警规则；时窗只接受 0 或 60~86400 秒。',
-          'The condition JSON and the three windows are compiled into the alert rule; each window accepts 0 or 60..86400 seconds only.',
+          '条件 JSON 与三个时窗都会存进模板；当前编译结果只带走去抖窗口（notify_window_seconds），评测与持续时间已校验但暂未写进规则，条件 JSON 会被编译时的 {"expr": …} 覆盖。',
+          'The condition JSON and the three windows are stored on the template; only the debounce window currently reaches the compiled rule (notify_window_seconds) — eval and for are validated but not emitted, and the condition JSON is overwritten with {"expr": …} at compile time.',
         )}
       >
         <div className="md:col-span-2 xl:col-span-3">
           <JsonField
             field="condition_json" id="rule-template-condition" label={tr('条件 JSON', 'condition_json')}
-            hint={tr('编译时会补进 {"expr": …}；留空表示不额外限定', 'Compilation adds {"expr": …}; leave blank for no extra constraint')}
+            hint={tr(
+              '会存进模板；编译时被 {"expr": …} 覆盖，暂不参与下发',
+              'Stored on the template but overwritten with {"expr": …} at compile time, so it does not affect the dispatched rule yet',
+            )}
             rows={3} draft={draft} onChange={setDraft} issues={issues} disabled={lock('condition_json')}
           />
         </div>
@@ -477,8 +482,8 @@ export function RuleTemplateForm({
       <Section
         title={tr('通知与高级', 'Notification and advanced')}
         description={tr(
-          '通知渠道与注解会随规则一起下发；join、抑制键与作用域由后端在编译时归一。',
-          'Channels and annotations travel with the rule; join, suppress key and scope are normalised at compile time.',
+          '通知渠道、注解与 Runbook 会随规则一起下发；join 模式与作用域会存进模板，但当前编译固定输出 all / global，抑制键与默认动作暂无消费方。',
+          'Channels, annotations and the runbook travel with the rule; join mode and scope are stored on the template but compilation currently emits all / global, and nothing consumes the suppress key or the default actions yet.',
         )}
       >
         <div className="md:col-span-2 xl:col-span-3">
@@ -498,7 +503,10 @@ export function RuleTemplateForm({
         <div className="md:col-span-2 xl:col-span-3">
           <JsonField
             field="default_actions_json" id="rule-template-actions" label={tr('默认处置动作', 'default_actions_json')}
-            hint={tr('数组，留空表示没有预置动作', 'An array; blank means no preset actions')}
+            hint={tr(
+              '数组，留空表示没有预置动作；当前暂无消费方',
+              'An array; blank means no preset actions. Nothing consumes it yet',
+            )}
             rows={2} draft={draft} onChange={setDraft} issues={issues} disabled={lock('default_actions_json')}
           />
         </div>
@@ -511,9 +519,10 @@ export function RuleTemplateForm({
           id="rule-template-join-mode"
           label={tr('关联模式', 'join_mode')}
           readOnly={lock('join_mode')}
-          hint={lock('join_mode')
-            ? tr('后端 PATCH 不会更新该字段', 'PATCH does not persist this column')
-            : tr('默认 all（单序列求值）', 'Defaults to all (evaluate per series)')}
+          hint={tr(
+            '会存进模板；当前编译固定输出 all，暂不影响下发结果',
+            'Stored on the template; compilation currently emits all, so it does not change the dispatched rule yet',
+          )}
         >
           <Select
             id="rule-template-join-mode"
@@ -530,16 +539,20 @@ export function RuleTemplateForm({
         </FieldShell>
         <TextField
           field="suppress_key" id="rule-template-suppress" label={tr('抑制键', 'suppress_key')}
-          hint={tr('留空则后端按「资源类型:模板码」生成', 'Blank lets the back end build resource_type:template_code')}
+          hint={tr(
+            '留空则按「资源类型:模板码」生成；当前暂无消费方',
+            'Blank builds resource_type:template_code; nothing consumes it yet',
+          )}
           mono draft={draft} onChange={setDraft} issues={issues} disabled={lock('suppress_key')}
         />
         <FieldShell
           id="rule-template-scope"
           label={tr('作用域', 'scope_type')}
           readOnly={lock('scope_type')}
-          hint={lock('scope_type')
-            ? tr('后端 PATCH 不会更新该字段', 'PATCH does not persist this column')
-            : tr('默认 global', 'Defaults to global')}
+          hint={tr(
+            '会存进模板；当前编译固定输出 global，暂不影响下发结果',
+            'Stored on the template; compilation currently emits global, so it does not change the dispatched rule yet',
+          )}
         >
           <Select
             id="rule-template-scope"

@@ -1,0 +1,356 @@
+package acceptance
+
+import (
+	"net/http"
+	"testing"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// PATCH /v1/mechops/rule-templates/{id} used to answer 200 while dropping seven
+// columns on the floor: UpdateRuleTemplate only copied the name / level /
+// metric / expression / debounce / notify / annotations / runbook / enabled
+// fields off the patch and then wrote the row back. The operator saw a success
+// response and the database never changed — the worst failure shape there is,
+// because it looks like it worked.
+//
+// These tests are deliberately DB-level: the HTTP status was always 200, so an
+// assertion on the response would have passed on the broken code. Only reading
+// the row back proves the value landed.
+
+// ruleTemplatePatchPath is the update endpoint for one template.
+func ruleTemplatePatchPath(id uint64) string {
+	return "/v1/mechops/rule-templates/" + uitoa(id)
+}
+
+// loadTemplate re-reads one template straight from the database.
+func (h *harness) loadTemplate(t *testing.T, id uint64) mechops.RuleTemplate {
+	t.Helper()
+	var out mechops.RuleTemplate
+	if err := h.DB.Where("id = ? AND delete_marker = 0", id).First(&out).Error; err != nil {
+		t.Fatalf("reload template %d: %v", id, err)
+	}
+	return out
+}
+
+// patchTemplate sends one PATCH and requires 200.
+func (h *harness) patchTemplate(t *testing.T, id uint64, body map[string]any) {
+	t.Helper()
+	got := h.do(http.MethodPatch, ruleTemplatePatchPath(id), body, super)
+	if got.Status != http.StatusOK {
+		t.Fatalf("PATCH template: status = %d (body %s)", got.Status, got.Body)
+	}
+}
+
+// baseTemplate is one fully-populated template used by every case below.
+func baseTemplate() map[string]any {
+	return map[string]any{
+		"template_code":           "fx_patch_all",
+		"name_zh":                 "夹具补丁",
+		"name_en":                 "Fixture patch",
+		"resource_type":           "camera",
+		"level_code":              "P3",
+		"metric_name":             "cam_stream_up",
+		"expr_template":           `cam_stream_up{site_code=~"{{site_code}}"} == 0`,
+		"condition_json":          `{}`,
+		"eval_window_seconds":     300,
+		"for_duration_seconds":    180,
+		"debounce_seconds":        60,
+		"join_mode":               "all",
+		"suppress_key":            "camera:fx_patch_all",
+		"notify_channel_ids_json": `[]`,
+		"annotations_json":        `{}`,
+		"runbook_ref":             "docs/runbook/cam.md",
+		"default_actions_json":    `[]`,
+		"scope_type":              "global",
+		"enabled":                 true,
+	}
+}
+
+// TestRuleTemplatePatchPersistsEveryEditableColumn is the core regression: each
+// of the seven previously-dropped columns must survive a PATCH.
+func TestRuleTemplatePatchPersistsEveryEditableColumn(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+
+	h.patchTemplate(t, tpl.ID, map[string]any{
+		"condition_json":       `{"for":"5m"}`,
+		"eval_window_seconds":  600,
+		"for_duration_seconds": 240,
+		"join_mode":            "any",
+		"suppress_key":         "camera:patched",
+		"scope_type":           "section",
+		"default_actions_json": `[{"skill_key":"restart_stream"}]`,
+	})
+
+	got := h.loadTemplate(t, tpl.ID)
+	if want := `{"for":"5m"}`; got.ConditionJSON != want {
+		t.Errorf("condition_json = %q, want %q", got.ConditionJSON, want)
+	}
+	if want := 600; got.EvalWindowSeconds != want {
+		t.Errorf("eval_window_seconds = %d, want %d", got.EvalWindowSeconds, want)
+	}
+	if want := 240; got.ForDurationSeconds != want {
+		t.Errorf("for_duration_seconds = %d, want %d", got.ForDurationSeconds, want)
+	}
+	if want := "any"; got.JoinMode != want {
+		t.Errorf("join_mode = %q, want %q", got.JoinMode, want)
+	}
+	if want := "camera:patched"; got.SuppressKey != want {
+		t.Errorf("suppress_key = %q, want %q", got.SuppressKey, want)
+	}
+	if want := "section"; got.ScopeType != want {
+		t.Errorf("scope_type = %q, want %q", got.ScopeType, want)
+	}
+	if want := `[{"skill_key":"restart_stream"}]`; got.DefaultActionsJSON != want {
+		t.Errorf("default_actions_json = %q, want %q", got.DefaultActionsJSON, want)
+	}
+
+	// The columns that already worked must still work — the fix must not
+	// regress the fields that were fine.
+	h.patchTemplate(t, tpl.ID, map[string]any{
+		"name_zh":                 "夹具补丁 v2",
+		"name_en":                 "Fixture patch v2",
+		"level_code":              "P1",
+		"metric_name":             "cam_stream_up_v2",
+		"expr_template":           `cam_stream_up{section_code=~"{{section_code}}"} == 0`,
+		"debounce_seconds":        120,
+		"notify_channel_ids_json": `[7]`,
+		"annotations_json":        `{"summary":"x"}`,
+		"runbook_ref":             "docs/runbook/cam-v2.md",
+	})
+	got = h.loadTemplate(t, tpl.ID)
+	if got.NameZh != "夹具补丁 v2" || got.NameEn != "Fixture patch v2" {
+		t.Errorf("names = %q / %q, want 夹具补丁 v2 / Fixture patch v2", got.NameZh, got.NameEn)
+	}
+	if got.LevelCode != "P1" {
+		t.Errorf("level_code = %q, want P1", got.LevelCode)
+	}
+	// mapped_severity is derived, never taken from the client.
+	if want := mechops.SeverityForLevel("P1"); got.MappedSeverity != want {
+		t.Errorf("mapped_severity = %q, want %q (derived from level_code)", got.MappedSeverity, want)
+	}
+	if got.MetricName != "cam_stream_up_v2" {
+		t.Errorf("metric_name = %q, want cam_stream_up_v2", got.MetricName)
+	}
+	if want := `cam_stream_up{section_code=~".*"} == 0`; got.ExprTemplate != `cam_stream_up{section_code=~"{{section_code}}"} == 0` {
+		// The stored column keeps the template form; only the compiled rule is
+		// normalised. Assert the raw value so a future "normalise on save"
+		// change cannot silently destroy the placeholder.
+		t.Errorf("expr_template = %q, want the placeholder form %q", got.ExprTemplate, tpl.ExprTemplate)
+		_ = want
+	}
+	if got.DebounceSeconds != 120 {
+		t.Errorf("debounce_seconds = %d, want 120", got.DebounceSeconds)
+	}
+	if got.NotifyChannelIDsJSON != "[7]" {
+		t.Errorf("notify_channel_ids_json = %q, want [7]", got.NotifyChannelIDsJSON)
+	}
+	if got.AnnotationsJSON != `{"summary":"x"}` {
+		t.Errorf("annotations_json = %q, want {\"summary\":\"x\"}", got.AnnotationsJSON)
+	}
+	if got.RunbookRef != "docs/runbook/cam-v2.md" {
+		t.Errorf("runbook_ref = %q, want docs/runbook/cam-v2.md", got.RunbookRef)
+	}
+	if got.Version < 2 {
+		t.Errorf("version = %d, want >= 2 after two patches", got.Version)
+	}
+}
+
+// TestRuleTemplatePatchCanResetWindowToZero is the "empty value" trap.
+//
+// validateTemplateWindows accepts 0 as a legal setting ("this window is off"),
+// so 0 must be distinguishable from "field absent". With the old `!= 0` guard a
+// zero was read as "leave it alone" and the operator could never turn a window
+// back off. A pointer in the patch body is what makes this expressible.
+func TestRuleTemplatePatchCanResetWindowToZero(t *testing.T) {
+	h := newHarness(t)
+	body := baseTemplate()
+	body["eval_window_seconds"] = 300
+	body["for_duration_seconds"] = 180
+	tpl := h.createTemplate(t, body)
+	if got := h.loadTemplate(t, tpl.ID); got.EvalWindowSeconds != 300 {
+		t.Fatalf("precondition: eval_window_seconds = %d, want 300", got.EvalWindowSeconds)
+	}
+
+	h.patchTemplate(t, tpl.ID, map[string]any{
+		"eval_window_seconds":  0,
+		"for_duration_seconds": 0,
+	})
+
+	got := h.loadTemplate(t, tpl.ID)
+	if got.EvalWindowSeconds != 0 {
+		t.Errorf("eval_window_seconds = %d, want 0 (explicit zero must clear the window)", got.EvalWindowSeconds)
+	}
+	if got.ForDurationSeconds != 0 {
+		t.Errorf("for_duration_seconds = %d, want 0 (explicit zero must clear the window)", got.ForDurationSeconds)
+	}
+}
+
+// TestRuleTemplatePatchLeavesAbsentColumnsAlone guards the other half of the
+// pointer contract: a field the caller did not send is not a request to clear
+// it.
+func TestRuleTemplatePatchLeavesAbsentColumnsAlone(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+
+	h.patchTemplate(t, tpl.ID, map[string]any{"name_zh": "只改名"})
+
+	got := h.loadTemplate(t, tpl.ID)
+	if got.NameZh != "只改名" {
+		t.Fatalf("name_zh = %q, want 只改名", got.NameZh)
+	}
+	if got.EvalWindowSeconds != 300 || got.ForDurationSeconds != 180 {
+		t.Errorf("windows = %d/%d, want 300/180 untouched",
+			got.EvalWindowSeconds, got.ForDurationSeconds)
+	}
+	if got.ConditionJSON != "{}" || got.JoinMode != "all" || got.ScopeType != "global" {
+		t.Errorf("untouched columns changed: condition=%q join=%q scope=%q",
+			got.ConditionJSON, got.JoinMode, got.ScopeType)
+	}
+	if got.SuppressKey != "camera:fx_patch_all" {
+		t.Errorf("suppress_key = %q, want the create-time default", got.SuppressKey)
+	}
+	// enabled is the same trap in bool form: the old code compared the incoming
+	// (zero) value against the stored one, so ANY patch that omitted the key
+	// disabled a running template.
+	if !got.Enabled {
+		t.Error("enabled = false, want true (a patch without the key must not disable the template)")
+	}
+}
+
+// TestRuleTemplatePatchIgnoresIdentityColumns pins the two deliberately
+// immutable columns: template_code becomes alert_rules.rule_key, and
+// resource_type decides which metrics and scope the rule belongs to. Letting
+// either move would silently orphan the dispatched rule.
+func TestRuleTemplatePatchIgnoresIdentityColumns(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+
+	got := h.do(http.MethodPatch, ruleTemplatePatchPath(tpl.ID), map[string]any{
+		"template_code": "fx_renamed",
+		"resource_type": "router",
+		"name_zh":       "身份列不可改",
+	}, super)
+	if got.Status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", got.Status, got.Body)
+	}
+
+	row := h.loadTemplate(t, tpl.ID)
+	if row.TemplateCode != "fx_patch_all" {
+		t.Errorf("template_code = %q, want fx_patch_all (immutable)", row.TemplateCode)
+	}
+	if row.ResourceType != "camera" {
+		t.Errorf("resource_type = %q, want camera (immutable)", row.ResourceType)
+	}
+	if row.NameZh != "身份列不可改" {
+		t.Errorf("name_zh = %q, want 身份列不可改 (an editable column in the same body must still apply)", row.NameZh)
+	}
+}
+
+// TestRuleTemplatePatchStillValidatesWindows makes sure persisting the windows
+// did not open a hole: Compile (which runs validateTemplateWindows) is still on
+// the path, so 30 seconds is refused and nothing is written.
+func TestRuleTemplatePatchStillValidatesWindows(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+
+	got := h.do(http.MethodPatch, ruleTemplatePatchPath(tpl.ID), map[string]any{
+		"eval_window_seconds": 30,
+	}, super)
+	if got.Status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a 30s window (body %s)", got.Status, got.Body)
+	}
+
+	row := h.loadTemplate(t, tpl.ID)
+	if row.EvalWindowSeconds != 300 {
+		t.Errorf("eval_window_seconds = %d, want the stored 300 (a rejected patch must not write)", row.EvalWindowSeconds)
+	}
+}
+
+// TestRuleTemplatePatchValidatesExpression covers the other Compile guard: an
+// illegal placeholder is still a 400 and still leaves the row untouched.
+func TestRuleTemplatePatchValidatesExpression(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+
+	got := h.do(http.MethodPatch, ruleTemplatePatchPath(tpl.ID), map[string]any{
+		"expr_template": `cam_stream_up{site_code="{{site_code}}"} == 0`,
+	}, super)
+	if got.Status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for a placeholder outside a matcher (body %s)", got.Status, got.Body)
+	}
+
+	row := h.loadTemplate(t, tpl.ID)
+	if row.ExprTemplate != `cam_stream_up{site_code=~"{{site_code}}"} == 0` {
+		t.Errorf("expr_template = %q, want the original", row.ExprTemplate)
+	}
+}
+
+// TestRuleTemplatePatchCannotClearRequiredColumns documents what an explicit
+// empty string means for the columns that have no default. Empty is a request
+// to clear, so the compiler's own validators decide: an empty expression and an
+// unknown level are 400, while an empty name is legal (Compile falls back to
+// the template code).
+func TestRuleTemplatePatchCannotClearRequiredColumns(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{"expr_template", map[string]any{"expr_template": ""}},
+		{"level_code", map[string]any{"level_code": ""}},
+		{"level_code out of range", map[string]any{"level_code": "P5"}},
+	} {
+		got := h.do(http.MethodPatch, ruleTemplatePatchPath(tpl.ID), tc.body, super)
+		if got.Status != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (body %s)", tc.name, got.Status, got.Body)
+		}
+	}
+	row := h.loadTemplate(t, tpl.ID)
+	if row.ExprTemplate != `cam_stream_up{site_code=~"{{site_code}}"} == 0` || row.LevelCode != "P3" {
+		t.Errorf("rejected patches changed the row: expr=%q level=%q", row.ExprTemplate, row.LevelCode)
+	}
+
+	// An explicit empty name is a legal clear; Compile falls back to the code.
+	h.patchTemplate(t, tpl.ID, map[string]any{"name_zh": ""})
+	if row = h.loadTemplate(t, tpl.ID); row.NameZh != "" {
+		t.Errorf("name_zh = %q, want cleared by an explicit empty string", row.NameZh)
+	}
+}
+
+// TestRuleTemplatePatchClearsJSONColumnsWithEmptyString checks the normalisation
+// path: an empty JSON column would otherwise be written verbatim and blow up
+// the first consumer that calls json.Unmarshal on it.
+func TestRuleTemplatePatchClearsJSONColumnsWithEmptyString(t *testing.T) {
+	h := newHarness(t)
+	tpl := h.createTemplate(t, baseTemplate())
+	h.patchTemplate(t, tpl.ID, map[string]any{
+		"annotations_json":        `{"summary":"x"}`,
+		"notify_channel_ids_json": `[7]`,
+		"default_actions_json":    `[{"skill_key":"restart_stream"}]`,
+	})
+
+	h.patchTemplate(t, tpl.ID, map[string]any{
+		"annotations_json":        "",
+		"notify_channel_ids_json": "",
+		"default_actions_json":    "",
+		"condition_json":          "",
+	})
+
+	row := h.loadTemplate(t, tpl.ID)
+	if row.AnnotationsJSON != "{}" {
+		t.Errorf("annotations_json = %q, want {} after clearing", row.AnnotationsJSON)
+	}
+	if row.NotifyChannelIDsJSON != "[]" {
+		t.Errorf("notify_channel_ids_json = %q, want [] after clearing", row.NotifyChannelIDsJSON)
+	}
+	if row.DefaultActionsJSON != "[]" {
+		t.Errorf("default_actions_json = %q, want [] after clearing", row.DefaultActionsJSON)
+	}
+	if row.ConditionJSON != "{}" {
+		t.Errorf("condition_json = %q, want {} after clearing", row.ConditionJSON)
+	}
+}

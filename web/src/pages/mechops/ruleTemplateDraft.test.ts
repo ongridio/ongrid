@@ -167,39 +167,64 @@ describe('bodyFromDraft', () => {
     expect('enabled' in body).toBe(false);
   });
 
-  it('drops every column PATCH silently ignores', () => {
+  it('sends every editable column on update, dropping only the two identity columns', () => {
     const body = bodyFromDraft(draftFromTemplate(STORED), 'update');
-    // UpdateRuleTemplate copies exactly these onto the stored row.
     expect(body.name_zh).toBe('射流风机故障');
     expect(body.name_en).toBe('Jet fan fault');
     expect(body.level_code).toBe('P2');
     expect(body.metric_name).toBe('fan_running');
     expect(body.expr_template).toBe(STORED.expr_template);
+    expect(body.condition_json).toBe('{"for":"5m"}');
+    expect(body.eval_window_seconds).toBe(300);
+    expect(body.for_duration_seconds).toBe(120);
     expect(body.debounce_seconds).toBe(60);
+    expect(body.join_mode).toBe('all');
+    expect(body.suppress_key).toBe('tunnel_device:tunnel_fan_fault');
+    expect(body.scope_type).toBe('global');
     expect(body.notify_channel_ids_json).toBe('[1]');
     expect(body.annotations_json).toBe('{}');
     expect(body.runbook_ref).toBe('docs/runbook/fan.md');
+    expect(body.default_actions_json).toBe('[]');
     expect(body.enabled).toBe(true);
 
-    for (const dropped of [
-      'template_code', 'resource_type', 'condition_json', 'eval_window_seconds',
-      'for_duration_seconds', 'join_mode', 'suppress_key', 'scope_type',
-      'default_actions_json', 'mapped_severity',
-    ] as const) {
+    // 规则身份：template_code 变成 alert_rules.rule_key，resource_type 决定
+    // 指标归属；后端即使收到也会忽略，前端干脆不发。
+    for (const dropped of ['template_code', 'resource_type', 'mapped_severity'] as const) {
       expect(dropped in body).toBe(false);
     }
   });
 
+  it('carries an explicit zero window so the operator can turn a window off', () => {
+    // 0 是合法配置（validateTemplateWindows：0 或 60..86400），所以必须出现在
+    // 请求体里；省略就等于「改不回 0」，这正是修掉的坑。
+    const body = bodyFromDraft({ ...draftFromTemplate(STORED), eval_window_seconds: '0' }, 'update');
+    expect(body.eval_window_seconds).toBe(0);
+    expect('eval_window_seconds' in body).toBe(true);
+  });
+
+  it('carries an explicit empty string so a column can be cleared', () => {
+    const cleared = bodyFromDraft({
+      ...draftFromTemplate(STORED),
+      runbook_ref: '   ',
+      annotations_json: '',
+    }, 'update');
+    expect(cleared.runbook_ref).toBe('');
+    expect(cleared.annotations_json).toBe('');
+    expect('runbook_ref' in cleared).toBe(true);
+  });
+
+  it('omits blank optional text on create so the back-end defaults apply', () => {
+    const body = bodyFromDraft({ ...draftFromTemplate(STORED), runbook_ref: '   ' }, 'create');
+    expect('runbook_ref' in body).toBe(false);
+  });
+
   it('always carries enabled on update so a running template can be turned off', () => {
-    // 后端用 `patch.Enabled != cur.Enabled` 判断是否翻转；省略就等于永远关不掉。
+    // 后端用指针区分「没传」与「传了 false」；发 true 也不能被省略，否则
+    // 一个本来停用的模板永远开不起来。
     const off = bodyFromDraft({ ...draftFromTemplate(STORED), enabled: false }, 'update');
     expect(off.enabled).toBe(false);
   });
 
-  it('omits blank optional text so PATCH leaves the stored value alone', () => {
-    const body = bodyFromDraft({ ...draftFromTemplate(STORED), runbook_ref: '   ' }, 'update');
-    expect('runbook_ref' in body).toBe(false);
-  });
 });
 
 describe('previewBodyFromDraft', () => {
