@@ -261,6 +261,24 @@ html.light .network-discovery-table { background-color: rgb(var(--card)); }
 html.light .device-list-table__header,
 html.light .network-discovery-table__header { background-color: rgb(248 250 252); }
 
+/* mechops 密集表格的固定操作列：tbody 的 td 用 `sticky right-0` 把图标钉在
+   右缘，表头也必须一起钉住 —— 否则英文长表在 1280 下要横向滚 92px 才看得见
+   「Actions」列名，一排图标上方没有标题（QA P3）。
+   sticky 单元格必须不透底，否则横向滚过的单元格会从它下面透出来。
+   底色 = 不透明的 --bg 打底 + 与相邻表头完全相同的那一层 tint：
+   深色是 bg-zinc-900/50，浅色是 --card-soft（index.css 里对
+   html.light .bg-zinc-900\/50 的映射）。用变量而不是写死色值，两套主题
+   的观感才和左右邻居一致、不会出现一块灰补丁。 */
+:root { --me-head-tint: rgb(24 24 27 / .5); }
+html.light { --me-head-tint: rgb(var(--card-soft)); }
+.me-actions-head {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background-color: rgb(var(--bg));
+  background-image: linear-gradient(var(--me-head-tint), var(--me-head-tint));
+}
+
 html.light .text-zinc-100         { color: rgb(var(--text)); }
 html.light .text-zinc-200         { color: rgb(var(--text)); }
 html.light .text-zinc-300         { color: rgb(var(--text-muted)); }

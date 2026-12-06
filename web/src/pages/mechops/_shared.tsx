@@ -102,10 +102,19 @@ export function MeTable({
   head,
   children,
   empty,
+  stickyActions = false,
 }: {
   head: ReactNode[];
   children: ReactNode;
   empty?: ReactNode;
+  /**
+   * stickyActions pins the last header cell to the right edge, for tables whose
+   * body cells carry `sticky right-0`. Without it the action column's icons are
+   * pinned but its title scrolls away: on an en table at 1280 the 「Actions」
+   * header sat 92px outside the viewport while the icons stayed visible, so the
+   * column had no label at all.
+   */
+  stickyActions?: boolean;
 }) {
   return (
     // max-w-full + min-w-0 keep the scroll container from taking its
@@ -116,9 +125,14 @@ export function MeTable({
       <table className="w-full min-w-[720px] border-collapse text-sm">
         <thead>
           <tr className="border-b border-zinc-800/60 bg-zinc-900/50 text-left text-xs text-zinc-500">
-            {head.map((h, i) => (
-              <th key={i} className="whitespace-nowrap px-3 py-2 font-medium">{h}</th>
-            ))}
+            {head.map((h, i) => {
+              const isActionHead = stickyActions && i === head.length - 1;
+              return (
+                <th key={i} className={cn('whitespace-nowrap px-3 py-2 font-medium', isActionHead && 'me-actions-head')}>
+                  {h}
+                </th>
+              );
+            })}
           </tr>
         </thead>
         <tbody>{children}</tbody>

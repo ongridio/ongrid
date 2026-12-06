@@ -619,7 +619,7 @@ export default function MeChopsCollect() {
         <>
         <section>
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('采集模板', 'Profiles')}</h2>
-          <MeTable head={[tr('模板', 'Profile'), tr('类型', 'Type'), tr('协议', 'Protocol'), tr('周期', 'Interval'), tr('超时', 'Timeout'), tr('重试', 'Retry'), tr('操作', 'Actions')]}>
+          <MeTable stickyActions head={[tr('模板', 'Profile'), tr('类型', 'Type'), tr('协议', 'Protocol'), tr('周期', 'Interval'), tr('超时', 'Timeout'), tr('重试', 'Retry'), tr('操作', 'Actions')]}>
             {profiles.length === 0 ? (
               <InTableEmpty
                 reason="empty"
@@ -651,7 +651,7 @@ export default function MeChopsCollect() {
 
         <section>
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('采集目标', 'Targets')}</h2>
-          <MeTable head={[tr('目标', 'Target'), tr('资源', 'Resource'), tr('Edge', 'Edge'), tr('端点', 'Endpoint'), tr('状态', 'State'), tr('代际', 'Generation'), tr('最近采集', 'Last collect'), tr('操作', 'Actions')]}>
+          <MeTable stickyActions head={[tr('目标', 'Target'), tr('资源', 'Resource'), tr('Edge', 'Edge'), tr('端点', 'Endpoint'), tr('状态', 'State'), tr('代际', 'Generation'), tr('最近采集', 'Last collect'), tr('操作', 'Actions')]}>
             {targets.length === 0 ? (
               <InTableEmpty
                 reason={edgeFilter !== '' ? 'no-result' : 'empty'}

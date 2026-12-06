@@ -798,7 +798,7 @@ export default function MeChopsResources() {
         ) : null}
 
         {listState === 'ready' ? (
-          <MeTable head={[
+          <MeTable stickyActions head={[
             tr('资产编号', 'Code'), tr('名称', 'Name'), tr('类型', 'Type'), tr('子类型', 'Subtype'),
             tr('点位', 'Site'), tr('桩号', 'Stake'), tr('状态', 'Status'), tr('最近采集', 'Last seen'),
             tr('操作', 'Actions'),
