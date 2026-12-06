@@ -241,7 +241,7 @@ export default function MeChopsSites() {
   });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('站点管理', 'Site management')}
         subtitle={tr(
@@ -287,8 +287,8 @@ export default function MeChopsSites() {
               : <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>}
           />
         ) : treeState === 'loading' ? null : (
-          <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
-            <Card className="p-2">
+          <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
+            <Card className="min-w-0 overflow-hidden p-2">
               <ul role="tree" aria-label={tr('站点树', 'Site tree')} className="space-y-0.5">
                 {rows.map(({ site, depth }) => {
                   const children = site.children ?? [];

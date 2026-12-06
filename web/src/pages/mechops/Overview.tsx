@@ -50,7 +50,7 @@ export default function MeChopsOverview() {
   const pageState = blockState({ error, rowCount: data ? 1 : 0, loading, hasFilters: filtered });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('机电运维总览', 'MechOps Overview')}
         subtitle={tr('九类机电资源健康、告警与处置进度', 'Health, alerts and dispatch progress across 9 asset classes')}

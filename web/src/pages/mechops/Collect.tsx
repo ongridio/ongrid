@@ -340,7 +340,7 @@ export default function MeChopsCollect() {
   const edgeOptions = edges.map((e) => ({ value: String(e.id), label: `${e.name} (#${e.id})` }));
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('采集配置', 'Collection configuration')}
         subtitle={tr('模板 → 目标 → 代际下发；短周期模板强制 timeout ≤ 3s 且 retry ≤ 1', 'Profile → target → generation dispatch; short cycles force timeout ≤ 3s and retry ≤ 1')}

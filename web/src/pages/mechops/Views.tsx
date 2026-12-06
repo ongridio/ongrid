@@ -44,7 +44,7 @@ export default function MeChopsViews() {
   }
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('视图模板', 'View templates')}
         subtitle={tr('大屏分区、列表列与面板类型由模板驱动，改完即生效', 'Screen sections, table columns and panel types are template-driven and apply instantly')}

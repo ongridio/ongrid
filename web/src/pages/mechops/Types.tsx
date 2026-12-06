@@ -58,7 +58,7 @@ export default function MeChopsTypes() {
   const catalogState = blockState({ error, rowCount: types.length, loading });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('类型与指标字典', 'Types & metric dictionary')}
         subtitle={tr('新增一类设备只改目录数据，不改 Go 代码（EP-1）', 'Adding a device class edits catalog data only — zero Go changes (EP-1)')}

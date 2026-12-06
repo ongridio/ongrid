@@ -22,7 +22,9 @@ export function StatusChip({ status }: { status: string }) {
   const { tr } = useI18n();
   const pair = STATUS_LABELS[status] ?? ['未知', 'Unknown'];
   return (
-    <span className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]', statusTone[status] ?? statusTone.unknown)}>
+    // whitespace-nowrap: a squeezed status column used to wrap 「维护中」 into
+    // one glyph per line (30x46px), which reads as a broken cell.
+    <span className={cn('inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px]', statusTone[status] ?? statusTone.unknown)}>
       {tr(pair[0], pair[1])}
     </span>
   );
@@ -76,7 +78,11 @@ export function MeTable({
   empty?: ReactNode;
 }) {
   return (
-    <div className="og-resource-table overflow-x-auto rounded-lg border border-zinc-800/60">
+    // max-w-full + min-w-0 keep the scroll container from taking its
+    // min-content width (the table's min-w-[720px]) as its own width: without
+    // them the whole page grew to 720+ on a 390px viewport and the sticky
+    // action column was clipped instead of scrolling inside this box.
+    <div className="og-resource-table max-w-full min-w-0 overflow-x-auto rounded-lg border border-zinc-800/60">
       <table className="w-full min-w-[720px] border-collapse text-sm">
         <thead>
           <tr className="border-b border-zinc-800/60 bg-zinc-900/50 text-left text-xs text-zinc-500">

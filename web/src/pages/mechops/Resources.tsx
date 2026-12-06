@@ -621,7 +621,7 @@ export default function MeChopsResources() {
   }
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('资产台账', 'Asset ledger')}
         subtitle={tr('设备即监控对象：点位、厂商、质保、采集归属', 'Every asset is a monitored object: site, vendor, warranty, edge binding')}
@@ -733,15 +733,36 @@ export default function MeChopsResources() {
                   )}
                 </p>
                 {importReceipt.errors.length > 0 ? (
-                  <MeTable head={[tr('行号', 'Row'), tr('字段', 'Field'), tr('原因', 'Reason')]}>
-                    {importReceipt.errors.map((e, i) => (
-                      <tr key={`${e.row}-${i}`} className="border-b border-zinc-800/40 last:border-0">
-                        <td className="px-3 py-2 tabular-nums text-zinc-300">{e.row}</td>
-                        <td className="px-3 py-2 font-mono text-xs text-zinc-400">{e.field}</td>
-                        <td className="px-3 py-2 text-xs text-red-300">{e.message}</td>
-                      </tr>
-                    ))}
-                  </MeTable>
+                  <>
+                    {/* Stacked rows, not a dense table: a 3-column table gets the
+                        shared min-w-[720px] and the reason column then never fits
+                        a 390px screen. Wrapping text keeps every message readable
+                        at any width. */}
+                    <ul className="space-y-1">
+                      {importReceipt.errors.map((e, i) => (
+                        <li
+                          key={`${e.row}-${i}`}
+                          className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded border border-red-500/20 bg-red-500/5 px-2 py-1"
+                        >
+                          {/* The manager numbers rows inside the submitted array
+                              (resource_uc.go ImportResources: Row = i+1). For a
+                              CSV the table header owns file line 1, so the line
+                              the operator should look at is one further down. */}
+                          <span className="tabular-nums text-xs text-zinc-300">
+                            {tr(`第 ${e.row + 1} 行`, `Row ${e.row + 1}`)}
+                          </span>
+                          <span className="font-mono text-[11px] text-zinc-500">{e.field}</span>
+                          <span className="min-w-0 break-words text-xs text-red-300">{e.message}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-[11px] text-zinc-600">
+                      {tr(
+                        '行号按原文件计算：CSV 第 1 行是表头，因此失败行的行号 = 数据序号 + 1。',
+                        'Row numbers follow the source file: line 1 of a CSV is the header, so a failed row is its data index + 1.',
+                      )}
+                    </p>
+                  </>
                 ) : (
                   <p className="text-xs text-emerald-300">{tr('没有失败行。', 'No failed rows.')}</p>
                 )}

@@ -101,7 +101,7 @@ export default function MeChopsAlerts() {
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('告警中心', 'Alerts')}
         subtitle={tr('确认 / 静默 / 升级 / 人工恢复，全链路留痕', 'Ack, silence, escalate and resolve — every step audited')}

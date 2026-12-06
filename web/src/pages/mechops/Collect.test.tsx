@@ -102,7 +102,7 @@ describe('mechops collection target creation', () => {
     render(<MeChopsCollect />);
 
     expect(await screen.findByText('摄像机 60 秒')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '新建目标' }));
+    await act(async () => { await user.click(screen.getByRole('button', { name: '新建目标' })); });
 
     expect(await screen.findByText('新建采集目标')).toBeInTheDocument();
     // 三个必填控件都带可访问名称（Label → 控件的 aria-label 布局）。
@@ -122,7 +122,7 @@ describe('mechops collection target creation', () => {
     await act(async () => { await user.click(screen.getByRole('combobox', { name: 'Edge' })); });
     await act(async () => { await user.click(await screen.findByRole('option', { name: 'K12 收费站 Edge (#3)' })); });
 
-    await user.click(screen.getByRole('button', { name: '保存' }));
+    await act(async () => { await user.click(screen.getByRole('button', { name: '保存' })); });
 
     await waitFor(() => expect(posted).not.toBeNull());
     expect(posted).toMatchObject({ profile_id: 7, resource_id: 42, edge_id: 3, endpoint: '10.0.0.9' });
@@ -142,7 +142,7 @@ describe('mechops collection target creation', () => {
     render(<MeChopsCollect />);
 
     await screen.findByText('摄像机 60 秒');
-    await user.click(screen.getByRole('button', { name: '新建目标' }));
+    await act(async () => { await user.click(screen.getByRole('button', { name: '新建目标' })); });
 
     await act(async () => { await user.click(screen.getByRole('combobox', { name: '采集模板' })); });
     await act(async () => { await user.click(await screen.findByRole('option', { name: '摄像机 60 秒 (camera)' })); });
@@ -151,7 +151,7 @@ describe('mechops collection target creation', () => {
     await act(async () => { await user.click(screen.getByRole('combobox', { name: 'Edge' })); });
     await act(async () => { await user.click(await screen.findByRole('option', { name: 'K12 收费站 Edge (#3)' })); });
 
-    await user.click(screen.getByRole('button', { name: '保存' }));
+    await act(async () => { await user.click(screen.getByRole('button', { name: '保存' })); });
 
     expect(await screen.findByText('该资产在该 Edge 上已有采集目标，请勿重复绑定')).toBeInTheDocument();
     // 冲突不能把整页打成失败态。

@@ -1,6 +1,6 @@
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
 import MeChopsSites from './Sites';
@@ -57,8 +57,10 @@ const tree = [
   },
 ];
 
-function renderSites() {
-  return render(<MeChopsSites />);
+// renderSites mounts the page and lets the mount-time fetch settle inside act,
+// so the "not wrapped in act(...)" noise does not bury real warnings.
+async function renderSites() {
+  await act(async () => { render(<MeChopsSites />); });
 }
 
 describe('mechops site management', () => {
@@ -71,7 +73,7 @@ describe('mechops site management', () => {
     server.use(http.get(TREE_URL, () => HttpResponse.json({ items: tree })));
 
     const user = userEvent.setup();
-    renderSites();
+    await renderSites();
 
     // 默认全展开：三级点位一次可见。
     expect(await screen.findByText('G3 高速路段')).toBeInTheDocument();
@@ -81,7 +83,7 @@ describe('mechops site management', () => {
     expect(screen.getByText('路段 · G3 · 资源 3')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '新建点位' })).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /K12 收费站/ }));
+    await act(async () => { await user.click(screen.getByRole('button', { name: /K12 收费站/ })); });
 
     // 详情面板按字段名 + 值渲染。
     expect(await screen.findByText('权限域')).toBeInTheDocument();
@@ -106,10 +108,10 @@ describe('mechops site management', () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     const user = userEvent.setup();
-    renderSites();
+    await renderSites();
 
-    await user.click(await screen.findByRole('button', { name: /K12 收费站/ }));
-    await user.click(screen.getByRole('button', { name: '删除' }));
+    await act(async () => { await user.click(await screen.findByRole('button', { name: /K12 收费站/ })); });
+    await act(async () => { await user.click(screen.getByRole('button', { name: '删除' })); });
 
     expect(await screen.findByText('该点位下还有子点位或资源，无法删除')).toBeInTheDocument();
     // 业务冲突不是接口故障：树与详情必须留在屏幕上。
@@ -121,7 +123,7 @@ describe('mechops site management', () => {
   it('error: a failed tree fetch reports failure and offers a retry', async () => {
     server.use(http.get(TREE_URL, () => new HttpResponse('boom', { status: 500 })));
 
-    renderSites();
+    await renderSites();
 
     expect(await screen.findByText('加载失败')).toBeInTheDocument();
     expect(screen.queryByText('暂无站点')).not.toBeInTheDocument();

@@ -58,7 +58,7 @@ export default function MeChopsDiagnosis() {
   const pageState = blockState({ error, rowCount: hasResult ? 1 : 0 });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('故障定位', 'Diagnosis')}
         subtitle={tr('区分「代码发现 / 根因推测 / 现场证据」，影响面按路段与桩号聚合', 'Separates code findings, hypotheses and field evidence; impact is grouped by section and stake')}
