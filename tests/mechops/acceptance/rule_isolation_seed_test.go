@@ -245,7 +245,7 @@ func checkMechopsPolicyShape(t *testing.T, db *gorm.DB) error {
 		N    int64
 	}
 	if err := db.Raw(`SELECT v0 AS role, COUNT(*) AS n FROM casbin_rule
-		WHERE ptype = 'p' AND v0 LIKE 'mechops\_%' ESCAPE '\' GROUP BY v0 ORDER BY v0`).
+		WHERE ptype = 'p' AND v0 LIKE 'mechops!_%' ESCAPE '!' GROUP BY v0 ORDER BY v0`).
 		Scan(&perRole).Error; err != nil {
 		return err
 	}
@@ -269,9 +269,9 @@ func checkMechopsPolicyShape(t *testing.T, db *gorm.DB) error {
 	}
 
 	var total, distinct int64
-	db.Raw(`SELECT COUNT(*) FROM casbin_rule WHERE ptype = 'p' AND v0 LIKE 'mechops\_%' ESCAPE '\'`).Scan(&total)
+	db.Raw(`SELECT COUNT(*) FROM casbin_rule WHERE ptype = 'p' AND v0 LIKE 'mechops!_%' ESCAPE '!'`).Scan(&total)
 	db.Raw(`SELECT COUNT(*) FROM (SELECT DISTINCT v0, v1, v2, v3 FROM casbin_rule
-		WHERE ptype = 'p' AND v0 LIKE 'mechops\_%' ESCAPE '\')`).Scan(&distinct)
+		WHERE ptype = 'p' AND v0 LIKE 'mechops!_%' ESCAPE '!')`).Scan(&distinct)
 	if total != distinct {
 		t.Fatalf("mechops policy rows = %d, distinct = %d → 存在重复 (sub,dom,obj,act)", total, distinct)
 	}

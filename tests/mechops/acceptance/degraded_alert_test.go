@@ -171,7 +171,7 @@ func (h *harness) countP3Incidents() int64 {
 	h.TB.Helper()
 	var n int64
 	if err := h.DB.Raw(`SELECT COUNT(*) FROM alert_incidents
-		WHERE scope = 'mechops' AND rule LIKE 'mechops\_%' ESCAPE '\'
+		WHERE scope = 'mechops' AND rule LIKE 'mechops!_%' ESCAPE '!'
 		  AND json_extract(labels_json,'$.mechops_level') = 'P3'`).Scan(&n).Error; err != nil {
 		h.TB.Fatalf("count P3 incidents: %v", err)
 	}

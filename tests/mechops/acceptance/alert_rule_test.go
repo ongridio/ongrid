@@ -216,7 +216,7 @@ func deref(s *string) string {
 // prefix, using the explicit ESCAPE form both dialects require (#20).
 func (h *harness) countMechopsRiverRules(extra string) int64 {
 	h.TB.Helper()
-	sql := `SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE 'mechops\_%' ESCAPE '\' AND deleted_at IS NULL`
+	sql := `SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE 'mechops!_%' ESCAPE '!' AND deleted_at IS NULL`
 	if extra != "" {
 		sql += " AND " + extra
 	}
@@ -232,7 +232,7 @@ func (h *harness) countEnabledMechopsRules() int64 {
 	h.TB.Helper()
 	var n int64
 	if err := h.DB.Raw(
-		`SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE 'mechops\_%' ESCAPE '\' AND enabled = 1`).
+		`SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE 'mechops!_%' ESCAPE '!' AND enabled = 1`).
 		Scan(&n).Error; err != nil {
 		h.TB.Fatalf("count enabled mechops rules: %v", err)
 	}
@@ -243,7 +243,7 @@ func (h *harness) countEnabledMechopsRules() int64 {
 //
 // 全部模板 /instantiate 后统计：每个 enabled=true 的模板存在唯一
 // generated_rule_id 对应的影子行（enabled=false、未软删、rule_key 匹配）；
-// 无孤儿 / 一对多 / 一对零；`rule_key LIKE 'mechops\_%' ESCAPE '\' AND enabled=true`
+// 无孤儿 / 一对多 / 一对零；`rule_key LIKE 'mechops!_%' ESCAPE '!' AND enabled=true`
 // 计数 = 0；停用 1 条模板后该模板不再计入映射、影子行仍 enabled=false、
 // alert_rules 行数不变。
 func TestSRS81_20_OneToOneMirrorRules(t *testing.T) {

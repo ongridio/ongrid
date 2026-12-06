@@ -160,7 +160,7 @@ func TestSRS81_12_OfflineCriterionTwoBranches(t *testing.T) {
 	// 状态机本身不建 incident，也没有任何种子模板盯 degraded 状态 → 断言 0 会红。
 	var p3 int64
 	if err := h.DB.Raw(`SELECT COUNT(*) FROM alert_incidents
-		WHERE scope = ? AND rule LIKE 'mechops\_%' ESCAPE '\'
+		WHERE scope = ? AND rule LIKE 'mechops!_%' ESCAPE '!'
 		  AND json_extract(labels_json,'$.mechops_level') = ?`,
 		"mechops", "P3").Scan(&p3).Error; err != nil {
 		t.Fatalf("count P3 incidents: %v", err)

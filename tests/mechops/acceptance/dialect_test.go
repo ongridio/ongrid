@@ -73,7 +73,7 @@ func TestSRS81_43_AdapterRegistryIsTheOnlyExtensionPoint(t *testing.T) {
 
 // TestSRS81_44_DialectEquivalenceSQLite is SRS 8.1 #44 (NFR-05), SQLite branch.
 //
-// ① 500 行批量 UPSERT ② `LIKE ? ESCAPE '\'`（绑定 `mechops\_%`）计数
+// ① 500 行批量 UPSERT ② `LIKE ? ESCAPE '!'`（绑定 `mechops!_%`）计数
 // ③ 迁移连跑两遍 → error =0、行数稳定、无重复 name、计数结果自洽。
 // MySQL 支记「未验证」：本机无 MySQL 实例、无 docker/testcontainers 环境。
 func TestSRS81_44_DialectEquivalenceSQLite(t *testing.T) {
@@ -119,7 +119,7 @@ func TestSRS81_44_DialectEquivalenceSQLite(t *testing.T) {
 		t.Fatalf("upserted rows = %d, want %d (UPSERT must not duplicate)", upserted, batchSize)
 	}
 
-	// ② LIKE ? ESCAPE '\'（显式转义，否则 '_' 退化为单字符通配）
+	// ② LIKE ? ESCAPE '!'（显式转义，否则 '_' 退化为单字符通配）
 	// 先建一条不应被匹配的干扰行：rule_key = "mechopsXfx" 会命中没有 ESCAPE
 	// 的 'mechops_%' 模式。
 	if err := h.DB.Exec(
@@ -132,7 +132,7 @@ func TestSRS81_44_DialectEquivalenceSQLite(t *testing.T) {
 	}
 	var escaped, unescaped int64
 	if err := h.DB.Raw(
-		`SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE 'mechops\_%' ESCAPE '\'`).Scan(&escaped).Error; err != nil {
+		`SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE 'mechops!_%' ESCAPE '!'`).Scan(&escaped).Error; err != nil {
 		t.Fatalf("escaped count: %v", err)
 	}
 	if err := h.DB.Raw(
@@ -145,7 +145,7 @@ func TestSRS81_44_DialectEquivalenceSQLite(t *testing.T) {
 	// 参数绑定形式（生产 SQL 的写法）结果必须与字面量一致
 	var bound int64
 	if err := h.DB.Raw(
-		`SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE ? ESCAPE '\'`, `mechops\_%`).Scan(&bound).Error; err != nil {
+		`SELECT COUNT(*) FROM alert_rules WHERE rule_key LIKE ? ESCAPE '!'`, `mechops!_%`).Scan(&bound).Error; err != nil {
 		t.Fatalf("bound count: %v", err)
 	}
 	if bound != escaped {

@@ -241,7 +241,7 @@ func toIncidentRow(i *alertmodel.Incident) *biz.IncidentRow {
 func (r *Repo) ActiveIncidentsByPrefix(ctx context.Context) ([]*biz.IncidentRow, error) {
 	var rows []*alertmodel.Incident
 	err := r.ctx(ctx).
-		Where("rule LIKE ? ESCAPE '\\' AND status IN ?", "mechops\\_%",
+		Where("rule LIKE ? ESCAPE '!' AND status IN ?", "mechops!_%",
 			[]string{alertmodel.StatusOpen, alertmodel.StatusAcknowledged, alertmodel.StatusSilenced}).
 		Find(&rows).Error
 	if err != nil {
@@ -507,7 +507,7 @@ func (r *Repo) ListUnprojectedIncidents(ctx context.Context, afterID uint64, lim
 func (r *Repo) ReconcileScopes(ctx context.Context) ([]*biz.IncidentRow, error) {
 	var rows []*alertmodel.Incident
 	err := r.ctx(ctx).
-		Where("rule LIKE ? ESCAPE '\\' AND status IN ?", "mechops\\_%",
+		Where("rule LIKE ? ESCAPE '!' AND status IN ?", "mechops!_%",
 			[]string{alertmodel.StatusOpen, alertmodel.StatusAcknowledged, alertmodel.StatusSilenced}).
 		Find(&rows).Error
 	if err != nil {
