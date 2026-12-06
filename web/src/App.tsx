@@ -45,9 +45,10 @@ const FlowEditorPage = lazy(() => import('@/pages/FlowEditor'));
 const KnowledgePage = lazy(() => import('@/pages/Knowledge'));
 const KnowledgeReposPage = lazy(() => import('@/pages/KnowledgeRepos'));
 const TopologyPage = lazy(() => import('@/pages/Topology'));
-// 机电运维（模块代号 mechops）— 10 页面，大屏脱离 Layout 全屏。
+// 机电运维（模块代号 mechops）— 11 页面，大屏脱离 Layout 全屏。
 const MeChOpsScreenPage = lazy(() => import('@/pages/mechops/Screen'));
 const MeChOpsOverviewPage = lazy(() => import('@/pages/mechops/Overview'));
+const MeChOpsSitesPage = lazy(() => import('@/pages/mechops/Sites'));
 const MeChOpsResourcesPage = lazy(() => import('@/pages/mechops/Resources'));
 const MeChOpsTypesPage = lazy(() => import('@/pages/mechops/Types'));
 const MeChOpsCollectPage = lazy(() => import('@/pages/mechops/Collect'));
@@ -189,6 +190,7 @@ export default function App() {
         <Route path="/topology" element={<TopologyPage />} />
         <Route path="/mechops" element={<Navigate to="/mechops/overview" replace />} />
         <Route path="/mechops/overview" element={<MeChOpsOverviewPage />} />
+        <Route path="/mechops/sites" element={<MeChOpsSitesPage />} />
         <Route path="/mechops/resources" element={<MeChOpsResourcesPage />} />
         <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
         <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />

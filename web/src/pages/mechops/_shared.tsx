@@ -121,6 +121,17 @@ export function isForbidden(err: unknown): boolean {
   return Boolean(e) && (e?.status === 403 || e?.code === 'mechops.forbidden');
 }
 
+/**
+ * isConflict reports whether err is the mechops 409 (site still has children or
+ * resources, a resource already bound to a profile on that edge, a stale
+ * version bump, ...). Callers turn it into a readable sentence instead of
+ * surfacing the raw envelope.
+ */
+export function isConflict(err: unknown): boolean {
+  const e = err as { status?: number; code?: string } | null | undefined;
+  return Boolean(e) && (e?.status === 409 || e?.code === 'mechops.conflict');
+}
+
 /** errorText narrows an unknown fetch error to its message. */
 export function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
