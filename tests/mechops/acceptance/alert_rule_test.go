@@ -89,8 +89,9 @@ func (h *harness) createTemplate(t *testing.T, body map[string]any) mechops.Rule
 //
 // 同一 template_code 分别调 /preview 与 /instantiate → ① 同一 expr 字符串、
 // preview 不落库、instantiate 落库 1 行；② conditions_json.expr = 归一后的
-// expr_template；③ eval_window_seconds=30 越界 → 400 mechops.invalid_argument；
-// ④ 其余字段逐字段等于映射表取值。
+// expr_template；③ eval_window_seconds 是元数据、不进产物：preview 里带 30 不
+// 再 400，且 expr 不变（其范围校验在写路径，create/patch 才拦）；④ 其余字段逐
+// 字段等于映射表取值。
 func TestSRS81_19_PreviewEqualsInstantiate(t *testing.T) {
 	h := newHarness(t)
 
@@ -192,16 +193,18 @@ func TestSRS81_19_PreviewEqualsInstantiate(t *testing.T) {
 		}
 	}
 
-	// ③ eval_window_seconds=30 越界 → 400
-	bad := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/preview",
+	// ③ eval_window_seconds 是元数据、不进产物。preview 里带一个越界的 30 不再
+	// 400（它的范围校验在写路径：create/patch 才拦），且编译出的 expr 逐字不变。
+	// 这是 SRS #19「仅校验、不进 CompiledRule、不注入 expr」的产物侧断言。
+	meta := h.do(http.MethodPost, "/v1/mechops/rule-templates/"+uitoa(tpl.ID)+"/preview",
 		map[string]any{"eval_window_seconds": 30}, super)
-	if bad.Status != http.StatusBadRequest {
-		t.Fatalf("eval_window=30: status = %d, want 400 (body %s)", bad.Status, bad.Body)
+	if meta.Status != http.StatusOK {
+		t.Fatalf("eval_window=30 preview: status = %d, want 200 (eval does not reach the compiled rule; body %s)", meta.Status, meta.Body)
 	}
-	var env errorEnvelope
-	bad.JSON(t, &env)
-	if env.Code != "mechops.invalid_argument" {
-		t.Fatalf("eval_window=30: code = %q, want mechops.invalid_argument", env.Code)
+	var metaCompiled map[string]any
+	meta.JSON(t, &metaCompiled)
+	if got, _ := metaCompiled["expr"].(string); got != wantExpr {
+		t.Fatalf("eval_window=30 changed the compiled expr: got %q, want %q", got, wantExpr)
 	}
 }
 

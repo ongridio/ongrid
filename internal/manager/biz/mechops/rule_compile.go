@@ -27,19 +27,17 @@ var placeholderAnywhere = regexp.MustCompile(`\{\{[a-zA-Z0-9_]+\}\}`)
 // The only transformation applied to ExprTemplate is the restricted
 // placeholder normalisation ({{site_code}} / {{section_code}} -> .*). No
 // window wrapping, no aggregation injection, no AST rewriting.
-func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
-	return compileTemplate(t, true)
-}
-
-// compileTemplate is Compile with an opt-out for the window check.
 //
-// checkWindows=false is used by UpdateRuleTemplate: it validates only the
-// windows a patch actually writes, and must not be blocked by a legacy stored
-// value (e.g. eval_window_seconds=30 written before the field was frozen) that
-// the operator cannot see an editor for and cannot send. The compiled output is
-// byte-identical either way — the eval/for metadata windows never reach it, and
-// a legacy debounce value is carried through unchanged, never "corrected".
-func compileTemplate(t mechops.RuleTemplate, checkWindows bool) (mechops.CompiledRule, error) {
+// Window validation here is scoped to the ONE window that actually reaches the
+// compiled rule: debounce_seconds becomes notify_window_seconds (and its
+// min-fires), so an out-of-range debounce is refused. eval_window_seconds and
+// for_duration_seconds are metadata that never enter the output, so Compile
+// does NOT validate them — a legacy out-of-range value (e.g. eval=30 written
+// before those fields were frozen) must not turn preview/instantiate into a 400
+// on a column the operator cannot edit. Their range check lives on the write
+// path instead (SaveRuleTemplate / UpdateRuleTemplate), so a NEW illegal value
+// can never be stored.
+func Compile(t mechops.RuleTemplate) (mechops.CompiledRule, error) {
 	code := strings.TrimSpace(t.TemplateCode)
 	if code == "" {
 		return mechops.CompiledRule{}, invalid("template_code is required")
@@ -54,10 +52,10 @@ func compileTemplate(t mechops.RuleTemplate, checkWindows bool) (mechops.Compile
 	if err != nil {
 		return mechops.CompiledRule{}, err
 	}
-	if checkWindows {
-		if err := validateTemplateWindows(t); err != nil {
-			return mechops.CompiledRule{}, err
-		}
+	// Only the debounce window reaches the output (notify_window_seconds), so it
+	// is the only window Compile validates.
+	if err := validateWindow("debounce_seconds", t.DebounceSeconds); err != nil {
+		return mechops.CompiledRule{}, err
 	}
 
 	level := t.LevelCode
@@ -146,10 +144,13 @@ func validateWindow(name string, v int) error {
 	return nil
 }
 
-// validateTemplateWindows enforces "0 or 60..86400" for the two metadata
-// windows and the debounce value (HLD 5.1.10.1 steps 3-4). It is the
-// whole-row gate used on CREATE (and instantiate/preview); the PATCH path
-// validates only the windows it actually writes — see UpdateRuleTemplate.
+// validateTemplateWindows enforces "0 or 60..86400" for all three windows. It
+// is the whole-row gate used on CREATE (SaveRuleTemplate) so a brand-new
+// template can never store an out-of-range value. Compile no longer calls it —
+// Compile only guards the debounce window it actually emits — and the PATCH
+// path validates only the windows it writes (see UpdateRuleTemplate). The two
+// read-only metadata windows (eval/for) are therefore admitted when they are
+// only being carried, not written.
 func validateTemplateWindows(t mechops.RuleTemplate) error {
 	for name, v := range map[string]int{
 		"eval_window_seconds":  t.EvalWindowSeconds,
