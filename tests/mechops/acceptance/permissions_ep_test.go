@@ -229,13 +229,21 @@ func TestPermissionsMePayload(t *testing.T) {
 					t.Fatalf("menu %s gates on unknown obj:act %q", m.Key, m.ObjAct)
 				}
 			}
-			// The two late entries must be present with the same obj:act their
-			// route guard evaluates (routes.go: sites → mechops:sites:list,
-			// rule-templates → mechops:alerts:list). A path the payload omits
-			// is a menu entry the SPA cannot gate at all.
+			// Every entry that a SPA page navigates to by URL must name the same
+			// obj:act its route guard evaluates, otherwise "the menu entry is
+			// visible" and "the page can load" become two different questions:
+			//   sites          → GET /sites            (routes.go:60)
+			//   rules          → GET /rule-templates   (routes.go:101)
+			//   overview       → GET /status/overview  (routes.go:94) — the overview
+			//                    page never calls a views:* endpoint, so gating it on
+			//                    mechops:views:list was wrong. All four built-in
+			//                    roles hold both keys, so this is invisible to them
+			//                    and only matters for fine-grained casbin grants.
+			// A path the payload omits is a menu entry the SPA cannot gate at all.
 			for path, wantObjAct := range map[string]string{
-				"/mechops/sites": "mechops:sites:list",
-				"/mechops/rules": "mechops:alerts:list",
+				"/mechops/sites":    "mechops:sites:list",
+				"/mechops/rules":    "mechops:alerts:list",
+				"/mechops/overview": "mechops:status:list",
 			} {
 				found := false
 				for _, m := range p.Menu {
@@ -253,6 +261,20 @@ func TestPermissionsMePayload(t *testing.T) {
 			}
 			if len(p.Objs) != tc.wantObjs {
 				t.Fatalf("objs = %d (%v), want %d", len(p.Objs), p.Objs, tc.wantObjs)
+			}
+			// The overview entry moved from mechops:views:list to
+			// mechops:status:list. Every built-in caller in this table must still
+			// see it (operator/section/viewer all hold mechops:status:list in the
+			// role bridge, a superuser resolves every key) — the change is only
+			// meant to be observable under fine-grained casbin grants.
+			overviewReadable := false
+			for _, m := range p.Menu {
+				if m.Path == "/mechops/overview" && m.CanRead {
+					overviewReadable = true
+				}
+			}
+			if !overviewReadable {
+				t.Fatalf("%s can no longer read /mechops/overview: the key change must be a no-op for built-in roles", tc.name)
 			}
 			if tc.wantDom != nil && strings.Join(p.Doms, ",") != strings.Join(tc.wantDom, ",") {
 				t.Fatalf("doms = %v, want %v", p.Doms, tc.wantDom)

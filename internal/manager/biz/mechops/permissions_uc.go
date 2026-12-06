@@ -69,7 +69,12 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 	// own read endpoint would accept the caller.
 	out.Menu = []MenuItem{
 		{Key: "screen", Path: "/mechops/screen", ObjAct: "mechops:screen:view"},
-		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:views:list"},
+		// The overview page reads GET /status/overview (guard mechops:status:list,
+		// routes.go:94) plus alerts and orders; it never calls a views:* endpoint.
+		// Gating the entry on mechops:views:list made "entry visible" and "page can
+		// load" two different questions under fine-grained casbin grants. All four
+		// built-in roles hold both keys, so nothing changes for them.
+		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:status:list"},
 		{Key: "sites", Path: "/mechops/sites", ObjAct: "mechops:sites:list"},
 		{Key: "resources", Path: "/mechops/resources", ObjAct: "mechops:resources:list"},
 		{Key: "types", Path: "/mechops/types", ObjAct: "mechops:types:list"},
