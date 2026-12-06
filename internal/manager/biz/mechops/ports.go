@@ -117,11 +117,20 @@ type ResourceQuery struct {
 	ResourceType string
 	Subtype      string
 	Status       string
-	SiteCode     string
-	SectionCode  string
-	Keyword      string
-	SortBy       string
-	Order        string
+	// SiteCode is the caller-facing filter: a site code from GET /sites/tree.
+	// It means "this site and everything under it" — tunnel devices hang off
+	// the stakes / lanes / cabinets inside the tunnel, not off the tunnel row —
+	// so the use case resolves it into SiteIDs before the query reaches a repo.
+	SiteCode string
+	// SiteIDs is the resolved form of SiteCode: the site itself plus every
+	// descendant. Repos filter `site_id IN (...)`. Leave it empty and set
+	// SiteCode instead when constructing a query by hand; the repo falls back
+	// to an exact site_code match for that case.
+	SiteIDs     []uint64
+	SectionCode string
+	Keyword     string
+	SortBy      string
+	Order       string
 }
 
 // CollectRepo owns mechops_collect_profiles / mechops_collect_targets.

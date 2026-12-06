@@ -30,7 +30,83 @@ func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) 
 	if q.Status != "" && !mechops.IsValidStatus(q.Status) {
 		return nil, 0, invalid("invalid status")
 	}
+	empty, err := s.expandSiteSubtree(ctx, &q)
+	if err != nil {
+		return nil, 0, err
+	}
+	if empty {
+		// 站点不存在（或不在调用者的域内）：0 条。绝不能退化成「不加条件」
+		// —— 那会把整个台账当成「这个隧道里的设备」返回。
+		return []*mechops.Resource{}, 0, nil
+	}
 	return s.dep.Resources.ListResources(ctx, q)
+}
+
+// expandSiteSubtree turns q.SiteCode into q.SiteIDs — the site plus every
+// descendant — so filtering by a tunnel returns the devices mounted on the
+// stakes, lanes and cabinets inside it. `site_code = ?` alone matched only the
+// assets whose own site happened to be the tunnel, i.e. almost none of them.
+//
+// It reports empty=true when the code matched no visible site, which the two
+// callers turn into "no rows" rather than into "no filter".
+func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empty bool, err error) {
+	if q.SiteCode == "" {
+		return false, nil
+	}
+	ids, found, err := s.siteSubtreeIDs(ctx, q.Domains, q.SiteCode)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, nil
+	}
+	q.SiteIDs, q.SiteCode = ids, ""
+	return false, nil
+}
+
+// siteSubtreeIDs resolves one site code to the id set of that site plus all of
+// its descendants (breadth-first over parent_id).
+//
+// It reads the flat site list (SiteRepo.AllSites, one query, domain-scoped)
+// instead of walking the tree node by node: the site table is 万级 rows and a
+// single scan is cheaper than a query per level. There is deliberately no new
+// recursive SQL — SQLite and MySQL would need different syntax for it.
+func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode string) ([]uint64, bool, error) {
+	sites, err := s.dep.Sites.AllSites(ctx, domains)
+	if err != nil {
+		return nil, false, err
+	}
+	var rootID uint64
+	children := make(map[uint64][]uint64, len(sites))
+	for _, site := range sites {
+		// First match wins; site_code is unique per deployment, and the domain
+		// scope already limits the candidate set to what this caller may see.
+		if site.SiteCode == siteCode && rootID == 0 {
+			rootID = site.ID
+		}
+		if site.ParentID != nil {
+			children[*site.ParentID] = append(children[*site.ParentID], site.ID)
+		}
+	}
+	if rootID == 0 {
+		return nil, false, nil
+	}
+	ids := make([]uint64, 0, 16)
+	seen := map[uint64]bool{rootID: true}
+	queue := []uint64{rootID}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		ids = append(ids, id)
+		for _, child := range children[id] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			queue = append(queue, child)
+		}
+	}
+	return ids, true, nil
 }
 
 // GetResource loads one ledger row with a domain check.
@@ -300,6 +376,15 @@ func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery
 	q.Page = Page{Page: 1, PageSize: 200}
 	q.Domains, _ = domFilter(sc)
 	out := []ExportRow{}
+	// 与列表同一套口径：导出必须按同样的子树过滤，否则导出文件和列表内容
+	// 对不上（这个接口和 listResources 读的是同一批 query 参数）。
+	empty, err := s.expandSiteSubtree(ctx, &q)
+	if err != nil {
+		return nil, err
+	}
+	if empty {
+		return out, nil
+	}
 	for {
 		batch, total, err := s.dep.Resources.ListResources(ctx, q)
 		if err != nil {

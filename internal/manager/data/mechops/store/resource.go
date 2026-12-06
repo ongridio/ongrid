@@ -236,7 +236,12 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	if q.Status != "" {
 		db = db.Where("status = ?", q.Status)
 	}
-	if q.SiteCode != "" {
+	// SiteIDs is the resolved form of a site filter: the site plus every
+	// descendant (see biz ResourceQuery). The exact-match branch below stays as
+	// the fallback for callers that hand a raw code straight to the repo.
+	if len(q.SiteIDs) > 0 {
+		db = db.Where("site_id IN ?", q.SiteIDs)
+	} else if q.SiteCode != "" {
 		db = db.Where("site_code = ?", q.SiteCode)
 	}
 	if q.SectionCode != "" {
