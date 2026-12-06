@@ -93,10 +93,17 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 		{RoleMechopsOperator, "mechops:resources:export", "write", true},
 		{RoleMechopsOperator, "mechops:resources:write", "write", false},
 		{RoleMechopsOperator, "mechops:iam:list", "read", false},
+		// Section (S 路段管理员): domain-scoped writes and exports are granted,
+		// config-class and A/D-only triage keys are not.
+		{RoleMechopsSection, "mechops:resources:write", "write", true},
+		{RoleMechopsSection, "mechops:sites:write", "write", true},
+		{RoleMechopsSection, "mechops:status:export", "write", true},
+		{RoleMechopsSection, "mechops:types:write", "write", false},
+		{RoleMechopsSection, "mechops:collect:write", "write", false},
+		{RoleMechopsSection, "mechops:status:manual", "write", false},
+		{RoleMechopsSection, "mechops:iam:list", "read", false},
 		{RoleMechopsViewer, "mechops:resources:list", "read", true},
 		{RoleMechopsViewer, "mechops:alerts:ack", "write", false},
-		{RoleMechopsAuditor, "mechops:audit:export", "write", true},
-		{RoleMechopsAuditor, "mechops:resources:write", "write", false},
 	}
 	for _, tc := range cases {
 		// Fresh grouping set per case: casbin unions policies across all g rows
@@ -116,18 +123,44 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 }
 
 // TestMechopsMatrixMatchesFrozenCounts pins the frozen numbers: 28 permission
-// keys (v0.9 lock) and 71 seeded rows (admin 28 + operator 20 + viewer 11 +
-// auditor 12).
+// keys (v0.9 lock) and 78 seeded rows, i.e. the HLD 11.2.1 table expanded by
+// per-role grant bits — admin 28 + operator 20 + section 19 + viewer 11.
 func TestMechopsMatrixMatchesFrozenCounts(t *testing.T) {
 	if got := len(mechopsPermissionMatrix); got != 28 {
 		t.Fatalf("mechops permission matrix = %d keys, want 28", got)
 	}
-	if got := len(mechopsPolicies()); got != 71 {
-		t.Fatalf("mechops policy rows = %d, want 71", got)
+	if got := len(mechopsPolicies()); got != 78 {
+		t.Fatalf("mechops policy rows = %d, want 78", got)
 	}
-	for _, role := range []string{RoleMechopsAdmin, RoleMechopsOperator, RoleMechopsViewer, RoleMechopsAuditor} {
-		if _, ok := mechopsRoleGrants[role]; !ok {
+	wantPerRole := map[string]int{
+		RoleMechopsAdmin:    28,
+		RoleMechopsOperator: 20,
+		RoleMechopsSection:  19,
+		RoleMechopsViewer:   11,
+	}
+	if len(mechopsRoleGrants) != len(wantPerRole) {
+		t.Fatalf("mechops roles = %d, want %d (A/D/S/V)", len(mechopsRoleGrants), len(wantPerRole))
+	}
+	for role, want := range wantPerRole {
+		keys, ok := mechopsRoleGrants[role]
+		if !ok {
 			t.Fatalf("role %s has no grant row", role)
+		}
+		if want == 28 {
+			continue // nil == every key, covered by the matrix assertion above
+		}
+		if len(keys) != want {
+			t.Fatalf("role %s grants %d keys, want %d", role, len(keys), want)
+		}
+	}
+	// The section role in particular must not carry the config-class keys nor
+	// the org/IAM surface (that was the auditor role's out-of-bounds grant).
+	for _, forbidden := range []string{
+		"mechops:iam:list", "mechops:types:write", "mechops:collect:write",
+		"mechops:collect:dispatch", "mechops:alerts:write", "mechops:views:write",
+	} {
+		if containsString(mechopsRoleGrants[RoleMechopsSection], forbidden) {
+			t.Fatalf("section role must not grant %q (config-class is admin-only)", forbidden)
 		}
 	}
 	// Every granted key must exist in the matrix (typo guard).

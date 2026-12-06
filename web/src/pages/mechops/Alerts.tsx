@@ -7,7 +7,7 @@ import {
   ackAlert, escalateAlert, listAlertEvents, listAlerts, listDeliveries, resolveAlert, silenceAlert,
   type AlertEvent, type Incident,
 } from '@/api/mechops';
-import { InTableEmpty, LevelChip, MeTable, PageEmpty, formatTime, relativeTime } from './_shared';
+import { LevelChip, MeTable, PageEmpty, StaleBanner, blockState, formatTime, relativeTime } from './_shared';
 
 const statusOptions = [
   { value: '', label: '全部状态' },
@@ -27,7 +27,7 @@ export default function MeChopsAlerts() {
   const [status, setStatus] = useState('open');
   const [level, setLevel] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const [selected, setSelected] = useState<Incident | null>(null);
   const [events, setEvents] = useState<AlertEvent[]>([]);
   const [deliveries, setDeliveries] = useState<{ id: number; channel_id: number; status: string; error_message: string }[]>([]);
@@ -41,9 +41,9 @@ export default function MeChopsAlerts() {
       });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     } finally {
       setLoading(false);
     }
@@ -62,7 +62,7 @@ export default function MeChopsAlerts() {
       setEvents(ev.items ?? []);
       setDeliveries(dl.items ?? []);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
@@ -88,13 +88,17 @@ export default function MeChopsAlerts() {
       await load();
       await openDetail(selected);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
   function levelOf(inc: Incident): string {
     try { return (JSON.parse(inc.labels_json)?.mechops_level as string) || 'P3'; } catch { return 'P3'; }
   }
+
+  // status 的默认视图是 open，只有偏离默认才算"用户加了筛选"。
+  const narrowed = status !== 'open' || level !== '';
+  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
   return (
     <div className="flex flex-col">
@@ -120,24 +124,33 @@ export default function MeChopsAlerts() {
 
       <div className="grid gap-4 px-6 py-4 lg:grid-cols-[1fr_420px]">
         <div className="space-y-3">
-          {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-          {rows.length === 0 && !loading ? (
-            <PageEmpty title={tr('当前筛选下无告警', 'No alerts match the filter')} hint={tr('切换状态或级别后重试', 'Change the status or level filter')} />
-          ) : (
+          {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
+          {listState === 'ready' ? (
             <MeTable head={[tr('级别', 'Level'), tr('标题', 'Title'), tr('状态', 'Status'), tr('次数', 'Count'), tr('最近触发', 'Last fired')]}>
-              {rows.length === 0 ? (
-                <InTableEmpty title={tr('筛选无结果', 'No matches')} />
-              ) : rows.map((a) => (
+              {rows.map((a) => (
                 <tr key={a.id} onClick={() => void openDetail(a)}
                   className={`cursor-pointer border-b border-zinc-800/40 last:border-0 hover:bg-zinc-800/30 ${selected?.id === a.id ? 'bg-zinc-800/40' : ''}`}>
                   <td className="px-3 py-2"><LevelChip level={levelOf(a)} /></td>
                   <td className="max-w-[320px] truncate px-3 py-2 text-zinc-200" title={a.title}>{a.title}</td>
                   <td className="px-3 py-2 text-zinc-300">{a.status}</td>
                   <td className="px-3 py-2 tabular-nums text-zinc-400">{a.event_count}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{relativeTime(a.last_fired_at, tr)}</td>
                 </tr>
               ))}
             </MeTable>
+          ) : listState === 'loading' ? null : (
+            <PageEmpty
+              reason={listState}
+              title={listState === 'no-result'
+                ? tr('筛选无结果', 'No matches')
+                : listState === 'empty' ? tr('暂无告警', 'No alerts yet') : undefined}
+              hint={listState === 'no-result'
+                ? tr('切换状态或级别后重试', 'Change the status or level filter')
+                : listState === 'empty' ? tr('新告警触发后会自动出现在这里', 'Firing alerts show up here automatically') : undefined}
+              action={listState === 'error' || listState === 'forbidden'
+                ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+                : undefined}
+            />
           )}
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
         </div>

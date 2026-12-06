@@ -1,0 +1,154 @@
+package mechops
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// TestMapErrorTable pins the HLD 6.5 / SRS 5.3 error table.
+//
+// The "the domain collapses every failure onto ten codes" claim used to rest on
+// reading routes.go by hand. This test is the executable version of that table:
+// one row per mapping, both the bare sentinel and the wrapped form the biz layer
+// actually returns (`fmt.Errorf("%w: slug", sentinel)`), so a reordering of the
+// switch or a dropped sentinel fails here instead of shipping a wrong status.
+func TestMapErrorTable(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		// No error is not a failure: the handler writes 200 with no code.
+		{"nil", nil, http.StatusOK, ""},
+
+		{"unauthorized", errs.ErrUnauthorized, http.StatusUnauthorized, "mechops.unauthenticated"},
+		{"forbidden", errs.ErrForbidden, http.StatusForbidden, "mechops.forbidden"},
+		{"tenant mismatch", errs.ErrTenantMismatch, http.StatusForbidden, "mechops.forbidden"},
+		{"not found", errs.ErrNotFound, http.StatusNotFound, "mechops.not_found"},
+		{"conflict", errs.ErrConflict, http.StatusConflict, "mechops.conflict"},
+		{"invalid argument", errs.ErrInvalid, http.StatusBadRequest, "mechops.invalid_argument"},
+		{"too many attempts", errs.ErrTooManyAttempts, http.StatusTooManyRequests, "mechops.rate_limited"},
+		{"budget exceeded", errs.ErrBudgetExceeded, http.StatusTooManyRequests, "mechops.rate_limited"},
+		{"edge offline", errs.ErrEdgeOffline, http.StatusServiceUnavailable, "mechops.dependency_unavailable"},
+		{"not wired yet", errs.ErrNotWiredYet, http.StatusNotImplemented, "mechops.not_wired"},
+		{"stale version", biz.ErrStaleVersion, http.StatusConflict, "mechops.stale_version"},
+		{"unknown", errors.New("connection reset by peer"), http.StatusInternalServerError, "mechops.internal"},
+
+		// Wrapped forms: this is how biz/mechops surfaces every one of the
+		// sentinels above (fmtErrorf / fmt.Errorf with %w).
+		{"wrapped forbidden", fmt.Errorf("%w: mechops.forbidden", errs.ErrForbidden), http.StatusForbidden, "mechops.forbidden"},
+		{"wrapped invalid", fmt.Errorf("%w: resource_code and name are required", errs.ErrInvalid), http.StatusBadRequest, "mechops.invalid_argument"},
+		{"wrapped edge offline", fmt.Errorf("%w: edge 3 unreachable", errs.ErrEdgeOffline), http.StatusServiceUnavailable, "mechops.dependency_unavailable"},
+		{"wrapped not wired", fmt.Errorf("%w: mechops.not_wired", errs.ErrNotWiredYet), http.StatusNotImplemented, "mechops.not_wired"},
+		{"wrapped stale version", fmt.Errorf("update resource: %w", biz.ErrStaleVersion), http.StatusConflict, "mechops.stale_version"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, code := mapError(tc.err)
+			if status != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (code %q)", status, tc.wantStatus, code)
+			}
+			if code != tc.wantCode {
+				t.Fatalf("code = %q, want %q", code, tc.wantCode)
+			}
+		})
+	}
+}
+
+// TestMapErrorTenDistinctCodes freezes the count: the union of every branch's
+// output must be exactly these ten literals. Adding an eleventh code, or letting
+// two sentinels drift onto the same code by accident, has to be a deliberate
+// change to this list.
+func TestMapErrorTenDistinctCodes(t *testing.T) {
+	want := []string{
+		"mechops.unauthenticated",
+		"mechops.forbidden",
+		"mechops.not_found",
+		"mechops.conflict",
+		"mechops.invalid_argument",
+		"mechops.rate_limited",
+		"mechops.dependency_unavailable",
+		"mechops.not_wired",
+		"mechops.stale_version",
+		"mechops.internal",
+	}
+
+	// Every sentinel that can reach mapError, including the wrapped shapes.
+	inputs := []error{
+		nil,
+		errs.ErrUnauthorized, errs.ErrForbidden, errs.ErrTenantMismatch,
+		errs.ErrNotFound, errs.ErrConflict, errs.ErrInvalid,
+		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
+		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
+		errors.New("boom"),
+	}
+	seen := map[string]struct{}{}
+	for _, err := range inputs {
+		_, code := mapError(err)
+		if code == "" {
+			continue // the nil/no-error branch carries no code
+		}
+		seen[code] = struct{}{}
+	}
+
+	got := make([]string, 0, len(seen))
+	for code := range seen {
+		got = append(got, code)
+	}
+	sort.Strings(got)
+	sortedWant := append([]string(nil), want...)
+	sort.Strings(sortedWant)
+
+	if len(got) != 10 {
+		t.Fatalf("distinct codes = %d (%v), want 10", len(got), got)
+	}
+	if strings.Join(got, ",") != strings.Join(sortedWant, ",") {
+		t.Fatalf("codes = %v\nwant %v", got, sortedWant)
+	}
+}
+
+// TestMapErrorRetiredCodesAreGone is the negative half: the design documents
+// retired the old spellings, and a client that still branches on them must fail
+// loudly here rather than silently in production.
+func TestMapErrorRetiredCodesAreGone(t *testing.T) {
+	retired := []string{
+		"mechops.edge_offline",       // renamed to mechops.dependency_unavailable (HLD 6.5 / SRS 5.3)
+		"mechops.target_unreachable", // never part of the 10-code table
+		"mechops.not-wired",          // hyphen spelling retired in favour of not_wired
+	}
+
+	inputs := []error{
+		nil,
+		errs.ErrUnauthorized, errs.ErrForbidden, errs.ErrTenantMismatch,
+		errs.ErrNotFound, errs.ErrConflict, errs.ErrInvalid,
+		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
+		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
+		errors.New("boom"),
+	}
+	codePattern := regexp.MustCompile(`^mechops\.[a-z_]+$`)
+	for _, err := range inputs {
+		_, code := mapError(err)
+		if code == "" {
+			continue
+		}
+		for _, bad := range retired {
+			if strings.Contains(code, bad) {
+				t.Fatalf("mapError(%v) returns the retired code %q", err, code)
+			}
+		}
+		// The whole table is snake_case: a hyphen anywhere is a regression.
+		if !codePattern.MatchString(code) {
+			t.Fatalf("code %q does not match %s (hyphen or foreign charset)", code, codePattern)
+		}
+	}
+}

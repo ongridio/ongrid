@@ -3,7 +3,7 @@ import { Download, RefreshCw } from 'lucide-react';
 import { Button, PageHeader, PaginationFooter } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { auditExportUrl, listAudit, type AuditRow } from '@/api/mechops';
-import { MeTable, InTableEmpty, PageEmpty, formatTime } from './_shared';
+import { MeTable, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
 
 // Audit — 日志留痕。审计由本域只读查询经 ResourceID 回查 dom，既有 audit
 // 模块不改动；导出列固定含 dom。
@@ -13,7 +13,7 @@ export default function MeChopsAudit() {
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -21,15 +21,19 @@ export default function MeChopsAudit() {
       const res = await listAudit({ page: page + 1, page_size: 20 });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     } finally {
       setLoading(false);
     }
   }, [page]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // 审计页没有筛选条件，因此 empty 与 no-result 不会同时出现（no-result 仅
+  // 在将来加了筛选时才会出现）。
+  const listState = blockState({ error, rowCount: rows.length, loading });
 
   return (
     <div className="flex flex-col">
@@ -46,12 +50,10 @@ export default function MeChopsAudit() {
         }
       />
       <div className="space-y-3 px-6 py-4">
-        {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
-        {rows.length === 0 && !loading ? (
-          <PageEmpty title={tr('暂无审计记录', 'No audit rows')} hint={tr('台账、告警与工单的变更会写入 audit_logs', 'Ledger, alert and order changes land in audit_logs')} />
-        ) : (
+        {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
+        {listState === 'ready' ? (
           <MeTable head={[tr('时间', 'Time'), tr('操作人', 'Actor'), tr('动作', 'Action'), tr('资源', 'Resource'), tr('结果', 'Result'), tr('域', 'Dom')]}>
-            {rows.length === 0 ? <InTableEmpty title={tr('筛选无结果', 'No matches')} /> : rows.map((r) => (
+            {rows.map((r) => (
               <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
                 <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-400">{formatTime(r.occurred_at)}</td>
                 <td className="px-3 py-2 text-zinc-300">{r.user_email || '—'}</td>
@@ -64,6 +66,15 @@ export default function MeChopsAudit() {
               </tr>
             ))}
           </MeTable>
+        ) : listState === 'loading' ? null : (
+          <PageEmpty
+            reason={listState}
+            title={listState === 'empty' ? tr('暂无审计记录', 'No audit rows') : undefined}
+            hint={listState === 'empty' ? tr('台账、告警与工单的变更会写入 audit_logs', 'Ledger, alert and order changes land in audit_logs') : undefined}
+            action={listState === 'error' || listState === 'forbidden'
+              ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+              : undefined}
+          />
         )}
         <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
         <p className="text-[11px] text-zinc-600">

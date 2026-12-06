@@ -33,14 +33,14 @@ type StatusHistory struct {
 	ID           uint64    `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	ResourceID   uint64    `gorm:"column:resource_id;not null;index:idx_sh_res_time,priority:1" json:"resource_id"`
 	FromStatus   string    `gorm:"column:from_status;size:16;not null;default:''" json:"from_status"`
-	ToStatus     string    `gorm:"column:to_status;size:16;not null;index:idx_sh_res_time,priority:2" json:"to_status"`
+	ToStatus     string    `gorm:"column:to_status;size:16;not null" json:"to_status"`
 	Reachability string    `gorm:"column:reachability;size:16;not null;default:unknown" json:"reachability"`
 	Health       string    `gorm:"column:health;size:16;not null;default:unknown" json:"health"`
 	Availability string    `gorm:"column:availability;size:16;not null;default:unknown" json:"availability"`
 	ReasonCode   string    `gorm:"column:reason_code;size:64;not null;default:''" json:"reason_code"`
 	Source       string    `gorm:"column:source;size:32;not null;default:edge_sample" json:"source"`
 	SampleJSON   string    `gorm:"column:sample_json;type:text;not null" json:"sample_json"`
-	ObservedAt   time.Time `gorm:"column:observed_at;not null;index:idx_sh_observed" json:"observed_at"`
+	ObservedAt   time.Time `gorm:"column:observed_at;not null;index:idx_sh_observed;index:idx_sh_res_time,priority:2" json:"observed_at"`
 	CreatedAt    time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
 }
 

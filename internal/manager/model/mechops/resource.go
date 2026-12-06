@@ -16,7 +16,7 @@ type Site struct {
 	NameEn       string                `gorm:"column:name_en;size:128;not null;default:''" json:"name_en"`
 	SiteType     string                `gorm:"column:site_type;size:32;not null;index:idx_sites_type,priority:1" json:"site_type"`
 	ParentID     *uint64               `gorm:"column:parent_id;index:idx_sites_parent" json:"parent_id,omitempty"`
-	SectionCode  string                `gorm:"column:section_code;size:64;not null;index:idx_sites_section" json:"section_code"`
+	SectionCode  string                `gorm:"column:section_code;size:64;not null;index:idx_sites_section;index:idx_sites_stake,priority:1;index:idx_sites_route,priority:1" json:"section_code"`
 	StakeNumber  string                `gorm:"column:stake_number;size:32;not null;default:'';index:idx_sites_stake,priority:2" json:"stake_number"`
 	RouteSeq     *int                  `gorm:"column:route_seq;index:idx_sites_route,priority:2" json:"route_seq,omitempty"`
 	Dom          string                `gorm:"column:dom;size:64;not null;index:idx_sites_dom" json:"dom"`
@@ -42,17 +42,17 @@ type Resource struct {
 	ID              uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	ResourceCode    string                `gorm:"column:resource_code;size:128;not null;uniqueIndex:uk_res_code,priority:1" json:"resource_code"`
 	Name            string                `gorm:"column:name;size:255;not null;index:idx_res_name" json:"name"`
-	ResourceType    string                `gorm:"column:resource_type;size:64;not null;index:idx_res_type_status,priority:1" json:"resource_type"`
+	ResourceType    string                `gorm:"column:resource_type;size:64;not null;index:idx_res_type_status,priority:1;index:idx_res_subtype,priority:1" json:"resource_type"`
 	Subtype         string                `gorm:"column:subtype;size:64;not null;default:'';index:idx_res_subtype,priority:2" json:"subtype"`
 	SiteID          uint64                `gorm:"column:site_id;not null;index:idx_res_site" json:"site_id"`
 	SiteCode        string                `gorm:"column:site_code;size:64;not null" json:"site_code"`
-	SectionCode     string                `gorm:"column:section_code;size:64;not null;index:idx_res_section,priority:1" json:"section_code"`
+	SectionCode     string                `gorm:"column:section_code;size:64;not null;index:idx_res_section,priority:1;index:idx_res_stake,priority:1" json:"section_code"`
 	Dom             string                `gorm:"column:dom;size:64;not null;index:idx_res_dom" json:"dom"`
 	EdgeID          *uint64               `gorm:"column:edge_id;index:idx_res_edge" json:"edge_id,omitempty"`
 	DeviceID        *uint64               `gorm:"column:device_id;index:idx_res_device" json:"device_id,omitempty"`
 	NodeID          *uint64               `gorm:"column:node_id;index:idx_res_node" json:"node_id,omitempty"`
 	CollectTargetID *uint64               `gorm:"column:collect_target_id" json:"collect_target_id,omitempty"`
-	Status          string                `gorm:"column:status;size:16;not null;default:unknown;index:idx_res_type_status,priority:2;index:idx_res_status_seen,priority:1" json:"status"`
+	Status          string                `gorm:"column:status;size:16;not null;default:unknown;index:idx_res_type_status,priority:2;index:idx_res_status_seen,priority:1;index:idx_res_subtype,priority:3;index:idx_res_section,priority:2" json:"status"`
 	Reachability    string                `gorm:"column:reachability;size:16;not null;default:unknown" json:"reachability"`
 	Health          string                `gorm:"column:health;size:16;not null;default:unknown" json:"health"`
 	Availability    string                `gorm:"column:availability;size:16;not null;default:unknown" json:"availability"`

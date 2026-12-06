@@ -27,8 +27,10 @@ var ResourceTypeNames = []string{
 }
 
 // ObjActs is the frozen 28-entry permission surface (HLD 11.2.1, v0.9 D-4
-// added mechops:status:export). Assertion #64 expects 28 × 4 = 112 casbin
-// policy rows, so this list must NOT be sourced from the code under test.
+// added mechops:status:export). Assertion #64 expects 78 casbin policy
+// rows (admin 28 + operator 20 + section 19 + viewer 11, granted per
+// cell — the earlier "28 x 4 = 112" reading was wrong), so this list
+// must NOT be sourced from the code under test.
 var ObjActs = []string{
 	"mechops:types:list", "mechops:types:write",
 	"mechops:sites:list", "mechops:sites:write",

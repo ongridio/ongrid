@@ -6,7 +6,7 @@ import {
   createOrder, getOrder, listOrders, reviewOrder, transitionOrder,
   type WorkOrder, type WorkOrderEvent,
 } from '@/api/mechops';
-import { InTableEmpty, LevelChip, MeTable, OrderStatusChip, PageEmpty, formatTime } from './_shared';
+import { LevelChip, MeTable, OrderStatusChip, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
 
 // 工单状态机的可选后继边（与 HLD 7.4 一致；reopened 是事件不是状态）。
 const nextStates: Record<string, { value: string; label: [string, string] }[]> = {
@@ -40,7 +40,7 @@ export default function MeChOpsOrders() {
   const [page, setPage] = useState(0);
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const [selected, setSelected] = useState<WorkOrder | null>(null);
   const [events, setEvents] = useState<WorkOrderEvent[]>([]);
   const [creating, setCreating] = useState(false);
@@ -52,9 +52,9 @@ export default function MeChOpsOrders() {
       const res = await listOrders({ page: page + 1, page_size: 20, status: status || undefined });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
-      setError('');
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     } finally {
       setLoading(false);
     }
@@ -69,7 +69,7 @@ export default function MeChOpsOrders() {
       setEvents(detail.events ?? []);
       setSelected(detail.order);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
@@ -80,7 +80,7 @@ export default function MeChOpsOrders() {
       setEvents(detail.events ?? []);
       await load();
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
 
@@ -95,9 +95,11 @@ export default function MeChOpsOrders() {
       });
       await open(selected);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err);
     }
   }
+
+  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: status !== '' });
 
   return (
     <div className="flex flex-col">
@@ -126,7 +128,7 @@ export default function MeChOpsOrders() {
 
       <div className="grid gap-4 px-6 py-4 lg:grid-cols-[1fr_400px]">
         <div className="space-y-3">
-          {error && <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</div>}
+          {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
           {creating && (
             <Card className="space-y-2 p-4">
               <div className="text-xs text-zinc-400">{tr('建单必须关联告警 ID，主责资源由告警推导', 'An order must reference an incident id; the resource is derived from it')}</div>
@@ -137,17 +139,15 @@ export default function MeChOpsOrders() {
               <div className="flex gap-2">
                 <Button onClick={async () => {
                   try { await createOrder(draft); setCreating(false); setDraft({ level_code: 'P3', title: '' }); await load(); }
-                  catch (err) { setError((err as Error).message); }
+                  catch (err) { setError(err); }
                 }}>{tr('创建', 'Create')}</Button>
                 <Button variant="ghost" onClick={() => setCreating(false)}>{tr('取消', 'Cancel')}</Button>
               </div>
             </Card>
           )}
-          {rows.length === 0 && !loading ? (
-            <PageEmpty title={tr('暂无工单', 'No work orders')} hint={tr('从告警详情人工建单', 'Create one from an alert detail')} />
-          ) : (
+          {listState === 'ready' ? (
             <MeTable head={[tr('工单号', 'Order'), tr('标题', 'Title'), tr('级别', 'Level'), tr('状态', 'Status'), tr('创建时间', 'Created')]}>
-              {rows.length === 0 ? <InTableEmpty title={tr('筛选无结果', 'No matches')} /> : rows.map((o) => (
+              {rows.map((o) => (
                 <tr key={o.id} onClick={() => void open(o)}
                   className={`cursor-pointer border-b border-zinc-800/40 last:border-0 hover:bg-zinc-800/30 ${selected?.id === o.id ? 'bg-zinc-800/40' : ''}`}>
                   <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{o.order_no}</td>
@@ -158,6 +158,19 @@ export default function MeChOpsOrders() {
                 </tr>
               ))}
             </MeTable>
+          ) : listState === 'loading' ? null : (
+            <PageEmpty
+              reason={listState}
+              title={listState === 'no-result'
+                ? tr('筛选无结果', 'No matches')
+                : listState === 'empty' ? tr('暂无工单', 'No work orders') : undefined}
+              hint={listState === 'no-result'
+                ? tr('清除筛选条件后重试', 'Clear the filters and retry')
+                : listState === 'empty' ? tr('从告警详情人工建单', 'Create one from an alert detail') : undefined}
+              action={listState === 'error' || listState === 'forbidden'
+                ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+                : undefined}
+            />
           )}
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
         </div>
