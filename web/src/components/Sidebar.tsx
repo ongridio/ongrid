@@ -52,6 +52,7 @@ import { useAuth } from '@/store/auth';
 import { useUi } from '@/store/ui';
 import { useIncidentBadge } from '@/store/incidentBadge';
 import { useMe, usePermissions } from '@/store/me';
+import { menuCanRead, useMechopsPermissions } from '@/store/mechopsPermissions';
 import { listSettings } from '@/api/settings';
 
 type SidebarSectionItem = {
@@ -74,6 +75,10 @@ export function Sidebar() {
   // /v1/users/{id} 改的，比 email 在 sidebar / user menu 里更友好。
   const { me } = useMe();
   const { isAdmin } = usePermissions();
+  // /permissions/me 是后端算好的「谁能读哪个机电运维页面」。取一次并缓存
+  // 在 store 里（Sidebar 与资产台账共用一次请求）；请求还没回来或失败时
+  // 一律 fail-open —— 见 store/mechopsPermissions.ts 里 fail-open 的口径。
+  const { view: mechopsView } = useMechopsPermissions();
   const displayName = (me?.display_name?.trim() || email) ?? tr('Ongrid 用户', 'Ongrid user');
   const navigate = useNavigate();
   const location = useLocation();
@@ -288,6 +293,25 @@ export function Sidebar() {
     );
   }
 
+  // 机电运维的入口按 /permissions/me 的 menu[].can_read 过滤：只显示可读项；
+  // 一项都读不了时连分组标题一起隐藏。这一层只是入口过滤 —— 后端每个端点
+  // 都有自己的 mechops:*:* 守卫，藏起来是为了不让用户点了必然 403。
+  const mechopsItems: SidebarSectionItem[] = [
+    { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('运维大屏', 'Ops screen') },
+    { key: 'mechops-overview', to: '/mechops/overview', icon: LayoutDashboard, label: tr('总览', 'Overview') },
+    // 站点是资产台账的前置（站点 → 资产），所以排在台账之前。
+    { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('站点管理', 'Sites') },
+    { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
+    { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
+    { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集配置', 'Collection') },
+    { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警中心', 'MechOps alerts') },
+    { key: 'mechops-rules', to: '/mechops/rules', icon: ListChecks, label: tr('告警规则', 'Alert rules') },
+    { key: 'mechops-diagnosis', to: '/mechops/diagnosis', icon: Share2, label: tr('故障定位', 'Diagnosis') },
+    { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
+    { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
+    { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },
+  ].filter((item) => menuCanRead(mechopsView, item.to));
+
   return (
     <aside className="flex h-full min-h-0 w-[232px] shrink-0 flex-col overflow-hidden border-r border-zinc-800/60 bg-zinc-900">
       {/* Brand row — keeps the product identity visible while the user
@@ -368,27 +392,17 @@ export function Sidebar() {
         </div>
 
         {/* 机电运维 / 高速公路机电统一监控（mechops）— 业务模块一级入口，
-            与 Agent / 知识库等并列；大屏走 /mechops/screen 独立全屏路由。 */}
-        <CollapsibleSection
-          storageKey="mechops"
-          title={tr('机电运维', 'MechOps')}
-          defaultOpen
-          items={[
-            { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('运维大屏', 'Ops screen') },
-            { key: 'mechops-overview', to: '/mechops/overview', icon: LayoutDashboard, label: tr('总览', 'Overview') },
-            // 站点是资产台账的前置（站点 → 资产），所以排在台账之前。
-            { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('站点管理', 'Sites') },
-            { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
-            { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
-            { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集配置', 'Collection') },
-            { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警中心', 'MechOps alerts') },
-            { key: 'mechops-rules', to: '/mechops/rules', icon: ListChecks, label: tr('告警规则', 'Alert rules') },
-            { key: 'mechops-diagnosis', to: '/mechops/diagnosis', icon: Share2, label: tr('故障定位', 'Diagnosis') },
-            { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
-            { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
-            { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },
-          ]}
-        />
+            与 Agent / 知识库等并列；大屏走 /mechops/screen 独立全屏路由。
+            入口已按调用者的菜单可见性过滤（mechopsItems 上方），一项都读不
+            到就整组不渲染，连标题也不留。 */}
+        {mechopsItems.length > 0 ? (
+          <CollapsibleSection
+            storageKey="mechops"
+            title={tr('机电运维', 'MechOps')}
+            defaultOpen
+            items={mechopsItems}
+          />
+        ) : null}
 
         {/* AIOps 是主舞台 — Agent (运行) 与 知识库 / 代码仓库 (素材) 顶级并列，
             观测数据放在下方做数据源。 */}

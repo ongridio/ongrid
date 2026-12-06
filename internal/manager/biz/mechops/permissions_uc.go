@@ -63,13 +63,27 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 			out.Objs = append(out.Objs, objAct)
 		}
 	}
+	// Order matches the SPA sidebar, so the client can render it verbatim.
+	// Every entry names the obj:act its route guard uses (routes.go), which is
+	// what makes can_read an honest answer: a page is visible exactly when its
+	// own read endpoint would accept the caller.
 	out.Menu = []MenuItem{
 		{Key: "screen", Path: "/mechops/screen", ObjAct: "mechops:screen:view"},
-		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:views:list"},
+		// The overview page reads GET /status/overview (guard mechops:status:list,
+		// routes.go:94) plus alerts and orders; it never calls a views:* endpoint.
+		// Gating the entry on mechops:views:list made "entry visible" and "page can
+		// load" two different questions under fine-grained casbin grants. All four
+		// built-in roles hold both keys, so nothing changes for them.
+		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:status:list"},
+		{Key: "sites", Path: "/mechops/sites", ObjAct: "mechops:sites:list"},
 		{Key: "resources", Path: "/mechops/resources", ObjAct: "mechops:resources:list"},
 		{Key: "types", Path: "/mechops/types", ObjAct: "mechops:types:list"},
 		{Key: "collect", Path: "/mechops/collect", ObjAct: "mechops:collect:list"},
 		{Key: "alerts", Path: "/mechops/alerts", ObjAct: "mechops:alerts:list"},
+		// The rule-template page is the alerting console's second tab and its
+		// list endpoint is guarded by mechops:alerts:list, so it shares the
+		// alerting read key instead of inventing a 29th obj:act.
+		{Key: "rules", Path: "/mechops/rules", ObjAct: "mechops:alerts:list"},
 		{Key: "diagnosis", Path: "/mechops/diagnosis", ObjAct: "mechops:diagnosis:list"},
 		{Key: "orders", Path: "/mechops/orders", ObjAct: "mechops:orders:list"},
 		{Key: "audit", Path: "/mechops/audit", ObjAct: "mechops:audit:list"},

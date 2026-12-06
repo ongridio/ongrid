@@ -214,8 +214,12 @@ func TestPermissionsMePayload(t *testing.T) {
 			}
 			var p payload
 			got.JSON(t, &p)
-			if len(p.Menu) != 10 {
-				t.Fatalf("menu items = %d, want 10", len(p.Menu))
+			// 12 entries: the ten original pages plus /mechops/sites and
+			// /mechops/rules, which the SPA sidebar already linked to while
+			// /permissions/me still omitted them (so those two entries could
+			// never be filtered and the client had to guess).
+			if len(p.Menu) != 12 {
+				t.Fatalf("menu items = %d, want 12", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {
@@ -225,8 +229,52 @@ func TestPermissionsMePayload(t *testing.T) {
 					t.Fatalf("menu %s gates on unknown obj:act %q", m.Key, m.ObjAct)
 				}
 			}
+			// Every entry that a SPA page navigates to by URL must name the same
+			// obj:act its route guard evaluates, otherwise "the menu entry is
+			// visible" and "the page can load" become two different questions:
+			//   sites          → GET /sites            (routes.go:60)
+			//   rules          → GET /rule-templates   (routes.go:101)
+			//   overview       → GET /status/overview  (routes.go:94) — the overview
+			//                    page never calls a views:* endpoint, so gating it on
+			//                    mechops:views:list was wrong. All four built-in
+			//                    roles hold both keys, so this is invisible to them
+			//                    and only matters for fine-grained casbin grants.
+			// A path the payload omits is a menu entry the SPA cannot gate at all.
+			for path, wantObjAct := range map[string]string{
+				"/mechops/sites":    "mechops:sites:list",
+				"/mechops/rules":    "mechops:alerts:list",
+				"/mechops/overview": "mechops:status:list",
+			} {
+				found := false
+				for _, m := range p.Menu {
+					if m.Path != path {
+						continue
+					}
+					found = true
+					if m.ObjAct != wantObjAct {
+						t.Fatalf("menu %s gates on %q, want %q", path, m.ObjAct, wantObjAct)
+					}
+				}
+				if !found {
+					t.Fatalf("menu is missing %s", path)
+				}
+			}
 			if len(p.Objs) != tc.wantObjs {
 				t.Fatalf("objs = %d (%v), want %d", len(p.Objs), p.Objs, tc.wantObjs)
+			}
+			// The overview entry moved from mechops:views:list to
+			// mechops:status:list. Every built-in caller in this table must still
+			// see it (operator/section/viewer all hold mechops:status:list in the
+			// role bridge, a superuser resolves every key) — the change is only
+			// meant to be observable under fine-grained casbin grants.
+			overviewReadable := false
+			for _, m := range p.Menu {
+				if m.Path == "/mechops/overview" && m.CanRead {
+					overviewReadable = true
+				}
+			}
+			if !overviewReadable {
+				t.Fatalf("%s can no longer read /mechops/overview: the key change must be a no-op for built-in roles", tc.name)
 			}
 			if tc.wantDom != nil && strings.Join(p.Doms, ",") != strings.Join(tc.wantDom, ",") {
 				t.Fatalf("doms = %v, want %v", p.Doms, tc.wantDom)
