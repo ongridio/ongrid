@@ -36,7 +36,7 @@ export default function MeChopsAudit() {
   const listState = blockState({ error, rowCount: rows.length, loading });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('日志留痕', 'Audit trail')}
         subtitle={tr('台账变更、状态迁移与人工操作共用一条可追溯链', 'Ledger changes, state transitions and manual actions share one traceable chain')}

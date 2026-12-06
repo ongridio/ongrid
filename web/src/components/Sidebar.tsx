@@ -24,6 +24,7 @@ import {
   CalendarClock,
   Waypoints,
   Route,
+  MapPin,
   Siren,
   Wrench,
   Hammer,
@@ -374,6 +375,8 @@ export function Sidebar() {
           items={[
             { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('运维大屏', 'Ops screen') },
             { key: 'mechops-overview', to: '/mechops/overview', icon: LayoutDashboard, label: tr('总览', 'Overview') },
+            // 站点是资产台账的前置（站点 → 资产），所以排在台账之前。
+            { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('站点管理', 'Sites') },
             { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
             { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
             { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集配置', 'Collection') },

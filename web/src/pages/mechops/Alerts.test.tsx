@@ -110,7 +110,7 @@ describe('mechops alerts four-state rendering', () => {
 
     expect(await screen.findByText('加载失败')).toBeInTheDocument();
     fail = false;
-    await user.click(screen.getByRole('button', { name: '重试' }));
+    await act(async () => { await user.click(screen.getByRole('button', { name: '重试' })); });
 
     await waitFor(() => expect(screen.getByText('G3 摄像机离线')).toBeInTheDocument());
     expect(screen.queryByText('加载失败')).not.toBeInTheDocument();

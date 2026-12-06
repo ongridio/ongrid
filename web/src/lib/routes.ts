@@ -48,6 +48,7 @@ const ROUTE_DEFS: RouteDef[] = [
   // 机电运维（模块代号 mechops）
   { path: '/mechops/overview', zh: '机电运维 / 总览', en: 'MechOps / Overview', keywords: ['mechops', 'jidiao', '机电', 'overview'], group: '机电运维' },
   { path: '/mechops/screen', zh: '机电运维 / 大屏', en: 'MechOps / Screen', keywords: ['mechops', 'screen', 'daping', '大屏'], group: '机电运维' },
+  { path: '/mechops/sites', zh: '机电运维 / 站点管理', en: 'MechOps / Sites', keywords: ['mechops', 'sites', 'zhandian', '站点', '点位', '路段'], group: '机电运维' },
   { path: '/mechops/resources', zh: '机电运维 / 资产台账', en: 'MechOps / Assets', keywords: ['mechops', 'assets', 'resources', '台账'], group: '机电运维' },
   { path: '/mechops/types', zh: '机电运维 / 类型与指标', en: 'MechOps / Types', keywords: ['mechops', 'types', 'metrics', '指标'], group: '机电运维' },
   { path: '/mechops/collect', zh: '机电运维 / 采集配置', en: 'MechOps / Collection', keywords: ['mechops', 'collect', 'adapter', '采集'], group: '机电运维' },

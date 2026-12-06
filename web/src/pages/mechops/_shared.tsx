@@ -22,7 +22,9 @@ export function StatusChip({ status }: { status: string }) {
   const { tr } = useI18n();
   const pair = STATUS_LABELS[status] ?? ['未知', 'Unknown'];
   return (
-    <span className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]', statusTone[status] ?? statusTone.unknown)}>
+    // whitespace-nowrap: a squeezed status column used to wrap 「维护中」 into
+    // one glyph per line (30x46px), which reads as a broken cell.
+    <span className={cn('inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px]', statusTone[status] ?? statusTone.unknown)}>
       {tr(pair[0], pair[1])}
     </span>
   );
@@ -65,6 +67,36 @@ export function KpiCard({ label, value, hint }: { label: string; value: ReactNod
   );
 }
 
+// ---------------------------------------------------------------------------
+// 页面根与横向溢出（踩过的坑，改布局前先读这 20 行）
+//
+// mechops 在 Layout 内的每个页面根都写成：
+//   flex min-h-0 w-full min-w-0 flex-col overflow-y-auto
+// 三个类名各自解决一个独立问题，缺一个就复现一个 bug：
+//   min-w-0         根是 Layout `flex-1 min-w-0 overflow-hidden` 的 flex item，
+//                   flex item 的 min-width:auto 会取内容的 min-content，页面
+//                   就再也收不回视口宽度（实测 390 视口下根宽 773）。
+//   overflow-y-auto shell 是 overflow:hidden，页面不自带滚动条就没有任何滚动
+//                   容器——站点/采集/导入的表单比视口高时，保存键永远点不到。
+//   w-full truncate 之外没有兜底，别指望父级替子级收窄。
+//
+// ⚠️ 但 `overflow-y: auto` 会按 CSS 规定把 `overflow-x` 一并计算成 `auto`。
+// 后果是：残留的横向溢出不再表现为「元素被裁掉」，而是「能滚」——用「元素
+// rect 是否越过容器」的探针、并且跳过 overflow 为 auto/scroll 的祖先时，这类
+// 溢出会被静默清零（Types / Overview 的 412px 就是这样漏掉的）。
+//
+// 判横向溢出只有一条口径：
+//   pageRoot.scrollWidth - pageRoot.clientWidth === 0
+// 唯一豁免是 `.og-resource-table` 自己那一层有意设计的内滚动。
+// 不要用 documentElement.scrollWidth —— Layout 是 `w-screen overflow-hidden`，
+// 全局把溢出裁掉了，那个差值恒为 0，断言永远 PASS。
+//
+// grid 还要多一层：grid item 的 min-width:auto 会把表格 `min-w-[720px]` 的
+// min-content 算进轨道（实测 gridTemplateColumns 变成 "722px"，而根只有
+// 334px），给表格外层加 min-w-0 管不到轨道这一级。所以装密集表格的 grid item
+// 一律要 min-w-0，固定列 + 弹性列写作 `lg:grid-cols-[320px_minmax(0,1fr)]`。
+// ---------------------------------------------------------------------------
+
 /** MeTable renders the dense resource table with the sticky action column. */
 export function MeTable({
   head,
@@ -76,7 +108,11 @@ export function MeTable({
   empty?: ReactNode;
 }) {
   return (
-    <div className="og-resource-table overflow-x-auto rounded-lg border border-zinc-800/60">
+    // max-w-full + min-w-0 keep the scroll container from taking its
+    // min-content width (the table's min-w-[720px]) as its own width: without
+    // them the whole page grew to 720+ on a 390px viewport and the sticky
+    // action column was clipped instead of scrolling inside this box.
+    <div className="og-resource-table max-w-full min-w-0 overflow-x-auto rounded-lg border border-zinc-800/60">
       <table className="w-full min-w-[720px] border-collapse text-sm">
         <thead>
           <tr className="border-b border-zinc-800/60 bg-zinc-900/50 text-left text-xs text-zinc-500">
@@ -119,6 +155,17 @@ export type BlockState = EmptyReason | 'loading' | 'ready';
 export function isForbidden(err: unknown): boolean {
   const e = err as { status?: number; code?: string } | null | undefined;
   return Boolean(e) && (e?.status === 403 || e?.code === 'mechops.forbidden');
+}
+
+/**
+ * isConflict reports whether err is the mechops 409 (site still has children or
+ * resources, a resource already bound to a profile on that edge, a stale
+ * version bump, ...). Callers turn it into a readable sentence instead of
+ * surfacing the raw envelope.
+ */
+export function isConflict(err: unknown): boolean {
+  const e = err as { status?: number; code?: string } | null | undefined;
+  return Boolean(e) && (e?.status === 409 || e?.code === 'mechops.conflict');
 }
 
 /** errorText narrows an unknown fetch error to its message. */

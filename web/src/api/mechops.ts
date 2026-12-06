@@ -43,6 +43,9 @@ export type Site = {
   dom: string;
   route_seq?: number;
   enabled: boolean;
+  // sort_order / layout_x / layout_y exist on the model (resource.go Site);
+  // only sort_order is editable through PATCH /sites/{id}.
+  sort_order?: number;
   resource_count?: number;
   children?: Site[];
 };
@@ -503,6 +506,60 @@ export const ORDER_STATUS_LABELS: Record<string, [string, string]> = {
   cancelled: ['已取消', 'Cancelled'],
   escalated: ['已升级', 'Escalated'],
 };
+
+// SITE_TYPE_LABELS mirrors the closed site_type enum in
+// internal/manager/model/mechops/enums.go (IsValidSiteType). The order is the
+// tree order the page renders in the type picker.
+export const SITE_TYPE_LABELS: Record<string, [string, string]> = {
+  section: ['路段', 'Section'],
+  management_office: ['管理处', 'Management office'],
+  toll_station: ['收费站', 'Toll station'],
+  tunnel: ['隧道', 'Tunnel'],
+  machine_room: ['机房', 'Machine room'],
+  stake: ['桩号', 'Stake'],
+  lane: ['车道', 'Lane'],
+  cabinet: ['机柜', 'Cabinet'],
+};
+
+export const SITE_TYPE_ORDER: string[] = [
+  'section', 'management_office', 'toll_station', 'tunnel',
+  'machine_room', 'stake', 'lane', 'cabinet',
+];
+
+// PROTOCOL_LABELS covers the frozen 8-protocol set (SRS FR-203 / HLD 4.3).
+export const PROTOCOL_LABELS: Record<string, [string, string]> = {
+  snmp: ['SNMP', 'SNMP'],
+  icmp: ['ICMP 探测', 'ICMP probe'],
+  http_probe: ['HTTP 探测', 'HTTP probe'],
+  onvif: ['ONVIF', 'ONVIF'],
+  gb28181: ['GB/T 28181', 'GB/T 28181'],
+  modbus_tcp: ['Modbus TCP', 'Modbus TCP'],
+  serial_drycontact: ['串口干接点', 'Serial dry contact'],
+  agent_prom: ['Agent / Prometheus', 'Agent / Prometheus'],
+};
+
+export const PROTOCOL_ORDER: string[] = [
+  'snmp', 'icmp', 'http_probe', 'onvif', 'gb28181', 'modbus_tcp', 'serial_drycontact', 'agent_prom',
+];
+
+// ALLOWED_PROTOCOLS mirrors allowedProtocolsByType in
+// internal/manager/model/mechops/enums.go (SRS 3.10.1 / S-16). The manager is
+// still the authority — this copy only keeps the picker from offering a pair
+// the backend will reject with 400. Keep both tables in step.
+export const ALLOWED_PROTOCOLS: Record<string, string[]> = {
+  server: ['agent_prom', 'icmp', 'snmp'],
+  database: ['agent_prom', 'icmp'],
+  middleware: ['http_probe', 'agent_prom', 'icmp'],
+  business_app: ['http_probe', 'agent_prom'],
+  camera: ['onvif', 'gb28181', 'icmp'],
+  vms: ['modbus_tcp', 'icmp'],
+  tunnel_device: ['modbus_tcp', 'serial_drycontact', 'snmp'],
+  network_device: ['snmp', 'icmp'],
+  datacenter_env: ['modbus_tcp', 'snmp', 'serial_drycontact'],
+};
+
+// maxImportRows mirrors maxImportRows in biz/mechops/resource_uc.go (FR-104).
+export const MAX_IMPORT_ROWS = 1000;
 
 export const RESOURCE_TYPE_LABELS: Record<string, [string, string]> = {
   server: ['服务器', 'Server'],

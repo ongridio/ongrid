@@ -102,7 +102,7 @@ export default function MeChOpsOrders() {
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: status !== '' });
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('处置工单', 'Work orders')}
         subtitle={tr('一张工单可承载多资源；P1/P2 未复盘不得关闭', 'One order may cover many resources; P1/P2 cannot close without a review')}
@@ -126,8 +126,8 @@ export default function MeChOpsOrders() {
         }
       />
 
-      <div className="grid gap-4 px-6 py-4 lg:grid-cols-[1fr_400px]">
-        <div className="space-y-3">
+      <div className="grid gap-4 px-6 py-4 lg:grid-cols-[minmax(0,1fr)_400px]">
+        <div className="min-w-0 space-y-3">
           {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
           {creating && (
             <Card className="space-y-2 p-4">
@@ -175,7 +175,7 @@ export default function MeChOpsOrders() {
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
         </div>
 
-        <div>
+        <div className="min-w-0">
           {!selected ? (
             <Card className="p-4 text-xs text-zinc-500">{tr('选择工单查看事件流与流转操作', 'Select an order to see its event stream')}</Card>
           ) : (
