@@ -1,15 +1,19 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, RotateCcw, Trash2, Upload, Wrench, X } from 'lucide-react';
 import { Button, Card, Input, Label, PageHeader, PaginationFooter, SearchInput, Select, Textarea } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
   listResources, listResourceTypes, resourcesExportUrl, deleteResource, createResource,
-  updateResource, importResources, siteTree,
+  updateResource, importResources, siteTree, manualStatus,
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
   RESOURCE_TYPE_LABELS, SUBTYPE_LABELS, type MeResource, type ResourceType, type Site,
 } from '@/api/mechops';
-import { MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, formatTime, isConflict } from './_shared';
+import { hasObjAct, MECHOPS_MANUAL_STATUS_OBJ_ACT, useMechopsPermissions } from '@/store/mechopsPermissions';
+import {
+  MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, formatTime,
+  isConflict, isForbidden, isInvalidArgument,
+} from './_shared';
 
 // Resources — 资产台账。列表为 .og-resource-table + sticky 操作列。
 //
@@ -278,6 +282,138 @@ function parseImportText(text: string, fileName: string): { rows: Partial<MeReso
 /** ImportResultView is the per-row receipt rendered after an import. */
 type ImportReceipt = { created: number; skipped: number; errors: { row: number; field: string; message: string }[] };
 
+// ---------------------------------------------------------------------------
+// 人工置态（PATCH /status/manual，权限 mechops:status:manual）
+//
+// 后端 ManualStatus（biz/mechops/status_uc.go）的真实语义，UI 必须如实反映：
+//   1. 它接受**任意**合法状态（online/degraded/offline/unknown/maintenance/
+//      retired），不是只收 maintenance —— 「人工校正」和「维护窗口」共用
+//      这一个端点。
+//   2. reason 必填，空字符串直接 400（invalid("reason is required")）。
+//   3. 置为 maintenance 之后**不会被采集覆盖**：ApplySample / ApplyFailure
+//      在 prev.Status==maintenance 时直接 return，EvaluateState 也把
+//      maintenance 当作优先于采样的状态。采集目标照跑，但状态冻结、不再产生
+//      「采集异常」告警（syncDegradedAlert 走不到），可用率分母也排除它
+//      （AvailabilityRate）。**没有自动过期**：必须人工解除。
+//   4. 解除维护传 'unknown'（而不是 'online'）：unknown 交还给采集重新判定，
+//      下一轮成功 → online、失败 → 按连续失败次数 degraded/offline。
+//      直接传 online 会在设备其实还坏着的时候谎报在线。
+// ---------------------------------------------------------------------------
+
+/** STATUS_MAINTENANCE mirrors mechops.StatusMaintenance. */
+const STATUS_MAINTENANCE = 'maintenance';
+/** STATUS_UNKNOWN mirrors mechops.StatusUnknown — the release target. */
+const STATUS_UNKNOWN = 'unknown';
+
+/** Translator signature: same shape as useI18n().tr. */
+type Translator = (zh: string, en: string) => string;
+
+/**
+ * manualStatusErrorText classifies a failed 置态 the way the rest of the module
+ * does: a 403 is a missing grant, a 400 is a deterministic refusal and keeps the
+ * server's own sentence, a 409 means the snapshot moved under us.
+ */
+function manualStatusErrorText(err: unknown, tr: Translator): string {
+  if (isForbidden(err)) {
+    return tr(
+      '当前账号没有人工置态权限（mechops:status:manual），请联系管理员授予',
+      'This account has no manual-status grant (mechops:status:manual); ask an administrator',
+    );
+  }
+  if (isInvalidArgument(err)) {
+    // 400 是确定性拒绝：原样给服务端那句话，不包装成「请稍后重试」。
+    return errorText(err);
+  }
+  if (isConflict(err)) {
+    return tr(
+      '该资产的状态刚被其他人改写（版本冲突），请刷新后重试',
+      'The status was just changed by someone else (version conflict); refresh and retry',
+    );
+  }
+  return errorText(err);
+}
+
+/**
+ * ManualStatusPanel is the inline form for 标记维护 / 解除维护. It follows the
+ * same card-in-page shape as ResourceForm and the import panel, so the ledger
+ * keeps one interaction language instead of opening a second modal style.
+ */
+function ManualStatusPanel({
+  row,
+  releasing,
+  reason,
+  setReason,
+  error,
+  busy,
+  onSubmit,
+  onCancel,
+}: {
+  row: MeResource;
+  releasing: boolean;
+  reason: string;
+  setReason: (next: string) => void;
+  error: string;
+  busy: boolean;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const { tr } = useI18n();
+  return (
+    <Card className="p-4">
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-sm font-medium text-zinc-300">
+          {releasing
+            ? tr(`解除维护 ${row.resource_code}`, `End maintenance for ${row.resource_code}`)
+            : tr(`标记维护 ${row.resource_code}`, `Mark ${row.resource_code} under maintenance`)}
+        </h2>
+        <Button variant="ghost" size="sm" aria-label={tr('关闭置态面板', 'Close the status panel')} onClick={onCancel}>
+          <X size={14} />
+        </Button>
+      </div>
+      {/* 语义说明是这一段的核心：标了维护既不会永久生效（要人工解除），解除后
+          也不是立刻变在线。说反了会误导值班判断。 */}
+      <p className="mb-3 max-w-3xl text-[11px] text-zinc-500">
+        {releasing
+          ? tr(
+            '解除后状态先置为「未知」，由采集重新判定：下一轮采集成功转为「在线」（受状态去抖窗口约束，可能先短暂显示「降级」），失败则按连续失败次数转为「降级」或「离线」。',
+            'The status becomes 「Unknown」 and collection judges it again: the next successful sample turns it Online (the debounce window may hold it at Degraded briefly); failed rounds move it to Degraded or Offline by consecutive-failure count.',
+          )
+          : tr(
+            '维护中会冻结该资产的状态：采集仍在跑，但不再改写状态、不再产生「采集异常」告警，可用率统计也不把它算进分母。没有自动过期，需要在这里人工「解除维护」才会恢复自动判定。',
+            'Maintenance freezes the state: collection keeps running but no longer rewrites it, no collection-degraded alert is raised, and availability excludes it from the denominator. It never expires on its own — end it here to hand judgement back to collection.',
+          )}
+      </p>
+      <Label htmlFor="manual-status-reason">{tr('操作理由（必填）', 'Reason (required)')}</Label>
+      <Textarea
+        id="manual-status-reason"
+        className="mt-1 max-w-3xl"
+        rows={2}
+        placeholder={tr(
+          '例如：K12+300 情报板更换电源模块，预计 2 小时',
+          'e.g. replacing the PSU of the K12+300 VMS, about 2 hours',
+        )}
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+      />
+      <p className="mt-1 text-[11px] text-zinc-600">
+        {tr(
+          '理由会写入该资产的状态历史与审计日志，事后可追溯；后端不接受空理由。',
+          'The reason goes into the status history and the audit log; the backend rejects an empty one.',
+        )}
+      </p>
+      {error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
+      <div className="mt-3 flex gap-2">
+        <Button disabled={busy} onClick={onSubmit}>
+          {releasing
+            ? tr('确认解除维护', 'End maintenance')
+            : tr('确认标记维护', 'Mark under maintenance')}
+        </Button>
+        <Button variant="ghost" onClick={onCancel}>{tr('取消', 'Cancel')}</Button>
+      </div>
+    </Card>
+  );
+}
+
 /** ResourceForm renders the create/edit form; both share the same fields. */
 function ResourceForm({
   mode,
@@ -529,6 +665,18 @@ export default function MeChopsResources() {
   const [importError, setImportError] = useState('');
   const [importReceipt, setImportReceipt] = useState<ImportReceipt | null>(null);
 
+  // 人工置态：面板针对一行，reason 与错误都留在面板里（失败时输入不丢）。
+  const [statusTarget, setStatusTarget] = useState<MeResource | null>(null);
+  const [statusReason, setStatusReason] = useState('');
+  const [statusError, setStatusError] = useState('');
+  const [statusBusy, setStatusBusy] = useState(false);
+
+  // 权限：/permissions/me 的 objs 里有没有 mechops:status:manual。视图还没
+  // 取到或取失败时 hasObjAct 返回 true（fail-open）——「禁用」解释不了原因，
+  // 而后端的 403 会明确说清；真正的拦截永远在服务端。
+  const { view: mechopsPermissions } = useMechopsPermissions();
+  const canSetManualStatus = hasObjAct(mechopsPermissions, MECHOPS_MANUAL_STATUS_OBJ_ACT);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -575,7 +723,9 @@ export default function MeChopsResources() {
 
   useEffect(() => { setPage(0); }, [q, type, status, subtype, siteCode]);
   useEffect(() => { void load(); }, [load]);
-  const polling = formMode === null && !importOpen;
+  // 置态面板打开时暂停轮询：否则轮询把行状态换掉，面板会中途从「标记维护」
+  // 跳到「解除维护」，用户看到的按钮语义和他点开时不是同一件事。
+  const polling = formMode === null && !importOpen && statusTarget === null;
   usePoll(load, 30000, polling);
 
   const typeOptions = useMemo(
@@ -737,6 +887,73 @@ export default function MeChopsResources() {
     }
   }
 
+  /** openStatusPanel targets one row for 标记维护 / 解除维护. */
+  function openStatusPanel(row: MeResource) {
+    setStatusTarget(row);
+    setStatusReason('');
+    setStatusError('');
+    setNotice(null);
+  }
+
+  function closeStatusPanel() {
+    setStatusTarget(null);
+    setStatusReason('');
+    setStatusError('');
+  }
+
+  /**
+   * submitManualStatus sends the one field the backend actually branches on.
+   *
+   * The next state is derived from the row as it is *now* (polling is paused
+   * while the panel is open, but a manual refresh could still land): a row in
+   * maintenance releases to `unknown`, everything else is marked maintenance.
+   */
+  async function submitManualStatus() {
+    const target = statusTarget;
+    if (!target) return;
+    const reason = statusReason.trim();
+    if (!reason) {
+      // 后端 reason 为空直接 400；在这里先拦一下，不为了多一次网络往返把
+      // 用户刚输入的内容丢掉。
+      setStatusError(tr(
+        '请填写操作理由：没有理由的置态事后无法追溯',
+        'A reason is required; a change without one cannot be traced later',
+      ));
+      return;
+    }
+    const live = rows.find((r) => r.id === target.id)?.status ?? target.status;
+    const releasing = live === STATUS_MAINTENANCE;
+    const nextStatus = releasing ? STATUS_UNKNOWN : STATUS_MAINTENANCE;
+    setStatusBusy(true);
+    setStatusError('');
+    try {
+      const out = await manualStatus(target.id, nextStatus, reason);
+      // 状态列立刻反映服务端返回的状态，不等下一轮轮询；随后 load() 拉全量
+      // 真值（reachability / health / last_seen 也会一起更新）。
+      const applied = out?.status || nextStatus;
+      setRows((prev) => prev.map((r) => (r.id === target.id ? { ...r, status: applied } : r)));
+      setNotice({
+        tone: 'ok',
+        text: releasing
+          ? tr(
+            `已解除 ${target.resource_code} 的维护：状态置为「未知」，下一轮采集重新判定`,
+            `Maintenance ended for ${target.resource_code}: set to 「Unknown」 until the next collection round`,
+          )
+          : tr(
+            `已把 ${target.resource_code} 标记为维护中：状态冻结、不再产生采集告警，解除前一直有效`,
+            `${target.resource_code} is now under maintenance: the state is frozen and stops raising collection alerts until you end it`,
+          ),
+      });
+      setStatusTarget(null);
+      setStatusReason('');
+      await load();
+    } catch (err) {
+      setStatusError(manualStatusErrorText(err, tr));
+    } finally {
+      setStatusBusy(false);
+    }
+  }
+
   async function onPickFile(file: File | undefined) {
     setImportReceipt(null);
     setImportError('');
@@ -796,11 +1013,18 @@ export default function MeChopsResources() {
     tr('操作', 'Actions'),
   ];
 
+  // 置态面板锁定的行可能已被刷新改过状态，按钮/标题语义按「现在」判断。
+  const statusTargetLive = statusTarget
+    ? (rows.find((r) => r.id === statusTarget.id)?.status ?? statusTarget.status)
+    : '';
+  const statusTargetReleasing = statusTargetLive === STATUS_MAINTENANCE;
+
   /** renderResourceRow draws one asset row; grouping needs it for every group. */
   function renderResourceRow(r: MeResource) {
     const label = RESOURCE_TYPE_LABELS[r.resource_type] ?? [r.resource_type, r.resource_type];
     // 子类型显示成中文名；catalog 里新加的未登记子类型退回原始 key，不吞掉。
     const subtypePair = SUBTYPE_LABELS[r.subtype];
+    const inMaintenance = r.status === STATUS_MAINTENANCE;
     return (
       <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
         <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>
@@ -814,11 +1038,34 @@ export default function MeChopsResources() {
         <td className="px-3 py-2"><StatusChip status={r.status} /></td>
         <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(r.last_seen_at)}</td>
         <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
+          {/* 三个图标按钮比原来多一个，px-1.5 是量出来的：默认 px-2.5 时操作
+              列占 145px，1280 视口下浏览器从「点位」列拿走 22px，G3-YTS 被折
+              成「G3- / YTS」两行（行高 61→73）；收到 px-1.5 后操作列 121px、
+              点位列回到 84px 单行、表格仍然 boxOverflow=0。27×28px 的点击区域
+              仍高于 24×24 的下限。 */}
           <div className="flex gap-1">
-            <Button variant="ghost" size="sm" aria-label={tr('编辑资产', 'Edit asset')} onClick={() => openEdit(r)}>
+            {/* 人工置态：维护中的行给「解除维护」，其余给「标记维护」。标签带
+                资产编号，否则一屏二十行会有二十个同名按钮，读屏和测试都无从
+                区分是哪台设备。 */}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="px-1.5"
+              disabled={!canSetManualStatus}
+              title={canSetManualStatus
+                ? undefined
+                : tr('当前账号没有 mechops:status:manual 权限', 'This account lacks the mechops:status:manual grant')}
+              aria-label={inMaintenance
+                ? tr(`解除维护 ${r.resource_code}`, `End maintenance for ${r.resource_code}`)
+                : tr(`标记维护 ${r.resource_code}`, `Mark ${r.resource_code} under maintenance`)}
+              onClick={() => openStatusPanel(r)}
+            >
+              {inMaintenance ? <RotateCcw size={13} /> : <Wrench size={13} />}
+            </Button>
+            <Button variant="ghost" size="sm" className="px-1.5" aria-label={tr('编辑资产', 'Edit asset')} onClick={() => openEdit(r)}>
               <Pencil size={13} />
             </Button>
-            <Button variant="ghost" size="sm" aria-label={tr('停用并退役', 'Retire')} onClick={() => void remove(r)}>
+            <Button variant="ghost" size="sm" className="px-1.5" aria-label={tr('停用并退役', 'Retire')} onClick={() => void remove(r)}>
               <Trash2 size={13} />
             </Button>
           </div>
@@ -931,6 +1178,20 @@ export default function MeChopsResources() {
             busy={busy}
             onSubmit={() => void submitForm()}
             onCancel={closeForm}
+          />
+        ) : null}
+
+        {/* 人工置态面板：与新增/编辑、导入面板同一位置、同一卡片形态。 */}
+        {statusTarget ? (
+          <ManualStatusPanel
+            row={statusTarget}
+            releasing={statusTargetReleasing}
+            reason={statusReason}
+            setReason={setStatusReason}
+            error={statusError}
+            busy={statusBusy}
+            onSubmit={() => void submitManualStatus()}
+            onCancel={closeStatusPanel}
           />
         ) : null}
 
