@@ -69,6 +69,7 @@ export default function MeChopsAudit() {
         ) : listState === 'loading' ? null : (
           <PageEmpty
             reason={listState}
+            error={error}
             title={listState === 'empty' ? tr('暂无审计记录', 'No audit rows') : undefined}
             hint={listState === 'empty' ? tr('台账、告警与工单的变更会写入 audit_logs', 'Ledger, alert and order changes land in audit_logs') : undefined}
             action={listState === 'error' || listState === 'forbidden'

@@ -276,17 +276,27 @@ export function InTableEmpty({
   title,
   hint,
   reason = 'empty',
+  error,
 }: {
   title?: string;
   hint?: string;
   reason?: EmptyReason;
+  /** Same contract as PageEmpty: a reason="error" cell that is a deterministic
+   *  400 shows the server's own sentence instead of the generic copy. */
+  error?: unknown;
 }) {
   const { tr } = useI18n();
   const meta = emptyReasonMeta[reason];
+  const refused = reason === 'error' && isInvalidArgument(error);
   return (
     <tr>
       <td colSpan={99}>
-        <EmptyState icon={meta.icon} title={title ?? tr(...meta.title)} hint={hint ?? tr(...meta.hint)} />
+        <EmptyState
+          role={reason === 'error' ? 'alert' : undefined}
+          icon={meta.icon}
+          title={refused ? tr('请求被拒绝', 'Request rejected') : title ?? tr(...meta.title)}
+          hint={refused ? errorText(error) : hint ?? tr(...meta.hint)}
+        />
       </td>
     </tr>
   );

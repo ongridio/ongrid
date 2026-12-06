@@ -129,6 +129,31 @@ describe('mechops collection target creation', () => {
     expect(await screen.findByText('采集目标已创建，等待代际下发')).toBeInTheDocument();
   });
 
+  it('invalid argument: the server sentence replaces the retry advice', async () => {
+    // 四个列表并行拉取，任一个 400 invalid_argument 就整页拒绝：服务端说明了
+    // 原因，重试没有意义，所以卡片换原文、不给重试按钮。
+    const refusal = 'invalid argument: protocol "onvif" is not allowed for type "tunnel_device"';
+    server.use(
+      http.get(PROFILES_URL, () => HttpResponse.json(
+        { error: refusal, code: 'mechops.invalid_argument' }, { status: 400 },
+      )),
+      http.get(TARGETS_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(HEALTH_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(ADAPTERS_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(TYPES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(RESOURCES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(EDGES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+    );
+
+    render(<MeChopsCollect />);
+
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+    expect(screen.getByText('请求被拒绝')).toBeInTheDocument();
+    expect(screen.queryByText(/请稍后重试/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+    expect(screen.queryByText('加载失败')).not.toBeInTheDocument();
+  });
+
   it('reports a 409 duplicate binding as a readable sentence', async () => {
     server.use(
       ...baseHandlers(),

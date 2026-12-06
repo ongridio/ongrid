@@ -279,6 +279,9 @@ export default function MeChopsSites() {
         {treeState === 'error' || treeState === 'forbidden' || treeState === 'empty' ? (
           <PageEmpty
             reason={treeState === 'empty' ? 'empty' : treeState}
+            // 只影响 400/500 的分流：409 仍走单独的 isConflict 提示（notice），
+            // 403 仍走 forbidden 分支，都不经过这里。
+            error={error}
             title={treeState === 'empty' ? tr('暂无站点', 'No sites yet') : undefined}
             hint={treeState === 'empty'
               ? tr('先建一个路段，再逐级挂管理处、收费站与机房', 'Create a section first, then hang offices, stations and rooms under it')

@@ -107,6 +107,7 @@ export default function MeChopsViews() {
         ) : listState === 'loading' ? null : (
           <PageEmpty
             reason={listState}
+            error={error}
             title={listState === 'no-result' || listState === 'empty' ? tr('该作用域暂无模板', 'No templates in this scope') : undefined}
             hint={listState === 'no-result'
               ? tr('切换作用域后重试', 'Switch the scope and retry')

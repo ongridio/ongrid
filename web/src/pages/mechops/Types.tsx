@@ -84,6 +84,7 @@ export default function MeChopsTypes() {
           ) : catalogState === 'loading' ? null : (
             <PageEmpty
               reason={catalogState}
+              error={error}
               title={catalogState === 'empty' ? tr('目录为空', 'Catalog is empty') : undefined}
               hint={catalogState === 'empty' ? tr('启动迁移会播种 9 类内置资源类型', 'Migration seeds the 9 built-in types') : undefined}
               action={catalogState === 'error' || catalogState === 'forbidden'
@@ -119,6 +120,7 @@ export default function MeChopsTypes() {
               {metrics.length === 0 ? (
                 <InTableEmpty
                   reason={catalogState === 'error' || catalogState === 'forbidden' ? catalogState : 'empty'}
+                  error={error}
                   title={catalogState === 'error' || catalogState === 'forbidden' ? undefined : tr('该类型暂无指标', 'No metrics for this type')}
                 />
               ) : metrics.map((m) => (

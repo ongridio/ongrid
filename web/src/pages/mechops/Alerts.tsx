@@ -141,6 +141,7 @@ export default function MeChopsAlerts() {
           ) : listState === 'loading' ? null : (
             <PageEmpty
               reason={listState}
+              error={error}
               title={listState === 'no-result'
                 ? tr('筛选无结果', 'No matches')
                 : listState === 'empty' ? tr('暂无告警', 'No alerts yet') : undefined}

@@ -5,7 +5,7 @@ import { Button } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import { screenPayload, RESOURCE_TYPE_LABELS, type ScreenPayload } from '@/api/mechops';
-import { formatTime, errorText, isForbidden, relativeTime } from './_shared';
+import { formatTime, errorText, isForbidden, isInvalidArgument, relativeTime } from './_shared';
 
 // Screen — 全屏监控大屏（/mechops/screen，脱离 Layout）。
 // 底图优先内网合规 GIS（Q-1/Q-14），不可达时回退自绘 SVG 线路示意并标注降级态。
@@ -77,7 +77,11 @@ export default function MeChopsScreen() {
           {error ? (
             <div className="lg:col-span-3 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
               {tr('最近一次刷新失败，以下为上一轮数据（可能已过期）：', 'The last refresh failed; the values below are from the previous successful poll:')}
-              {' '}{errorText(error)}
+              {/* 与 _shared 的 StaleBanner 同口径：确定性拒绝的原文单独成块，
+                  不和中文提示糊在同一行。 */}
+              {isInvalidArgument(error)
+                ? <code className="mt-1 block break-words font-mono text-[11px]">{errorText(error)}</code>
+                : <span> {errorText(error)}</span>}
             </div>
           ) : null}
 
@@ -167,10 +171,15 @@ export default function MeChopsScreen() {
  * ScreenFailure replaces the whole dashboard when the first fetch fails: an
  * all-zero KPI wall reads as "nothing is deployed", which is the opposite of
  * what a failed request means.
+ *
+ * 大屏不走 PageEmpty（它要整块替换、且不能出现任何 0 值面板），但失败的分类
+ * 口径与其它页一致：403 → 权限说明，400 invalid_argument → 服务端原文且不给
+ * 重试（确定性拒绝，重试只会再被拒一次），其余 → 通用失败 + 重试。
  */
 function ScreenFailure({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   const { tr } = useI18n();
   const forbidden = isForbidden(error);
+  const refused = !forbidden && isInvalidArgument(error);
   return (
     <div
       role="alert"
@@ -178,15 +187,18 @@ function ScreenFailure({ error, onRetry }: { error: unknown; onRetry: () => void
     >
       <AlertTriangle size={28} className="text-red-400" />
       <div className="text-sm font-medium text-red-200">
-        {forbidden ? tr('无权查看大屏数据', 'No permission for the screen data') : tr('大屏数据加载失败', 'Failed to load screen data')}
+        {forbidden
+          ? tr('无权查看大屏数据', 'No permission for the screen data')
+          : refused ? tr('请求被拒绝', 'Request rejected') : tr('大屏数据加载失败', 'Failed to load screen data')}
       </div>
       <div className="max-w-xl break-words text-xs text-zinc-400">
         {forbidden
           ? tr('当前账号没有该路段的查看权限（403）。请联系管理员授予 mechops_viewer 或以上角色。',
             'This account has no grant for the section (403). Ask an administrator for the mechops_viewer role or above.')
-          : tr(`接口返回异常：${errorText(error)}`, `The request failed: ${errorText(error)}`)}
+          : refused ? errorText(error)
+            : tr(`接口返回异常：${errorText(error)}`, `The request failed: ${errorText(error)}`)}
       </div>
-      <Button onClick={onRetry}>{tr('重试', 'Retry')}</Button>
+      {refused ? null : <Button onClick={onRetry}>{tr('重试', 'Retry')}</Button>}
     </div>
   );
 }
