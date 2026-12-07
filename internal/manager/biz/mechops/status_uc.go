@@ -2,6 +2,7 @@ package mechops
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
@@ -188,6 +189,9 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 	if !mechops.IsValidStatus(status) {
 		return nil, invalid("invalid status")
 	}
+	// Trim before the emptiness test: a single space used to pass the check and
+	// land in reason_detail and the status history as a blank justification.
+	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return nil, invalid("reason is required")
 	}
@@ -239,7 +243,16 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 	if _, err := s.dep.Status.UpsertCurrent(ctx, next, prev.Generation); err != nil {
 		return nil, err
 	}
-	_ = s.dep.Resources.UpdateStatusSnapshot(ctx, resourceID, status, next.Reachability, next.Health, next.Availability, timePtr(next.ObservedAt))
+	// Observe-at is "when this asset was last successfully sampled". A resource
+	// that has never been collected carries the zero time (prev is a synthesised
+	// empty snapshot in that case), and copying that into resources.last_seen_at
+	// is what made the ledger render 1/1/0001. Skip the field instead: NULL means
+	// "never seen", which is exactly the truth here.
+	var seenAt *time.Time
+	if !next.ObservedAt.IsZero() {
+		seenAt = timePtr(next.ObservedAt)
+	}
+	_ = s.dep.Resources.UpdateStatusSnapshot(ctx, resourceID, status, next.Reachability, next.Health, next.Availability, seenAt)
 	return next, nil
 }
 
