@@ -131,14 +131,26 @@ func EvaluateState(in StateInput) StateResult {
 	res.Availability = mechops.AvailabilityUnavailable
 	res.ReasonCode = orDefault(in.Reason, "collect_failed")
 
-	// offlineRef is what the offline window is measured from. It is the last
-	// successful sample when there is one; for an asset that has never been
-	// collected (a manual status change on a fresh asset creates exactly that
-	// snapshot) it falls back to the last state change, because otherwise
-	// lastSuccess.IsZero() holds forever and the asset could only ever reach
-	// degraded, never offline. The fallback deliberately does NOT feed
-	// res.LastSeenAt: observed_at and resources.last_seen_at mean "last successful
-	// sample" and must stay empty for an asset that never produced one.
+	// offlineRef is what the offline window is measured from: the last successful
+	// sample when there is one, otherwise the snapshot's CreatedAt.
+	//
+	// The fallback exists because an asset that has never been collected (a manual
+	// status change on a fresh asset creates exactly that snapshot) has no
+	// ObservedAt, and `lastSuccess.IsZero()` would then hold forever, leaving the
+	// asset stuck at degraded.
+	//
+	// It must be an anchor that does NOT advance while the asset keeps failing.
+	// LastChangeAt does advance - persistState rewrites it on every transition, so
+	// the offline transition itself moved the reference to "now" and the next round
+	// flipped back to degraded, then crossed again: a self-driven
+	// offline->degraded->offline loop, one round per offline timeout, which also
+	// pollutes availability (it counts history transitions). CreatedAt is written
+	// once on insert and no update path touches it (store.UpsertCurrent's column
+	// list has no created_at), so the window only ever grows.
+	//
+	// The fallback deliberately does NOT feed res.LastSeenAt: observed_at and
+	// resources.last_seen_at mean "last successful sample" and must stay empty for
+	// an asset that never produced one.
 	var offlineRef time.Time
 	if in.Prev != nil {
 		// ObservedAt on the snapshot is the last successful sample time, so a
@@ -146,7 +158,7 @@ func EvaluateState(in StateInput) StateResult {
 		lastSuccess := in.Prev.ObservedAt
 		offlineRef = lastSuccess
 		if lastSuccess.IsZero() {
-			offlineRef = in.Prev.LastChangeAt
+			offlineRef = in.Prev.CreatedAt
 		} else {
 			ls := lastSuccess
 			res.LastSeenAt = &ls

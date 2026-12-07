@@ -249,12 +249,12 @@ func (h *harness) seedAuditRows(t *testing.T) {
 	rows := []*auditmodel.Log{
 		{
 			OccurredAt: now, UserEmail: "section-a@example.test", Role: "user",
-			Action: "mechops_resources_update", ResourceType: auditctx.ResourceMechops,
+			Action: auditctx.ActionMechopsResourceUpdate, ResourceType: auditctx.ResourceMechops,
 			ResourceID: uitoa(a.ID), Status: "success", RequestID: "fx-trace-a",
 		},
 		{
 			OccurredAt: now, UserEmail: "section-b@example.test", Role: "user",
-			Action: "mechops_resources_update", ResourceType: auditctx.ResourceMechops,
+			Action: auditctx.ActionMechopsResourceUpdate, ResourceType: auditctx.ResourceMechops,
 			ResourceID: uitoa(b.ID), Status: "success", RequestID: "fx-trace-b",
 		},
 	}

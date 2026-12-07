@@ -99,19 +99,22 @@ func TestManualStatusDoesNotStampZeroTime(t *testing.T) {
 //
 // The offline criterion needs a reference time ("nothing has been seen since
 // X"). For an asset that never produced a successful sample the only reference
-// is the first failure of the episode — a brand-new asset (no snapshot at all)
-// already works that way, because persistState seeds observed_at with the
-// failure instant. A manual status change used to leave a zero observed_at
-// behind, which made the "was it ever seen" test permanently false: the asset
-// could only ever reach degraded, never offline.
+// is an anchor that does not move while the asset keeps failing — the snapshot's
+// CreatedAt. Two earlier shapes are wrong and this test discriminates all three:
 //
-// The path exercised is the one from the report: create (never collected) →
-// mark maintenance → release → repeated collection failures → offline.
+//   - no anchor at all (the pre-fix behaviour): !IsZero() stays false forever, the
+//     asset stops at degraded and never reaches offline;
+//   - LastChangeAt as anchor: persistState rewrites it on every transition, so the
+//     offline transition itself rewinds the window and the next round flips back
+//     to degraded — an offline→degraded→offline loop that also pollutes
+//     availability, which counts history transitions.
 //
-// Time is compressed through config (offline timeout 1s, 2 consecutive
-// failures) instead of patching observed_at, because patching that field is
-// exactly what the defect poisons — the test would repair what it is meant to
-// catch.
+// The path exercised is the one from the report: create (never collected) → mark
+// maintenance → release → eight failed collection rounds.
+//
+// Time is compressed through config (offline timeout 1s, 2 consecutive failures)
+// instead of patching observed_at, because patching that field is exactly what
+// the defect poisons — the test would repair what it is meant to catch.
 func TestNeverCollectedResourceStillReachesOffline(t *testing.T) {
 	h := newHarnessWith(t, fixtures.SectionABOptions())
 	id := createNeverCollectedResource(t, h, "FX-ZT-0002")
@@ -135,21 +138,52 @@ func TestNeverCollectedResourceStillReachesOffline(t *testing.T) {
 		Enabled: true, OfflineTimeoutSeconds: 1, DegradedFailures: 2,
 	})
 	ctx := context.Background()
-	if err := worker.ApplyFailure(ctx, id, "sample_timeout"); err != nil {
-		t.Fatalf("apply failure #1: %v", err)
+
+	// Eight rounds. Round 1 lands inside the window (degraded); from round 2 on
+	// the window is crossed and the state must stay offline, not oscillate. Sleeps
+	// are tiny after the first one because the oscillation reproduces on the very
+	// next round, not on a long interval.
+	const rounds = 8
+	sequence := make([]string, 0, rounds)
+	for round := 1; round <= rounds; round++ {
+		if err := worker.ApplyFailure(ctx, id, "sample_timeout"); err != nil {
+			t.Fatalf("apply failure #%d: %v", round, err)
+		}
+		cur := h.statusOf(id)
+		sequence = append(sequence, cur.Status)
+		if round == 1 {
+			time.Sleep(1100 * time.Millisecond) // cross the 1s window once
+		} else if round < rounds {
+			time.Sleep(30 * time.Millisecond)
+		}
 	}
-	time.Sleep(1100 * time.Millisecond)
-	if err := worker.ApplyFailure(ctx, id, "sample_timeout"); err != nil {
-		t.Fatalf("apply failure #2: %v", err)
+	t.Logf("status sequence over %d failure rounds: %v", rounds, sequence)
+
+	if sequence[0] != mechops.StatusDegraded {
+		t.Fatalf("round 1 status = %q, want degraded (window not crossed yet)", sequence[0])
+	}
+	for i, status := range sequence[1:] {
+		if status != mechops.StatusOffline {
+			t.Fatalf("round %d status = %q, want offline and stable; full sequence: %v",
+				i+2, status, sequence)
+		}
+	}
+
+	// The ledger must not contain the oscillation either: once offline, a failed
+	// round changes nothing, so no offline→degraded row may exist.
+	backToDegraded := 0
+	for _, row := range h.historyOf(id) {
+		if row.FromStatus == mechops.StatusOffline && row.ToStatus == mechops.StatusDegraded {
+			backToDegraded++
+		}
+	}
+	if backToDegraded != 0 {
+		t.Fatalf("status history contains %d offline→degraded transitions: %v", backToDegraded, sequence)
 	}
 
 	cur := h.statusOf(id)
-	if cur.ConsecutiveFailures < 2 {
-		t.Fatalf("consecutive_failures = %d, want >= 2", cur.ConsecutiveFailures)
-	}
-	if cur.Status != mechops.StatusOffline {
-		t.Fatalf("status = %q (reason %q, observed_at %v), want offline: a never-collected asset must be able to cross the offline criterion",
-			cur.Status, cur.ReasonCode, cur.ObservedAt)
+	if cur.ConsecutiveFailures < rounds {
+		t.Fatalf("consecutive_failures = %d, want >= %d", cur.ConsecutiveFailures, rounds)
 	}
 
 	// The asset row must still not claim a last successful sample.
