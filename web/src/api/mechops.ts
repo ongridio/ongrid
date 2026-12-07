@@ -143,6 +143,10 @@ export type AlertLevel = {
   priority: number;
   color_token: string;
   default_sla_minutes: number;
+  // 目录行带渠道与升级策略（FR-401）：{"after_minutes":30,"to_level":"P1"}，
+  // 空对象表示该级别不自动升级。
+  notify_channels_json: string;
+  escalation_policy_json: string;
   enabled: boolean;
 };
 

@@ -17,6 +17,19 @@ import MeChopsAlerts from './Alerts';
 
 const ALERTS_URL = '/api/v1/mechops/alerts';
 const SITES_URL = '/api/v1/mechops/sites';
+const LEVELS_URL = '/api/v1/mechops/alert-levels';
+
+// FR-401 目录：四级 + 各自的 SLA 与升级策略。level catalog 是页面新加的一块，
+// 每个用例都要有 handler，否则 MSW 会按未处理请求报错。
+const levelsPayload = {
+  items: [
+    { level_code: 'P1', name_zh: '致命', name_en: 'Critical', mapped_severity: 'critical', priority: 1, color_token: 'red', default_sla_minutes: 15, notify_channels_json: '[]', escalation_policy_json: '{"after_minutes":15,"to_level":"P1"}', enabled: true },
+    { level_code: 'P2', name_zh: '严重', name_en: 'Major', mapped_severity: 'critical', priority: 2, color_token: 'amber', default_sla_minutes: 30, notify_channels_json: '[3]', escalation_policy_json: '{"after_minutes":30,"to_level":"P1"}', enabled: true },
+    { level_code: 'P3', name_zh: '一般', name_en: 'Minor', mapped_severity: 'warning', priority: 3, color_token: 'sky', default_sla_minutes: 120, notify_channels_json: '[]', escalation_policy_json: '{"after_minutes":120,"to_level":"P2"}', enabled: true },
+    { level_code: 'P4', name_zh: '提示', name_en: 'Info', mapped_severity: 'info', priority: 4, color_token: 'emerald', default_sla_minutes: 480, notify_channels_json: '[]', escalation_policy_json: '{}', enabled: true },
+  ],
+  total: 4,
+};
 
 // 路段下拉的数据源：一个路段点位即可覆盖「选项来自哪里」这条契约。
 const sitesPayload = {
@@ -43,9 +56,13 @@ describe('mechops alerts four-state rendering', () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem('ongrid-locale', 'zh-CN');
-    // The section dropdown is fetched on mount; every test needs a handler or
-    // MSW's onUnhandledRequest:'error' would fail the suite.
-    server.use(http.get(SITES_URL, () => HttpResponse.json(sitesPayload)));
+    // The section dropdown and the level catalog are fetched on mount; every
+    // test needs handlers or MSW's onUnhandledRequest:'error' would fail the
+    // suite.
+    server.use(
+      http.get(SITES_URL, () => HttpResponse.json(sitesPayload)),
+      http.get(LEVELS_URL, () => HttpResponse.json(levelsPayload)),
+    );
   });
 
   it('empty: first run with no alerts at all', async () => {
@@ -153,7 +170,10 @@ describe('mechops alerts combined filters', () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem('ongrid-locale', 'zh-CN');
-    server.use(http.get(SITES_URL, () => HttpResponse.json(sitesPayload)));
+    server.use(
+      http.get(SITES_URL, () => HttpResponse.json(sitesPayload)),
+      http.get(LEVELS_URL, () => HttpResponse.json(levelsPayload)),
+    );
   });
 
   it('sends resource_type and section_code when the operator narrows the list', async () => {
@@ -222,5 +242,46 @@ describe('mechops alerts combined filters', () => {
     expect(last.get('to')).toBeNull();
     expect(last.get('status')).toBe('open');
     expect(screen.queryByRole('button', { name: '清除筛选' })).not.toBeInTheDocument();
+  });
+});
+
+// FR-401: the four-level catalog is seeded server-side and read-only; the
+// console had no way to show mapped severity, SLA or the escalation deadline.
+describe('mechops alert level catalog', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    server.use(
+      http.get(SITES_URL, () => HttpResponse.json(sitesPayload)),
+      http.get(ALERTS_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(LEVELS_URL, () => HttpResponse.json(levelsPayload)),
+    );
+  });
+
+  it('shows severity, SLA and the escalation ladder per level', async () => {
+    renderAlerts();
+
+    expect(await screen.findByText('四级告警级别目录')).toBeInTheDocument();
+    // P2 → P1 after 30 minutes; P4 is seeded with {} and must not claim a rung.
+    expect(await screen.findByText('30 min → P1')).toBeInTheDocument();
+    expect(screen.getByText('120 min → P2')).toBeInTheDocument();
+    expect(screen.getByText('不自动升级')).toBeInTheDocument();
+    expect(screen.getByText('480 min')).toBeInTheDocument();
+    // Channel pinning: only P2 carries an explicit channel in the fixture.
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+    expect(screen.getByText('1')).toBeInTheDocument();
+  });
+
+  it('reports a failed catalog read instead of rendering an empty table', async () => {
+    server.use(http.get(LEVELS_URL, () => new HttpResponse('boom', { status: 500 })));
+
+    renderAlerts();
+
+    expect(await screen.findByText(/级别目录加载失败/)).toBeInTheDocument();
+    // 卡片标题还在（它属于页面结构），但一行 SLA 都不能画出来 —— 空白目录
+    // 会让值班员以为「本级别没有时限」。
+    expect(screen.getByText('四级告警级别目录')).toBeInTheDocument();
+    expect(screen.queryByText('30 min → P1')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
   });
 });

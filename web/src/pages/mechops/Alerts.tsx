@@ -4,9 +4,9 @@ import { Button, Card, Input, PageHeader, PaginationFooter, Select } from '@/com
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
-  ackAlert, escalateAlert, listAlertEvents, listAlerts, listDeliveries, listSites, resolveAlert, silenceAlert,
+  ackAlert, escalateAlert, listAlertEvents, listAlertLevels, listAlerts, listDeliveries, listSites, resolveAlert, silenceAlert,
   RESOURCE_TYPE_LABELS,
-  type AlertEvent, type Incident,
+  type AlertEvent, type AlertLevel, type Incident,
 } from '@/api/mechops';
 import { LevelChip, MeTable, PageEmpty, StaleBanner, blockState, formatTime, relativeTime } from './_shared';
 
@@ -213,6 +213,7 @@ export default function MeChopsAlerts() {
             />
           )}
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
+          <LevelCatalog />
         </div>
 
         <div className="min-w-0">
@@ -273,4 +274,79 @@ export default function MeChopsAlerts() {
       </div>
     </div>
   );
+}
+
+/**
+ * LevelCatalog renders the four-level catalog (FR-401): severity mapping,
+ * response SLA, escalation deadline and channel pinning. The catalog is seeded
+ * at startup and read-only at runtime, so it is fetched once per mount and
+ * never polled — but a failure is shown with a retry instead of vanishing,
+ * because "no catalog" and "catalog failed to load" mean different things to
+ * the operator reading the SLA column.
+ */
+function LevelCatalog() {
+  const { tr } = useI18n();
+  const [levels, setLevels] = useState<AlertLevel[]>([]);
+  const [failed, setFailed] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await listAlertLevels();
+      setLevels(res.items ?? []);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  return (
+    <Card className="p-4">
+      <div className="mb-2 flex items-center justify-between">
+        <h2 className="text-sm font-medium text-zinc-300">{tr('四级告警级别目录', 'Alert level catalog')}</h2>
+        {failed ? (
+          <Button size="sm" variant="ghost" onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+        ) : null}
+      </div>
+      {failed ? (
+        <p className="text-xs text-red-300">{tr('级别目录加载失败；SLA 与升级时限暂不可见。', 'The catalog failed to load; SLA and escalation deadlines are hidden.')}</p>
+      ) : levels.length === 0 ? (
+        <p className="text-xs text-zinc-600">{tr('目录尚未播种', 'Catalog not seeded yet')}</p>
+      ) : (
+        <MeTable head={[tr('级别', 'Level'), tr('严重度映射', 'Severity'), tr('响应时限', 'Response SLA'), tr('升级策略', 'Escalation'), tr('通知渠道', 'Channels')]}>
+          {levels.map((lv) => (
+            <tr key={lv.level_code} className="border-b border-zinc-800/40 last:border-0">
+              <td className="px-3 py-2"><LevelChip level={lv.level_code} /></td>
+              <td className="px-3 py-2 text-zinc-400">{lv.mapped_severity}</td>
+              <td className="whitespace-nowrap px-3 py-2 tabular-nums text-zinc-300">{lv.default_sla_minutes} min</td>
+              <td className="px-3 py-2 text-zinc-400">{escalationText(lv.escalation_policy_json, tr)}</td>
+              <td className="px-3 py-2 text-zinc-400">{channelCount(lv.notify_channels_json)}</td>
+            </tr>
+          ))}
+        </MeTable>
+      )}
+    </Card>
+  );
+}
+
+/** escalationText renders {"after_minutes":30,"to_level":"P1"} as "30 min → P1". */
+export function escalationText(raw: string, tr: (zh: string, en: string) => string): string {
+  try {
+    const p = JSON.parse(raw || '{}') as { after_minutes?: number; to_level?: string };
+    if (!p.after_minutes || !p.to_level) return tr('不自动升级', 'No auto-escalation');
+    return `${p.after_minutes} min → ${p.to_level}`;
+  } catch {
+    return tr('策略不可解析', 'Unparsable policy');
+  }
+}
+
+/** channelCount counts the pinned channel ids; "[]" means level-default routing. */
+function channelCount(raw: string): string {
+  try {
+    const ids = JSON.parse(raw || '[]');
+    return Array.isArray(ids) && ids.length > 0 ? String(ids.length) : '—';
+  } catch {
+    return '—';
+  }
 }
