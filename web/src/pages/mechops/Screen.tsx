@@ -94,10 +94,16 @@ export default function MeChopsScreen() {
                 <Kpi label={tr('离线', 'Offline')} value={Math.round(kpi.offline ?? 0)} tone="text-red-300" />
                 <Kpi label={tr('可用率', 'Availability')} value={`${(kpi.availability_pct ?? 0).toFixed(1)}%`} />
               </div>
-              <svg viewBox="0 0 800 120" className="mt-4 h-24 w-full" role="img" aria-label={tr('线路示意（降级态）', 'Route schematic (fallback)')}>
+              {/* 一个节点 = by_type 里的一类资源（payload 的 segments 是资源类型
+                  维度，不含任何站点信息）。九个内置类型时刻度与旧版的
+                  60 + i*85 完全一致；类型少了不留 '—' 空位，多了也不会被截断
+                  （自定义资源类型可以让 by_type 超过 9 项）。 */}
+              <svg viewBox="0 0 800 120" className="mt-4 h-24 w-full" role="img" aria-label={tr('资源类型分布示意（降级态）', 'Resource-type distribution (fallback)')}>
                 <line x1="20" y1="60" x2="780" y2="60" stroke="currentColor" className="text-zinc-700" strokeWidth="4" strokeLinecap="round" />
-                {Array.from({ length: 9 }).map((_, i) => {
-                  const x = 60 + i * 85;
+                {Array.from({ length: Math.max((data?.segments ?? []).length, 1) }).map((_, i, all) => {
+                  const count = all.length;
+                  // count === 1 → 居中；否则首末节点贴住 60/740，均分中间。
+                  const x = count === 1 ? 400 : 60 + i * (680 / (count - 1));
                   const seg = data?.segments?.[i];
                   const offline = (seg?.offline ?? 0) > 0;
                   return (
@@ -111,8 +117,8 @@ export default function MeChopsScreen() {
                 })}
               </svg>
               <p className="text-[11px] text-zinc-600">
-                {tr('底图未配置或不可达，当前为自绘 SVG 线路示意（降级态）；连线顺序取 mechops_sites.route_seq。',
-                  'No compliant basemap configured/reachable — schematic fallback; ordering follows mechops_sites.route_seq.')}
+                {tr('底图未配置或不可达，当前为自绘 SVG 线路示意（降级态）；节点按资源类型分布绘制，不代表站点顺序或地理位置。',
+                  'No compliant basemap configured/reachable — schematic fallback; the nodes show the resource-type distribution, not site order or geography.')}
               </p>
             </div>
 
