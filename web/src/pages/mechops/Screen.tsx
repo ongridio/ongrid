@@ -4,7 +4,7 @@ import { AlertTriangle, Radio } from 'lucide-react';
 import { Button } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
-import { screenPayload, RESOURCE_TYPE_LABELS, type ScreenPayload } from '@/api/mechops';
+import { screenPayload, RESOURCE_TYPE_LABELS, type ScreenPayload, type ScreenSite } from '@/api/mechops';
 import { formatTime, errorText, isForbidden, isInvalidArgument, relativeTime } from './_shared';
 
 // Screen — 全屏监控大屏（/mechops/screen，脱离 Layout）。
@@ -94,32 +94,11 @@ export default function MeChopsScreen() {
                 <Kpi label={tr('离线', 'Offline')} value={Math.round(kpi.offline ?? 0)} tone="text-red-300" />
                 <Kpi label={tr('可用率', 'Availability')} value={`${(kpi.availability_pct ?? 0).toFixed(1)}%`} />
               </div>
-              {/* 一个节点 = by_type 里的一类资源（payload 的 segments 是资源类型
-                  维度，不含任何站点信息）。九个内置类型时刻度与旧版的
-                  60 + i*85 完全一致；类型少了不留 '—' 空位，多了也不会被截断
-                  （自定义资源类型可以让 by_type 超过 9 项）。 */}
-              <svg viewBox="0 0 800 120" className="mt-4 h-24 w-full" role="img" aria-label={tr('资源类型分布示意（降级态）', 'Resource-type distribution (fallback)')}>
-                <line x1="20" y1="60" x2="780" y2="60" stroke="currentColor" className="text-zinc-700" strokeWidth="4" strokeLinecap="round" />
-                {Array.from({ length: Math.max((data?.segments ?? []).length, 1) }).map((_, i, all) => {
-                  const count = all.length;
-                  // count === 1 → 居中；否则首末节点贴住 60/740，均分中间。
-                  const x = count === 1 ? 400 : 60 + i * (680 / (count - 1));
-                  const seg = data?.segments?.[i];
-                  const offline = (seg?.offline ?? 0) > 0;
-                  return (
-                    <g key={i}>
-                      <circle cx={x} cy={60} r={7} className={offline ? 'fill-red-400' : 'fill-emerald-400'} />
-                      <text x={x} y={92} textAnchor="middle" className="fill-zinc-500" fontSize="10">
-                        {seg ? tr(...(RESOURCE_TYPE_LABELS[seg.resource_type] ?? ([seg.resource_type, seg.resource_type] as [string, string]))) : '—'}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-              <p className="text-[11px] text-zinc-600">
-                {tr('底图未配置或不可达，当前为自绘 SVG 线路示意（降级态）；节点按资源类型分布绘制，不代表站点顺序或地理位置。',
-                  'No compliant basemap configured/reachable — schematic fallback; the nodes show the resource-type distribution, not site order or geography.')}
-              </p>
+              {/* 路网态势：降级态线路示意。节点来自 /views/screen 的 topology，
+                  后端已按 section + route_seq（NULL 最后）排序，前端只负责定位
+                  与着色，不重新排序 —— 两端各排一次必然出现「同一路段两种画法」。
+                  有 layout_x/layout_y 时按运营画的坐标定位，否则沿线路均分。 */}
+              <RouteSchematic nodes={data.topology ?? []} total={data.topology_total ?? 0} />
             </div>
 
             <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
@@ -170,6 +149,141 @@ export default function MeChopsScreen() {
         </main>
       )}
     </div>
+  );
+}
+
+/**
+ * RouteSchematic is the 路网态势 降级态 (Q-14): a self-drawn line of sites.
+ *
+ * Contract with the backend: `nodes` arrives already ordered by
+ * section_code + route_seq (NULLs last) + sort_order + id, and this component
+ * never re-sorts. Re-sorting here would silently contradict the order the
+ * acceptance suite pins on the server.
+ *
+ * Positioning: when a node carries layout_x/layout_y (the operator drew the
+ * point), the node is placed at those normalised coordinates; otherwise the
+ * nodes are spread evenly along the line in the order the backend returned.
+ * Mixing both is allowed — a node without coordinates falls into the even
+ * spacing of its index — but the caption reports which mode is in force, so
+ * the screen never claims a geographic accuracy it does not have.
+ */
+const SITE_FILL: Record<string, string> = {
+  online: 'fill-emerald-400',
+  degraded: 'fill-amber-400',
+  offline: 'fill-red-400',
+  maintenance: 'fill-sky-400',
+  unknown: 'fill-zinc-500',
+};
+
+// The legend needs literal `bg-*` classes: Tailwind only generates what it can
+// see in source, so deriving them from SITE_FILL at runtime would ship an
+// unstyled legend.
+const SITE_DOT: Record<string, string> = {
+  online: 'bg-emerald-400',
+  degraded: 'bg-amber-400',
+  offline: 'bg-red-400',
+  maintenance: 'bg-sky-400',
+  unknown: 'bg-zinc-500',
+};
+
+const SITE_LABEL: Record<string, [string, string]> = {
+  online: ['在线', 'Online'],
+  degraded: ['降级', 'Degraded'],
+  offline: ['离线', 'Offline'],
+  maintenance: ['维护', 'Maintenance'],
+  unknown: ['未知', 'Unknown'],
+};
+
+const SCHEMATIC_W = 800;
+const SCHEMATIC_H = 150;
+const PAD_X = 40;
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+function RouteSchematic({ nodes, total }: { nodes: ScreenSite[]; total: number }) {
+  const { tr } = useI18n();
+  if (nodes.length === 0) {
+    return (
+      <div className="mt-4 rounded border border-dashed border-zinc-800 px-4 py-6 text-center text-xs text-zinc-500">
+        {tr('暂无点位上图：当前路段没有带资源的站点，或资源尚未接入。',
+          'No site to draw: this section has no site carrying resources yet.')}
+      </div>
+    );
+  }
+
+  const placed = nodes.map((n, i) => {
+    const drawn = typeof n.layout_x === 'number' && typeof n.layout_y === 'number';
+    const x = drawn
+      ? PAD_X + clamp01(n.layout_x as number) * (SCHEMATIC_W - 2 * PAD_X)
+      : nodes.length === 1
+        ? SCHEMATIC_W / 2
+        : PAD_X + i * ((SCHEMATIC_W - 2 * PAD_X) / (nodes.length - 1));
+    const y = drawn
+      ? 30 + clamp01(n.layout_y as number) * (SCHEMATIC_H - 60)
+      : SCHEMATIC_H / 2 - 10;
+    return { node: n, x, y, drawn };
+  });
+  const drawnCount = placed.filter((p) => p.drawn).length;
+  const allDrawn = drawnCount === placed.length;
+  const points = placed.map((p) => `${p.x},${p.y}`).join(' ');
+  // At most eight labels, so a 100-node section stays readable.
+  const labelEvery = Math.ceil(placed.length / 8);
+
+  return (
+    <>
+      <svg
+        viewBox={`0 0 ${SCHEMATIC_W} ${SCHEMATIC_H}`}
+        className="mt-4 h-32 w-full"
+        role="img"
+        aria-label={tr('路网态势示意（降级态）', 'Network schematic (fallback)')}
+      >
+        {allDrawn ? (
+          <polyline points={points} fill="none" stroke="currentColor" className="text-zinc-700" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />
+        ) : (
+          <line x1={PAD_X / 2} y1={SCHEMATIC_H / 2 - 10} x2={SCHEMATIC_W - PAD_X / 2} y2={SCHEMATIC_H / 2 - 10}
+            stroke="currentColor" className="text-zinc-700" strokeWidth="3" strokeLinecap="round" />
+        )}
+        {placed.map((p, i) => {
+          const name = tr(p.node.name_zh || p.node.site_code, p.node.name_en || p.node.site_code);
+          return (
+            <g key={p.node.site_id}>
+              <circle cx={p.x} cy={p.y} r={6} className={SITE_FILL[p.node.status] ?? 'fill-zinc-500'}>
+                <title>{`${name} · ${tr('资源', 'resources')} ${p.node.online + p.node.degraded}/${p.node.total}`}</title>
+              </circle>
+              {i % labelEvery === 0 ? (
+                <text x={p.x} y={p.y + 20} textAnchor="middle" className="fill-zinc-500" fontSize="9">
+                  {name.length > 10 ? `${name.slice(0, 10)}…` : name}
+                </text>
+              ) : null}
+            </g>
+          );
+        })}
+      </svg>
+      <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-600">
+        {(['online', 'degraded', 'offline', 'maintenance', 'unknown'] as const).map((key) => (
+          <span key={key} className="inline-flex items-center gap-1">
+            <span className={`inline-block h-2 w-2 rounded-full ${SITE_DOT[key]}`} />
+            {tr(...SITE_LABEL[key])}
+          </span>
+        ))}
+      </div>
+      <p className="mt-1 text-[11px] text-zinc-600">
+        {allDrawn
+          ? tr('底图未配置或不可达，当前为自绘 SVG 线路示意（降级态）；节点按 mechops_sites.layout_x/layout_y 定位。',
+            'No compliant basemap configured/reachable — schematic fallback; nodes are placed by mechops_sites.layout_x/layout_y.')
+          : drawnCount > 0
+            ? tr('底图未配置或不可达，当前为自绘 SVG 线路示意（降级态）；有坐标的点位按 layout_x/layout_y 定位，其余按 route_seq 顺序沿线路均分。',
+              'No compliant basemap configured/reachable — schematic fallback; nodes with coordinates use layout_x/layout_y, the rest are spread along the line in route_seq order.')
+            : tr('底图未配置或不可达，当前为自绘 SVG 线路示意（降级态）；节点按 mechops_sites.route_seq 排序。',
+              'No compliant basemap configured/reachable — schematic fallback; nodes follow mechops_sites.route_seq order.')}
+        {total > placed.length
+          ? ` ${tr(`共 ${total} 个点位，当前绘制前 ${placed.length} 个。`,
+            `${total} sites in total, drawing the first ${placed.length}.`)}`
+          : null}
+      </p>
+    </>
   );
 }
 

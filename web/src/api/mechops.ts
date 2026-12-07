@@ -298,11 +298,33 @@ export type Overview = {
   computed_at: string;
 };
 
+export type ScreenSite = {
+  site_id: number;
+  site_code: string;
+  name_zh: string;
+  name_en: string;
+  site_type: string;
+  section_code: string;
+  route_seq?: number;
+  layout_x?: number;
+  layout_y?: number;
+  total: number;
+  online: number;
+  degraded: number;
+  offline: number;
+  unknown: number;
+  maintenance: number;
+  status: string;
+};
+
 export type ScreenPayload = {
   kpi: Record<string, number>;
   segments: Overview['by_type'];
   alerts: Incident[];
   orders: WorkOrder[];
+  // 路网态势示意（FR-802）：后端按 section + route_seq 排好序，前端不再重排。
+  topology: ScreenSite[];
+  topology_total: number;
   computed_at: string;
   degraded: boolean;
 };
