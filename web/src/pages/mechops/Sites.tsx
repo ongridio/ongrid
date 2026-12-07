@@ -276,23 +276,33 @@ export default function MeChopsSites() {
           </div>
         ) : null}
 
-        {treeState === 'error' || treeState === 'forbidden' || treeState === 'empty' ? (
+        {/* 空树必须能新建：首次部署时 sites 表就是 0 行，而新建/编辑表单原本
+            只挂在「树就绪」分支的右栏里 —— 点「新建点位」只会把 panel 改成
+            create，界面上什么都不发生。空态下只要进入 create/edit 就让位给
+            表单；error/forbidden 仍保留错误卡（没有权限时不该给表单）。 */}
+        {treeState === 'error' || treeState === 'forbidden' ? (
           <PageEmpty
-            reason={treeState === 'empty' ? 'empty' : treeState}
+            reason={treeState}
             // 只影响 400/500 的分流：409 仍走单独的 isConflict 提示（notice），
             // 403 仍走 forbidden 分支，都不经过这里。
             error={error}
-            title={treeState === 'empty' ? tr('暂无站点', 'No sites yet') : undefined}
-            hint={treeState === 'empty'
-              ? tr('先建一个路段，再逐级挂管理处、收费站与机房', 'Create a section first, then hang offices, stations and rooms under it')
-              : undefined}
-            action={treeState === 'empty'
-              ? <Button onClick={startCreate}><Plus size={14} className="mr-1" />{tr('新建点位', 'New site')}</Button>
-              : <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>}
+            action={<Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>}
           />
-        ) : treeState === 'loading' ? null : (
+        ) : treeState === 'loading' ? null : treeState === 'empty' && panel === 'view' ? (
+          <PageEmpty
+            reason="empty"
+            title={tr('暂无站点', 'No sites yet')}
+            hint={tr('先建一个路段，再逐级挂管理处、收费站与机房', 'Create a section first, then hang offices, stations and rooms under it')}
+            action={<Button onClick={startCreate}><Plus size={14} className="mr-1" />{tr('新建点位', 'New site')}</Button>}
+          />
+        ) : (
           <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
             <Card className="min-w-0 overflow-hidden p-2">
+              {rows.length === 0 ? (
+                <p className="px-2 py-3 text-[11px] text-zinc-600">
+                  {tr('点位树为空，先在右侧填写第一个点位。', 'The tree is empty — create the first site on the right.')}
+                </p>
+              ) : null}
               <ul role="tree" aria-label={tr('站点树', 'Site tree')} className="space-y-0.5">
                 {rows.map(({ site, depth }) => {
                   const children = site.children ?? [];
