@@ -409,7 +409,6 @@ export const importResources = (rows: Partial<MeResource>[]) =>
     'POST', `${base}/resources/import`, { rows });
 export const resourcesExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/resources/export${qs(p)}`;
-export const listCandidates = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<{ id: number; ip_address: string; mac: string; status: string; confidence: number; last_seen_at: string }>>(
     'GET', `${base}/discovery/candidates${qs(p)}`);
 export const promoteCandidate = (id: number, body: Partial<MeResource>) =>
@@ -450,9 +449,20 @@ export const queryMetrics = (p: { resource_id: number; metric_name: string; from
     'GET', `${base}/status/metrics${qs(p)}`);
 export const statusOverview = (section_code?: string) =>
   request<Overview>('GET', `${base}/status/overview${qs({ section_code })}`);
+// AvailabilityPoint is one row of GET /availability: a day/week/month bucket per
+// the requested group_by (section / type / vendor). maintenance, unknown and
+// retired are excluded from the denominator, so availability_pct is not simply
+// online/total. MTBF/MTTR are hours/minutes; ack_p95 is the acknowledgement P95.
+export type AvailabilityPoint = {
+  key: string;
+  availability_pct: number;
+  mtbf_hours: number;
+  mttr_minutes: number;
+  ack_p95_seconds: number;
+};
+
 export const availability = (p: Record<string, string | number | undefined> = {}) =>
-  request<Page<{ key: string; availability_pct: number; mtbf_hours: number; mttr_minutes: number; ack_p95_seconds: number }>>(
-    'GET', `${base}/availability${qs(p)}`);
+  request<Page<AvailabilityPoint>>('GET', `${base}/availability${qs(p)}`);
 export const availabilityExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/availability/export${qs(p)}`;
 export const manualStatus = (resource_id: number, status: string, reason: string) =>
@@ -519,7 +529,6 @@ export const listAudit = (p: Record<string, string | number | undefined> = {}) =
   request<Page<AuditRow>>('GET', `${base}/audit${qs(p)}`);
 export const auditExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/audit/export${qs(p)}`;
-export const auditByResource = (resourceId: number, from?: string, to?: string) =>
   request<Record<string, unknown>>('GET', `${base}/audit/resource/${resourceId}${qs({ from, to })}`);
 export const permissionsMe = () => request<PermissionView>('GET', `${base}/permissions/me`);
 export const permissionsDomains = () => request<{ items: string[]; total: number }>('GET', `${base}/permissions/domains`);
