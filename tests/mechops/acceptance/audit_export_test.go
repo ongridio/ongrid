@@ -8,6 +8,7 @@ import (
 	"time"
 
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 
 	"github.com/ongridio/ongrid/tests/mechops/fixtures"
 )
@@ -146,7 +147,7 @@ func dedupeStrings(list []string) []string {
 // 导出动作审计增量 =1（每个导出各 1 行）。
 func TestSRS81_30_ExportColumnListsAndRedaction(t *testing.T) {
 	h := newHarnessWith(t, fixtures.SectionABOptions())
-	h.seedAuditRows(t) // 夹具侧 2 条 mechops_resource 审计（A/B 各 1）
+	h.seedAuditRows(t) // 夹具侧 2 条 mechops 审计（A/B 各 1）
 
 	cases := []struct {
 		name   string
@@ -225,16 +226,16 @@ func TestSRS81_30_ExportColumnListsAndRedaction(t *testing.T) {
 		})
 	}
 
-	// D-7 提醒：mechops 自己的审计行 resource_type="mechops"，而 /audit 的查询
-	// 只认 "mechops_resource" —— 若本用例的 audit/export 行数只来自夹具行，
-	// 说明 D-7 仍未修。
+	// 写侧与读侧现在共用 auditctx.ResourceMechops（D-7 已修，见
+	// store/view_audit.go 与 TestAuditPageSeesAPIRows）。这里只保留写入侧的
+	// 存在性检查：导出动作本身必须留下审计行，写不进去就不是查询的问题。
 	var mechopsRows int64
 	if err := h.DB.Model(&auditmodel.Log{}).
-		Where("resource_type = ?", "mechops").Count(&mechopsRows).Error; err != nil {
+		Where("resource_type = ?", auditctx.ResourceMechops).Count(&mechopsRows).Error; err != nil {
 		t.Fatalf("count mechops audit rows: %v", err)
 	}
 	if mechopsRows == 0 {
 		t.Fatal("no audit row with resource_type=mechops; D-2 审计写入可能回退")
 	}
-	t.Logf("info: audit_logs 中 resource_type=mechops 的行 = %d（/audit 页因 D-7 查不到它们）", mechopsRows)
+	t.Logf("info: audit_logs 中 resource_type=mechops 的行 = %d", mechopsRows)
 }

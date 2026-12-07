@@ -6,6 +6,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 )
 
 func (r *Repo) CreateView(ctx context.Context, v *mechops.ViewTemplate) error {
@@ -58,7 +59,13 @@ func (r *Repo) ListViews(ctx context.Context, scope, resourceType string) ([]*me
 // Audit (read-only, mechops-owned query; the audit module is untouched)
 // ---------------------------------------------------------------------------
 
-const auditResourceType = "mechops_resource"
+// auditResourceType is the resource_type every mechops audit row carries. It is
+// read from the writer's own constant instead of a local literal: the two used
+// to be spelled differently ("mechops_resource" here, "mechops" in
+// internal/pkg/auditctx/event.go), so this query matched nothing and
+// /mechops/audit plus /audit/resource/{id} returned 0 rows for every write the
+// API had ever recorded (D-7).
+const auditResourceType = auditctx.ResourceMechops
 
 func (r *Repo) ListInDomain(ctx context.Context, q biz.AuditQuery) ([]*biz.AuditRow, int64, error) {
 	db := r.ctx(ctx).Table("audit_logs a").
