@@ -315,3 +315,217 @@ describe('mechops asset ledger tunnel split', () => {
     expect(screen.getByRole('button', { name: '折叠或展开 G3 京台高速 / 云台山隧道' })).toBeInTheDocument();
   });
 });
+
+// FR-303: the timeline is the only place an operator can see why a device is
+// in its current state. It merges status transitions with ledger audit rows and
+// plots one dictionary metric; the two halves must fail independently.
+const TIMELINE_URL = '/api/v1/mechops/audit/resource/1';
+const METRIC_DEFS_URL = '/api/v1/mechops/metric-defs';
+const METRICS_URL = '/api/v1/mechops/status/metrics';
+
+const metricDefs = {
+  items: [{
+    id: 1, resource_type: 'tunnel_device', metric_name: 'mechops_tunnel_device_fan_status',
+    source_field: 'fan_status', value_type: 'gauge', unit: '', direction: 'higher_better', enabled: true,
+  }],
+  total: 1,
+};
+
+const timeline = {
+  resource: { ...ROWS[0], reachability: 'unreachable', health: 'degraded', availability: 'down' },
+  status_history: [
+    {
+      id: 9, resource_id: 1, from_status: 'online', to_status: 'offline',
+      reachability: 'unreachable', health: 'degraded', availability: 'down',
+      reason_code: 'sample_timeout', source: 'edge_sample', observed_at: '2026-12-07T09:10:00Z',
+    },
+  ],
+  audit: [
+    {
+      id: 5, occurred_at: '2026-12-07T09:20:00Z', user_email: 'ops@example.test',
+      action: 'mechops_status_manual', resource_type: 'mechops_resource', resource_id: '1',
+      status: 'success', dom: 'dom:G3', trace: '',
+    },
+  ],
+};
+
+const metricSeries = {
+  series: [{ labels: { resource_id: '1' }, values: [
+    { Ts: '2026-12-07T09:00:00Z', Value: 1 },
+    { Ts: '2026-12-07T09:01:00Z', Value: 0 },
+    { Ts: '2026-12-07T09:02:00Z', Value: 1 },
+  ] }],
+};
+
+describe('mechops asset timeline', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+  });
+
+  it('merges status transitions and audit rows and plots the metric trend', async () => {
+    const calls: URLSearchParams[] = [];
+    server.use(
+      ...handlers(calls),
+      http.get(TIMELINE_URL, () => HttpResponse.json(timeline)),
+      http.get(METRIC_DEFS_URL, () => HttpResponse.json(metricDefs)),
+      http.get(METRICS_URL, () => HttpResponse.json(metricSeries)),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '射流风机 1#' })); });
+
+    expect(await screen.findByText(/资源时间线/)).toBeInTheDocument();
+    // 状态变迁翻成中文（在线 → 离线），并带上原因码。
+    expect(screen.getByText('在线 → 离线')).toBeInTheDocument();
+    expect(screen.getByText(/sample_timeout/)).toBeInTheDocument();
+    // 台账变更同时出现在同一条时间线上。
+    expect(screen.getByText('mechops_status_manual')).toBeInTheDocument();
+    expect(screen.getByText(/ops@example\.test/)).toBeInTheDocument();
+    // 趋势：目录里的第一个指标自动选中，样本 ≥2 才画线。
+    expect(await screen.findByRole('img', { name: '指标趋势' })).toBeInTheDocument();
+    expect(screen.getByText('样本 3 点')).toBeInTheDocument();
+  });
+
+  it('asks for the selected metric over a six-hour window', async () => {
+    const metricCalls: URLSearchParams[] = [];
+    server.use(
+      ...handlers([]),
+      http.get(TIMELINE_URL, () => HttpResponse.json(timeline)),
+      http.get(METRIC_DEFS_URL, () => HttpResponse.json(metricDefs)),
+      http.get(METRICS_URL, ({ request }) => {
+        metricCalls.push(new URL(request.url).searchParams);
+        return HttpResponse.json(metricSeries);
+      }),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '射流风机 1#' })); });
+    await screen.findByRole('img', { name: '指标趋势' });
+
+    const p = metricCalls.at(-1)!;
+    expect(p.get('resource_id')).toBe('1');
+    expect(p.get('metric_name')).toBe('mechops_tunnel_device_fan_status');
+    expect(p.get('step')).toBe('60');
+    const span = Date.parse(p.get('to')!) - Date.parse(p.get('from')!);
+    expect(span).toBe(6 * 3600 * 1000);
+  });
+
+  it('keeps the timeline readable when the metric backend fails', async () => {
+    server.use(
+      ...handlers([]),
+      http.get(TIMELINE_URL, () => HttpResponse.json(timeline)),
+      http.get(METRIC_DEFS_URL, () => HttpResponse.json(metricDefs)),
+      http.get(METRICS_URL, () => new HttpResponse('boom', { status: 500 })),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '射流风机 1#' })); });
+
+    // 趋势取数失败只降级趋势区，时间线照常可读。
+    expect(await screen.findByText(/趋势取数失败/)).toBeInTheDocument();
+    expect(screen.getByText('在线 → 离线')).toBeInTheDocument();
+  });
+});
+
+// FR-104: discovery candidates are the scan's output and the ledger's input.
+// The panel must never import silently; promotion is an explicit, complete form.
+const CANDIDATES_URL = '/api/v1/mechops/discovery/candidates';
+
+const candidates = {
+  items: [
+    { id: 1, ip_address: '10.20.0.5', mac: 'aa:bb:cc:00:11:22', status: 'pending', confidence: 0.86, last_seen_at: '2026-12-07T09:00:00Z' },
+    { id: 2, ip_address: '10.20.0.6', mac: '', status: 'pending', confidence: 0.5, last_seen_at: '2026-12-07T08:00:00Z' },
+  ],
+  total: 2,
+};
+
+describe('mechops discovery candidates', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+  });
+
+  it('lists what the scan found and never imports it automatically', async () => {
+    server.use(
+      ...handlers([]),
+      http.get(CANDIDATES_URL, () => HttpResponse.json(candidates)),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '发现候选' })); });
+
+    expect(await screen.findByText('10.20.0.5')).toBeInTheDocument();
+    expect(screen.getByText('aa:bb:cc:00:11:22')).toBeInTheDocument();
+    expect(screen.getByText('86%')).toBeInTheDocument();
+    // 台账里还是那两行，没有因为扫描结果多出资产。
+    expect(screen.getByText('TD-G3-001')).toBeInTheDocument();
+  });
+
+  it('promotes one candidate only after code, type and site are confirmed', async () => {
+    let posted: Record<string, unknown> | null = null;
+    server.use(
+      ...handlers([]),
+      http.get(CANDIDATES_URL, () => HttpResponse.json(candidates)),
+      http.post(`${CANDIDATES_URL}/1/promote`, async ({ request }) => {
+        posted = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({ id: 99, resource_code: posted.resource_code });
+      }),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '发现候选' })); });
+    await screen.findByText('10.20.0.5');
+    await act(async () => { await userEvent.click(screen.getAllByRole('button', { name: '提升为资产' })[0]); });
+
+    // 默认资产编号由 IP 生成，避免一屏「未命名」。
+    const code = screen.getByLabelText('资产编号') as HTMLInputElement;
+    expect(code.value).toBe('AUTO-10-20-0-5');
+
+    // 未选点位时提交必须被本地拦下，不发请求。
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '确认提升' })); });
+    expect(posted).toBeNull();
+    expect(await screen.findByText(/点位为必填项/)).toBeInTheDocument();
+
+    await selectOption(screen.getByRole('combobox', { name: '点位' }), 'G3 京台高速 / 云台山隧道 (G3-YTS)');
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '确认提升' })); });
+
+    await waitFor(() => expect(posted).not.toBeNull());
+    expect(posted!.resource_code).toBe('AUTO-10-20-0-5');
+    expect(posted!.resource_type).toBe('tunnel_device');
+    expect(posted!.site_id).toBe(2);
+    // 候选观测到的 IP 直接带进台账，operator 不用再抄一遍。
+    expect(posted!.ip).toBe('10.20.0.5');
+  });
+
+  it('reports a refused promotion instead of pretending it worked', async () => {
+    server.use(
+      ...handlers([]),
+      http.get(CANDIDATES_URL, () => HttpResponse.json(candidates)),
+      http.post(`${CANDIDATES_URL}/1/promote`, () => HttpResponse.json(
+        { error: 'candidate already promoted', code: 'mechops.conflict' }, { status: 409 },
+      )),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '发现候选' })); });
+    await screen.findByText('10.20.0.5');
+    await act(async () => { await userEvent.click(screen.getAllByRole('button', { name: '提升为资产' })[0]); });
+    await selectOption(screen.getByRole('combobox', { name: '点位' }), 'G3 京台高速 / 云台山隧道 (G3-YTS)');
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '确认提升' })); });
+
+    expect(await screen.findByText(/该候选已被提升，或资产编号已存在/)).toBeInTheDocument();
+  });
+
+  it('says so when the scan found nothing', async () => {
+    server.use(
+      ...handlers([]),
+      http.get(CANDIDATES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+    );
+
+    await renderPage();
+    await act(async () => { await userEvent.click(screen.getByRole('button', { name: '发现候选' })); });
+
+    expect(await screen.findByText(/没有待确认的候选/)).toBeInTheDocument();
+  });
+});

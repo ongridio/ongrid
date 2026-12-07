@@ -413,8 +413,20 @@ export const importResources = (rows: Partial<MeResource>[]) =>
     'POST', `${base}/resources/import`, { rows });
 export const resourcesExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/resources/export${qs(p)}`;
-  request<Page<{ id: number; ip_address: string; mac: string; status: string; confidence: number; last_seen_at: string }>>(
-    'GET', `${base}/discovery/candidates${qs(p)}`);
+// DiscoveryCandidate is one row of network_discovery_candidates (FR-104). The
+// manager only reads it here; promotion creates a ledger row and marks the
+// candidate promoted in one call.
+export type DiscoveryCandidate = {
+  id: number;
+  ip_address: string;
+  mac: string;
+  status: string;
+  confidence: number;
+  last_seen_at: string;
+};
+
+export const listCandidates = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<DiscoveryCandidate>>('GET', `${base}/discovery/candidates${qs(p)}`);
 export const promoteCandidate = (id: number, body: Partial<MeResource>) =>
   request<MeResource>('POST', `${base}/discovery/candidates/${id}/promote`, body);
 
@@ -533,7 +545,30 @@ export const listAudit = (p: Record<string, string | number | undefined> = {}) =
   request<Page<AuditRow>>('GET', `${base}/audit${qs(p)}`);
 export const auditExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/audit/export${qs(p)}`;
-  request<Record<string, unknown>>('GET', `${base}/audit/resource/${resourceId}${qs({ from, to })}`);
+// ResourceTimeline is GET /audit/resource/{id}: the ledger's audit rows and the
+// status transitions merged for one asset (FR-303 / FR-603). The server returns
+// both arrays; ordering is the caller's job.
+export type StatusHistoryRow = {
+  id: number;
+  resource_id: number;
+  from_status: string;
+  to_status: string;
+  reachability: string;
+  health: string;
+  availability: string;
+  reason_code: string;
+  source: string;
+  observed_at: string;
+};
+
+export type ResourceTimeline = {
+  resource: MeResource;
+  audit: AuditRow[];
+  status_history: StatusHistoryRow[];
+};
+
+export const auditByResource = (resourceId: number, from?: string, to?: string) =>
+  request<ResourceTimeline>('GET', `${base}/audit/resource/${resourceId}${qs({ from, to })}`);
 export const permissionsMe = () => request<PermissionView>('GET', `${base}/permissions/me`);
 export const permissionsDomains = () => request<{ items: string[]; total: number }>('GET', `${base}/permissions/domains`);
 export const permissionsCheck = (dom: string, obj: string, act: string, resource_id?: number) =>
