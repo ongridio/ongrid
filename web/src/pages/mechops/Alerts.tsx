@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { Button, Card, PageHeader, PaginationFooter, Select } from '@/components/ui';
+import { Button, Card, Input, PageHeader, PaginationFooter, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
-  ackAlert, escalateAlert, listAlertEvents, listAlerts, listDeliveries, resolveAlert, silenceAlert,
+  ackAlert, escalateAlert, listAlertEvents, listAlerts, listDeliveries, listSites, resolveAlert, silenceAlert,
+  RESOURCE_TYPE_LABELS,
   type AlertEvent, type Incident,
 } from '@/api/mechops';
 import { LevelChip, MeTable, PageEmpty, StaleBanner, blockState, formatTime, relativeTime } from './_shared';
@@ -17,6 +18,9 @@ const statusOptions = [
   { value: 'resolved', label: '已恢复' },
 ];
 
+// 升级阶梯：P4 → P3 → P2 → P1，P1 为终点（人工升级与 FR-405 自动升级同一口径）。
+const NEXT_LEVEL: Record<string, string> = { P4: 'P3', P3: 'P2', P2: 'P1' };
+
 // Alerts — 告警中心。人工操作的唯一入口是本域端点（既有 /v1/alerts 对
 // mechops: 前缀 incident 一律 403，VP-8）。
 export default function MeChopsAlerts() {
@@ -26,6 +30,13 @@ export default function MeChopsAlerts() {
   const [page, setPage] = useState(0);
   const [status, setStatus] = useState('open');
   const [level, setLevel] = useState('');
+  // FR-404 要求按级别/类型/路段/状态/时间范围组合筛选；类型、路段、时间三
+  // 维后端早已支持（IncidentQuery），缺的一直是前端入口。
+  const [resourceType, setResourceType] = useState('');
+  const [section, setSection] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [sections, setSections] = useState<{ code: string; label: string }[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [selected, setSelected] = useState<Incident | null>(null);
@@ -38,6 +49,12 @@ export default function MeChopsAlerts() {
       const res = await listAlerts({
         page: page + 1, page_size: 20,
         status: status || undefined, level_code: level || undefined,
+        resource_type: resourceType || undefined,
+        section_code: section || undefined,
+        // 后端只接受 RFC3339 / unix 秒（service.Time）。日期输入按本地时区
+        // 取当天首尾，所以「结束日期」当天 23:59:59 的告警不会被漏掉。
+        from: from ? new Date(`${from}T00:00:00`).toISOString() : undefined,
+        to: to ? new Date(`${to}T23:59:59.999`).toISOString() : undefined,
       });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
@@ -47,10 +64,26 @@ export default function MeChopsAlerts() {
     } finally {
       setLoading(false);
     }
-  }, [page, status, level]);
+  }, [page, status, level, resourceType, section, from, to]);
 
   useEffect(() => { void load(); }, [load]);
   usePoll(load, 15000);
+
+  // 路段下拉取自点位树的路段层。它只是筛选器的便利项：拉取失败不能连累
+  // 告警列表，所以错误吞掉、下拉保持"全部路段"。
+  useEffect(() => {
+    let alive = true;
+    listSites({ page: 1, page_size: 100, site_type: 'section' })
+      .then((res) => {
+        if (!alive) return;
+        setSections((res.items ?? []).map((s) => ({
+          code: s.section_code || s.site_code,
+          label: s.name_zh || s.site_code,
+        })));
+      })
+      .catch(() => { /* filter options only */ });
+    return () => { alive = false; };
+  }, []);
 
   async function openDetail(inc: Incident) {
     setSelected(inc);
@@ -82,7 +115,10 @@ export default function MeChopsAlerts() {
         await silenceAlert(selected.id, until, reason);
       }
       if (kind === 'escalate') {
-        const next = selected.status === 'open' ? 'P1' : 'P1';
+        // 升级是「提一级」，不是固定打到 P1：后端拒绝同级升级（会重复写
+        // escalated 事件并重复通知同一批人），所以按钮在 P1 上禁用。
+        const next = NEXT_LEVEL[levelOf(selected)];
+        if (!next) return;
         await escalateAlert(selected.id, next, tr('人工升级', 'Manual escalation'));
       }
       await load();
@@ -97,7 +133,7 @@ export default function MeChopsAlerts() {
   }
 
   // status 的默认视图是 open，只有偏离默认才算"用户加了筛选"。
-  const narrowed = status !== 'open' || level !== '';
+  const narrowed = status !== 'open' || level !== '' || resourceType !== '' || section !== '' || from !== '' || to !== '';
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
   return (
@@ -118,6 +154,29 @@ export default function MeChopsAlerts() {
                 { value: 'P3', label: 'P3' }, { value: 'P4', label: 'P4' },
               ]}
               className="w-32" aria-label={tr('级别', 'Level')} />
+            <Select value={resourceType} onValueChange={(v) => { setResourceType(v); setPage(0); }}
+              options={[
+                { value: '', label: tr('全部类型', 'All types') },
+                ...Object.entries(RESOURCE_TYPE_LABELS).map(([t, label]) => ({ value: t, label: tr(label[0], label[1]) })),
+              ]}
+              className="w-36" aria-label={tr('资源类型', 'Resource type')} />
+            <Select value={section} onValueChange={(v) => { setSection(v); setPage(0); }}
+              options={[
+                { value: '', label: tr('全部路段', 'All sections') },
+                ...sections.map((s) => ({ value: s.code, label: s.label })),
+              ]}
+              className="w-40" aria-label={tr('路段', 'Section')} />
+            <Input type="date" value={from} max={to || undefined}
+              onChange={(e) => { setFrom(e.target.value); setPage(0); }}
+              aria-label={tr('起始日期', 'From date')} className="w-40" />
+            <Input type="date" value={to} min={from || undefined}
+              onChange={(e) => { setTo(e.target.value); setPage(0); }}
+              aria-label={tr('结束日期', 'To date')} className="w-40" />
+            {narrowed ? (
+              <Button variant="ghost" onClick={() => {
+                setStatus('open'); setLevel(''); setResourceType(''); setSection(''); setFrom(''); setTo(''); setPage(0);
+              }}>{tr('清除筛选', 'Clear filters')}</Button>
+            ) : null}
           </div>
         }
       />
@@ -146,7 +205,7 @@ export default function MeChopsAlerts() {
                 ? tr('筛选无结果', 'No matches')
                 : listState === 'empty' ? tr('暂无告警', 'No alerts yet') : undefined}
               hint={listState === 'no-result'
-                ? tr('切换状态或级别后重试', 'Change the status or level filter')
+                ? tr('调整类型、路段、时间范围或状态后重试', 'Change the type, section, date range or status filter')
                 : listState === 'empty' ? tr('新告警触发后会自动出现在这里', 'Firing alerts show up here automatically') : undefined}
               action={listState === 'error' || listState === 'forbidden'
                 ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
@@ -174,7 +233,12 @@ export default function MeChopsAlerts() {
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" onClick={() => void act('ack')}>{tr('确认', 'Ack')}</Button>
                 <Button size="sm" onClick={() => void act('silence')}>{tr('静默 2h', 'Silence 2h')}</Button>
-                <Button size="sm" onClick={() => void act('escalate')}>{tr('升级', 'Escalate')}</Button>
+                <Button size="sm"
+                  disabled={!NEXT_LEVEL[levelOf(selected)]}
+                  title={NEXT_LEVEL[levelOf(selected)]
+                    ? undefined
+                    : tr('已是 P1，无法再升级', 'Already P1 — nothing above it')}
+                  onClick={() => void act('escalate')}>{tr('升级', 'Escalate')}</Button>
                 <Button size="sm" variant="danger" onClick={() => void act('resolve')}>{tr('人工恢复', 'Resolve')}</Button>
               </div>
               <div>

@@ -1,6 +1,6 @@
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
 import MeChopsAlerts from './Alerts';
@@ -16,6 +16,13 @@ import MeChopsAlerts from './Alerts';
 // operator reads.
 
 const ALERTS_URL = '/api/v1/mechops/alerts';
+const SITES_URL = '/api/v1/mechops/sites';
+
+// 路段下拉的数据源：一个路段点位即可覆盖「选项来自哪里」这条契约。
+const sitesPayload = {
+  items: [{ id: 1, site_code: 'SEC-G3', name_zh: 'G3 路段 A 处', name_en: 'G3 Section A', site_type: 'section', section_code: 'G3', dom: 'dom:1001', enabled: true }],
+  total: 1,
+};
 
 const incident = {
   id: 11,
@@ -36,6 +43,9 @@ describe('mechops alerts four-state rendering', () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem('ongrid-locale', 'zh-CN');
+    // The section dropdown is fetched on mount; every test needs a handler or
+    // MSW's onUnhandledRequest:'error' would fail the suite.
+    server.use(http.get(SITES_URL, () => HttpResponse.json(sitesPayload)));
   });
 
   it('empty: first run with no alerts at all', async () => {
@@ -68,7 +78,7 @@ describe('mechops alerts four-state rendering', () => {
     await act(async () => { await user.click(await screen.findByRole('option', { name: 'P1' })); });
 
     expect(await screen.findByText('筛选无结果')).toBeInTheDocument();
-    expect(screen.getByText('切换状态或级别后重试')).toBeInTheDocument();
+    expect(screen.getByText('调整类型、路段、时间范围或状态后重试')).toBeInTheDocument();
     expect(screen.queryByText('暂无告警')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
   });
@@ -133,5 +143,84 @@ describe('mechops alerts four-state rendering', () => {
     await waitFor(() => expect(screen.getByText('G3 摄像机离线')).toBeInTheDocument());
     expect(screen.queryByText('加载失败')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+  });
+});
+
+// FR-404 requires 级别 / 类型 / 路段 / 状态 / 时间范围 组合筛选. The backend
+// supported all five from the start (IncidentQuery); these tests pin the three
+// dimensions the console had no entry for.
+describe('mechops alerts combined filters', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    server.use(http.get(SITES_URL, () => HttpResponse.json(sitesPayload)));
+  });
+
+  it('sends resource_type and section_code when the operator narrows the list', async () => {
+    const seen: URLSearchParams[] = [];
+    server.use(http.get(ALERTS_URL, ({ request }) => {
+      seen.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ items: [incident], total: 1 });
+    }));
+
+    const user = userEvent.setup();
+    renderAlerts();
+    expect(await screen.findByText('G3 摄像机离线')).toBeInTheDocument();
+
+    await act(async () => { await user.click(screen.getByRole('combobox', { name: '资源类型' })); });
+    await act(async () => { await user.click(await screen.findByRole('option', { name: '摄像机' })); });
+    await waitFor(() => expect(seen.at(-1)?.get('resource_type')).toBe('camera'));
+
+    await act(async () => { await user.click(screen.getByRole('combobox', { name: '路段' })); });
+    await act(async () => { await user.click(await screen.findByRole('option', { name: 'G3 路段 A 处' })); });
+    await waitFor(() => expect(seen.at(-1)?.get('section_code')).toBe('G3'));
+  });
+
+  it('sends a whole-day RFC3339 window so the end date is inclusive', async () => {
+    const seen: URLSearchParams[] = [];
+    server.use(http.get(ALERTS_URL, ({ request }) => {
+      seen.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ items: [incident], total: 1 });
+    }));
+
+    renderAlerts();
+    expect(await screen.findByText('G3 摄像机离线')).toBeInTheDocument();
+
+    const from = screen.getByLabelText('起始日期');
+    const to = screen.getByLabelText('结束日期');
+    fireEvent.change(from, { target: { value: '2026-12-01' } });
+    fireEvent.change(to, { target: { value: '2026-12-07' } });
+
+    await waitFor(() => expect(seen.at(-1)?.get('from')).toBeTruthy());
+    const last = seen.at(-1)!;
+    // 本地时区当天 00:00:00 → 23:59:59.999，两天都不能被截掉半天。
+    expect(new Date(last.get('from')!).getTime()).toBe(new Date('2026-12-01T00:00:00').getTime());
+    expect(new Date(last.get('to')!).getTime()).toBe(new Date('2026-12-07T23:59:59.999').getTime());
+  });
+
+  it('clear filters drops every dimension and restores the default view', async () => {
+    const seen: URLSearchParams[] = [];
+    server.use(http.get(ALERTS_URL, ({ request }) => {
+      seen.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ items: [incident], total: 1 });
+    }));
+
+    const user = userEvent.setup();
+    renderAlerts();
+    expect(await screen.findByText('G3 摄像机离线')).toBeInTheDocument();
+    // 默认视图没有「清除筛选」按钮：没有筛选时它没有语义。
+    expect(screen.queryByRole('button', { name: '清除筛选' })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('起始日期'), { target: { value: '2026-12-01' } });
+    await waitFor(() => expect(seen.at(-1)?.get('from')).toBeTruthy());
+
+    await act(async () => { await user.click(screen.getByRole('button', { name: '清除筛选' })); });
+    await waitFor(() => expect(seen.at(-1)?.get('from')).toBeNull());
+    const last = seen.at(-1)!;
+    expect(last.get('resource_type')).toBeNull();
+    expect(last.get('section_code')).toBeNull();
+    expect(last.get('to')).toBeNull();
+    expect(last.get('status')).toBe('open');
+    expect(screen.queryByRole('button', { name: '清除筛选' })).not.toBeInTheDocument();
   });
 });
