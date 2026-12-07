@@ -361,6 +361,34 @@ export const listMetricDefs = (p: Record<string, string | number | undefined> = 
 export const createMetricDef = (body: Partial<MetricDef>) =>
   request<MetricDef>('POST', `${base}/metric-defs`, body);
 
+// EP-1 companion counts for one resource type (HLD 8.3 「缺口提示」). Composed
+// from the five list endpoints the API already exposes — the 78-endpoint set is
+// frozen, so this adds no route. `page_size: 1` because only `total` is used.
+export type TypeCoverage = {
+  metric_defs: number;
+  rule_templates: number;
+  view_templates: number;
+  collect_profiles: number;
+  resources: number;
+};
+
+export async function listResourceTypeCoverage(resourceType: string): Promise<TypeCoverage> {
+  const [metrics, rules, views, profiles, resources] = await Promise.all([
+    listMetricDefs({ resource_type: resourceType, page: 1, page_size: 1 }),
+    listRuleTemplates({ resource_type: resourceType, page: 1, page_size: 1 }),
+    listViews({ resource_type: resourceType, page: 1, page_size: 1 }),
+    listProfiles({ resource_type: resourceType, page: 1, page_size: 1 }),
+    listResources({ resource_type: resourceType, page: 1, page_size: 1 }),
+  ]);
+  return {
+    metric_defs: metrics.total,
+    rule_templates: rules.total,
+    view_templates: views.total,
+    collect_profiles: profiles.total,
+    resources: resources.total,
+  };
+}
+
 export const listSites = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<Site>>('GET', `${base}/sites${qs(p)}`);
 export const siteTree = (includeCounts = true) =>
