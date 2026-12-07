@@ -131,17 +131,40 @@ func EvaluateState(in StateInput) StateResult {
 	res.Availability = mechops.AvailabilityUnavailable
 	res.ReasonCode = orDefault(in.Reason, "collect_failed")
 
-	var lastSuccess time.Time
+	// offlineRef is what the offline window is measured from: the last successful
+	// sample when there is one, otherwise the snapshot's CreatedAt.
+	//
+	// The fallback exists because an asset that has never been collected (a manual
+	// status change on a fresh asset creates exactly that snapshot) has no
+	// ObservedAt, and `lastSuccess.IsZero()` would then hold forever, leaving the
+	// asset stuck at degraded.
+	//
+	// It must be an anchor that does NOT advance while the asset keeps failing.
+	// LastChangeAt does advance - persistState rewrites it on every transition, so
+	// the offline transition itself moved the reference to "now" and the next round
+	// flipped back to degraded, then crossed again: a self-driven
+	// offline->degraded->offline loop, one round per offline timeout, which also
+	// pollutes availability (it counts history transitions). CreatedAt is written
+	// once on insert and no update path touches it (store.UpsertCurrent's column
+	// list has no created_at), so the window only ever grows.
+	//
+	// The fallback deliberately does NOT feed res.LastSeenAt: observed_at and
+	// resources.last_seen_at mean "last successful sample" and must stay empty for
+	// an asset that never produced one.
+	var offlineRef time.Time
 	if in.Prev != nil {
 		// ObservedAt on the snapshot is the last successful sample time, so a
 		// failure keeps it untouched (it drives the offline criterion).
-		lastSuccess = in.Prev.ObservedAt
-		if !lastSuccess.IsZero() {
+		lastSuccess := in.Prev.ObservedAt
+		offlineRef = lastSuccess
+		if lastSuccess.IsZero() {
+			offlineRef = in.Prev.CreatedAt
+		} else {
 			ls := lastSuccess
 			res.LastSeenAt = &ls
 		}
 	}
-	if failures >= in.DegradedFailures && !lastSuccess.IsZero() && in.Now.Sub(lastSuccess) >= in.OfflineTimeout {
+	if failures >= in.DegradedFailures && !offlineRef.IsZero() && in.Now.Sub(offlineRef) >= in.OfflineTimeout {
 		res.Status = mechops.StatusOffline
 		res.ReasonCode = "offline_timeout"
 	} else {

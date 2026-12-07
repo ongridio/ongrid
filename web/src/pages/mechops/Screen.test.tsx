@@ -1,6 +1,6 @@
 import { delay, http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { server } from '@/test/msw-server';
 import MeChopsScreen from './Screen';
@@ -95,5 +95,24 @@ describe('mechops screen error semantics', () => {
     expect(screen.getByText('95.9%')).toBeInTheDocument();
     expect(screen.getByText('G3 摄像机离线')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('describes the schematic as a resource-type distribution, not a route_seq ordering', async () => {
+    // 曾经的文案说「连线顺序取 mechops_sites.route_seq」，但 screen payload 里
+    // 没有任何站点数据：segments 就是 by_type（资源类型维度）。对外演示时那句
+    // 话会被当场问穿，所以文案如实描述现状，节点也不再固定画 9 个空位。
+    server.use(http.get(SCREEN_URL, () => HttpResponse.json(payload)));
+
+    renderScreen();
+
+    expect(await screen.findByText('纳管')).toBeInTheDocument();
+    expect(screen.queryByText(/route_seq/)).not.toBeInTheDocument();
+    expect(screen.getByText(/节点按资源类型分布绘制/)).toBeInTheDocument();
+
+    const svg = screen.getByRole('img', { name: '资源类型分布示意（降级态）' });
+    // payload 只有 camera 一类 → 一个节点，不再有 8 个 '—' 占位。
+    expect(svg.querySelectorAll('circle')).toHaveLength(1);
+    expect(svg.querySelectorAll('text')).toHaveLength(1);
+    expect(within(svg).getByText('摄像机')).toBeInTheDocument();
   });
 });

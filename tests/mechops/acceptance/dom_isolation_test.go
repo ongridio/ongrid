@@ -10,6 +10,7 @@ import (
 	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 
 	"github.com/ongridio/ongrid/tests/mechops/fixtures"
 )
@@ -233,9 +234,13 @@ func TestSRS81_34_CrossDomainExports(t *testing.T) {
 	})
 }
 
-// seedAuditRows writes two mechops_resource audit rows (one per domain) so the
-// /audit/export join (audit_logs → mechops_resources.dom) is exercised. The
-// rows are fixture data: they are written directly, never through the API.
+// seedAuditRows writes two mechops audit rows (one per domain) so the
+// /audit/export join (audit_logs → mechops_resources.dom) is exercised with a
+// *known* pair of rows. The rows are fixture data: they are written directly,
+// never through the API. ResourceType matches auditctx.ResourceMechops on
+// purpose — the read side used to look for "mechops_resource" while every write
+// produced "mechops", which is why these fixtures were invisible to the API
+// (D-7). The API-write path is covered by TestAuditPageSeesAPIRows.
 func (h *harness) seedAuditRows(t *testing.T) {
 	t.Helper()
 	a := h.DS.ResourcesIn(fixtures.DomA)[0]
@@ -244,12 +249,12 @@ func (h *harness) seedAuditRows(t *testing.T) {
 	rows := []*auditmodel.Log{
 		{
 			OccurredAt: now, UserEmail: "section-a@example.test", Role: "user",
-			Action: "mechops_resource_update", ResourceType: "mechops_resource",
+			Action: auditctx.ActionMechopsResourceUpdate, ResourceType: auditctx.ResourceMechops,
 			ResourceID: uitoa(a.ID), Status: "success", RequestID: "fx-trace-a",
 		},
 		{
 			OccurredAt: now, UserEmail: "section-b@example.test", Role: "user",
-			Action: "mechops_resource_update", ResourceType: "mechops_resource",
+			Action: auditctx.ActionMechopsResourceUpdate, ResourceType: auditctx.ResourceMechops,
 			ResourceID: uitoa(b.ID), Status: "success", RequestID: "fx-trace-b",
 		},
 	}

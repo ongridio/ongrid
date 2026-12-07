@@ -49,6 +49,68 @@ func TestOfflineRequiresBothFailuresAndTimeout(t *testing.T) {
 	}
 }
 
+// TestOfflineAnchorIsObservedAtWhenPresent pins the "unchanged for everybody
+// else" half of the anchor rule: as soon as the snapshot has a successful sample
+// time, the offline window is measured from it and neither CreatedAt nor
+// LastChangeAt can move the answer.
+func TestOfflineAnchorIsObservedAtWhenPresent(t *testing.T) {
+	now := time.Now()
+
+	// Long past CreatedAt, recent success: still inside the window → degraded.
+	prev := &mechops.StatusCurrent{
+		Status: mechops.StatusDegraded, ConsecutiveFailures: 2,
+		ObservedAt:   now.Add(-100 * time.Second),
+		CreatedAt:    now.Add(-5000 * time.Second),
+		LastChangeAt: now.Add(-5000 * time.Second),
+	}
+	in := baseInput(prev)
+	in.Sample = false
+	if res := EvaluateState(in); res.Status != mechops.StatusDegraded {
+		t.Fatalf("status = %q, want degraded: a 100s-old success is inside the 180s window "+
+			"even though the snapshot is years old", res.Status)
+	}
+
+	// Fresh CreatedAt, old success: outside the window → offline.
+	prev.CreatedAt = now.Add(-1 * time.Second)
+	prev.LastChangeAt = now.Add(-1 * time.Second)
+	prev.ObservedAt = now.Add(-200 * time.Second)
+	in = baseInput(prev)
+	in.Sample = false
+	if res := EvaluateState(in); res.Status != mechops.StatusOffline {
+		t.Fatalf("status = %q, want offline: ObservedAt must win over a fresh CreatedAt", res.Status)
+	}
+}
+
+// TestOfflineAnchorWithoutSampleIsImmutable is the never-collected case: with no
+// ObservedAt the anchor is CreatedAt, and it must not move while the asset keeps
+// failing - otherwise the offline transition itself rewinds the window and the
+// state oscillates offline → degraded → offline.
+func TestOfflineAnchorWithoutSampleIsImmutable(t *testing.T) {
+	now := time.Now()
+	prev := &mechops.StatusCurrent{
+		Status: mechops.StatusOffline, ConsecutiveFailures: 4,
+		CreatedAt:    now.Add(-300 * time.Second),
+		LastChangeAt: now.Add(-1 * time.Second), // just transitioned: must be ignored
+	}
+	for round := 1; round <= 8; round++ {
+		in := baseInput(prev)
+		in.Sample = false
+		in.Now = now.Add(time.Duration(round) * time.Second)
+		res := EvaluateState(in)
+		if res.Status != mechops.StatusOffline {
+			t.Fatalf("round %d: status = %q, want offline (anchor must not advance)", round, res.Status)
+		}
+		if res.Changed {
+			t.Fatalf("round %d: reported a transition back to %q", round, res.Status)
+		}
+		// The next round starts from what this one produced. CreatedAt is
+		// deliberately left alone: that is the whole point of the anchor.
+		prev.Status = res.Status
+		prev.ConsecutiveFailures = res.Failures
+		prev.LastChangeAt = in.Now
+	}
+}
+
 func TestDebounceOnlyConstrainsReturnToOnline(t *testing.T) {
 	now := time.Now()
 	prev := &mechops.StatusCurrent{
