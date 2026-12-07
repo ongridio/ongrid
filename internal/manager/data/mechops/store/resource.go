@@ -162,6 +162,60 @@ func (r *Repo) ListSites(ctx context.Context, p biz.Page, siteType, sectionCode 
 	return out, total, nil
 }
 
+// ListScreenSites projects mechops_sites ⨝ mechops_resources ⨝
+// mechops_status_current into the big-screen schematic rows (FR-802).
+//
+// Only sites that actually carry resources are returned: an empty site is not
+// a node on 路网态势, and joining status_current means "unknown" is a real
+// status bucket rather than "no row". Ordering is the contract the SPA relies
+// on for the degraded SVG — section, then route_seq (NULLs last), then the
+// manual sort_order, then id — so two managers render the same line.
+func (r *Repo) ListScreenSites(ctx context.Context, domains []string, sectionCode string, limit int) ([]biz.ScreenSiteRow, int64, error) {
+	if limit <= 0 {
+		limit = 120
+	}
+	scope := func() *gorm.DB {
+		q := r.ctx(ctx).Table("mechops_sites s").
+			Joins("JOIN mechops_resources r ON r.site_id = s.id AND r.delete_marker = 0 AND r.enabled = 1").
+			Joins("JOIN mechops_status_current sc ON sc.resource_id = r.id").
+			Where("s.delete_marker = 0 AND s.enabled = 1")
+		if len(domains) > 0 {
+			q = q.Where("s.dom IN ?", domains)
+		}
+		if sectionCode != "" {
+			q = q.Where("s.section_code = ?", sectionCode)
+		}
+		return q
+	}
+
+	var total int64
+	if err := scope().Distinct("s.id").Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	q := scope().
+		Select(`s.id AS site_id, s.site_code, s.name_zh, s.name_en, s.site_type, s.section_code,
+			s.route_seq, s.layout_x, s.layout_y,
+			COUNT(sc.resource_id) AS total,
+			COALESCE(SUM(CASE WHEN sc.status = 'online' THEN 1 ELSE 0 END), 0) AS online,
+			COALESCE(SUM(CASE WHEN sc.status = 'degraded' THEN 1 ELSE 0 END), 0) AS degraded,
+			COALESCE(SUM(CASE WHEN sc.status = 'offline' THEN 1 ELSE 0 END), 0) AS offline,
+			COALESCE(SUM(CASE WHEN sc.status = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown,
+			COALESCE(SUM(CASE WHEN sc.status = 'maintenance' THEN 1 ELSE 0 END), 0) AS maintenance`).
+		Group("s.id").
+		Order("s.section_code ASC").
+		Order("CASE WHEN s.route_seq IS NULL THEN 1 ELSE 0 END ASC").
+		Order("s.route_seq ASC").
+		Order("s.sort_order ASC").
+		Order("s.id ASC").
+		Limit(limit)
+	var rows []biz.ScreenSiteRow
+	if err := q.Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	return rows, total, nil
+}
+
 func (r *Repo) AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error) {
 	q := r.ctx(ctx).Where("delete_marker = 0")
 	if len(domains) > 0 {

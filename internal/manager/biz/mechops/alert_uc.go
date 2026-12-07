@@ -436,35 +436,16 @@ func (s *Service) SilenceAlert(ctx context.Context, sc Scope, id uint64, until t
 }
 
 // EscalateAlert raises the level of one incident and writes an escalated
-// event (FR-405 / D-2).
+// event (FR-405 / D-2). The level bump, event, scope refresh and follow-up
+// notification all live in escalateIncident so the automatic timeout scan
+// (ScanEscalations) cannot drift from this endpoint.
 func (s *Service) EscalateAlert(ctx context.Context, sc Scope, id uint64, levelCode, reason string) (*IncidentRow, error) {
 	inc, err := s.alertWithDomain(ctx, sc, id)
 	if err != nil {
 		return nil, err
 	}
-	if !mechops.IsValidLevelCode(levelCode) {
-		return nil, invalid("level_code must be P1..P4")
-	}
-	if mechops.PriorityForLevel(levelCode) > mechops.PriorityForLevel(currentLevel(inc)) {
-		return nil, invalid("escalation must not lower the level")
-	}
-	sev := mechops.SeverityForLevel(levelCode)
-	labels := map[string]string{
-		"resource_id":      uitoa(incidentResourceID(inc)),
-		"mechops_priority": levelCode,
-		"mechops_level":    levelCode,
-	}
-	if err := s.dep.Alerts.UpdateIncidentLevel(ctx, id, levelCode, sev, marshalJSON(labels)); err != nil {
-		return nil, err
-	}
-	if err := s.dep.Alerts.AppendEvent(ctx, &AlertEventRow{
-		IncidentID: id, EventType: alertmodel.EventTypeEscalated, StatusAfter: inc.Status, Severity: sev,
-		Title: inc.Title, ActorType: "user", ActorID: &sc.UserID,
-		Reason: reason, Message: reason, OccurredAt: time.Now(),
-	}); err != nil {
-		return nil, err
-	}
-	return s.dep.Alerts.GetIncident(ctx, id)
+	actor := sc.UserID
+	return s.escalateIncident(ctx, inc, levelCode, reason, "user", &actor)
 }
 
 // ResolveAlert closes one incident manually. reason is mandatory (D-6).

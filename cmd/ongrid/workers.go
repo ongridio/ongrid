@@ -150,6 +150,7 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			wg.Go(func() error { return mechops.domainSvc.RunSummaryLoop(wctx, 30*time.Second) })
 			wg.Go(func() error { return mechops.domainSvc.RunCleanupLoop(wctx) })
 			wg.Go(func() error { return mechops.domainSvc.RunEvaluatorLoop(wctx) })
+			wg.Go(func() error { return mechops.domainSvc.RunEscalationLoop(wctx) })
 			return wg.Wait()
 		})
 	}

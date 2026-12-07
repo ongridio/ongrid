@@ -51,6 +51,10 @@ type TuningConfig struct {
 	// value from Config (which pkg/config defaults to 60); explicit 0 → no
 	// debounce on the return-to-online edge.
 	StateDebounceSecs *int
+	// EscalationTick is how often RunEscalationLoop promotes unacknowledged
+	// incidents per mechops_alert_levels.escalation_policy_json. 0 → 60s,
+	// i.e. the finest granularity the policies themselves express.
+	EscalationTick time.Duration
 }
 
 // Options are all collaborators of the domain service.
@@ -109,6 +113,8 @@ type Service struct {
 	// ProjectionTick is a package-level knob so tests can shrink the shadow
 	// table projection period without adding an env var (HLD 5.1.14 S-12).
 	projectionTick time.Duration
+	// escalationTick is the same kind of knob for the FR-405 timeout scan.
+	escalationTick time.Duration
 }
 
 // SetInvestigatorPort wires the alert AI-report port after construction
@@ -217,7 +223,11 @@ func New(opts Options) *Service {
 	if projectionTick <= 0 {
 		projectionTick = 2 * time.Second
 	}
-	return &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, eval: newEvaluatorState()}
+	escalationTick := opts.Tuning.EscalationTick
+	if escalationTick <= 0 {
+		escalationTick = time.Minute
+	}
+	return &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, eval: newEvaluatorState()}
 }
 
 // Config exposes the resolved startup config (read-only).
@@ -225,6 +235,9 @@ func (s *Service) Config() Config { return s.cfg }
 
 // ProjectionTick returns the shadow-table projection period.
 func (s *Service) ProjectionTick() time.Duration { return s.projectionTick }
+
+// EscalationTick returns the FR-405 timeout scan period.
+func (s *Service) EscalationTick() time.Duration { return s.escalationTick }
 
 // ---------------------------------------------------------------------------
 // helpers

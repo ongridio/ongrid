@@ -92,6 +92,25 @@ func (s *Service) ScanCollectOverruns(ctx context.Context) error {
 	return nil
 }
 
+// RunEscalationLoop drives the FR-405 timeout scan. It belongs to the
+// single-instance worker set (S-8): two managers promoting the same incident
+// would each write an `escalated` event and each send a notification, because
+// alert_events has no unique key to deduplicate them.
+func (s *Service) RunEscalationLoop(ctx context.Context) error {
+	tick := time.NewTicker(s.escalationTick)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			if _, err := s.ScanEscalations(ctx); err != nil {
+				s.log.Warn("mechops: escalation scan failed", "err", err)
+			}
+		}
+	}
+}
+
 // RunSummaryLoop recomputes mechops_status_summary on a fixed cadence. It is
 // asynchronous and never sits on the ≤5s visibility path.
 func (s *Service) RunSummaryLoop(ctx context.Context, every time.Duration) error {

@@ -319,6 +319,39 @@ func (r *Repo) ListIncidents(ctx context.Context, q biz.IncidentQuery) ([]*biz.I
 	return mapIncidents(rows), total, nil
 }
 
+// ListUnackedIncidents feeds the FR-405 escalation scan: open, never
+// acknowledged, fired at or before the cutoff. The cutoff is the smallest
+// after_minutes in the level catalog, so the caller never sees an incident
+// that cannot be due yet.
+func (r *Repo) ListUnackedIncidents(ctx context.Context, firedBefore time.Time, limit int) ([]*biz.IncidentRow, error) {
+	if limit <= 0 {
+		limit = escalationScanLimit
+	}
+	var rows []*alertmodel.Incident
+	if err := r.ctx(ctx).
+		Where("rule LIKE ? AND status = ? AND acknowledged_at IS NULL AND first_fired_at <= ? AND deleted_at IS NULL",
+			"mechops%", alertmodel.StatusOpen, firedBefore).
+		Order("first_fired_at asc").Order("id asc").Limit(limit).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	// `LIKE 'mechops%'` is a cheap index-friendly prefilter; the authoritative
+	// prefix test is the same one GetIncident applies, because `_` in a LIKE
+	// pattern is a single-character wildcard.
+	out := make([]*biz.IncidentRow, 0, len(rows))
+	for _, row := range rows {
+		if !strings.HasPrefix(row.Rule, "mechops_") {
+			continue
+		}
+		out = append(out, toIncidentRow(row))
+	}
+	return out, nil
+}
+
+// escalationScanLimit bounds one escalation pass. The single-instance worker
+// (S-8) runs every EscalationTick, so a backlog drains over successive ticks
+// instead of holding the lock for one long transaction.
+const escalationScanLimit = 200
+
 func (r *Repo) ListEvents(ctx context.Context, p biz.Page, incidentID uint64) ([]*biz.AlertEventRow, int64, error) {
 	q := r.ctx(ctx).Model(&alertmodel.Event{}).Where("incident_id = ?", incidentID)
 	var total int64

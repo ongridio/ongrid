@@ -93,6 +93,14 @@ type ScreenPayload struct {
 	Orders    []*mechops.WorkOrder `json:"orders"`
 	ComputedAt string             `json:"computed_at"`
 	Degraded  bool                `json:"degraded"`
+	// Topology is the 路网态势 schematic (FR-802 / HLD 6.1 H 组): one node per
+	// site that carries resources, ordered by section + route_seq. The SPA
+	// draws it as the compliant-basemap fallback and colours each node by
+	// Status. Never null.
+	Topology []ScreenSite `json:"topology"`
+	// TopologyTotal is the number of matching sites before the node cap, so
+	// the fallback can say "showing N of M" instead of silently truncating.
+	TopologyTotal int `json:"topology_total"`
 	// Sections is layout_json.sections of the screen template currently in
 	// force (D-16). The screen is re-rendered from the template on every
 	// request, so a PATCH on /views/templates/{id} shows up here on the next
@@ -100,6 +108,68 @@ type ScreenPayload struct {
 	// 「模板变更即时生效」(#61). Empty (never null) when the template is gone.
 	Sections        []string `json:"sections"`
 	TemplateVersion int      `json:"template_version"`
+}
+
+// ScreenSite is one node of the fallback schematic. RouteSeq / LayoutX /
+// LayoutY are nullable in the ledger: the SPA sorts by the order the backend
+// returns (route_seq, nulls last) and only uses the layout coordinates when
+// the operator has actually drawn them.
+type ScreenSite struct {
+	SiteID      uint64   `json:"site_id"`
+	SiteCode    string   `json:"site_code"`
+	NameZh      string   `json:"name_zh"`
+	NameEn      string   `json:"name_en"`
+	SiteType    string   `json:"site_type"`
+	SectionCode string   `json:"section_code"`
+	RouteSeq    *int     `json:"route_seq,omitempty"`
+	LayoutX     *float64 `json:"layout_x,omitempty"`
+	LayoutY     *float64 `json:"layout_y,omitempty"`
+	Total       int      `json:"total"`
+	Online      int      `json:"online"`
+	Degraded    int      `json:"degraded"`
+	Offline     int      `json:"offline"`
+	Unknown     int      `json:"unknown"`
+	Maintenance int      `json:"maintenance"`
+	// Status is the worst bucket of the site, the value the node is coloured
+	// by: offline > degraded > maintenance > unknown > online.
+	Status string `json:"status"`
+}
+
+// screenSiteLimit caps the schematic. A highway section can carry thousands of
+// cabinet/lane sites; an SVG with thousands of nodes is unreadable and stalls
+// the browser, and the payload is polled every 15s.
+const screenSiteLimit = 120
+
+// screenSiteStatus collapses the buckets into the node colour key.
+func screenSiteStatus(r ScreenSiteRow) string {
+	switch {
+	case r.Offline > 0:
+		return mechops.StatusOffline
+	case r.Degraded > 0:
+		return mechops.StatusDegraded
+	case r.Maintenance > 0:
+		return mechops.StatusMaintenance
+	case r.Unknown > 0:
+		return mechops.StatusUnknown
+	default:
+		return mechops.StatusOnline
+	}
+}
+
+// screenTopology projects the store rows into the payload nodes.
+func screenTopology(rows []ScreenSiteRow) []ScreenSite {
+	out := make([]ScreenSite, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ScreenSite{
+			SiteID: r.SiteID, SiteCode: r.SiteCode, NameZh: r.NameZh, NameEn: r.NameEn,
+			SiteType: r.SiteType, SectionCode: r.SectionCode,
+			RouteSeq: r.RouteSeq, LayoutX: r.LayoutX, LayoutY: r.LayoutY,
+			Total: r.Total, Online: r.Online, Degraded: r.Degraded,
+			Offline: r.Offline, Unknown: r.Unknown, Maintenance: r.Maintenance,
+			Status: screenSiteStatus(r),
+		})
+	}
+	return out
 }
 
 // layoutSections extracts layout_json.sections. A malformed blob degrades to an
@@ -141,6 +211,18 @@ func (s *Service) Screen(ctx context.Context, sc Scope, sectionCode string) (*Sc
 	orders, _, err := s.ListOrders(ctx, sc, Page{Page: 1, PageSize: 10}, "", "", sectionCode)
 	if err == nil {
 		out.Orders = orders
+	}
+	// 路网态势 is part of the same single round-trip (HLD 8.2: 左区随 KPI 同轮询).
+	// A topology failure must not blank the KPI wall, so it degrades to an
+	// empty schematic and is logged.
+	domains, _ := domFilter(sc)
+	sites, total, terr := s.dep.Sites.ListScreenSites(ctx, domains, sectionCode, screenSiteLimit)
+	if terr != nil {
+		s.log.Warn("mechops: screen topology query failed", "err", terr)
+		out.Topology = []ScreenSite{}
+	} else {
+		out.Topology = screenTopology(sites)
+		out.TopologyTotal = int(total)
 	}
 	if out.Alerts == nil {
 		out.Alerts = []*IncidentRow{}

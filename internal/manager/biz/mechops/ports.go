@@ -83,6 +83,34 @@ type SiteRepo interface {
 	// which renders every field.
 	SiteParentIndex(ctx context.Context, domains []string) ([]SiteParentRow, error)
 	CountSiteChildren(ctx context.Context, id uint64) (int64, error)
+	// ListScreenSites is the big-screen 路网态势 projection: one row per site
+	// that carries resources, ordered by section + route_seq, with the status
+	// buckets the fallback schematic colours its nodes by (FR-802 / Q-14).
+	// total is the number of matching sites before limit, so the SPA can say
+	// "showing 120 of N" instead of silently dropping nodes.
+	ListScreenSites(ctx context.Context, domains []string, sectionCode string, limit int) ([]ScreenSiteRow, int64, error)
+}
+
+// ScreenSiteRow is one site of the fallback schematic. route_seq / layout_x /
+// layout_y are nullable in the ledger, so the projection keeps them pointers:
+// a site without route_seq sorts last inside its section, and the SPA falls
+// back to even spacing when no site has layout coordinates.
+type ScreenSiteRow struct {
+	SiteID      uint64
+	SiteCode    string
+	NameZh      string
+	NameEn      string
+	SiteType    string
+	SectionCode string
+	RouteSeq    *int
+	LayoutX     *float64
+	LayoutY     *float64
+	Total       int
+	Online      int
+	Degraded    int
+	Offline     int
+	Unknown     int
+	Maintenance int
 }
 
 // SiteParentRow is one row of SiteRepo.SiteParentIndex. Field names follow the
@@ -223,6 +251,11 @@ type AlertRepo interface {
 	ActiveIncidentsByPrefix(ctx context.Context) ([]*IncidentRow, error)
 	GetIncident(ctx context.Context, id uint64) (*IncidentRow, error)
 	ListIncidents(ctx context.Context, q IncidentQuery) ([]*IncidentRow, int64, error)
+	// ListUnackedIncidents returns mechops incidents that are still open and
+	// were never acknowledged, oldest first. The escalation scan feeds it a
+	// cutoff so the query stays on idx_incident_status instead of scanning
+	// every open incident every tick (FR-405 / HLD 5.1.10.2).
+	ListUnackedIncidents(ctx context.Context, firedBefore time.Time, limit int) ([]*IncidentRow, error)
 	ListEvents(ctx context.Context, p Page, incidentID uint64) ([]*AlertEventRow, int64, error)
 	AppendEvent(ctx context.Context, e *AlertEventRow) error
 	UpdateIncidentState(ctx context.Context, id uint64, fields IncidentStatePatch) error
