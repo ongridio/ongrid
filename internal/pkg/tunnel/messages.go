@@ -24,6 +24,11 @@ const (
 	MethodHeartbeat            = "heartbeat"
 	MethodPushHostMetrics      = "push_host_metrics"
 	MethodPushPromSamples      = "push_prom_samples"
+	// MethodWriteMechopsSecrets is the ONLY new tunnel method of the mechops
+	// domain. It is a manager→edge, batch, stage-then-swap credential write:
+	// one call carries every target credential of a single edge, because
+	// get_plugin_secret only addresses product-owned fixed slots.
+	MethodWriteMechopsSecrets = "write_mechops_secrets"
 	MethodPushNetworkDiscovery = "push_network_discovery"
 	MethodProbeNetworkSNMP     = "probe_network_snmp"
 	MethodPushK8sInventory     = "push_k8s_inventory"
@@ -388,6 +393,10 @@ type PluginHealthWire struct {
 	StartedAt      int64                    `json:"started_at,omitempty"` // unix sec, 0 if never started
 	UpdatedAt      int64                    `json:"updated_at,omitempty"` // unix sec
 	Targets        []PluginTargetHealthWire `json:"targets,omitempty"`
+	// BufferDepth / BufferOverflow carry the S-14 edge ring-buffer state of
+	// buffering plugins (mechops). Absent for every other plugin.
+	BufferDepth    int  `json:"buffer_depth,omitempty"`
+	BufferOverflow bool `json:"buffer_overflow,omitempty"`
 }
 
 // PluginTargetHealthWire is the source-level health carried inside a plugin
@@ -967,4 +976,31 @@ type ApplyPackageResponse struct {
 type Meta struct {
 	AccessKey string `json:"access_key"`
 	SecretKey string `json:"secret_key"`
+}
+
+// WriteMechopsSecretsRequest carries the batch credential payload of one edge.
+// Content is AES-GCM ciphertext produced by the manager secret store; the edge
+// never sees a plaintext credential in logs or spec_json.
+type WriteMechopsSecretsRequest struct {
+	Generation int64                       `json:"generation"`
+	Secrets    []WriteMechopsSecretRequest `json:"secrets"`
+}
+
+// WriteMechopsSecretRequest is one device credential slot.
+type WriteMechopsSecretRequest struct {
+	// ResourceCode is the ledger resource_code; the edge writes
+	// <secretDir>/mechops/<sanitised resource_code>.json
+	ResourceCode string `json:"resource_code"`
+	// Slot names the credential kind (snmp_community / onvif_account / ...).
+	Slot string `json:"slot"`
+	// Content is the encrypted payload. Ignored when Delete is true.
+	Content string `json:"content,omitempty"`
+	Delete  bool   `json:"delete,omitempty"`
+}
+
+// WriteMechopsSecretsResponse reports the staged batch result.
+type WriteMechopsSecretsResponse struct {
+	OK         bool  `json:"ok"`
+	Applied    int   `json:"applied"`
+	Generation int64 `json:"generation"`
 }

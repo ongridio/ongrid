@@ -1,0 +1,312 @@
+package store
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+func (r *Repo) GetCurrent(ctx context.Context, resourceID uint64) (*mechops.StatusCurrent, error) {
+	var out mechops.StatusCurrent
+	if err := r.ctx(ctx).Where("resource_id = ?", resourceID).First(&out).Error; err != nil {
+		return nil, notFoundOr(err, "status snapshot")
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListCurrent(ctx context.Context, p biz.Page, domains []string, status, sectionCode, resourceType, subtype string) ([]*mechops.StatusCurrent, int64, error) {
+	q := r.ctx(ctx).Table("mechops_status_current sc").
+		Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("r.dom IN ?", domains)
+	}
+	if status != "" {
+		q = q.Where("sc.status = ?", status)
+	}
+	if sectionCode != "" {
+		q = q.Where("r.section_code = ?", sectionCode)
+	}
+	if resourceType != "" {
+		q = q.Where("r.resource_type = ?", resourceType)
+	}
+	if subtype != "" {
+		q = q.Where("r.subtype = ?", subtype)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.StatusCurrent
+	if err := q.Select("sc.*").Order("sc.id asc").
+		Limit(p.PageSize).Offset(p.Offset()).Scan(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// UpsertCurrent performs the CAS write: an UPDATE guarded by the expected
+// generation, falling back to an INSERT for brand-new rows. A false return
+// means another worker won the race and the caller must drop the transition
+// (invariant #1).
+func (r *Repo) UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error) {
+	nextGen := expectedGeneration + 1
+	updates := map[string]any{
+		"status": sc.Status, "reachability": sc.Reachability, "health": sc.Health,
+		"availability": sc.Availability, "availability_rate": sc.AvailabilityRate,
+		"reason_code": sc.ReasonCode, "reason_detail": sc.ReasonDetail, "source": sc.Source,
+		"observed_at": sc.ObservedAt, "last_change_at": sc.LastChangeAt,
+		"degraded_since": sc.DegradedSince, "consecutive_failures": sc.ConsecutiveFailures,
+		"generation": nextGen, "pending_incident_id": sc.PendingIncidentID,
+	}
+	res := r.ctx(ctx).Model(&mechops.StatusCurrent{}).
+		Where("resource_id = ? AND generation = ?", sc.ResourceID, expectedGeneration).
+		Updates(updates)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	if res.RowsAffected > 0 {
+		return true, nil
+	}
+	// No row (new resource) → insert. A concurrent insert loses on the
+	// unique index and the caller treats it as a lost CAS.
+	row := *sc
+	row.Generation = nextGen
+	row.ID = 0
+	if err := r.ctx(ctx).Create(&row).Error; err != nil {
+		if isUniqueViolation(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func isUniqueViolation(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "unique constraint") || strings.Contains(msg, "1062")
+}
+
+func (r *Repo) AppendHistory(ctx context.Context, h *mechops.StatusHistory) error {
+	return r.ctx(ctx).Create(h).Error
+}
+
+func (r *Repo) ListHistory(ctx context.Context, p biz.Page, resourceID uint64, from, to *time.Time) ([]*mechops.StatusHistory, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.StatusHistory{})
+	if resourceID != 0 {
+		q = q.Where("resource_id = ?", resourceID)
+	}
+	if from != nil {
+		q = q.Where("observed_at >= ?", *from)
+	}
+	if to != nil {
+		q = q.Where("observed_at <= ?", *to)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.StatusHistory
+	if err := q.Order("observed_at desc").Order("id desc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// ReplaceSummary recomputes the derived table. Passing nil rows triggers the
+// in-store GROUP BY; explicit rows are written verbatim (tests).
+func (r *Repo) ReplaceSummary(ctx context.Context, rows []*mechops.StatusSummary) error {
+	if rows == nil {
+		rows = []*mechops.StatusSummary{}
+		var agg []*mechops.StatusSummary
+		err := r.ctx(ctx).Table("mechops_status_current sc").
+			Select(`r.section_code AS section_code, r.resource_type AS resource_type,
+				r.subtype AS subtype, sc.status AS status, COUNT(*) AS resource_count`).
+			Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0").
+			Group("r.section_code, r.resource_type, r.subtype, sc.status").
+			Scan(&agg).Error
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		for _, a := range agg {
+			a.ComputedAt = now
+			rows = append(rows, a)
+		}
+	}
+	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("1 = 1").Delete(&mechops.StatusSummary{}).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		for start := 0; start < len(rows); start += 500 {
+			end := start + 500
+			if end > len(rows) {
+				end = len(rows)
+			}
+			if err := tx.Create(rows[start:end]).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (r *Repo) ListSummary(ctx context.Context, domains []string, sectionCode string) ([]*mechops.StatusSummary, error) {
+	q := r.ctx(ctx).Model(&mechops.StatusSummary{})
+	if sectionCode != "" {
+		q = q.Where("section_code = ?", sectionCode)
+	}
+	var out []*mechops.StatusSummary
+	if err := q.Find(&out).Error; err != nil {
+		return nil, err
+	}
+	if len(domains) == 0 {
+		return out, nil
+	}
+	// The summary key is section_code, not dom; filter through sites so a
+	// section outside the caller's domains never contributes to a KPI.
+	var allowed []string
+	if err := r.ctx(ctx).Model(&mechops.Site{}).
+		Where("site_type = ? AND delete_marker = 0 AND dom IN ?", mechops.SiteTypeSection, domains).
+		Distinct().Pluck("section_code", &allowed).Error; err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{}, len(allowed))
+	for _, a := range allowed {
+		set[a] = struct{}{}
+	}
+	filtered := out[:0]
+	for _, s := range out {
+		if _, ok := set[s.SectionCode]; ok {
+			filtered = append(filtered, s)
+		}
+	}
+	return filtered, nil
+}
+
+func (r *Repo) SummaryComputedAt(ctx context.Context) (time.Time, error) {
+	var row struct{ TS *time.Time }
+	if err := r.ctx(ctx).Model(&mechops.StatusSummary{}).
+		Select("MAX(computed_at) AS ts").Scan(&row).Error; err != nil {
+		return time.Time{}, err
+	}
+	if row.TS == nil {
+		return time.Time{}, nil
+	}
+	return *row.TS, nil
+}
+
+// PruneHistory deletes at most `limit` history rows older than `before`.
+//
+// D-22: GORM's Delete builder only emits DELETE/FROM/WHERE
+// (gorm/callbacks.deleteClauses), so `.Limit()` on a Delete chain is silently
+// dropped — the statement became "DELETE FROM mechops_status_history WHERE
+// observed_at < ?" and wiped the whole backlog in one transaction, defeating
+// the caller's batch pacing (SRS 8.1 #67 "清理不能把库压死"). The rows are
+// therefore selected first and deleted by id, the same dialect-agnostic shape
+// DeleteOrphanScopes uses (and the metric tier store solves with a rowid
+// subselect; id-list keeps it portable to MySQL).
+//
+// limit <= 0 is a no-op rather than "unlimited": an accidental zero must never
+// turn into a full-table DELETE.
+func (r *Repo) PruneHistory(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	var ids []uint64
+	if err := r.ctx(ctx).Model(&mechops.StatusHistory{}).
+		Where("observed_at < ?", before).
+		Order("id asc").Limit(limit).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res := r.ctx(ctx).Where("id IN ?", ids).Delete(&mechops.StatusHistory{})
+	return res.RowsAffected, res.Error
+}
+
+func (r *Repo) ListStaleCurrent(ctx context.Context, olderThan time.Time, limit int) ([]*mechops.StatusCurrent, error) {
+	var out []*mechops.StatusCurrent
+	if err := r.ctx(ctx).
+		Where("observed_at < ? AND status NOT IN ?", olderThan, []string{mechops.StatusMaintenance, mechops.StatusRetired}).
+		Order("observed_at asc").Limit(limit).Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Availability aggregates transitions in the window. Rates are computed from
+// state-transition counts (a transition-weighted approximation of dwell time)
+// because mechops_status_history is append-only and stores edges, not
+// durations; the response documents this so operators can reconcile.
+func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mechops.AvailabilityPoint, error) {
+	groupCol := "r.section_code"
+	switch q.GroupBy {
+	case "type":
+		groupCol = "r.resource_type"
+	case "vendor":
+		groupCol = "COALESCE(NULLIF(r.vendor, ''), 'unknown')"
+	}
+	sql := `SELECT ` + groupCol + ` AS grp,
+		SUM(CASE WHEN h.to_status IN ('online','degraded') THEN 1 ELSE 0 END) AS up_cnt,
+		SUM(CASE WHEN h.to_status = 'offline' THEN 1 ELSE 0 END) AS down_cnt,
+		COUNT(*) AS total_cnt
+		FROM mechops_status_history h
+		JOIN mechops_resources r ON r.id = h.resource_id AND r.delete_marker = 0
+		WHERE h.observed_at >= ? AND h.observed_at <= ?
+		  AND r.lifecycle_state <> 'retired'`
+	args := []any{q.From, q.To}
+	if q.SectionCode != "" {
+		sql += " AND r.section_code = ?"
+		args = append(args, q.SectionCode)
+	}
+	if len(q.Domains) > 0 {
+		sql += " AND r.dom IN ?"
+		args = append(args, q.Domains)
+	}
+	sql += " GROUP BY " + groupCol + " ORDER BY grp ASC"
+
+	var rows []struct {
+		Grp      string
+		UpCnt    int64
+		DownCnt  int64
+		TotalCnt int64
+	}
+	if err := r.ctx(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]mechops.AvailabilityPoint, 0, len(rows))
+	for _, row := range rows {
+		denom := row.UpCnt + row.DownCnt
+		pct := 0.0
+		if denom > 0 {
+			pct = float64(row.UpCnt) / float64(denom) * 100
+		}
+		mtbf := 0.0
+		if row.DownCnt > 0 {
+			mtbf = q.To.Sub(q.From).Hours() / float64(row.DownCnt)
+		}
+		mttr := 0.0
+		if row.DownCnt > 0 {
+			mttr = q.To.Sub(q.From).Minutes() / float64(row.DownCnt)
+		}
+		out = append(out, mechops.AvailabilityPoint{
+			Key: row.Grp, AvailabilityPct: round2(pct), MTBFHours: round2(mtbf), MTTRMinutes: round2(mttr),
+		})
+	}
+	return out, nil
+}
+
+func round2(v float64) float64 {
+	return float64(int64(v*100+0.5)) / 100
+}

@@ -1,0 +1,679 @@
+// Package mechops implements the highway mechanical/electrical operations
+// use cases: resource catalog, asset ledger, collection config, unified
+// status machine, four-level alerting, diagnosis and work orders.
+//
+// Dependency direction is strictly server → service → biz → data → model.
+// Cross-BC capabilities (IAM domains, Prom queries, notification delivery,
+// edge config push, topology, skill actions) are consumer-defined Ports here
+// and implemented by adapters wired in cmd/ongrid/bootstrap_mechops.go.
+package mechops
+
+import (
+	"context"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// Scope is the caller's data-level authorization context. Domains empty +
+// IsSuperuser means "all domains" (superuser short-circuit); an empty
+// non-superuser set means "nothing visible" (fail-closed).
+type Scope struct {
+	UserID      uint64
+	UserName    string
+	Role        string
+	Domains     []string
+	IsSuperuser bool
+}
+
+// AllDomains reports whether the scope bypasses dom filtering.
+func (s Scope) AllDomains() bool { return s.IsSuperuser || len(s.Domains) == 0 && s.Role == "admin" }
+
+// Page is the shared pagination envelope.
+type Page struct {
+	Page     int
+	PageSize int
+}
+
+// Normalize clamps pagination into the supported 1..200 window.
+func (p *Page) Normalize() {
+	if p.Page <= 0 {
+		p.Page = 1
+	}
+	if p.PageSize <= 0 {
+		p.PageSize = 20
+	}
+	if p.PageSize > 200 {
+		p.PageSize = 200
+	}
+}
+
+// Offset is the SQL offset for the current page.
+func (p Page) Offset() int { return (p.Page - 1) * p.PageSize }
+
+// ---------------------------------------------------------------------------
+// Repositories implemented by data/mechops/store
+// ---------------------------------------------------------------------------
+
+// ResourceTypeRepo owns mechops_resource_types and mechops_metric_defs.
+type ResourceTypeRepo interface {
+	CreateType(ctx context.Context, t *mechops.ResourceType) error
+	UpdateType(ctx context.Context, t *mechops.ResourceType) error
+	GetType(ctx context.Context, name string) (*mechops.ResourceType, error)
+	ListTypes(ctx context.Context, p Page, category string, enabled *bool) ([]*mechops.ResourceType, int64, error)
+	CreateMetricDef(ctx context.Context, m *mechops.MetricDef) error
+	ListMetricDefs(ctx context.Context, p Page, resourceType string) ([]*mechops.MetricDef, int64, error)
+	ListAlertLevels(ctx context.Context) ([]*mechops.AlertLevel, error)
+}
+
+// SiteRepo owns mechops_sites.
+type SiteRepo interface {
+	CreateSite(ctx context.Context, s *mechops.Site) error
+	UpdateSite(ctx context.Context, s *mechops.Site) error
+	DeleteSite(ctx context.Context, id uint64) error
+	GetSite(ctx context.Context, id uint64) (*mechops.Site, error)
+	ListSites(ctx context.Context, p Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error)
+	AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error)
+	// SiteParentIndex is the light projection of AllSites: id, parent_id and
+	// site_code only. Subtree resolution needs nothing but the shape of the
+	// tree, and the ledger's list endpoint resolves one on every poll while a
+	// tunnel filter is active (GET /resources + usePoll 30s, per user), so
+	// reading the full row — props_json is text, and the tree pages do not pay
+	// this cost — is not acceptable there. AllSites stays as it is for SiteTree,
+	// which renders every field.
+	SiteParentIndex(ctx context.Context, domains []string) ([]SiteParentRow, error)
+	CountSiteChildren(ctx context.Context, id uint64) (int64, error)
+	// ListScreenSites is the big-screen 路网态势 projection: one row per site
+	// that carries resources, ordered by section + route_seq, with the status
+	// buckets the fallback schematic colours its nodes by (FR-802 / Q-14).
+	// total is the number of matching sites before limit, so the SPA can say
+	// "showing 120 of N" instead of silently dropping nodes.
+	ListScreenSites(ctx context.Context, domains []string, sectionCode string, limit int) ([]ScreenSiteRow, int64, error)
+}
+
+// ScreenSiteRow is one site of the fallback schematic. route_seq / layout_x /
+// layout_y are nullable in the ledger, so the projection keeps them pointers:
+// a site without route_seq sorts last inside its section, and the SPA falls
+// back to even spacing when no site has layout coordinates.
+type ScreenSiteRow struct {
+	SiteID      uint64
+	SiteCode    string
+	NameZh      string
+	NameEn      string
+	SiteType    string
+	SectionCode string
+	RouteSeq    *int
+	LayoutX     *float64
+	LayoutY     *float64
+	Total       int
+	Online      int
+	Degraded    int
+	Offline     int
+	Unknown     int
+	Maintenance int
+}
+
+// SiteParentRow is one row of SiteRepo.SiteParentIndex. Field names follow the
+// column names so the store can scan straight into it without a second struct.
+type SiteParentRow struct {
+	ID       uint64
+	ParentID *uint64
+	SiteCode string
+}
+
+// ResourceRepo owns mechops_resources.
+type ResourceRepo interface {
+	CreateResource(ctx context.Context, r *mechops.Resource) error
+	UpdateResource(ctx context.Context, r *mechops.Resource) error
+	DeleteResource(ctx context.Context, id uint64) error
+	GetResource(ctx context.Context, id uint64) (*mechops.Resource, error)
+	GetResourceByCode(ctx context.Context, code string) (*mechops.Resource, error)
+	ListResources(ctx context.Context, q ResourceQuery) ([]*mechops.Resource, int64, error)
+	CountResourcesBySite(ctx context.Context, siteID uint64) (int64, error)
+	SetResourceRetired(ctx context.Context, id uint64) error
+	UpdateStatusSnapshot(ctx context.Context, resourceID uint64, status, reachability, health, availability string, seenAt *time.Time) error
+	// SetLifecycleState writes mechops_resources.lifecycle_state only (FR-102).
+	// It is a narrow update on purpose: a lifecycle move must never clobber
+	// concurrent edits to the rest of the ledger row.
+	SetLifecycleState(ctx context.Context, id uint64, state string) error
+	// FR-102 asset-change event log (append-only).
+	CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error
+	UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error
+	ListAssetChanges(ctx context.Context, p Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error)
+	// discovery candidates (reuses network_discovery_candidates, read-only here)
+	ListCandidates(ctx context.Context, p Page, status string) ([]*DiscoveryCandidate, int64, error)
+	GetCandidate(ctx context.Context, id uint64) (*DiscoveryCandidate, error)
+	MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error
+}
+
+// ContractRepo owns mechops_data_contracts (FR-101).
+//
+// A contract is addressed three ways: by id (CRUD), by code (operator-facing
+// stable name) and by "which contract applies to this asset" — the third is
+// EffectiveContract and it is what the collection gate uses.
+type ContractRepo interface {
+	CreateContract(ctx context.Context, c *mechops.DataContract) error
+	UpdateContract(ctx context.Context, c *mechops.DataContract) error
+	GetContract(ctx context.Context, id uint64) (*mechops.DataContract, error)
+	GetContractByCode(ctx context.Context, code string) (*mechops.DataContract, error)
+	ListContracts(ctx context.Context, q ContractQuery) ([]*mechops.DataContract, int64, error)
+	// EffectiveContract returns the newest active contract for
+	// (resourceType, vendor, model). A contract with an empty vendor/model is a
+	// generic contract for the whole type and is preferred over nothing but
+	// loses to an exact model match; no match → errs.ErrNotFound.
+	EffectiveContract(ctx context.Context, resourceType, vendor, model string) (*mechops.DataContract, error)
+}
+
+// ContractQuery is the whitelisted filter set of GET /data-contracts.
+type ContractQuery struct {
+	Page
+	ResourceType string
+	Protocol     string
+	Status       string
+	Keyword      string
+}
+
+// FaRepo owns mechops_functional_assets / mechops_fa_members (FR-104).
+type FaRepo interface {
+	CreateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
+	UpdateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
+	DeleteFA(ctx context.Context, id uint64) error
+	GetFA(ctx context.Context, id uint64) (*mechops.FunctionalAsset, error)
+	GetFAByCode(ctx context.Context, code string) (*mechops.FunctionalAsset, error)
+	ListFAs(ctx context.Context, q FaQuery) ([]*mechops.FunctionalAsset, int64, error)
+	CountChildFAs(ctx context.Context, id uint64) (int64, error)
+
+	AddMember(ctx context.Context, m *mechops.FaMember) error
+	GetMember(ctx context.Context, faID, resourceID uint64) (*mechops.FaMember, error)
+	DeleteMember(ctx context.Context, faID, resourceID uint64) error
+	ListMembers(ctx context.Context, faID uint64) ([]*mechops.FaMember, error)
+	CountMembers(ctx context.Context, faID uint64) (int64, error)
+	// FAsOfResource returns the functional assets one resource is a member of.
+	// The 换机 flow uses it to copy the membership onto the replacement device.
+	FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, error)
+}
+
+// FaQuery is the whitelisted filter set of GET /fa.
+type FaQuery struct {
+	Page
+	Domains []string
+	// SiteIDs is the resolved form of a site_code filter (same subtree rule as
+	// the ledger: a tunnel returns the FAs mounted on its stakes/lanes).
+	SiteIDs     []uint64
+	SiteCode    string
+	SectionCode string
+	FaType      string
+	Pattern     string
+	State       string
+	Keyword     string
+	Level       int
+	ParentFaID  *uint64
+	Enabled     *bool
+}
+
+// DiscoveryCandidate is the read model of network_discovery_candidates used
+// by the "发现候选 → 提升为资源" flow (FR-104).
+type DiscoveryCandidate struct {
+	ID             uint64    `json:"id"`
+	ObservationKey string    `json:"observation_key"`
+	IPAddress      string    `json:"ip_address"`
+	MAC            string    `json:"mac"`
+	InterfaceName  string    `json:"interface_name"`
+	Source         string    `json:"source"`
+	Status         string    `json:"status"`
+	Confidence     uint8     `json:"confidence"`
+	FirstSeenAt    time.Time `json:"first_seen_at"`
+	LastSeenAt     time.Time `json:"last_seen_at"`
+	PromotedTo     *uint64   `json:"promoted_device_id,omitempty"`
+}
+
+// ResourceQuery is the whitelisted filter set of GET /resources.
+type ResourceQuery struct {
+	Page
+	Domains      []string
+	ResourceType string
+	Subtype      string
+	Status       string
+	// SiteCode is the caller-facing filter: a site code from GET /sites/tree.
+	// It means "this site and everything under it" — tunnel devices hang off
+	// the stakes / lanes / cabinets inside the tunnel, not off the tunnel row —
+	// so the use case resolves it into SiteIDs before the query reaches a repo.
+	SiteCode string
+	// SiteIDs is the resolved form of SiteCode: the site itself plus every
+	// descendant. Repos filter `site_id IN (...)`. Leave it empty and set
+	// SiteCode instead when constructing a query by hand; the repo falls back
+	// to an exact site_code match for that case.
+	SiteIDs     []uint64
+	SectionCode string
+	Keyword     string
+	SortBy      string
+	Order       string
+}
+
+// CollectRepo owns mechops_collect_profiles / mechops_collect_targets.
+type CollectRepo interface {
+	CreateProfile(ctx context.Context, p *mechops.CollectProfile) error
+	UpdateProfile(ctx context.Context, p *mechops.CollectProfile) error
+	DeleteProfile(ctx context.Context, id uint64) error
+	GetProfile(ctx context.Context, id uint64) (*mechops.CollectProfile, error)
+	ListProfiles(ctx context.Context, p Page, resourceType, protocol string) ([]*mechops.CollectProfile, int64, error)
+	CreateTarget(ctx context.Context, t *mechops.CollectTarget) error
+	DeleteTarget(ctx context.Context, id uint64) error
+	GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget, error)
+	ListTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error)
+	TargetsByEdge(ctx context.Context, edgeID uint64) ([]*mechops.CollectTarget, error)
+	MarkDispatched(ctx context.Context, edgeID uint64, generation int64) error
+	ApplyTargetHealth(ctx context.Context, edgeID uint64, health []TargetHealth) error
+}
+
+// TargetHealth mirrors plugins.TargetHealth without importing the edge BC.
+type TargetHealth struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name,omitempty"`
+	Kind          string    `json:"kind,omitempty"`
+	State         string    `json:"state"`
+	LastError     string    `json:"last_error,omitempty"`
+	Samples       int       `json:"samples,omitempty"`
+	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+}
+
+// StatusRepo owns the three status tables.
+type StatusRepo interface {
+	GetCurrent(ctx context.Context, resourceID uint64) (*mechops.StatusCurrent, error)
+	ListCurrent(ctx context.Context, p Page, domains []string, status, sectionCode, resourceType, subtype string) ([]*mechops.StatusCurrent, int64, error)
+	UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error)
+	AppendHistory(ctx context.Context, h *mechops.StatusHistory) error
+	ListHistory(ctx context.Context, p Page, resourceID uint64, from, to *time.Time) ([]*mechops.StatusHistory, int64, error)
+	ReplaceSummary(ctx context.Context, rows []*mechops.StatusSummary) error
+	ListSummary(ctx context.Context, domains []string, sectionCode string) ([]*mechops.StatusSummary, error)
+	SummaryComputedAt(ctx context.Context) (time.Time, error)
+	// PruneHistory deletes at most `limit` rows older than `before` and
+	// returns how many it removed. Implementations MUST honour the cap — the
+	// cleanup loop relies on it for batching (SRS 8.1 #67).
+	PruneHistory(ctx context.Context, before time.Time, limit int) (int64, error)
+	ListStaleCurrent(ctx context.Context, olderThan time.Time, limit int) ([]*mechops.StatusCurrent, error)
+	Availability(ctx context.Context, q AvailabilityQuery) ([]mechops.AvailabilityPoint, error)
+}
+
+// AvailabilityQuery is the filter set of GET /availability.
+type AvailabilityQuery struct {
+	Domains     []string
+	From        time.Time
+	To          time.Time
+	Granularity string // day | week | month
+	GroupBy     string // section | type | vendor
+	SectionCode string
+}
+
+// AlertRepo owns rule templates, the alert-scope shadow table and the
+// read/write paths onto the existing alert_* tables.
+type AlertRepo interface {
+	// rule templates
+	CreateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) error
+	UpdateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) error
+	GetRuleTemplate(ctx context.Context, id uint64) (*mechops.RuleTemplate, error)
+	ListRuleTemplates(ctx context.Context, p Page, resourceType, levelCode string) ([]*mechops.RuleTemplate, int64, error)
+	EnabledRuleTemplates(ctx context.Context) ([]*mechops.RuleTemplate, error)
+	DeleteRuleTemplate(ctx context.Context, id uint64) error
+	// alert_rules mirror (existing table, enabled=false rows)
+	UpsertMirrorRule(ctx context.Context, ruleKey string, c *mechops.CompiledRule) (uint64, error)
+	DisableMirrorRule(ctx context.Context, ruleID uint64) error
+	// alert_incidents / alert_events / alert_silences
+	UpsertIncidents(ctx context.Context, batch []*IncidentUpsert) ([]*IncidentWrite, error)
+	ActiveIncidentsByPrefix(ctx context.Context) ([]*IncidentRow, error)
+	GetIncident(ctx context.Context, id uint64) (*IncidentRow, error)
+	ListIncidents(ctx context.Context, q IncidentQuery) ([]*IncidentRow, int64, error)
+	// ListUnackedIncidents returns mechops incidents that are still open and
+	// were never acknowledged, oldest first. The escalation scan feeds it a
+	// cutoff so the query stays on idx_incident_status instead of scanning
+	// every open incident every tick (FR-405 / HLD 5.1.10.2).
+	ListUnackedIncidents(ctx context.Context, firedBefore time.Time, limit int) ([]*IncidentRow, error)
+	ListEvents(ctx context.Context, p Page, incidentID uint64) ([]*AlertEventRow, int64, error)
+	AppendEvent(ctx context.Context, e *AlertEventRow) error
+	UpdateIncidentState(ctx context.Context, id uint64, fields IncidentStatePatch) error
+	UpdateIncidentLevel(ctx context.Context, id uint64, levelCode, severity, labelsJSON string) error
+	ResolveByDedupeKey(ctx context.Context, dedupeKey string, at time.Time) (*IncidentRow, error)
+	CreateSilence(ctx context.Context, s *SilenceRow) error
+	ListActiveSilences(ctx context.Context) ([]*SilenceRow, error)
+	// shadow table
+	UpsertScope(ctx context.Context, rows []*mechops.AlertScope) error
+	ListUnprojectedIncidents(ctx context.Context, afterID uint64, limit int) ([]*IncidentRow, error)
+	ReconcileScopes(ctx context.Context) ([]*IncidentRow, error)
+	DeleteOrphanScopes(ctx context.Context, limit int) (int64, error)
+	MaxProjectedIncidentID(ctx context.Context) (uint64, error)
+	ListDeliveries(ctx context.Context, p Page, incidentID uint64) ([]*DeliveryRow, int64, error)
+}
+
+// IncidentUpsert is one hit of the evaluator for a single dedupe_key.
+type IncidentUpsert struct {
+	DedupeKey   string
+	RuleKey     string
+	RuleName    string
+	Severity    string
+	LevelCode   string
+	ResourceID  uint64
+	Title       string
+	Summary     string
+	LabelsJSON  string
+	Annotations string
+	RunbookURL  string
+	FiredAt     time.Time
+}
+
+// IncidentWrite is the post-upsert state of one dedupe_key, telling the
+// evaluator whether a firing / reopened event must be written.
+type IncidentWrite struct {
+	Row      *IncidentRow
+	Created  bool
+	Reopened bool
+}
+
+// IncidentRow is the read/write projection of alert_incidents that the
+// mechops domain cares about.
+type IncidentRow struct {
+	ID              uint64     `json:"id"`
+	RuleID          *uint64    `json:"rule_id,omitempty"`
+	Title           string     `json:"title"`
+	Rule            string     `json:"rule"`
+	RuleName        string     `json:"rule_name"`
+	Severity        string     `json:"severity"`
+	Status          string     `json:"status"`
+	Summary         string     `json:"summary"`
+	Description     string     `json:"description"`
+	DedupeKey       string     `json:"dedupe_key"`
+	LabelsJSON      string     `json:"labels_json"`
+	AnnotationsJSON string     `json:"annotations_json"`
+	RunbookURL      string     `json:"runbook_url"`
+	EventCount      uint64     `json:"event_count"`
+	FirstFiredAt    time.Time  `json:"first_fired_at"`
+	LastFiredAt     time.Time  `json:"last_fired_at"`
+	LastNotifiedAt  *time.Time `json:"last_notified_at,omitempty"`
+	SilencedUntil   *time.Time `json:"silenced_until,omitempty"`
+	AckAt           *time.Time `json:"acknowledged_at,omitempty"`
+	AckBy           *uint64    `json:"acknowledged_by,omitempty"`
+	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	ResolvedBy      *uint64    `json:"resolved_by,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// IncidentQuery is the whitelisted filter set of GET /alerts. Domain
+// filtering is an INNER JOIN on mechops_alert_scope (fail-closed).
+type IncidentQuery struct {
+	Page
+	Domains      []string
+	LevelCode    string
+	Status       string
+	SectionCode  string
+	ResourceType string
+	From         *time.Time
+	To           *time.Time
+}
+
+// IncidentStatePatch carries the mutable incident columns for ack / silence /
+// resolve / escalate.
+type IncidentStatePatch struct {
+	Status        *string
+	AckAt         *time.Time
+	AckBy         *uint64
+	ResolvedAt    *time.Time
+	ResolvedBy    *uint64
+	SilencedUntil *time.Time
+	LastNotified  *time.Time
+}
+
+// AlertEventRow projects the alert_events columns used by the mechops UI.
+type AlertEventRow struct {
+	ID          uint64    `json:"id"`
+	IncidentID  uint64    `json:"incident_id"`
+	EventType   string    `json:"event_type"`
+	StatusAfter string    `json:"status_after"`
+	Severity    string    `json:"severity"`
+	Title       string    `json:"title"`
+	Message     string    `json:"message"`
+	ActorType   string    `json:"actor_type"`
+	ActorID     *uint64   `json:"actor_id,omitempty"`
+	Reason      string    `json:"reason"`
+	OccurredAt  time.Time `json:"occurred_at"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// SilenceRow projects alert_silences. DeviceID is always nil for mechops:
+// matching is by rule + matchers_json.resource_id.
+type SilenceRow struct {
+	ID           uint64    `json:"id"`
+	Name         string    `json:"name"`
+	Rule         string    `json:"rule"`
+	Status       string    `json:"status"`
+	MatchersJSON string    `json:"matchers_json"`
+	Reason       string    `json:"reason"`
+	CreatedBy    *uint64   `json:"created_by,omitempty"`
+	StartsAt     time.Time `json:"starts_at"`
+	EndsAt       time.Time `json:"ends_at"`
+}
+
+// DeliveryRow projects notification_deliveries for the alert detail drawer.
+type DeliveryRow struct {
+	ID           uint64     `json:"id"`
+	IncidentID   *uint64    `json:"incident_id,omitempty"`
+	ChannelID    uint64     `json:"channel_id"`
+	Status       string     `json:"status"`
+	AttemptCount uint32     `json:"attempt_count"`
+	ErrorMessage string     `json:"error_message"`
+	SentAt       *time.Time `json:"sent_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+}
+
+// OrderRepo owns mechops_work_orders / mechops_work_order_events.
+type OrderRepo interface {
+	CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
+	GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error)
+	ListOrders(ctx context.Context, p Page, domains []string, status, levelCode, sectionCode string) ([]*mechops.WorkOrder, int64, error)
+	UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
+	ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error)
+}
+
+// ViewRepo owns mechops_view_templates.
+type ViewRepo interface {
+	CreateView(ctx context.Context, v *mechops.ViewTemplate) error
+	UpdateView(ctx context.Context, v *mechops.ViewTemplate) error
+	GetView(ctx context.Context, id uint64) (*mechops.ViewTemplate, error)
+	GetViewByCode(ctx context.Context, code string) (*mechops.ViewTemplate, error)
+	ListViews(ctx context.Context, scope, resourceType string) ([]*mechops.ViewTemplate, int64, error)
+}
+
+// AuditRow is the read model of mechops-related audit entries.
+type AuditRow struct {
+	ID           uint64    `json:"id"`
+	OccurredAt   time.Time `json:"occurred_at"`
+	UserEmail    string    `json:"user_email"`
+	Action       string    `json:"action"`
+	ResourceType string    `json:"resource_type"`
+	ResourceID   string    `json:"resource_id"`
+	Status       string    `json:"status"`
+	Dom          string    `json:"dom"`
+	Trace        string    `json:"trace"`
+}
+
+// AuditQuery is the filter set of GET /audit.
+type AuditQuery struct {
+	Page
+	Domains []string
+	ActorID *uint64
+	Obj     string
+	From    *time.Time
+	To      *time.Time
+}
+
+// AuditPort is a mechops-owned read-only query over audit_logs. The existing
+// audit module is not modified (HLD 11.2).
+type AuditPort interface {
+	ListInDomain(ctx context.Context, q AuditQuery) ([]*AuditRow, int64, error)
+	ListByResource(ctx context.Context, resourceID uint64, domains []string, from, to *time.Time) ([]*AuditRow, int64, error)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-BC ports (adapters in cmd/ongrid/bootstrap_mechops.go)
+// ---------------------------------------------------------------------------
+
+// IAMDomainPort resolves the casbin dom set visible to a subject.
+type IAMDomainPort interface {
+	DomainsOf(ctx context.Context, userID uint64) ([]string, error)
+	Allow(ctx context.Context, userID uint64, dom, obj, act string) (bool, error)
+	Domains() ([]string, error)
+}
+
+// EdgeDevicePort answers whether an edge is a host-bound agent (S-9). A
+// collection spec may only be dispatched to a host-bound edge: gateway / tunnel
+// edges have no collector runtime, so a dispatch there silently never collects.
+// Implemented by the devices module in cmd/ongrid/bootstrap_mechops.go.
+type EdgeDevicePort interface {
+	IsHostBound(ctx context.Context, edgeID uint64) (bool, error)
+}
+
+// CredentialPort resolves one credential_ref into the sealed payload that is
+// shipped to the Edge (D-4 凭据链路). The implementation seals with the
+// manager's at-rest key, so what crosses the tunnel — and what the Edge writes
+// under /var/lib/ongrid-edge/secrets/mechops — is never plaintext.
+//
+// The domain only ever passes the returned string through; it never logs or
+// echoes it (凭据不明文).
+type CredentialPort interface {
+	Seal(ctx context.Context, ref string) (payload string, err error)
+}
+
+// InvestigatorPort exposes the alert domain's AI investigation report for one
+// incident (D-14). Implemented by data/alert/store.InvestigationRepo in cmd.
+//
+// The three-key investigation payload of GET /diagnosis/investigation/{id} is
+// defined here rather than imported from biz/alert so the two domains stay
+// decoupled (consumer-defined interface).
+type InvestigatorPort interface {
+	Report(ctx context.Context, incidentID uint64) (*InvestigationReport, error)
+}
+
+// InvestigationReport is the subset of the alert investigation report the
+// mechops diagnosis view needs. Missing report → (nil, errs.ErrNotFound).
+type InvestigationReport struct {
+	Status       string
+	RootCause    string
+	EvidenceJSON string
+	FindingsMD   string
+	Confidence   float64
+}
+
+// EdgeHealthPort reads the last-reported runtime health of one edge's plugins
+// (S-14). Implemented by biz/edge.Usecase in cmd/ongrid/bootstrap_mechops.go.
+type EdgeHealthPort interface {
+	// BufferHealth returns the mechops plugin's ring-buffer depth and whether
+	// it has ever evicted samples. ok=false means "edge has not reported yet".
+	BufferHealth(ctx context.Context, edgeID uint64) (depth int, overflow bool, ok bool, err error)
+}
+
+// MetricWriterPort is the metric-writing seam (D-1). Today the only writer is
+// the self-observability counter for collection-round overruns; it exists as a
+// port rather than a direct prometheus import so tests (#36 / #62) can assert
+// what production would publish without a real registry.
+type MetricWriterPort interface {
+	IncCollectRoundOverrun(protocol string)
+	// D-4 credential chain counters (all bounded: no per-target labels).
+	IncCredentialWriteCall(phase string) // phase = configure|apply
+	IncCredentialTargets(n int)          // targets carrying a credential slot
+	IncCredentialApplied(n int)          // slots the Edge accepted
+	IncCredentialFailed()                // resolve / staging failures
+	// IncHistoryPruned records status-history rows removed by one retention
+	// batch (#67). Exactly one cleanup metric — batch duration is derivable
+	// from the log line, a second counter would be redundant.
+	IncHistoryPruned(n int64)
+}
+
+// ScopePort resolves the caller's authorization scope. Production wires the
+// service layer's tenantctx-based resolver; tests inject a scripted one (#62).
+type ScopePort interface {
+	Scope(ctx context.Context) (Scope, error)
+}
+
+// MetricPort issues PromQL range / instant queries against the cloud Prom.
+type MetricPort interface {
+	QueryRange(ctx context.Context, expr string, from, to time.Time, step time.Duration) ([]MetricSeries, error)
+	Query(ctx context.Context, expr string) ([]MetricSeries, error)
+}
+
+// MetricSeries is a minimal PromQL series projection.
+type MetricSeries struct {
+	Labels map[string]string
+	Values []MetricPoint
+}
+
+// MetricPoint is one timestamp/value pair.
+type MetricPoint struct {
+	Ts    time.Time
+	Value float64
+}
+
+// NotifyPort delivers one incident through the existing notification stack.
+// The adapter composes biz/alert's Inhibitor / Resolver / delivery symbols.
+type NotifyPort interface {
+	Notify(ctx context.Context, n NotifyRequest) (NotifyResult, error)
+}
+
+// NotifyRequest is the rendered message plus routing hints.
+type NotifyRequest struct {
+	IncidentID   uint64
+	RuleKey      string
+	RuleName     string
+	Severity     string
+	LevelCode    string
+	ResourceID   uint64
+	ResourceName string
+	Summary      string
+	Body         string
+	ChannelIDs   []uint64
+	Labels       map[string]string
+}
+
+// NotifyResult reports how many channels accepted the message.
+type NotifyResult struct {
+	Sent          int
+	Failed        int
+	Inhibited     bool
+	InhibitReason string
+}
+
+// EdgeConfigPort pushes collection config / credentials down to one edge.
+type EdgeConfigPort interface {
+	Dispatch(ctx context.Context, edgeID uint64, generation int64, specJSON string) error
+	StageCredentials(ctx context.Context, edgeID uint64, generation int64, secrets map[string]string) error
+}
+
+// TopologyPort walks the existing nodes/relations graph for impact analysis.
+type TopologyPort interface {
+	Impact(ctx context.Context, nodeID uint64, maxDepth int) ([]ImpactNode, error)
+}
+
+// ImpactNode is one affected topology node.
+type ImpactNode struct {
+	NodeID      uint64 `json:"node_id"`
+	NodeType    string `json:"node_type"`
+	Name        string `json:"name"`
+	ResourceID  uint64 `json:"resource_id,omitempty"`
+	SectionCode string `json:"section_code,omitempty"`
+	StakeNumber string `json:"stake_number,omitempty"`
+	Distance    int    `json:"distance"`
+}
+
+// SkillPort executes an EP-6 action skill by key.
+type SkillPort interface {
+	Run(ctx context.Context, skillKey string, params map[string]any, actorID uint64) (map[string]any, error)
+	List(ctx context.Context) ([]SkillInfo, error)
+}
+
+// SkillInfo is one registered action skill.
+type SkillInfo struct {
+	Key         string `json:"key"`
+	Title       string `json:"title"`
+	DangerLevel string `json:"danger_level"`
+	Description string `json:"description"`
+}

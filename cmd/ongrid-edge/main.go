@@ -329,7 +329,7 @@ func run() error {
 		return agent.Run(egCtx)
 	})
 
-	startPlugins(egCtx, cfg, log, client, agent, k8sInfo, eg)
+	startPlugins(egCtx, cfg, log, client, agent, k8sInfo, reg, eg)
 
 	err = eg.Wait()
 
