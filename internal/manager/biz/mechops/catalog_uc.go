@@ -53,14 +53,14 @@ func (s *Service) CreateResourceType(ctx context.Context, in *mechops.ResourceTy
 
 // UpdateResourceTypeInput is the PATCH payload; nil fields are left untouched.
 type UpdateResourceTypeInput struct {
-	DisplayNameZh  *string `json:"display_name_zh"`
-	DisplayNameEn  *string `json:"display_name_en"`
-	IconKey        *string `json:"icon_key"`
-	SpecSchemaJSON *string `json:"spec_schema_json"`
+	DisplayNameZh   *string `json:"display_name_zh"`
+	DisplayNameEn   *string `json:"display_name_en"`
+	IconKey         *string `json:"icon_key"`
+	SpecSchemaJSON  *string `json:"spec_schema_json"`
 	SubtypeDefsJSON *string `json:"subtype_defs_json"`
-	StatusSource   *string `json:"status_source"`
-	SortOrder      *int    `json:"sort_order"`
-	Enabled        *bool   `json:"enabled"`
+	StatusSource    *string `json:"status_source"`
+	SortOrder       *int    `json:"sort_order"`
+	Enabled         *bool   `json:"enabled"`
 }
 
 // UpdateResourceType patches mutable fields. A builtin type can be disabled

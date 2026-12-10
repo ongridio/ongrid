@@ -197,9 +197,9 @@ func (s *Service) ApplySample(ctx context.Context, resourceID uint64, health, av
 	now := time.Now()
 	res := EvaluateState(StateInput{
 		Prev: prev, Now: now, Sample: true,
-		Health: orDefault(health, mechops.HealthHealthy),
+		Health:       orDefault(health, mechops.HealthHealthy),
 		Availability: orDefault(availability, mechops.AvailabilityAvailable),
-		Reason: reason, Source: mechops.SourceEdgeSample,
+		Reason:       reason, Source: mechops.SourceEdgeSample,
 		DegradedFailures: s.cfg.DegradedFailures,
 		OfflineTimeout:   time.Duration(s.cfg.OfflineTimeoutSeconds) * time.Second,
 		Debounce:         time.Duration(s.cfg.StateDebounceSeconds) * time.Second,
@@ -333,17 +333,17 @@ func (s *Service) syncDegradedAlert(ctx context.Context, resourceID uint64, prev
 		}
 		level := "P3"
 		writes, err := s.dep.Alerts.UpsertIncidents(ctx, []*IncidentUpsert{{
-			DedupeKey:  dedupeKey,
-			RuleKey:    collectDegradedRuleKey,
-			RuleName:   "采集异常（degraded）",
-			Severity:   mechops.SeverityForLevel(level),
-			LevelCode:  level,
-			ResourceID: resourceID,
-			Title:      title,
-			Summary:    fmt.Sprintf("连续 %d 次采集失败，资源置 degraded", res.Failures),
-			LabelsJSON: hitLabels(resourceID, level),
+			DedupeKey:   dedupeKey,
+			RuleKey:     collectDegradedRuleKey,
+			RuleName:    "采集异常（degraded）",
+			Severity:    mechops.SeverityForLevel(level),
+			LevelCode:   level,
+			ResourceID:  resourceID,
+			Title:       title,
+			Summary:     fmt.Sprintf("连续 %d 次采集失败，资源置 degraded", res.Failures),
+			LabelsJSON:  hitLabels(resourceID, level),
 			Annotations: "{}",
-			FiredAt:    now,
+			FiredAt:     now,
 		}})
 		if err != nil {
 			s.log.Warn("mechops: degraded alert upsert failed", "resource", resourceID, "err", err)

@@ -263,7 +263,8 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 		COUNT(*) AS total_cnt
 		FROM mechops_status_history h
 		JOIN mechops_resources r ON r.id = h.resource_id AND r.delete_marker = 0
-		WHERE h.observed_at >= ? AND h.observed_at <= ?`
+		WHERE h.observed_at >= ? AND h.observed_at <= ?
+		  AND r.lifecycle_state <> 'retired'`
 	args := []any{q.From, q.To}
 	if q.SectionCode != "" {
 		sql += " AND r.section_code = ?"

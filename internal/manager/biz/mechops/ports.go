@@ -132,26 +132,99 @@ type ResourceRepo interface {
 	CountResourcesBySite(ctx context.Context, siteID uint64) (int64, error)
 	SetResourceRetired(ctx context.Context, id uint64) error
 	UpdateStatusSnapshot(ctx context.Context, resourceID uint64, status, reachability, health, availability string, seenAt *time.Time) error
+	// SetLifecycleState writes mechops_resources.lifecycle_state only (FR-102).
+	// It is a narrow update on purpose: a lifecycle move must never clobber
+	// concurrent edits to the rest of the ledger row.
+	SetLifecycleState(ctx context.Context, id uint64, state string) error
+	// FR-102 asset-change event log (append-only).
+	CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error
+	UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error
+	ListAssetChanges(ctx context.Context, p Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error)
 	// discovery candidates (reuses network_discovery_candidates, read-only here)
 	ListCandidates(ctx context.Context, p Page, status string) ([]*DiscoveryCandidate, int64, error)
 	GetCandidate(ctx context.Context, id uint64) (*DiscoveryCandidate, error)
 	MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error
 }
 
+// ContractRepo owns mechops_data_contracts (FR-101).
+//
+// A contract is addressed three ways: by id (CRUD), by code (operator-facing
+// stable name) and by "which contract applies to this asset" — the third is
+// EffectiveContract and it is what the collection gate uses.
+type ContractRepo interface {
+	CreateContract(ctx context.Context, c *mechops.DataContract) error
+	UpdateContract(ctx context.Context, c *mechops.DataContract) error
+	GetContract(ctx context.Context, id uint64) (*mechops.DataContract, error)
+	GetContractByCode(ctx context.Context, code string) (*mechops.DataContract, error)
+	ListContracts(ctx context.Context, q ContractQuery) ([]*mechops.DataContract, int64, error)
+	// EffectiveContract returns the newest active contract for
+	// (resourceType, vendor, model). A contract with an empty vendor/model is a
+	// generic contract for the whole type and is preferred over nothing but
+	// loses to an exact model match; no match → errs.ErrNotFound.
+	EffectiveContract(ctx context.Context, resourceType, vendor, model string) (*mechops.DataContract, error)
+}
+
+// ContractQuery is the whitelisted filter set of GET /data-contracts.
+type ContractQuery struct {
+	Page
+	ResourceType string
+	Protocol     string
+	Status       string
+	Keyword      string
+}
+
+// FaRepo owns mechops_functional_assets / mechops_fa_members (FR-104).
+type FaRepo interface {
+	CreateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
+	UpdateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
+	DeleteFA(ctx context.Context, id uint64) error
+	GetFA(ctx context.Context, id uint64) (*mechops.FunctionalAsset, error)
+	GetFAByCode(ctx context.Context, code string) (*mechops.FunctionalAsset, error)
+	ListFAs(ctx context.Context, q FaQuery) ([]*mechops.FunctionalAsset, int64, error)
+	CountChildFAs(ctx context.Context, id uint64) (int64, error)
+
+	AddMember(ctx context.Context, m *mechops.FaMember) error
+	GetMember(ctx context.Context, faID, resourceID uint64) (*mechops.FaMember, error)
+	DeleteMember(ctx context.Context, faID, resourceID uint64) error
+	ListMembers(ctx context.Context, faID uint64) ([]*mechops.FaMember, error)
+	CountMembers(ctx context.Context, faID uint64) (int64, error)
+	// FAsOfResource returns the functional assets one resource is a member of.
+	// The 换机 flow uses it to copy the membership onto the replacement device.
+	FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, error)
+}
+
+// FaQuery is the whitelisted filter set of GET /fa.
+type FaQuery struct {
+	Page
+	Domains []string
+	// SiteIDs is the resolved form of a site_code filter (same subtree rule as
+	// the ledger: a tunnel returns the FAs mounted on its stakes/lanes).
+	SiteIDs     []uint64
+	SiteCode    string
+	SectionCode string
+	FaType      string
+	Pattern     string
+	State       string
+	Keyword     string
+	Level       int
+	ParentFaID  *uint64
+	Enabled     *bool
+}
+
 // DiscoveryCandidate is the read model of network_discovery_candidates used
 // by the "发现候选 → 提升为资源" flow (FR-104).
 type DiscoveryCandidate struct {
-	ID             uint64     `json:"id"`
-	ObservationKey string     `json:"observation_key"`
-	IPAddress      string     `json:"ip_address"`
-	MAC            string     `json:"mac"`
-	InterfaceName  string     `json:"interface_name"`
-	Source         string     `json:"source"`
-	Status         string     `json:"status"`
-	Confidence     uint8      `json:"confidence"`
-	FirstSeenAt    time.Time  `json:"first_seen_at"`
-	LastSeenAt     time.Time  `json:"last_seen_at"`
-	PromotedTo     *uint64    `json:"promoted_device_id,omitempty"`
+	ID             uint64    `json:"id"`
+	ObservationKey string    `json:"observation_key"`
+	IPAddress      string    `json:"ip_address"`
+	MAC            string    `json:"mac"`
+	InterfaceName  string    `json:"interface_name"`
+	Source         string    `json:"source"`
+	Status         string    `json:"status"`
+	Confidence     uint8     `json:"confidence"`
+	FirstSeenAt    time.Time `json:"first_seen_at"`
+	LastSeenAt     time.Time `json:"last_seen_at"`
+	PromotedTo     *uint64   `json:"promoted_device_id,omitempty"`
 }
 
 // ResourceQuery is the whitelisted filter set of GET /resources.
@@ -274,18 +347,18 @@ type AlertRepo interface {
 
 // IncidentUpsert is one hit of the evaluator for a single dedupe_key.
 type IncidentUpsert struct {
-	DedupeKey    string
-	RuleKey      string
-	RuleName     string
-	Severity     string
-	LevelCode    string
-	ResourceID   uint64
-	Title        string
-	Summary      string
-	LabelsJSON   string
-	Annotations  string
-	RunbookURL   string
-	FiredAt      time.Time
+	DedupeKey   string
+	RuleKey     string
+	RuleName    string
+	Severity    string
+	LevelCode   string
+	ResourceID  uint64
+	Title       string
+	Summary     string
+	LabelsJSON  string
+	Annotations string
+	RunbookURL  string
+	FiredAt     time.Time
 }
 
 // IncidentWrite is the post-upsert state of one dedupe_key, telling the
@@ -299,30 +372,30 @@ type IncidentWrite struct {
 // IncidentRow is the read/write projection of alert_incidents that the
 // mechops domain cares about.
 type IncidentRow struct {
-	ID             uint64     `json:"id"`
-	RuleID         *uint64    `json:"rule_id,omitempty"`
-	Title          string     `json:"title"`
-	Rule           string     `json:"rule"`
-	RuleName       string     `json:"rule_name"`
-	Severity       string     `json:"severity"`
-	Status         string     `json:"status"`
-	Summary        string     `json:"summary"`
-	Description    string     `json:"description"`
-	DedupeKey      string     `json:"dedupe_key"`
-	LabelsJSON     string     `json:"labels_json"`
-	AnnotationsJSON string    `json:"annotations_json"`
-	RunbookURL     string     `json:"runbook_url"`
-	EventCount     uint64     `json:"event_count"`
-	FirstFiredAt   time.Time  `json:"first_fired_at"`
-	LastFiredAt    time.Time  `json:"last_fired_at"`
-	LastNotifiedAt *time.Time `json:"last_notified_at,omitempty"`
-	SilencedUntil  *time.Time `json:"silenced_until,omitempty"`
-	AckAt          *time.Time `json:"acknowledged_at,omitempty"`
-	AckBy          *uint64    `json:"acknowledged_by,omitempty"`
-	ResolvedAt     *time.Time `json:"resolved_at,omitempty"`
-	ResolvedBy     *uint64    `json:"resolved_by,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID              uint64     `json:"id"`
+	RuleID          *uint64    `json:"rule_id,omitempty"`
+	Title           string     `json:"title"`
+	Rule            string     `json:"rule"`
+	RuleName        string     `json:"rule_name"`
+	Severity        string     `json:"severity"`
+	Status          string     `json:"status"`
+	Summary         string     `json:"summary"`
+	Description     string     `json:"description"`
+	DedupeKey       string     `json:"dedupe_key"`
+	LabelsJSON      string     `json:"labels_json"`
+	AnnotationsJSON string     `json:"annotations_json"`
+	RunbookURL      string     `json:"runbook_url"`
+	EventCount      uint64     `json:"event_count"`
+	FirstFiredAt    time.Time  `json:"first_fired_at"`
+	LastFiredAt     time.Time  `json:"last_fired_at"`
+	LastNotifiedAt  *time.Time `json:"last_notified_at,omitempty"`
+	SilencedUntil   *time.Time `json:"silenced_until,omitempty"`
+	AckAt           *time.Time `json:"acknowledged_at,omitempty"`
+	AckBy           *uint64    `json:"acknowledged_by,omitempty"`
+	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	ResolvedBy      *uint64    `json:"resolved_by,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // IncidentQuery is the whitelisted filter set of GET /alerts. Domain
@@ -352,18 +425,18 @@ type IncidentStatePatch struct {
 
 // AlertEventRow projects the alert_events columns used by the mechops UI.
 type AlertEventRow struct {
-	ID          uint64     `json:"id"`
-	IncidentID  uint64     `json:"incident_id"`
-	EventType   string     `json:"event_type"`
-	StatusAfter string     `json:"status_after"`
-	Severity    string     `json:"severity"`
-	Title       string     `json:"title"`
-	Message     string     `json:"message"`
-	ActorType   string     `json:"actor_type"`
-	ActorID     *uint64    `json:"actor_id,omitempty"`
-	Reason      string     `json:"reason"`
-	OccurredAt  time.Time  `json:"occurred_at"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID          uint64    `json:"id"`
+	IncidentID  uint64    `json:"incident_id"`
+	EventType   string    `json:"event_type"`
+	StatusAfter string    `json:"status_after"`
+	Severity    string    `json:"severity"`
+	Title       string    `json:"title"`
+	Message     string    `json:"message"`
+	ActorType   string    `json:"actor_type"`
+	ActorID     *uint64   `json:"actor_id,omitempty"`
+	Reason      string    `json:"reason"`
+	OccurredAt  time.Time `json:"occurred_at"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // SilenceRow projects alert_silences. DeviceID is always nil for mechops:
@@ -427,11 +500,11 @@ type AuditRow struct {
 // AuditQuery is the filter set of GET /audit.
 type AuditQuery struct {
 	Page
-	Domains  []string
-	ActorID  *uint64
-	Obj      string
-	From     *time.Time
-	To       *time.Time
+	Domains []string
+	ActorID *uint64
+	Obj     string
+	From    *time.Time
+	To      *time.Time
 }
 
 // AuditPort is a mechops-owned read-only query over audit_logs. The existing
@@ -484,11 +557,11 @@ type InvestigatorPort interface {
 // InvestigationReport is the subset of the alert investigation report the
 // mechops diagnosis view needs. Missing report → (nil, errs.ErrNotFound).
 type InvestigationReport struct {
-	Status      string
-	RootCause   string
+	Status       string
+	RootCause    string
 	EvidenceJSON string
-	FindingsMD  string
-	Confidence  float64
+	FindingsMD   string
+	Confidence   float64
 }
 
 // EdgeHealthPort reads the last-reported runtime health of one edge's plugins
@@ -582,13 +655,13 @@ type TopologyPort interface {
 
 // ImpactNode is one affected topology node.
 type ImpactNode struct {
-	NodeID       uint64 `json:"node_id"`
-	NodeType     string `json:"node_type"`
-	Name         string `json:"name"`
-	ResourceID   uint64 `json:"resource_id,omitempty"`
-	SectionCode  string `json:"section_code,omitempty"`
-	StakeNumber  string `json:"stake_number,omitempty"`
-	Distance     int    `json:"distance"`
+	NodeID      uint64 `json:"node_id"`
+	NodeType    string `json:"node_type"`
+	Name        string `json:"name"`
+	ResourceID  uint64 `json:"resource_id,omitempty"`
+	SectionCode string `json:"section_code,omitempty"`
+	StakeNumber string `json:"stake_number,omitempty"`
+	Distance    int    `json:"distance"`
 }
 
 // SkillPort executes an EP-6 action skill by key.

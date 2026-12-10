@@ -134,15 +134,19 @@ func newHarnessWithConfig(tb testing.TB, opts fixtures.Options, cfg bizmechops.C
 	edges := newFakeEdgeDevicePort(fixtures.DefaultOptions().EdgeID)
 
 	domain := bizmechops.New(bizmechops.Options{
-		Config:     cfg,
-		Types:      repo,
-		Sites:      repo,
-		Resources:  repo,
-		Collect:    repo,
-		Status:     repo,
-		Alerts:     repo,
-		Orders:     repo,
-		Views:      repo,
+		Config:    cfg,
+		Types:     repo,
+		Sites:     repo,
+		Resources: repo,
+		Collect:   repo,
+		Status:    repo,
+		Alerts:    repo,
+		Orders:    repo,
+		Views:     repo,
+		// S0: FR-101 契约（采集准入门禁）与 FR-104 功能体也走同一个 store.Repo。
+		// 不接的话 /fa/* 与契约门禁在验收栈里是"未装配"，断言会静默跳过。
+		Contracts:  repo,
+		FA:         repo,
 		Audit:      repo,
 		IAM:        iam,
 		Metrics:    metrics,
@@ -187,15 +191,21 @@ func (h *harness) newDomainOnSameDB(cfg bizmechops.Config) *bizmechops.Service {
 	h.TB.Helper()
 	repo := mechopsdata.New(h.DB)
 	return bizmechops.New(bizmechops.Options{
-		Config:     cfg,
-		Types:      repo,
-		Sites:      repo,
-		Resources:  repo,
-		Collect:    repo,
-		Status:     repo,
-		Alerts:     repo,
-		Orders:     repo,
-		Views:      repo,
+		Config:    cfg,
+		Types:     repo,
+		Sites:     repo,
+		Resources: repo,
+		Collect:   repo,
+		Status:    repo,
+		Alerts:    repo,
+		Orders:    repo,
+		Views:     repo,
+		// S0: the restarted domain must carry the same FR-101 / FR-104 ports as
+		// the first one. Without them a "restart then re-check the gate" case
+		// would pass for the wrong reason (the gate would be unwired, and the
+		// gate is now fail-closed).
+		Contracts:  repo,
+		FA:         repo,
 		Audit:      repo,
 		IAM:        h.IAM,
 		Metrics:    h.Metrics,

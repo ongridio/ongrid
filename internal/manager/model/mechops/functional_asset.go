@@ -1,0 +1,199 @@
+package mechops
+
+import (
+	"strings"
+	"time"
+
+	"gorm.io/plugin/soft_delete"
+)
+
+// ---------------------------------------------------------------------------
+// 功能体（FR-104）
+//
+// 功能体是「资源之上的聚合视图」，不是第 14 类资源（排期文档 D-2）：一条车道、
+// 一座隧道、一个收费站由若干台账设备按角色组合而成，状态由成员状态推导，成员
+// 关系单独落在 mechops_fa_members。功能体本身没有采集通道、没有协议。
+// ---------------------------------------------------------------------------
+
+// 4 种建模模式（FR-104「先定模式，再定成员」）。模式决定状态算法，成员只填
+// 角色与最小可用数，不允许自定义公式。
+const (
+	// FaPatternChannel 通道型：一条通道/车道，成员串行可用才算正常。
+	FaPatternChannel = "channel"
+	// FaPatternSegment 区段型：一段区段（隧道照明段、通风段）。
+	FaPatternSegment = "segment"
+	// FaPatternNode 节点型：只挂子功能体的层级节点（隧道 → 照明段/通风段），
+	// 不允许直接挂资源成员。
+	FaPatternNode = "node"
+	// FaPatternSystem 系统型：一组对等服务（双 RSU、双中心服务器）。
+	FaPatternSystem = "system"
+)
+
+// allFaPatterns is the closed 4-pattern set.
+var allFaPatterns = []string{FaPatternChannel, FaPatternSegment, FaPatternNode, FaPatternSystem}
+
+// AllFaPatterns returns a copy of the 4-pattern set.
+func AllFaPatterns() []string {
+	out := make([]string, len(allFaPatterns))
+	copy(out, allFaPatterns)
+	return out
+}
+
+// IsValidFaPattern reports whether p is one of the 4 patterns.
+func IsValidFaPattern(p string) bool {
+	for _, v := range allFaPatterns {
+		if p == v {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeFaPattern lowercases and trims p; unknown values collapse to
+// segment (the most restrictive pattern).
+func NormalizeFaPattern(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	if IsValidFaPattern(p) {
+		return p
+	}
+	return FaPatternSegment
+}
+
+// 5 状态字典（PRD 3.1「状态字典（功能体）」）。可用率贡献见
+// biz/mechops 的 FaStateAvailabilityFactor。
+const (
+	FaStateNormal      = "normal"
+	FaStateDegraded    = "degraded"
+	FaStateDown        = "down"
+	FaStateMaintenance = "maintenance"
+	FaStateUnknown     = "unknown"
+)
+
+// allFaStates is the closed 5-state FA dictionary.
+var allFaStates = []string{FaStateNormal, FaStateDegraded, FaStateDown, FaStateMaintenance, FaStateUnknown}
+
+// AllFaStates returns a copy of the 5-state dictionary.
+func AllFaStates() []string {
+	out := make([]string, len(allFaStates))
+	copy(out, allFaStates)
+	return out
+}
+
+// IsValidFaState reports whether s is one of the 5 FA states.
+func IsValidFaState(s string) bool {
+	for _, v := range allFaStates {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// 成员角色三态（FR-104 硬规则 2）：required「少了就不算服务」、redundant
+// 「按组算 n_of_m」、optional「坏了只降级」。
+const (
+	FaMemberRequired  = "required"
+	FaMemberOptional  = "optional"
+	FaMemberRedundant = "redundant"
+)
+
+// allFaMemberRoles is the closed 3-role set.
+var allFaMemberRoles = []string{FaMemberRequired, FaMemberOptional, FaMemberRedundant}
+
+// AllFaMemberRoles returns a copy of the 3-role set.
+func AllFaMemberRoles() []string {
+	out := make([]string, len(allFaMemberRoles))
+	copy(out, allFaMemberRoles)
+	return out
+}
+
+// IsValidFaMemberRole reports whether r is required / optional / redundant.
+func IsValidFaMemberRole(r string) bool {
+	for _, v := range allFaMemberRoles {
+		if r == v {
+			return true
+		}
+	}
+	return false
+}
+
+// 冗余模式（mechops_functional_assets.redundancy_mode）。
+const (
+	FaRedundancyNone  = "none"
+	FaRedundancyNOfM  = "n_of_m"
+	FaRedundancyGroup = "group"
+)
+
+// IsValidFaRedundancy reports whether m is none / n_of_m / group.
+func IsValidFaRedundancy(m string) bool {
+	switch m {
+	case FaRedundancyNone, FaRedundancyNOfM, FaRedundancyGroup:
+		return true
+	}
+	return false
+}
+
+// FA 层级与成员数量的边界（FR-104「单 FA 成员 1~50 个」「L1~L3 层级」）。
+const (
+	// FaLevelMin / FaLevelMax bound fa_level.
+	FaLevelMin = 1
+	FaLevelMax = 3
+	// FaMemberMin / FaMemberMax bound the member count of one functional asset.
+	FaMemberMin = 1
+	FaMemberMax = 50
+	// FaCriticalityMin / FaCriticalityMax bound criticality_weight (SA 权重 1~5).
+	FaCriticalityMin = 1
+	FaCriticalityMax = 5
+)
+
+// FunctionalAsset is one row of mechops_functional_assets.
+//
+// site_code / section_code / dom are denormalised from the site row exactly like
+// mechops_resources, so a FA list filtered by section or domain never joins.
+type FunctionalAsset struct {
+	ID                uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	FaCode            string                `gorm:"column:fa_code;size:64;not null;uniqueIndex:uk_fa_code,priority:1" json:"fa_code"`
+	FaType            string                `gorm:"column:fa_type;size:64;not null;index:idx_fa_type,priority:1" json:"fa_type"`
+	TemplateCode      string                `gorm:"column:template_code;size:64;not null;default:''" json:"template_code"`
+	FaLevel           int                   `gorm:"column:fa_level;not null;default:1" json:"fa_level"`
+	Pattern           string                `gorm:"column:pattern;size:16;not null" json:"pattern"`
+	ParentFaID        *uint64               `gorm:"column:parent_fa_id;index:idx_fa_parent" json:"parent_fa_id,omitempty"`
+	SiteID            uint64                `gorm:"column:site_id;not null;index:idx_fa_site" json:"site_id"`
+	SiteCode          string                `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
+	SectionCode       string                `gorm:"column:section_code;size:64;not null;default:'';index:idx_fa_section" json:"section_code"`
+	Dom               string                `gorm:"column:dom;size:64;not null;default:'';index:idx_fa_dom,priority:1" json:"dom"`
+	CriticalityWeight int                   `gorm:"column:criticality_weight;not null;default:3" json:"criticality_weight"`
+	RedundancyMode    string                `gorm:"column:redundancy_mode;size:16;not null;default:none" json:"redundancy_mode"`
+	MinRequired       int                   `gorm:"column:min_required;not null;default:1" json:"min_required"`
+	State             string                `gorm:"column:state;size:16;not null;default:unknown;index:idx_fa_dom,priority:2" json:"state"`
+	StateReason       string                `gorm:"column:state_reason;size:255;not null;default:''" json:"state_reason"`
+	StateModeOverride string                `gorm:"column:state_mode_override;size:16;not null;default:''" json:"state_mode_override"`
+	ConfirmedAt       *time.Time            `gorm:"column:confirmed_at" json:"confirmed_at,omitempty"`
+	Enabled           bool                  `gorm:"column:enabled;not null;default:true;index:idx_fa_type,priority:2" json:"enabled"`
+	ComputedAt        *time.Time            `gorm:"column:computed_at;index:idx_fa_computed" json:"computed_at,omitempty"`
+	CreatedAt         time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt         *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker      soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_fa_code,priority:2" json:"-"`
+}
+
+func (FunctionalAsset) TableName() string { return "mechops_functional_assets" }
+
+// FaMember is one resource inside a functional asset.
+//
+// uk_fa_member(fa_id, resource_id, delete_marker) is what makes "同一 FA 内
+// resource_id 不重复" a database invariant, not just a pre-flight check.
+type FaMember struct {
+	ID              uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	FaID            uint64                `gorm:"column:fa_id;not null;uniqueIndex:uk_fa_member,priority:1;index:idx_fam_fa" json:"fa_id"`
+	ResourceID      uint64                `gorm:"column:resource_id;not null;uniqueIndex:uk_fa_member,priority:2;index:idx_fam_res" json:"resource_id"`
+	MemberRole      string                `gorm:"column:member_role;size:16;not null" json:"member_role"`
+	RedundancyGroup string                `gorm:"column:redundancy_group;size:32;not null;default:''" json:"redundancy_group"`
+	Weight          float64               `gorm:"column:weight;type:decimal(4,2);not null;default:1.00" json:"weight"`
+	CreatedAt       time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt       time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt       *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker    soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_fa_member,priority:3" json:"-"`
+}
+
+func (FaMember) TableName() string { return "mechops_fa_members" }

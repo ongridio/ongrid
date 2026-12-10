@@ -33,15 +33,15 @@ type StateInput struct {
 
 // StateResult is the computed next snapshot fields.
 type StateResult struct {
-	Status           string
-	Reachability     string
-	Health           string
-	Availability     string
-	ReasonCode       string
-	Failures         int
-	LastSeenAt       *time.Time
-	Changed          bool
-	PrevStatus       string
+	Status       string
+	Reachability string
+	Health       string
+	Availability string
+	ReasonCode   string
+	Failures     int
+	LastSeenAt   *time.Time
+	Changed      bool
+	PrevStatus   string
 }
 
 // EvaluateState applies the single offline criterion — consecutive failures

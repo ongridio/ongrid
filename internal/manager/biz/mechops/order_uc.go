@@ -22,7 +22,7 @@ func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, status, leve
 
 // OrderDetail bundles the order with its event chain.
 type OrderDetail struct {
-	Order  *mechops.WorkOrder       `json:"order"`
+	Order  *mechops.WorkOrder        `json:"order"`
 	Events []*mechops.WorkOrderEvent `json:"events"`
 }
 

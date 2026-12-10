@@ -4,7 +4,7 @@
 // Design rule (SRS 8.3): every expectation used by the #1~#70 acceptance
 // assertions is constructed from the literal tables in this package, never by
 // calling the interface under test and never by re-reading the production
-// catalogs through biz/store. That is why the 9 resource types, the 28
+// catalogs through biz/store. That is why the 13 resource types, the 32
 // obj:act keys, the 4 alert levels and the dom layout below are hard-coded
 // copies of the frozen contract rather than references to
 // biz/mechops.AllObjActs() or the seeded catalog rows.
@@ -13,7 +13,10 @@
 // e2e tests can share one fixture definition.
 package fixtures
 
-// ResourceTypeNames is the frozen 9-type catalog of SRS 3.10.1 / FR-101.
+// ResourceTypeNames is the frozen 13-type catalog of PRD 3.1 / FR-101.
+// The last four are the S0 additions: a highway's 车道 / 门架 / 供配电 / 服务区
+// equipment is not a tunnel_device, and folding them in made the 39 FA
+// templates of FR-104 impossible to express.
 var ResourceTypeNames = []string{
 	"server",
 	"database",
@@ -24,13 +27,20 @@ var ResourceTypeNames = []string{
 	"tunnel_device",
 	"network_device",
 	"datacenter_env",
+	"lane_device",
+	"gantry_device",
+	"power_device",
+	"service_area_device",
 }
 
-// ObjActs is the frozen 28-entry permission surface (HLD 11.2.1, v0.9 D-4
-// added mechops:status:export). Assertion #64 expects 78 casbin policy
-// rows (admin 28 + operator 20 + section 19 + viewer 11, granted per
-// cell — the earlier "28 x 4 = 112" reading was wrong), so this list
-// must NOT be sourced from the code under test.
+// ObjActs is the frozen permission surface: the original 28 entries of
+// HLD 11.2.1 plus the 4 the S0 slice introduces (FR-101 contracts:write,
+// FR-104 fa:list / fa:write, FR-107 ledger:write). Assertion #64 still expects
+// 78 casbin policy rows because the casbin seed matrix
+// (internal/iam/biz/authz) is deliberately NOT extended in this slice: the new
+// keys resolve through the role bridge, and T-51 rewrites both matrices to the
+// full 44-key surface in one go. This list must NOT be sourced from the code
+// under test.
 var ObjActs = []string{
 	"mechops:types:list", "mechops:types:write",
 	"mechops:sites:list", "mechops:sites:write",
@@ -43,6 +53,8 @@ var ObjActs = []string{
 	"mechops:audit:list", "mechops:audit:export",
 	"mechops:iam:list",
 	"mechops:views:list", "mechops:views:write", "mechops:screen:view",
+	// S0 additions.
+	"mechops:contracts:write", "mechops:fa:list", "mechops:fa:write", "mechops:ledger:write",
 }
 
 // Level is one row of the 4-level priority catalog (FR-401 / assertion #18).
@@ -76,15 +88,19 @@ func SeverityOf(levelCode string) string {
 // (store/seed_catalog.go). Used so generated resources carry a realistic
 // subtype instead of an empty string.
 var SubtypesByType = map[string][]string{
-	"server":         {"physical", "virtual", "industrial_pc"},
-	"database":       {"mysql", "postgresql", "redis", "mongodb", "domestic"},
-	"middleware":     {"message_queue", "web_server", "cache", "api_gateway"},
-	"business_app":   {"wmbrain", "wmhuhang", "smart_tunnel", "wmrescue", "wmejia", "toll_system"},
-	"camera":         {"bullet", "dome", "anpr", "event_detect"},
-	"vms":            {"gantry_vms", "lane_indicator", "speed_limit", "toll_display"},
-	"tunnel_device":  {"ventilation", "lighting", "fire", "plc", "co_vi", "emergency_phone"},
-	"network_device": {"switch", "router", "optical_transceiver", "firewall", "industrial_ring"},
-	"datacenter_env": {"temperature_humidity", "ups", "precision_ac", "access_control", "water_leak"},
+	"server":              {"physical", "virtual", "industrial_pc"},
+	"database":            {"mysql", "postgresql", "redis", "mongodb", "domestic"},
+	"middleware":          {"message_queue", "web_server", "cache", "api_gateway"},
+	"business_app":        {"wmbrain", "wmhuhang", "smart_tunnel", "wmrescue", "wmejia", "toll_system"},
+	"camera":              {"bullet", "dome", "anpr", "event_detect"},
+	"vms":                 {"gantry_vms", "lane_indicator", "speed_limit", "toll_display"},
+	"tunnel_device":       {"ventilation", "lighting", "fire", "plc", "co_vi", "emergency_phone"},
+	"network_device":      {"switch", "router", "optical_transceiver", "firewall", "industrial_ring"},
+	"datacenter_env":      {"temperature_humidity", "ups", "precision_ac", "access_control", "water_leak"},
+	"lane_device":         {"etc_antenna", "lane_camera", "loop_detector", "lane_controller"},
+	"gantry_device":       {"rsu", "gantry_camera", "gantry_controller"},
+	"power_device":        {"ups", "transformer", "distribution_panel"},
+	"service_area_device": {"charging_pile", "info_kiosk", "parking_guidance"},
 }
 
 // ProtocolByType is the default collection protocol per resource type, taken
@@ -100,20 +116,29 @@ var ProtocolByType = map[string]string{
 	"tunnel_device":  "serial_drycontact",
 	"network_device": "snmp",
 	"datacenter_env": "modbus_tcp",
+	// Must stay inside allowedProtocolsByType (model/enums.go).
+	"lane_device":         "modbus_tcp",
+	"gantry_device":       "snmp",
+	"power_device":        "modbus_tcp",
+	"service_area_device": "http_probe",
 }
 
 // PrimaryMetricByType is the metric an operator watches first for each type;
 // used to build the status snapshot reason codes and the fake-device samples.
 var PrimaryMetricByType = map[string]string{
-	"server":         "cpu_usage_pct",
-	"database":       "up",
-	"middleware":     "up",
-	"business_app":   "health_status",
-	"camera":         "online",
-	"vms":            "comm_status",
-	"tunnel_device":  "plc_online",
-	"network_device": "if_oper_up",
-	"datacenter_env": "temperature_c",
+	"server":              "cpu_usage_pct",
+	"database":            "up",
+	"middleware":          "up",
+	"business_app":        "health_status",
+	"camera":              "online",
+	"vms":                 "comm_status",
+	"tunnel_device":       "plc_online",
+	"network_device":      "if_oper_up",
+	"datacenter_env":      "temperature_c",
+	"lane_device":         "online",
+	"gantry_device":       "online",
+	"power_device":        "online",
+	"service_area_device": "online",
 }
 
 // SubtypeOf returns the subtype for the index-th resource of a type, cycling

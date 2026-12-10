@@ -190,16 +190,26 @@ func IsValidProtocol(p string) bool {
 
 // allowedProtocolsByType is the single source of truth for
 // "which benchmark protocol may a resource type bind" (SRS 3.10.1 / S-16).
+//
+// The 13 entries are the PRD 3.1 built-in resource types. The last four
+// (lane_device / gantry_device / power_device / service_area_device) are the
+// S0 additions: a highway's 车道/门架/供配电/服务区 equipment is not a tunnel
+// device, and lumping them under tunnel_device made both the type catalog and
+// the FA templates wrong.
 var allowedProtocolsByType = map[string][]string{
-	"server":         {ProtocolAgentProm, ProtocolICMP, ProtocolSNMP},
-	"database":       {ProtocolAgentProm, ProtocolICMP},
-	"middleware":     {ProtocolHTTPProbe, ProtocolAgentProm, ProtocolICMP},
-	"business_app":   {ProtocolHTTPProbe, ProtocolAgentProm},
-	"camera":         {ProtocolONVIF, ProtocolGB28181, ProtocolICMP},
-	"vms":            {ProtocolModbusTCP, ProtocolICMP},
-	"tunnel_device":  {ProtocolModbusTCP, ProtocolSerialDryContact, ProtocolSNMP},
-	"network_device": {ProtocolSNMP, ProtocolICMP},
-	"datacenter_env": {ProtocolModbusTCP, ProtocolSNMP, ProtocolSerialDryContact},
+	"server":              {ProtocolAgentProm, ProtocolICMP, ProtocolSNMP},
+	"database":            {ProtocolAgentProm, ProtocolICMP},
+	"middleware":          {ProtocolHTTPProbe, ProtocolAgentProm, ProtocolICMP},
+	"business_app":        {ProtocolHTTPProbe, ProtocolAgentProm},
+	"camera":              {ProtocolONVIF, ProtocolGB28181, ProtocolICMP},
+	"vms":                 {ProtocolModbusTCP, ProtocolICMP},
+	"tunnel_device":       {ProtocolModbusTCP, ProtocolSerialDryContact, ProtocolSNMP},
+	"network_device":      {ProtocolSNMP, ProtocolICMP},
+	"datacenter_env":      {ProtocolModbusTCP, ProtocolSNMP, ProtocolSerialDryContact},
+	"lane_device":         {ProtocolModbusTCP, ProtocolSNMP, ProtocolICMP},
+	"gantry_device":       {ProtocolSNMP, ProtocolHTTPProbe, ProtocolICMP},
+	"power_device":        {ProtocolModbusTCP, ProtocolSNMP, ProtocolSerialDryContact},
+	"service_area_device": {ProtocolSNMP, ProtocolHTTPProbe, ProtocolICMP},
 }
 
 // AllowedProtocols returns the protocols a resource type may bind. An unknown
@@ -373,7 +383,7 @@ func IsValidViewScope(s string) bool {
 }
 
 const (
-	EventSourceUI  = "ui"
-	EventSourceAPI = "api"
+	EventSourceUI    = "ui"
+	EventSourceAPI   = "api"
 	EventSourceSkill = "skill"
 )

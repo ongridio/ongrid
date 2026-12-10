@@ -14,11 +14,11 @@ import (
 // tests/mechops/acceptance.
 
 func TestCatalogMatchesFrozenContract(t *testing.T) {
-	if len(ResourceTypeNames) != 9 {
-		t.Fatalf("resource types = %d, want 9", len(ResourceTypeNames))
+	if len(ResourceTypeNames) != 13 {
+		t.Fatalf("resource types = %d, want 13 (PRD 3.1)", len(ResourceTypeNames))
 	}
-	if len(ObjActs) != 28 {
-		t.Fatalf("obj:act = %d, want 28", len(ObjActs))
+	if len(ObjActs) != 32 {
+		t.Fatalf("obj:act = %d, want 32 (28 + the 4 S0 keys)", len(ObjActs))
 	}
 	if len(Levels) != 4 {
 		t.Fatalf("levels = %d, want 4", len(Levels))

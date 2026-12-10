@@ -142,6 +142,24 @@ const (
 	ActionMechopsRuleTemplateInstantiate = "mechops_rule_template_instantiate"
 	ActionMechopsViewTemplateCreate      = "mechops_view_template_create"
 	ActionMechopsViewTemplateUpdate      = "mechops_view_template_update"
+
+	// S0 slice (FR-101 契约 / FR-102 生命周期与变更 / FR-104 功能体 /
+	// FR-107 抽检). Same <resource>_<verb> convention. One constant per handler
+	// that changes state; the /permissions and list endpoints get none.
+	ActionMechopsContractCreate    = "mechops_data_contract_create"
+	ActionMechopsContractUpdate    = "mechops_data_contract_update"
+	ActionMechopsContractTest      = "mechops_data_contract_test"
+	ActionMechopsResourceLifecycle = "mechops_resource_lifecycle_update"
+	ActionMechopsAssetChangeCreate = "mechops_asset_change_create"
+	ActionMechopsFACreate          = "mechops_functional_asset_create"
+	ActionMechopsFAUpdate          = "mechops_functional_asset_update"
+	ActionMechopsFADelete          = "mechops_functional_asset_delete"
+	ActionMechopsFAConfirm         = "mechops_functional_asset_confirm"
+	ActionMechopsFAMemberAdd       = "mechops_functional_asset_member_add"
+	ActionMechopsFAMemberRemove    = "mechops_functional_asset_member_remove"
+	ActionMechopsLedgerCheckCreate = "mechops_ledger_check_create"
+	ActionMechopsLedgerCheckItem   = "mechops_ledger_check_item_update"
+	ActionMechopsLedgerCheckSubmit = "mechops_ledger_check_submit"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

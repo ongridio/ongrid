@@ -15,26 +15,26 @@ import (
 // capacity guards that ship with a fixed default of their own (MaxSiteFilterIDs).
 // It is a plain value type so biz never imports internal/pkg/config.
 type Config struct {
-	Enabled                  bool
-	DefaultIntervalSeconds   int
-	MinIntervalSeconds       int
-	StatusEvalSeconds        int
-	RuleEvalSeconds          int
-	OfflineTimeoutSeconds    int
-	DegradedFailures         int
-	StateDebounceSeconds     int
-	HistoryRetentionDays     int
-	StormWindowSeconds       int
-	StormMaxPerWindow        int
-	MaxTargetsPerEdge        int
-	WorkerConcurrency        int
-	ScreenRefreshSeconds     int
-	ScreenRoute              string
-	ImpactMaxDepth           int
-	MaxSiteFilterIDs         int // 0 → defaultMaxSiteFilterIDs; see that constant
-	MetricLabelAllowlist     []string
-	SeedCatalogs             bool
-	FeatureFlags             []string
+	Enabled                bool
+	DefaultIntervalSeconds int
+	MinIntervalSeconds     int
+	StatusEvalSeconds      int
+	RuleEvalSeconds        int
+	OfflineTimeoutSeconds  int
+	DegradedFailures       int
+	StateDebounceSeconds   int
+	HistoryRetentionDays   int
+	StormWindowSeconds     int
+	StormMaxPerWindow      int
+	MaxTargetsPerEdge      int
+	WorkerConcurrency      int
+	ScreenRefreshSeconds   int
+	ScreenRoute            string
+	ImpactMaxDepth         int
+	MaxSiteFilterIDs       int // 0 → defaultMaxSiteFilterIDs; see that constant
+	MetricLabelAllowlist   []string
+	SeedCatalogs           bool
+	FeatureFlags           []string
 }
 
 // TuningConfig carries the time-compression knobs SRS 8.3 allows a test or a
@@ -59,22 +59,28 @@ type TuningConfig struct {
 
 // Options are all collaborators of the domain service.
 type Options struct {
-	Config      Config
-	Types       ResourceTypeRepo
-	Sites       SiteRepo
-	Resources   ResourceRepo
-	Collect     CollectRepo
-	Status      StatusRepo
-	Alerts      AlertRepo
-	Orders      OrderRepo
-	Views       ViewRepo
-	Audit       AuditPort
-	IAM         IAMDomainPort
-	Metrics     MetricPort
-	Notify      NotifyPort
-	EdgeConfig  EdgeConfigPort
-	Topology    TopologyPort
-	Skills      SkillPort
+	Config    Config
+	Types     ResourceTypeRepo
+	Sites     SiteRepo
+	Resources ResourceRepo
+	Collect   CollectRepo
+	Status    StatusRepo
+	Alerts    AlertRepo
+	Orders    OrderRepo
+	Views     ViewRepo
+	// Contracts owns mechops_data_contracts (FR-101). nil = the FR-101 collection
+	// gate is skipped; production always wires it.
+	Contracts ContractRepo
+	// FA owns mechops_functional_assets / mechops_fa_members (FR-104). nil = the
+	// FA use cases report not-wired; the ledger paths keep working.
+	FA         FaRepo
+	Audit      AuditPort
+	IAM        IAMDomainPort
+	Metrics    MetricPort
+	Notify     NotifyPort
+	EdgeConfig EdgeConfigPort
+	Topology   TopologyPort
+	Skills     SkillPort
 	// Edges gates collection dispatch on host-bound edges (S-9). nil = the
 	// gate is skipped (unit tests / binaries without the devices module).
 	Edges EdgeDevicePort

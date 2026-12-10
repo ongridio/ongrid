@@ -42,6 +42,23 @@ var seedTypes = []seedType{
 	{"datacenter_env", "机房动环", "Data Center Environment", mechops.CategoryFacility, "thermometer", mechops.SourceEdgeSample, 90,
 		`["temperature_humidity","ups","precision_ac","access_control","water_leak","smoke","power_distribution"]`,
 		`{"type":"object","properties":{"sensor_type":{"type":"string"},"measure_point":{"type":"string"},"unit":{"type":"string"},"range_min":{"type":"number"},"range_max":{"type":"number"},"cabinet_no":{"type":"string"}}}`},
+	// --- S0 / FR-101 additions: the 4 highway-specific types the PRD 3.1 list
+	// carries on top of the original 9. They exist because a 车道/门架/供配电/
+	// 服务区 device has neither the protocol set nor the props schema of a
+	// tunnel_device; folding them into tunnel_device also made the FA templates
+	// (39 类, FR-104) impossible to express.
+	{"lane_device", "车道设备", "Lane Device", mechops.CategoryFieldDevice, "road", mechops.SourceEdgeSample, 100,
+		`["etc_antenna","lane_camera","loop_detector","lane_controller","barrier_gate","weigh_in_motion"]`,
+		`{"type":"object","properties":{"lane_no":{"type":"integer"},"toll_station_code":{"type":"string"},"antenna_id":{"type":"string"},"direction":{"type":"string"},"controller_addr":{"type":"string"}}}`},
+	{"gantry_device", "门架设备", "Gantry Device", mechops.CategoryFieldDevice, "archway", mechops.SourceEdgeSample, 110,
+		`["rsu","gantry_camera","gantry_controller","weight_sensor","toll_antenna"]`,
+		`{"type":"object","properties":{"gantry_code":{"type":"string"},"stake_number":{"type":"string"},"rsu_count":{"type":"integer"},"direction":{"type":"string"},"controller_addr":{"type":"string"}}}`},
+	{"power_device", "供配电设备", "Power Device", mechops.CategoryFacility, "zap", mechops.SourceEdgeSample, 120,
+		`["ups","transformer","distribution_panel","generator","eps","lightning_protection"]`,
+		`{"type":"object","properties":{"supply_type":{"type":"string"},"rated_power_kva":{"type":"number"},"phase_count":{"type":"integer"},"battery_group_ref":{"type":"string"},"modbus_addr":{"type":"string"}}}`},
+	{"service_area_device", "服务区设备", "Service Area Device", mechops.CategoryFacility, "building", mechops.SourceEdgeSample, 130,
+		`["charging_pile","info_kiosk","parking_guidance","sewage_treatment","area_lighting"]`,
+		`{"type":"object","properties":{"service_area_code":{"type":"string"},"device_group":{"type":"string"},"capacity":{"type":"number"},"protocol_vendor":{"type":"string"}}}`},
 }
 
 func seedResourceTypes(db *gorm.DB) error {
@@ -110,23 +127,42 @@ var seedMetrics = []seedMetric{
 	{"datacenter_env", "water_leak", "", "boolean", "lower_better", `{"crit":1}`, 20},
 	{"datacenter_env", "smoke", "", "boolean", "lower_better", `{"crit":1}`, 30},
 	{"datacenter_env", "ups_battery_pct", "%", "gauge", "higher_better", `{"warn":30}`, 40},
+	// --- the 4 S0 types. SRS 3.10.2 requires at least 3 catalog metrics per
+	// type: without them the alert rule templates of the new types would have
+	// no metric_name to bind to, and the collection gate would have nothing to
+	// verify against.
+	{"lane_device", "online", "", "boolean", "higher_better", `{"crit":0}`, 10},
+	{"lane_device", "antenna_read_rate", "%", "gauge", "higher_better", `{"warn":95}`, 20},
+	{"lane_device", "loop_occupancy", "%", "gauge", "lower_better", `{"warn":90}`, 30},
+	{"lane_device", "collect_overdue", "", "boolean", "lower_better", `{"crit":1}`, 70},
+	{"gantry_device", "online", "", "boolean", "higher_better", `{"crit":0}`, 10},
+	{"gantry_device", "rsu_online_count", "", "gauge", "higher_better", `{"warn":1}`, 20},
+	{"gantry_device", "transaction_success_rate", "%", "gauge", "higher_better", `{"warn":98}`, 30},
+	{"gantry_device", "collect_overdue", "", "boolean", "lower_better", `{"crit":1}`, 70},
+	{"power_device", "online", "", "boolean", "higher_better", `{"crit":0}`, 10},
+	{"power_device", "output_voltage", "V", "gauge", "higher_better", `{"warn":198}`, 20},
+	{"power_device", "battery_pct", "%", "gauge", "higher_better", `{"warn":30}`, 30},
+	{"power_device", "collect_overdue", "", "boolean", "lower_better", `{"crit":1}`, 70},
+	{"service_area_device", "online", "", "boolean", "higher_better", `{"crit":0}`, 10},
+	{"service_area_device", "usage_rate", "%", "gauge", "lower_better", `{"warn":85}`, 20},
+	{"service_area_device", "collect_overdue", "", "boolean", "lower_better", `{"crit":1}`, 30},
 }
 
 func seedMetricDefs(db *gorm.DB) error {
 	rows := make([]mechops.MetricDef, 0, len(seedMetrics))
 	for _, m := range seedMetrics {
 		rows = append(rows, mechops.MetricDef{
-			ResourceType: m.resourceType,
-			MetricName:   "mechops_" + m.resourceType + "_" + m.short,
-			SourceField:  m.short,
-			ValueType:    m.valueType,
-			Unit:         m.unit,
-			Direction:    m.direction,
+			ResourceType:   m.resourceType,
+			MetricName:     "mechops_" + m.resourceType + "_" + m.short,
+			SourceField:    m.short,
+			ValueType:      m.valueType,
+			Unit:           m.unit,
+			Direction:      m.direction,
 			ThresholdsJSON: m.thresholds,
-			PromSelector: "mechops_" + m.resourceType + "_" + m.short + `{resource_type="` + m.resourceType + `"}`,
-			Enabled:      true,
-			SortOrder:    m.sort,
-			PropsJSON:    "{}",
+			PromSelector:   "mechops_" + m.resourceType + "_" + m.short + `{resource_type="` + m.resourceType + `"}`,
+			Enabled:        true,
+			SortOrder:      m.sort,
+			PropsJSON:      "{}",
 		})
 	}
 	return upsertCatalog(db, &rows, []clause.Column{{Name: "resource_type"}, {Name: "metric_name"}})

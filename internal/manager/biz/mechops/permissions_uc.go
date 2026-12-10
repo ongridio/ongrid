@@ -8,8 +8,19 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 
-// allObjActs is the closed 28-entry permission surface (HLD 11.2.1). The
-// server layer registers its routes against these same constants.
+// allObjActs is the closed permission surface (HLD 11.2.1). The server layer
+// registers its routes against these same constants.
+//
+// S0 extends the original 28 with exactly the four keys its own surface
+// declares (FR-101 契约写、FR-104 功能体读/写、FR-107 抽检写). The remaining 12
+// keys of the 44-key target belong to the slices that introduce their
+// endpoints — adding a key before its routes exist would only widen the menu
+// with pages that cannot load.
+//
+// mechops:ledger:write is the one key registered ahead of its endpoints: the
+// S0 interface contract already freezes POST /ledger-checks (T-07/T-08, same
+// slice, different assignee), and a key with no route grants nothing until
+// those routes are mounted.
 var allObjActs = []string{
 	"mechops:types:list", "mechops:types:write",
 	"mechops:sites:list", "mechops:sites:write",
@@ -22,9 +33,13 @@ var allObjActs = []string{
 	"mechops:audit:list", "mechops:audit:export",
 	"mechops:iam:list",
 	"mechops:views:list", "mechops:views:write", "mechops:screen:view",
+	// S0 additions (FR-101 / FR-104 / FR-107).
+	"mechops:contracts:write",
+	"mechops:fa:list", "mechops:fa:write",
+	"mechops:ledger:write",
 }
 
-// AllObjActs returns the 28 permission keys (read-only copy).
+// AllObjActs returns the permission keys (read-only copy).
 func AllObjActs() []string {
 	out := make([]string, len(allObjActs))
 	copy(out, allObjActs)
@@ -33,8 +48,8 @@ func AllObjActs() []string {
 
 // PermissionView is the GET /permissions/me payload.
 type PermissionView struct {
-	Doms []string `json:"doms"`
-	Objs []string `json:"objs"`
+	Doms []string   `json:"doms"`
+	Objs []string   `json:"objs"`
 	Menu []MenuItem `json:"menu"`
 }
 
@@ -195,6 +210,8 @@ var roleFallback = map[string][]string{
 		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
 		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
 		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
+		// FR-104: every role may read the functional-asset model; only A/S write it.
+		"mechops:fa:list",
 	},
 	// Section: domain-scoped writes plus the exports, no config-class keys and
 	// no A/D-only triage keys (19 keys, HLD 11.2.1 S 列).
@@ -207,12 +224,14 @@ var roleFallback = map[string][]string{
 		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
 		"mechops:audit:list", "mechops:audit:export",
 		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
+		// FR-104 S 列：功能体建模是路段管理员的日常动作。
+		"mechops:fa:list", "mechops:fa:write",
 	},
 	RoleViewer: {
 		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
 		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
-		"mechops:screen:view", "mechops:types:list",
+		"mechops:screen:view", "mechops:types:list", "mechops:fa:list",
 	},
 }
 

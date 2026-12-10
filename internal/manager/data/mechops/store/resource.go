@@ -21,6 +21,17 @@ type Repo struct {
 	db *gorm.DB
 }
 
+// Compile-time proof that one repository still satisfies every consumer
+// interface. cmd/ongrid/bootstrap_mechops.go hands the same *Repo to all of
+// them, so a missing method would only surface when the binary is built —
+// and the manager binary cannot be built on every developer machine (the
+// embedding package needs cgo). These assertions keep the guarantee local.
+var (
+	_ biz.ResourceRepo = (*Repo)(nil)
+	_ biz.ContractRepo = (*Repo)(nil)
+	_ biz.FaRepo       = (*Repo)(nil)
+)
+
 // New builds the repository.
 func New(db *gorm.DB) *Repo { return &Repo{db: db} }
 
@@ -368,21 +379,82 @@ func (r *Repo) UpdateStatusSnapshot(ctx context.Context, resourceID uint64, stat
 }
 
 // ---------------------------------------------------------------------------
+// Lifecycle & asset changes (FR-102)
+// ---------------------------------------------------------------------------
+
+// SetLifecycleState writes mechops_resources.lifecycle_state only.
+//
+// It is a dedicated UPDATE rather than a full-row UpdateResource because a
+// lifecycle move (retire a device) races with unrelated ledger edits (rename,
+// new IP); a full-row write would resurrect the stale values it read before.
+func (r *Repo) SetLifecycleState(ctx context.Context, id uint64, state string) error {
+	res := r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", id).
+		Updates(map[string]any{"lifecycle_state": state})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return notFoundOr(gorm.ErrRecordNotFound, "resource")
+	}
+	return nil
+}
+
+func (r *Repo) CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error {
+	return r.ctx(ctx).Create(c).Error
+}
+
+// UpdateAssetChange rewrites only the verification outcome of one event. The
+// rest of the row is immutable: an asset change is a historical fact.
+func (r *Repo) UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error {
+	res := r.ctx(ctx).Model(&mechops.AssetChange{}).Where("id = ?", c.ID).
+		Select("verification_state", "verification_json").Updates(c)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return notFoundOr(gorm.ErrRecordNotFound, "asset change")
+	}
+	return nil
+}
+
+// ListAssetChanges returns the change events that touch one resource, either
+// as the old or as the new side — "旧设备历史可查" means both directions.
+func (r *Repo) ListAssetChanges(ctx context.Context, p biz.Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error) {
+	db := r.ctx(ctx).Model(&mechops.AssetChange{})
+	if resourceID != 0 {
+		db = db.Where("old_resource_id = ? OR new_resource_id = ?", resourceID, resourceID)
+	}
+	if changeType != "" {
+		db = db.Where("change_type = ?", changeType)
+	}
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.AssetChange
+	if err := db.Order("occurred_at desc").Order("id desc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// ---------------------------------------------------------------------------
 // Discovery candidates (read-only reuse of network_discovery_candidates)
 // ---------------------------------------------------------------------------
 
 func (r *Repo) ListCandidates(ctx context.Context, p biz.Page, status string) ([]*biz.DiscoveryCandidate, int64, error) {
 	type row struct {
-		ID             uint64
-		ObservationKey string
-		IPAddress      string
-		MAC            string
-		InterfaceName  string
-		Source         string
-		Status         string
-		Confidence     uint8
-		FirstSeenAt    time.Time
-		LastSeenAt     time.Time
+		ID               uint64
+		ObservationKey   string
+		IPAddress        string
+		MAC              string
+		InterfaceName    string
+		Source           string
+		Status           string
+		Confidence       uint8
+		FirstSeenAt      time.Time
+		LastSeenAt       time.Time
 		PromotedDeviceID *uint64
 	}
 	q := r.ctx(ctx).Table("network_discovery_candidates")
@@ -411,11 +483,11 @@ func (r *Repo) ListCandidates(ctx context.Context, p biz.Page, status string) ([
 
 func (r *Repo) GetCandidate(ctx context.Context, id uint64) (*biz.DiscoveryCandidate, error) {
 	var row struct {
-		ID             uint64
-		ObservationKey string
-		IPAddress      string
-		MAC            string
-		Status         string
+		ID               uint64
+		ObservationKey   string
+		IPAddress        string
+		MAC              string
+		Status           string
 		PromotedDeviceID *uint64
 	}
 	if err := r.ctx(ctx).Table("network_discovery_candidates").Where("id = ?", id).First(&row).Error; err != nil {

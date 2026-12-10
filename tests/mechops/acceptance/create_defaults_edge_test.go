@@ -183,6 +183,38 @@ func TestCreateDefaultsEnabledTrue(t *testing.T) {
 			t.Fatalf("seed resource: status = %d (body %.300s)", created.Status, created.Body)
 		}
 		target := decodeAs[mechops.Resource](t, created)
+		// FR-101 / T-03: 无契约不得启用非 icmp 采集。先断言 409 mechops.no_contract，
+		// 再为该型号登记一条在用契约，然后同一次提交必须成功 —— 这一步把
+		// 「契约是采集准入条件」变成可执行的断言，而不是只写在文档里。
+		if profiles.Items[0].Protocol != mechops.ProtocolICMP {
+			denied := h.do(http.MethodPost, "/v1/mechops/collect/targets", map[string]any{
+				"profile_id": profiles.Items[0].ID, "edge_id": 1, "resource_id": target.ID,
+				"endpoint": "127.0.0.1:1", "spec_override_json": "{}",
+			}, super)
+			if denied.Status != http.StatusConflict {
+				t.Fatalf("无契约建 target: status = %d, want 409 (body %.300s)", denied.Status, denied.Body)
+			}
+			var deniedBody struct {
+				Code string `json:"code"`
+			}
+			denied.JSON(t, &deniedBody)
+			if deniedBody.Code != "mechops.no_contract" {
+				t.Fatalf("无契约建 target: code = %q, want mechops.no_contract", deniedBody.Code)
+			}
+			contract := h.do(http.MethodPost, "/v1/mechops/data-contracts", map[string]any{
+				"contract_code":             "d8_contract",
+				"resource_type":             profiles.Items[0].ResourceType,
+				"protocol":                  profiles.Items[0].Protocol,
+				"owner":                     "acceptance",
+				"status":                    "active",
+				"point_table_template_json": `{"points":[]}`,
+				"state_mapping_json":        `{}`,
+				"test_cases_json":           `[{"name":"up"},{"name":"down"},{"name":"recover"}]`,
+			}, super)
+			if contract.Status != http.StatusOK {
+				t.Fatalf("登记契约: status = %d (body %.300s)", contract.Status, contract.Body)
+			}
+		}
 		got := h.do(http.MethodPost, "/v1/mechops/collect/targets", map[string]any{
 			"profile_id": profiles.Items[0].ID, "edge_id": 1, "resource_id": target.ID,
 			"endpoint": "127.0.0.1:1", "spec_override_json": "{}",

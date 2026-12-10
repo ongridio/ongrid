@@ -33,9 +33,9 @@ type evaluatorState struct {
 	// budget: at most StormMaxPerWindow NEW incidents per StormWindowSeconds,
 	// no matter how many evaluator ticks fall inside the window (#51). Resetting
 	// per tick would admit 50 per tick instead of 50 per minute.
-	stormAdmitted   int
+	stormAdmitted    int
 	stormWindowStart time.Time
-	stats           EvaluatorStats
+	stats            EvaluatorStats
 }
 
 func newEvaluatorState() *evaluatorState {

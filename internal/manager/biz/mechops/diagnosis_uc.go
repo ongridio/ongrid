@@ -159,10 +159,10 @@ func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, st
 // InvestigationView is the three-key payload of
 // GET /diagnosis/investigation/{incidentId}. All three keys always exist.
 type InvestigationView struct {
-	CodeFindings       []map[string]any `json:"code_findings"`
-	RootCauseHypothesis string          `json:"root_cause_hypothesis"`
-	FieldEvidence      []string         `json:"field_evidence"`
-	Status             string           `json:"status"`
+	CodeFindings        []map[string]any `json:"code_findings"`
+	RootCauseHypothesis string           `json:"root_cause_hypothesis"`
+	FieldEvidence       []string         `json:"field_evidence"`
+	Status              string           `json:"status"`
 }
 
 // Investigation merges the alert investigator output. When the investigator

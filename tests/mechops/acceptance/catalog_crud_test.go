@@ -39,8 +39,8 @@ func TestSRS81_01_BuiltinTypesSeededIdempotently(t *testing.T) {
 		t.Fatalf("first migrate: %v", err)
 	}
 	first := countBuiltin()
-	if len(first) != 9 {
-		t.Fatalf("builtin types after first boot = %d, want 9", len(first))
+	if len(first) != 13 {
+		t.Fatalf("builtin types after first boot = %d, want 13 (PRD 3.1)", len(first))
 	}
 	want := append([]string(nil), fixtures.ResourceTypeNames...)
 	got := make([]string, 0, len(first))
@@ -57,8 +57,8 @@ func TestSRS81_01_BuiltinTypesSeededIdempotently(t *testing.T) {
 	if err := mechopsdata.Migrate(db, true); err != nil {
 		t.Fatalf("second migrate: %v", err)
 	}
-	if second := countBuiltin(); len(second) != 9 {
-		t.Fatalf("builtin types after second boot = %d, want 9", len(second))
+	if second := countBuiltin(); len(second) != 13 {
+		t.Fatalf("builtin types after second boot = %d, want 13", len(second))
 	}
 }
 

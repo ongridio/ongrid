@@ -6,31 +6,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
-	"sync"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	manageralertbiz "github.com/ongridio/ongrid/internal/manager/biz/alert"
+	managerbizedge "github.com/ongridio/ongrid/internal/manager/biz/edge"
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	managerbizsecret "github.com/ongridio/ongrid/internal/manager/biz/secret"
 	managersvcskill "github.com/ongridio/ongrid/internal/manager/biz/skill"
 	biztopology "github.com/ongridio/ongrid/internal/manager/biz/topology"
 	alertstore "github.com/ongridio/ongrid/internal/manager/data/alert/store"
 	mechopsdata "github.com/ongridio/ongrid/internal/manager/data/mechops/store"
-	managerbizedge "github.com/ongridio/ongrid/internal/manager/biz/edge"
 	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
-	managerbizsecret "github.com/ongridio/ongrid/internal/manager/biz/secret"
 	topologymodel "github.com/ongridio/ongrid/internal/manager/model/topology"
 	mechopsserver "github.com/ongridio/ongrid/internal/manager/server/mechops"
 	mechopssvc "github.com/ongridio/ongrid/internal/manager/service/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/config"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
-	"github.com/ongridio/ongrid/internal/pkg/secretbox"
-	"github.com/ongridio/ongrid/internal/pkg/tunnel"
 	"github.com/ongridio/ongrid/internal/pkg/notify"
 	pkgpromquery "github.com/ongridio/ongrid/internal/pkg/promquery"
+	"github.com/ongridio/ongrid/internal/pkg/secretbox"
+	"github.com/ongridio/ongrid/internal/pkg/tunnel"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -109,15 +109,20 @@ func bootstrapMechOps(
 	edgeConfig := newEdgeConfigAdapter(devices, log)
 	iamAdapter := newIAMDomainAdapter(iam)
 	domain := bizmechops.New(bizmechops.Options{
-		Config:     mechOpsBizConfig(cfg),
-		Types:      repo,
-		Sites:      repo,
-		Resources:  repo,
-		Collect:    repo,
-		Status:     repo,
-		Alerts:     repo,
-		Orders:     repo,
-		Views:      repo,
+		Config:    mechOpsBizConfig(cfg),
+		Types:     repo,
+		Sites:     repo,
+		Resources: repo,
+		Collect:   repo,
+		Status:    repo,
+		Alerts:    repo,
+		Orders:    repo,
+		Views:     repo,
+		// S0 / FR-101 + FR-104. Both are served by the same *store.Repo — the
+		// repository is one GORM implementation behind every consumer interface,
+		// so wiring is a matter of handing it over once per interface.
+		Contracts:  repo,
+		FA:         repo,
 		Audit:      repo,
 		IAM:        iamAdapter,
 		Metrics:    newMetricAdapter(telemetry.promQueryClient),
@@ -131,7 +136,7 @@ func bootstrapMechOps(
 		EdgeHealth:   newEdgeHealthAdapter(devices),
 		Investigator: newInvestigatorAdapter(alertstore.NewInvestigationRepo(storage.db)),
 		Credential:   newCredentialAdapter(storage),
-		Log:        log,
+		Log:          log,
 	})
 	svc := mechopssvc.New(domain, iamAdapter)
 	mod.enabled = true

@@ -28,7 +28,9 @@ func adapterCatalog() []mechops.CollectAdapterInfo {
 }
 
 // ListAdapters returns the adapter registry.
-func (s *Service) ListAdapters(_ context.Context) []mechops.CollectAdapterInfo { return adapterCatalog() }
+func (s *Service) ListAdapters(_ context.Context) []mechops.CollectAdapterInfo {
+	return adapterCatalog()
+}
 
 // ListCollectProfiles returns the profile page.
 func (s *Service) ListCollectProfiles(ctx context.Context, p Page, resourceType, protocol string) ([]*mechops.CollectProfile, int64, error) {
@@ -165,6 +167,15 @@ func (s *Service) CreateCollectTarget(ctx context.Context, sc Scope, in *mechops
 	}
 	if profile.IntervalSeconds < 60 && (profile.TimeoutMS > 3000 || profile.RetryMax > 1) {
 		return nil, invalid("profile violates the short-cycle constraint")
+	}
+	// FR-101: 无契约不得启用非 icmp 采集. A non-icmp channel must be backed by an
+	// active data contract, otherwise the point table / state mapping the Edge
+	// would apply are guesses. icmp is exempt by design: reachability probing
+	// needs no per-model definition.
+	if profile.Protocol != mechops.ProtocolICMP {
+		if _, err := s.RequireActiveContract(ctx, res); err != nil {
+			return nil, err
+		}
 	}
 	existing, err := s.dep.Collect.TargetsByEdge(ctx, in.EdgeID)
 	if err != nil {
@@ -439,13 +450,13 @@ func (s *Service) IngestTargetHealth(ctx context.Context, edgeID uint64, health 
 
 // CollectHealthItem is one row of GET /collect/health.
 type CollectHealthItem struct {
-	TargetID   uint64     `json:"target_id"`
-	TargetKey  string     `json:"target_key"`
-	EdgeID     uint64     `json:"edge_id"`
-	State      string     `json:"state"`
-	LastError  string     `json:"last_error"`
-	LastCollectAt *time.Time `json:"last_collect_at,omitempty"`
-	CollectLagSeconds int  `json:"collect_lag_seconds"`
+	TargetID          uint64     `json:"target_id"`
+	TargetKey         string     `json:"target_key"`
+	EdgeID            uint64     `json:"edge_id"`
+	State             string     `json:"state"`
+	LastError         string     `json:"last_error"`
+	LastCollectAt     *time.Time `json:"last_collect_at,omitempty"`
+	CollectLagSeconds int        `json:"collect_lag_seconds"`
 	// BufferDepth / BufferOverflow come from the Edge plugin heartbeat (S-14):
 	// depth > 0 means the edge is holding samples because the tunnel is down,
 	// overflow means it already had to evict the oldest ones.

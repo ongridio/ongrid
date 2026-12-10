@@ -87,12 +87,12 @@ func (s *Service) UpdateViewTemplate(ctx context.Context, id uint64, patch *mech
 
 // ScreenPayload is the single aggregated response of GET /views/screen.
 type ScreenPayload struct {
-	KPI       map[string]float64  `json:"kpi"`
-	Segments  []TypeCount         `json:"segments"`
-	Alerts    []*IncidentRow      `json:"alerts"`
-	Orders    []*mechops.WorkOrder `json:"orders"`
-	ComputedAt string             `json:"computed_at"`
-	Degraded  bool                `json:"degraded"`
+	KPI        map[string]float64   `json:"kpi"`
+	Segments   []TypeCount          `json:"segments"`
+	Alerts     []*IncidentRow       `json:"alerts"`
+	Orders     []*mechops.WorkOrder `json:"orders"`
+	ComputedAt string               `json:"computed_at"`
+	Degraded   bool                 `json:"degraded"`
 	// Topology is the 路网态势 schematic (FR-802 / HLD 6.1 H 组): one node per
 	// site that carries resources, ordered by section + route_seq. The SPA
 	// draws it as the compliant-basemap fallback and colours each node by

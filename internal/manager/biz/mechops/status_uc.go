@@ -11,10 +11,10 @@ import (
 // StatusOverview is the KPI bundle of GET /status/overview. It reads the
 // derived summary table, never a full scan of mechops_status_current.
 type StatusOverview struct {
-	KPI        map[string]float64       `json:"kpi"`
-	ByType     []TypeCount              `json:"by_type"`
-	ByStatus   []StatusCount            `json:"by_status"`
-	ComputedAt time.Time                `json:"computed_at"`
+	KPI        map[string]float64 `json:"kpi"`
+	ByType     []TypeCount        `json:"by_type"`
+	ByStatus   []StatusCount      `json:"by_status"`
+	ComputedAt time.Time          `json:"computed_at"`
 }
 
 // TypeCount is one resource-type bucket.
@@ -208,17 +208,17 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 	}
 	now := time.Now()
 	next := &mechops.StatusCurrent{
-		ResourceID:   resourceID,
-		Status:       status,
-		Reachability: prev.Reachability,
-		Health:       prev.Health,
-		Availability: prev.Availability,
-		ReasonCode:   "manual",
-		ReasonDetail: reason,
-		Source:       mechops.SourceManual,
-		ObservedAt:   prev.ObservedAt,
-		LastChangeAt: now,
-		Generation:   prev.Generation,
+		ResourceID:          resourceID,
+		Status:              status,
+		Reachability:        prev.Reachability,
+		Health:              prev.Health,
+		Availability:        prev.Availability,
+		ReasonCode:          "manual",
+		ReasonDetail:        reason,
+		Source:              mechops.SourceManual,
+		ObservedAt:          prev.ObservedAt,
+		LastChangeAt:        now,
+		Generation:          prev.Generation,
 		ConsecutiveFailures: prev.ConsecutiveFailures,
 	}
 	if next.Reachability == "" {

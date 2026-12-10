@@ -72,6 +72,30 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/resources/export", "mechops:resources:export", h.exportResources)
 	h.r(r, "GET", "/discovery/candidates", "mechops:resources:write", h.listCandidates)
 	h.r(r, "POST", "/discovery/candidates/{id}/promote", "mechops:resources:write", h.promoteCandidate)
+	// FR-102 生命周期与变更事件。GET 用 resources:list，写用 resources:write：
+	// 生命周期是台账的一部分，不该要一个新键才能看。
+	h.r(r, "PATCH", "/resources/{id}/lifecycle", "mechops:resources:write", h.setResourceLifecycle)
+	h.r(r, "GET", "/resources/{id}/changes", "mechops:resources:list", h.listResourceChanges)
+	h.r(r, "POST", "/resources/{id}/changes", "mechops:resources:write", h.createResourceChange)
+
+	// A2. data contracts (FR-101). 读用 types:list（契约是类型目录的延伸），
+	// 写用 contracts:write（A 独有）。
+	h.r(r, "GET", "/data-contracts", "mechops:types:list", h.listDataContracts)
+	h.r(r, "POST", "/data-contracts", "mechops:contracts:write", h.createDataContract)
+	h.r(r, "GET", "/data-contracts/{id}", "mechops:types:list", h.getDataContract)
+	h.r(r, "PATCH", "/data-contracts/{id}", "mechops:contracts:write", h.updateDataContract)
+	h.r(r, "POST", "/data-contracts/{id}/test", "mechops:contracts:write", h.testDataContract)
+
+	// A3. functional assets (FR-104).
+	h.r(r, "GET", "/fa", "mechops:fa:list", h.listFA)
+	h.r(r, "POST", "/fa", "mechops:fa:write", h.createFA)
+	h.r(r, "GET", "/fa/{id}", "mechops:fa:list", h.getFA)
+	h.r(r, "PATCH", "/fa/{id}", "mechops:fa:write", h.updateFA)
+	h.r(r, "DELETE", "/fa/{id}", "mechops:fa:write", h.deleteFA)
+	h.r(r, "GET", "/fa/{id}/members", "mechops:fa:list", h.listFAMembers)
+	h.r(r, "POST", "/fa/{id}/members", "mechops:fa:write", h.addFAMember)
+	h.r(r, "DELETE", "/fa/{id}/members/{resourceId}", "mechops:fa:write", h.removeFAMember)
+	h.r(r, "POST", "/fa/{id}/confirm", "mechops:fa:write", h.confirmFA)
 
 	// B. collection
 	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
@@ -259,6 +283,12 @@ func mapError(err error) (int, string) {
 		return http.StatusForbidden, "mechops.forbidden"
 	case errors.Is(err, errs.ErrNotFound):
 		return http.StatusNotFound, "mechops.not_found"
+	case errors.Is(err, biz.ErrNoContract):
+		// FR-101: a non-icmp collection channel without an active contract.
+		return http.StatusConflict, "mechops.no_contract"
+	case errors.Is(err, biz.ErrContractConflict):
+		// FR-101: (resource_type, vendor, model, version) already exists.
+		return http.StatusConflict, "mechops.contract_conflict"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, errs.ErrInvalid):

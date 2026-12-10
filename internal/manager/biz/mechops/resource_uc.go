@@ -190,16 +190,39 @@ func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Reso
 	if in.Status == "" {
 		in.Status = mechops.StatusUnknown
 	}
+	// FR-102 lifecycle: an asset created through the API is in service unless
+	// the caller says otherwise (a bulk import of "planning" rows does say so).
+	// The normalisation also keeps the response honest — without it the row
+	// would read back as in_service (the DB default) while the JSON body that
+	// created it said "".
+	if in.LifecycleState == "" {
+		in.LifecycleState = mechops.LifecycleInService
+	} else if !mechops.IsValidLifecycleState(in.LifecycleState) {
+		return nil, invalid("lifecycle_state must be one of %v", mechops.AllLifecycleStates())
+	}
 	// D-8: a plain bool cannot distinguish "omitted" from "false", so create
 	// always enables the row (import rows included — a CSV column that is
 	// absent everywhere must not silently disable the whole batch). Disable
-	// after import with PATCH /resources/{id}.
+	// after import with PATCH /resources/{id}. The one exception is a row born
+	// retired (see below): "enabled" is meaningless for an asset that is not in
+	// service, and leaving it true keeps collection and alerting running.
 	in.Enabled = true
 	in.Reachability = mechops.ReachabilityUnknown
 	in.Health = mechops.HealthUnknown
 	in.Availability = mechops.AvailabilityUnknown
 	if err := s.dep.Resources.CreateResource(ctx, in); err != nil {
 		return nil, err
+	}
+	// A row created straight into retired (bulk import of decommissioned
+	// devices) must get the same side effects as PATCH .../lifecycle: without
+	// this the asset is excluded from the availability denominator yet keeps
+	// enabled=true, so collection and alerting never stop (QA S0-R2).
+	if in.LifecycleState == mechops.LifecycleRetired {
+		if err := s.dep.Resources.SetResourceRetired(ctx, in.ID); err != nil {
+			return nil, err
+		}
+		in.Status = mechops.StatusRetired
+		in.Enabled = false
 	}
 	return in, nil
 }
@@ -222,6 +245,11 @@ func validateSubtype(typ *mechops.ResourceType, subtype string) error {
 }
 
 // UpdateResource patches the ledger row.
+//
+// lifecycle_state is deliberately NOT patchable here: a lifecycle move has its
+// own endpoint (PATCH /resources/{id}/lifecycle) which validates the transition
+// table and the retire side effects. Accepting it here too would be a second,
+// weaker path to the same column.
 func (s *Service) UpdateResource(ctx context.Context, sc Scope, id uint64, patch *mechops.Resource) (*mechops.Resource, error) {
 	cur, err := s.dep.Resources.GetResource(ctx, id)
 	if err != nil {

@@ -41,6 +41,11 @@ func TestMapErrorTable(t *testing.T) {
 		{"edge offline", errs.ErrEdgeOffline, http.StatusServiceUnavailable, "mechops.dependency_unavailable"},
 		{"not wired yet", errs.ErrNotWiredYet, http.StatusNotImplemented, "mechops.not_wired"},
 		{"stale version", biz.ErrStaleVersion, http.StatusConflict, "mechops.stale_version"},
+		// S0 / FR-101: two 409s that must not collapse onto mechops.conflict,
+		// because the client branches on them ("register a contract" vs
+		// "pick another version").
+		{"no contract", biz.ErrNoContract, http.StatusConflict, "mechops.no_contract"},
+		{"contract conflict", biz.ErrContractConflict, http.StatusConflict, "mechops.contract_conflict"},
 		{"unknown", errors.New("connection reset by peer"), http.StatusInternalServerError, "mechops.internal"},
 
 		// Wrapped forms: this is how biz/mechops surfaces every one of the
@@ -50,6 +55,10 @@ func TestMapErrorTable(t *testing.T) {
 		{"wrapped edge offline", fmt.Errorf("%w: edge 3 unreachable", errs.ErrEdgeOffline), http.StatusServiceUnavailable, "mechops.dependency_unavailable"},
 		{"wrapped not wired", fmt.Errorf("%w: mechops.not_wired", errs.ErrNotWiredYet), http.StatusNotImplemented, "mechops.not_wired"},
 		{"wrapped stale version", fmt.Errorf("update resource: %w", biz.ErrStaleVersion), http.StatusConflict, "mechops.stale_version"},
+		// The shape biz actually returns: both %w (the conflict status) and the
+		// slug sentinel must survive the wrap for mapError to see them.
+		{"wrapped no contract", fmt.Errorf("%w: %w: no active data contract", errs.ErrConflict, biz.ErrNoContract), http.StatusConflict, "mechops.no_contract"},
+		{"wrapped contract conflict", fmt.Errorf("%w: %w: duplicate tuple", errs.ErrConflict, biz.ErrContractConflict), http.StatusConflict, "mechops.contract_conflict"},
 	}
 
 	for _, tc := range cases {
@@ -65,16 +74,23 @@ func TestMapErrorTable(t *testing.T) {
 	}
 }
 
-// TestMapErrorTenDistinctCodes freezes the count: the union of every branch's
-// output must be exactly these ten literals. Adding an eleventh code, or letting
-// two sentinels drift onto the same code by accident, has to be a deliberate
-// change to this list.
-func TestMapErrorTenDistinctCodes(t *testing.T) {
+// TestMapErrorDistinctCodes freezes the count: the union of every branch's
+// output must be exactly these twelve literals. Adding a thirteenth code, or
+// letting two sentinels drift onto the same code by accident, has to be a
+// deliberate change to this list.
+//
+// The two S0 codes were added here (not only in the companion
+// s0_maperror_codes_test.go) because this is the test whose docstring claims to
+// enumerate the table: without them it silently stopped covering the two
+// FR-101 branches (QA S0-R2).
+func TestMapErrorDistinctCodes(t *testing.T) {
 	want := []string{
 		"mechops.unauthenticated",
 		"mechops.forbidden",
 		"mechops.not_found",
 		"mechops.conflict",
+		"mechops.no_contract",
+		"mechops.contract_conflict",
 		"mechops.invalid_argument",
 		"mechops.rate_limited",
 		"mechops.dependency_unavailable",
@@ -90,6 +106,7 @@ func TestMapErrorTenDistinctCodes(t *testing.T) {
 		errs.ErrNotFound, errs.ErrConflict, errs.ErrInvalid,
 		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
 		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
+		biz.ErrNoContract, biz.ErrContractConflict,
 		errors.New("boom"),
 	}
 	seen := map[string]struct{}{}
@@ -109,8 +126,8 @@ func TestMapErrorTenDistinctCodes(t *testing.T) {
 	sortedWant := append([]string(nil), want...)
 	sort.Strings(sortedWant)
 
-	if len(got) != 10 {
-		t.Fatalf("distinct codes = %d (%v), want 10", len(got), got)
+	if len(got) != 12 {
+		t.Fatalf("distinct codes = %d (%v), want 12", len(got), got)
 	}
 	if strings.Join(got, ",") != strings.Join(sortedWant, ",") {
 		t.Fatalf("codes = %v\nwant %v", got, sortedWant)
@@ -125,6 +142,7 @@ func TestMapErrorRetiredCodesAreGone(t *testing.T) {
 		"mechops.edge_offline",       // renamed to mechops.dependency_unavailable (HLD 6.5 / SRS 5.3)
 		"mechops.target_unreachable", // never part of the 10-code table
 		"mechops.not-wired",          // hyphen spelling retired in favour of not_wired
+		"mechops.no-contract",        // S0 code is snake_case like the rest
 	}
 
 	inputs := []error{
@@ -133,6 +151,7 @@ func TestMapErrorRetiredCodesAreGone(t *testing.T) {
 		errs.ErrNotFound, errs.ErrConflict, errs.ErrInvalid,
 		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
 		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
+		biz.ErrNoContract, biz.ErrContractConflict,
 		errors.New("boom"),
 	}
 	codePattern := regexp.MustCompile(`^mechops\.[a-z_]+$`)
