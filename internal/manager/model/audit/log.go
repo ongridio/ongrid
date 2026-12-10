@@ -128,6 +128,7 @@ const (
 	ActionMechopsFAConfirm               = auditctx.ActionMechopsFAConfirm
 	ActionMechopsFAMemberAdd             = auditctx.ActionMechopsFAMemberAdd
 	ActionMechopsFAMemberRemove          = auditctx.ActionMechopsFAMemberRemove
+	ActionMechopsFAInstantiate           = auditctx.ActionMechopsFAInstantiate
 	ActionMechopsLedgerCheckCreate       = auditctx.ActionMechopsLedgerCheckCreate
 	ActionMechopsLedgerCheckItem         = auditctx.ActionMechopsLedgerCheckItem
 	ActionMechopsLedgerCheckSubmit       = auditctx.ActionMechopsLedgerCheckSubmit

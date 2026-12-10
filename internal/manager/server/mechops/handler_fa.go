@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/go-chi/chi/v5"
+
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
@@ -21,12 +23,15 @@ import (
 // PATCH  /fa/{id}                 改建模参数（不改 state：状态归 T-12/T-13）
 // DELETE /fa/{id}                 删除（仍有子功能体时 409）
 // GET    /fa/{id}/members         成员列表
-// POST   /fa/{id}/members         加成员（1~50、节点型挂资源 400、重复 409）
+// POST   /fa/{id}/members         加成员（1~50、节点已由子 FA 组成时挂资源 400、重复 409）
 // DELETE /fa/{id}/members/{rid}   去成员（最后 1 个不可删）
 // POST   /fa/{id}/confirm         现场确认（无成员 / min_required 越界 400）
 //
-// 模板相关端点（GET /fa/templates、POST /fa/templates/{code}/instantiate）属 T-06：
-// 18 类模板还没播种，先挂一个永远返回空列表的端点只会让前端以为"模板为空"。
+// GET  /fa/templates                      18 类模板目录（PRD 附录 B），可按 pattern 过滤
+// POST /fa/templates/{code}/instantiate   用模板建实例（可选直接绑设备）
+//
+// 模板是代码资产、不是表（见 model/mechops/fa_template.go），所以这里的两条
+// 端点是纯读 + 一次正常的建模写入，没有模板 CRUD。
 // ---------------------------------------------------------------------------
 
 func (h *Handler) listFA(w http.ResponseWriter, r *http.Request) {
@@ -264,4 +269,51 @@ func intParam(raw string) (int, error) {
 		return 0, errors.Join(errs.ErrInvalid, errors.New("invalid integer parameter"))
 	}
 	return v, nil
+}
+
+// ---------------------------------------------------------------------------
+// 功能体模板（FR-104 / PRD 附录 B）
+// ---------------------------------------------------------------------------
+
+func (h *Handler) listFaTemplates(w http.ResponseWriter, r *http.Request) {
+	items, err := h.svc.Domain().ListFaTemplates(r.Context(), r.URL.Query().Get("pattern"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, int64(len(items)))
+}
+
+func (h *Handler) getFaTemplate(w http.ResponseWriter, r *http.Request) {
+	out, err := h.svc.Domain().GetFaTemplate(r.Context(), chi.URLParam(r, "code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) instantiateFaTemplate(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	code := chi.URLParam(r, "code")
+	var in biz.InstantiateFaInput
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().InstantiateFaTemplate(r.Context(), sc, code, &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsFAInstantiate, out.FunctionalAsset.FaCode, code,
+		map[string]any{
+			"template_code": code, "fa_id": out.FunctionalAsset.ID,
+			"members_bound": len(out.Members), "missing_required": out.MissingRequired,
+		})
+	writeJSON(w, http.StatusOK, out)
 }

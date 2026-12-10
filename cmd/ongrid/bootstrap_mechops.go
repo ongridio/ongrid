@@ -123,6 +123,7 @@ func bootstrapMechOps(
 		// so wiring is a matter of handing it over once per interface.
 		Contracts:  repo,
 		FA:         repo,
+		Ledger:     repo,
 		Audit:      repo,
 		IAM:        iamAdapter,
 		Metrics:    newMetricAdapter(telemetry.promQueryClient),

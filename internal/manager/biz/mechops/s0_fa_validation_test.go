@@ -56,13 +56,41 @@ func TestT05FourAcceptanceReverseCasesExist(t *testing.T) {
 		}
 	})
 
-	t.Run("节点型挂资源", func(t *testing.T) {
-		fa := mustCreateFA(t, h, "FA-NODE", mechops.FaPatternNode, 1)
-		res := h.resources.add(&mechops.Resource{
-			ResourceCode: "CAM-NODE", ResourceType: "camera", SiteID: 1, Dom: "dom-a",
+	// D-04 裁决后的口径：**子节点优先是 FA，但同一节点不得既挂子 FA 又挂设备**。
+	// 原用例断言「节点型一律拒设备」，那是 T-05 期对 FR-104 规则 3 的过度收窄：
+	// PRD 附录 B 有 7 类节点型模板（收费站/视频点/事件检测点/情报板/通信站/
+	// 网络节点/变电所）的必需成员本来就是台账设备，一律拒绝会让这些模板无法建模。
+	// 规则 3 真正要防的是「隧道直接挂 200 台设备导致权重失真」，所以改成组合互斥：
+	// 空节点可先挂设备或先挂子 FA，一旦选了其中一类，另一类就被锁死。
+	t.Run("节点型成员组合互斥", func(t *testing.T) {
+		// ① 空节点挂 1 台设备 → 成功（附录 B 那 7 类模板的必经路径）
+		deviceNode := mustCreateFA(t, h, "FA-NODE-DEV", mechops.FaPatternNode, 1)
+		dev := h.resources.add(&mechops.Resource{
+			ResourceCode: "CAM-NODE-DEV", ResourceType: "camera", SiteID: 1, Dom: "dom-a",
 		}, "")
-		if _, err := h.svc.AddFAMember(ctx, superScope(), fa.ID, &mechops.FaMember{ResourceID: res.ID}); !errors.Is(err, errs.ErrInvalid) {
-			t.Fatalf("err = %v, want invalid_argument（节点型只挂子功能体）", err)
+		if _, err := h.svc.AddFAMember(ctx, superScope(), deviceNode.ID, &mechops.FaMember{ResourceID: dev.ID}); err != nil {
+			t.Fatalf("空节点挂设备应成功（D-04），got %v", err)
+		}
+		// ② 该节点再挂子 FA → 400：一个节点不能既是设备组成又是功能体组成
+		if _, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
+			FaCode: "FA-NODE-DEV-CHILD", FaType: "segment", Pattern: mechops.FaPatternSegment,
+			FaLevel: 2, ParentFaID: &deviceNode.ID, SiteID: 1, MinRequired: 1,
+		}); !errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("已有设备成员的节点再挂子 FA：err = %v, want invalid_argument", err)
+		}
+		// ③ 另起一个节点先挂子 FA → 成功；再挂设备 → 400（规则 3 的原始情形）
+		faNode := mustCreateFA(t, h, "FA-NODE-FA", mechops.FaPatternNode, 1)
+		if _, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
+			FaCode: "FA-NODE-FA-CHILD", FaType: "segment", Pattern: mechops.FaPatternSegment,
+			FaLevel: 2, ParentFaID: &faNode.ID, SiteID: 1, MinRequired: 1,
+		}); err != nil {
+			t.Fatalf("空节点挂子 FA 应成功：%v", err)
+		}
+		orphan := h.resources.add(&mechops.Resource{
+			ResourceCode: "CAM-NODE-FA", ResourceType: "camera", SiteID: 1, Dom: "dom-a",
+		}, "")
+		if _, err := h.svc.AddFAMember(ctx, superScope(), faNode.ID, &mechops.FaMember{ResourceID: orphan.ID}); !errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("已由子 FA 组成的节点再挂设备：err = %v, want invalid_argument", err)
 		}
 	})
 

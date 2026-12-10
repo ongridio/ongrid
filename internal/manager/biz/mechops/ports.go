@@ -193,6 +193,54 @@ type FaRepo interface {
 	FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, error)
 }
 
+// LedgerRepo owns mechops_ledger_checks / mechops_ledger_check_items (FR-107).
+//
+// Sampling is computed in the use case (it needs the deterministic seed
+// algorithm in one testable place); the repo only supplies the candidate rows
+// and stores the result.
+type LedgerRepo interface {
+	// SamplingCandidates returns every asset eligible for sampling: not
+	// deleted, not retired, inside the caller's domains. Ordered by id so the
+	// use case's seeded shuffle is the only source of randomness.
+	SamplingCandidates(ctx context.Context, domains []string) ([]SamplingCandidate, error)
+	CreateCheck(ctx context.Context, c *mechops.LedgerCheck, items []*mechops.LedgerCheckItem) error
+	GetCheck(ctx context.Context, id uint64) (*mechops.LedgerCheck, error)
+	GetCheckByCode(ctx context.Context, code string) (*mechops.LedgerCheck, error)
+	ListChecks(ctx context.Context, p Page, period, state string, domains []string) ([]*mechops.LedgerCheck, int64, error)
+	ListItems(ctx context.Context, checkID uint64) ([]*mechops.LedgerCheckItem, error)
+	GetItem(ctx context.Context, checkID, itemID uint64) (*mechops.LedgerCheckItem, error)
+	UpdateItem(ctx context.Context, item *mechops.LedgerCheckItem) error
+	// SubmitCheck is the lock: it refuses to rewrite a row that is already
+	// submitted (the WHERE clause carries state='draft'), so two concurrent
+	// submits cannot both "win".
+	SubmitCheck(ctx context.Context, c *mechops.LedgerCheck) error
+	// CountItemsByResult returns (result → count) for one check; the accuracy
+	// denominator is derived from it (correct + wrong, pending excluded).
+	CountItemsByResult(ctx context.Context, checkID uint64) (map[string]int64, error)
+	// CountItemsInDomains counts a check's items whose resource sits inside the
+	// given domains — one query instead of a per-item lookup.
+	CountItemsInDomains(ctx context.Context, checkID uint64, domains []string) (int64, error)
+}
+
+// SamplingCandidate is the slim projection the sampler needs. It carries the
+// stratum keys (resource_type × section_code) and nothing else heavy.
+type SamplingCandidate struct {
+	ResourceID   uint64
+	ResourceCode string
+	ResourceType string
+	SectionCode  string
+	SiteCode     string
+	Dom          string
+}
+
+// LedgerQuery is the whitelisted filter set of GET /ledger-checks.
+type LedgerQuery struct {
+	Page
+	Domains []string
+	Period  string
+	State   string
+}
+
 // FaQuery is the whitelisted filter set of GET /fa.
 type FaQuery struct {
 	Page

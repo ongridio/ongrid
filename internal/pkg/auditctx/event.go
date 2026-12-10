@@ -157,6 +157,7 @@ const (
 	ActionMechopsFAConfirm         = "mechops_functional_asset_confirm"
 	ActionMechopsFAMemberAdd       = "mechops_functional_asset_member_add"
 	ActionMechopsFAMemberRemove    = "mechops_functional_asset_member_remove"
+	ActionMechopsFAInstantiate     = "mechops_functional_asset_instantiate"
 	ActionMechopsLedgerCheckCreate = "mechops_ledger_check_create"
 	ActionMechopsLedgerCheckItem   = "mechops_ledger_check_item_update"
 	ActionMechopsLedgerCheckSubmit = "mechops_ledger_check_submit"

@@ -145,8 +145,10 @@ func newHarnessWithConfig(tb testing.TB, opts fixtures.Options, cfg bizmechops.C
 		Views:     repo,
 		// S0: FR-101 契约（采集准入门禁）与 FR-104 功能体也走同一个 store.Repo。
 		// 不接的话 /fa/* 与契约门禁在验收栈里是"未装配"，断言会静默跳过。
-		Contracts:  repo,
-		FA:         repo,
+		Contracts: repo,
+		FA:        repo,
+		// S0b / FR-107: the ledger sampling endpoints go through the same repo.
+		Ledger:     repo,
 		Audit:      repo,
 		IAM:        iam,
 		Metrics:    metrics,
@@ -204,8 +206,10 @@ func (h *harness) newDomainOnSameDB(cfg bizmechops.Config) *bizmechops.Service {
 		// the first one. Without them a "restart then re-check the gate" case
 		// would pass for the wrong reason (the gate would be unwired, and the
 		// gate is now fail-closed).
-		Contracts:  repo,
-		FA:         repo,
+		Contracts: repo,
+		FA:        repo,
+		// S0b / FR-107: the ledger sampling endpoints go through the same repo.
+		Ledger:     repo,
 		Audit:      repo,
 		IAM:        h.IAM,
 		Metrics:    h.Metrics,

@@ -19,7 +19,8 @@ import (
 //
 //  1. 先定模式再定成员 —— pattern 决定状态算法，成员只填角色/权重；
 //  2. 必需件与冗余件分开 —— required / redundant / optional 三态；
-//  3. 节点型不直接挂设备 —— pattern=node 的功能体只挂子功能体；
+//  3. 节点型的组成互斥（D-04）—— 子节点优先是 FA；同一节点不得既挂子 FA
+//     又挂设备。空节点可先挂设备或先挂子 FA，选定一类后另一类即锁死；
 //  4. 模板不等于实例 —— 实例必须现场确认（confirmed_at）才生效。
 //
 // 成员数量 1~50、min_required 必填、同 FA 内 resource_id 不重复 三条在这里和
@@ -213,6 +214,19 @@ func (s *Service) checkFAParent(ctx context.Context, sc Scope, in *mechops.Funct
 	if parent.Dom != in.Dom {
 		return invalid("parent %s belongs to another domain", parent.FaCode)
 	}
+	// The reverse half of D-04: a node that already holds ledger devices must not
+	// later gain child functional assets. One node is either device-composed or
+	// FA-composed — mixing both makes the parent's weight meaningless (one
+	// "member" is a device, another is a whole segment).
+	members, err := s.dep.FA.CountMembers(ctx, parent.ID)
+	if err != nil {
+		return err
+	}
+	if members > 0 {
+		return invalid(
+			"parent %s already holds %d device member(s); a node cannot hold both device members and child functional assets",
+			parent.FaCode, members)
+	}
 	return nil
 }
 
@@ -238,7 +252,12 @@ func (s *Service) UpdateFA(ctx context.Context, sc Scope, id uint64, patch *mech
 		if !mechops.IsValidFaPattern(patch.Pattern) {
 			return nil, invalid("pattern must be one of %v", mechops.AllFaPatterns())
 		}
-		cur.Pattern = patch.Pattern
+		if patch.Pattern != cur.Pattern {
+			if err := s.recheckPatternChange(ctx, cur, patch.Pattern); err != nil {
+				return nil, err
+			}
+			cur.Pattern = patch.Pattern
+		}
 	}
 	if patch.RedundancyMode != "" {
 		if !mechops.IsValidFaRedundancy(patch.RedundancyMode) {
@@ -343,7 +362,9 @@ func (s *Service) ListFAMembers(ctx context.Context, sc Scope, faID uint64) ([]*
 // AddFAMember binds one ledger resource to a functional asset.
 //
 // Enforced here (and again by uk_fa_member in the database):
-//   - node-pattern FA takes child FAs, never resources (400);
+//   - a node-pattern FA is device-composed OR child-FA-composed, never both:
+//     a node already holding child FAs rejects devices (400), and a node already
+//     holding device members rejects further child FAs (400);
 //   - the resource must exist and live in the FA's domain (400);
 //   - member_role is one of the three roles, redundant needs a group (400);
 //   - the same resource may not appear twice in one FA (409);
@@ -359,8 +380,22 @@ func (s *Service) AddFAMember(ctx context.Context, sc Scope, faID uint64, in *me
 	if err := requireDomain(sc, fa.Dom); err != nil {
 		return nil, err
 	}
+	// FR-104 规则 3 按 D-04 的裁决执行：**子节点优先是 FA，但同一节点不得既挂
+	// 子 FA 又挂设备**。因此只有在"这个节点已经由子功能体组成"时才拒绝设备成员；
+	// 空节点允许先挂设备（PRD 附录 B 有 7 类节点型模板的必需成员就是台账设备：
+	// 收费站 / 视频点 / 事件检测点 / 情报板 / 通信站 / 网络节点 / 变电所）。
+	//
+	// 规则 3 原本要防的"隧道直接挂 200 台设备"仍然成立：隧道模板是 child_fa
+	// 策略，实例化时先挂子 FA，之后再挂设备就会命中下面的分支（错误码与文案
+	// 保持不变，前端已依赖）。
 	if fa.Pattern == mechops.FaPatternNode {
-		return nil, invalid("node-pattern functional asset %s takes child functional assets, not resources", fa.FaCode)
+		children, err := s.dep.FA.CountChildFAs(ctx, fa.ID)
+		if err != nil {
+			return nil, err
+		}
+		if children > 0 {
+			return nil, invalid("node-pattern functional asset %s takes child functional assets, not resources", fa.FaCode)
+		}
 	}
 	if in.ResourceID == 0 {
 		return nil, invalid("resource_id is required")
@@ -453,6 +488,35 @@ func (s *Service) RemoveFAMember(ctx context.Context, sc Scope, faID, resourceID
 	return s.dep.FA.DeleteMember(ctx, faID, resourceID)
 }
 
+// recheckPatternChange enforces the composition invariant when a PATCH flips
+// the pattern (QA F-2).
+//
+// Without it the node rule is bypassable in one step: a node that already holds
+// child FAs could be flipped to channel, and from then on AddFAMember sees
+// "not a node" and happily binds ledger devices — producing a non-node FA that
+// owns children AND devices, which is exactly what D-04 forbids.
+func (s *Service) recheckPatternChange(ctx context.Context, fa *mechops.FunctionalAsset, next string) error {
+	children, err := s.dep.FA.CountChildFAs(ctx, fa.ID)
+	if err != nil {
+		return err
+	}
+	if children > 0 && next != mechops.FaPatternNode {
+		return invalid(
+			"functional asset %s is composed of %d child functional asset(s) and cannot be turned into a %s; only a node may hold child functional assets",
+			fa.FaCode, children, next)
+	}
+	members, err := s.dep.FA.CountMembers(ctx, fa.ID)
+	if err != nil {
+		return err
+	}
+	if members > 0 && next == mechops.FaPatternNode {
+		return invalid(
+			"functional asset %s already holds %d device member(s); a node cannot hold both device members and child functional assets",
+			fa.FaCode, members)
+	}
+	return nil
+}
+
 // ConfirmFA marks the instance as field-confirmed (FR-104 现场确认后生效).
 //
 // Confirmation is the gate between "a drawing" and "a monitored service": it
@@ -473,13 +537,29 @@ func (s *Service) ConfirmFA(ctx context.Context, sc Scope, id uint64) (*mechops.
 	if err != nil {
 		return nil, err
 	}
-	if count < mechops.FaMemberMin {
+	// QA F-3: a node may be composed of child FAs instead of devices (D-04
+	// forbids holding both, so the two counts never overlap). Counting only
+	// fa_members made a fully assembled tunnel permanently unconfirmable —
+	// it could never enter state derivation or the availability denominator.
+	children := int64(0)
+	if fa.Pattern == mechops.FaPatternNode {
+		if children, err = s.dep.FA.CountChildFAs(ctx, id); err != nil {
+			return nil, err
+		}
+	}
+	total := count + children
+	if total < mechops.FaMemberMin {
+		if fa.Pattern == mechops.FaPatternNode {
+			return nil, invalid(
+				"functional asset %s has no component; add at least %d device member(s) or child functional asset(s) before confirming",
+				fa.FaCode, mechops.FaMemberMin)
+		}
 		return nil, invalid("functional asset %s has no member; add at least %d before confirming",
 			fa.FaCode, mechops.FaMemberMin)
 	}
-	if int64(fa.MinRequired) > count {
-		return nil, invalid("min_required %d exceeds the %d member(s) of %s",
-			fa.MinRequired, count, fa.FaCode)
+	if int64(fa.MinRequired) > total {
+		return nil, invalid("min_required %d exceeds the %d component(s) of %s",
+			fa.MinRequired, total, fa.FaCode)
 	}
 	now := time.Now()
 	fa.ConfirmedAt = &now

@@ -73,7 +73,10 @@ type Options struct {
 	Contracts ContractRepo
 	// FA owns mechops_functional_assets / mechops_fa_members (FR-104). nil = the
 	// FA use cases report not-wired; the ledger paths keep working.
-	FA         FaRepo
+	FA FaRepo
+	// Ledger owns mechops_ledger_checks / mechops_ledger_check_items (FR-107).
+	// nil = the ledger use cases report not-wired.
+	Ledger     LedgerRepo
 	Audit      AuditPort
 	IAM        IAMDomainPort
 	Metrics    MetricPort

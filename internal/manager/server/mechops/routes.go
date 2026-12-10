@@ -96,6 +96,18 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/fa/{id}/members", "mechops:fa:write", h.addFAMember)
 	h.r(r, "DELETE", "/fa/{id}/members/{resourceId}", "mechops:fa:write", h.removeFAMember)
 	h.r(r, "POST", "/fa/{id}/confirm", "mechops:fa:write", h.confirmFA)
+	// FR-104 模板（PRD 附录 B 的 18 类），只读目录 + 实例化。
+	h.r(r, "GET", "/fa/templates", "mechops:fa:list", h.listFaTemplates)
+	h.r(r, "GET", "/fa/templates/{code}", "mechops:fa:list", h.getFaTemplate)
+	h.r(r, "POST", "/fa/templates/{code}/instantiate", "mechops:fa:write", h.instantiateFaTemplate)
+
+	// A4. 台账质量抽检（FR-107）。读用 resources:list（抽检读的是台账），
+	// 写用 T-01 已登记的 ledger:write。
+	h.r(r, "GET", "/ledger-checks", "mechops:resources:list", h.listLedgerChecks)
+	h.r(r, "POST", "/ledger-checks", "mechops:ledger:write", h.createLedgerCheck)
+	h.r(r, "GET", "/ledger-checks/{id}", "mechops:resources:list", h.getLedgerCheck)
+	h.r(r, "PATCH", "/ledger-checks/{id}/items/{itemId}", "mechops:ledger:write", h.updateLedgerItem)
+	h.r(r, "POST", "/ledger-checks/{id}/submit", "mechops:ledger:write", h.submitLedgerCheck)
 
 	// B. collection
 	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)

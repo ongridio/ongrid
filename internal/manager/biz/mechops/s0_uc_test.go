@@ -287,21 +287,51 @@ func TestAddFAMemberRejectsDuplicate(t *testing.T) {
 	}
 }
 
-func TestAddFAMemberRejectsNodePattern(t *testing.T) {
+// TestNodePatternMembersAreMutuallyExclusive covers D-04: a node may be
+// device-composed OR functional-asset-composed, never both. The old blanket
+// "node takes no devices" rule was an over-reading of FR-104 rule 3 and blocked
+// the 7 device-composed node templates of PRD 附录 B.
+func TestNodePatternMembersAreMutuallyExclusive(t *testing.T) {
 	h := newS0Service(t)
 	ctx := context.Background()
-	fa, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
-		FaCode: "FA-TUNNEL", FaType: "tunnel", Pattern: mechops.FaPatternNode, SiteID: 1, MinRequired: 1,
+
+	// Device-composed node: a device binds fine, then a child FA is refused.
+	deviceNode, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
+		FaCode: "FA-STATION", FaType: "toll_station", Pattern: mechops.FaPatternNode, SiteID: 1, MinRequired: 1,
 	})
 	if err != nil {
-		t.Fatalf("create fa: %v", err)
+		t.Fatalf("create device node: %v", err)
 	}
 	res := h.resources.add(&mechops.Resource{
 		ResourceCode: "CAM-11", Name: "c11", ResourceType: "camera", SiteID: 1, Dom: "dom-a",
 	}, "")
-	_, err = h.svc.AddFAMember(ctx, superScope(), fa.ID, &mechops.FaMember{ResourceID: res.ID})
+	if _, err := h.svc.AddFAMember(ctx, superScope(), deviceNode.ID, &mechops.FaMember{ResourceID: res.ID}); err != nil {
+		t.Fatalf("an empty node must accept a device (D-04): %v", err)
+	}
+	if _, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
+		FaCode: "FA-STATION-CHILD", FaType: "segment", Pattern: mechops.FaPatternSegment,
+		FaLevel: 2, ParentFaID: &deviceNode.ID, SiteID: 1, MinRequired: 1,
+	}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("child FA under a device-composed node: err = %v, want invalid_argument", err)
+	}
+
+	// FA-composed node: the mirror case — a child FA binds, then a device is refused
+	// with the original message the front end already depends on.
+	faNode, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
+		FaCode: "FA-TUNNEL", FaType: "tunnel", Pattern: mechops.FaPatternNode, SiteID: 1, MinRequired: 1,
+	})
+	if err != nil {
+		t.Fatalf("create fa node: %v", err)
+	}
+	if _, err := h.svc.CreateFA(ctx, superScope(), &mechops.FunctionalAsset{
+		FaCode: "FA-TUNNEL-SEG", FaType: "segment", Pattern: mechops.FaPatternSegment,
+		FaLevel: 2, ParentFaID: &faNode.ID, SiteID: 1, MinRequired: 1,
+	}); err != nil {
+		t.Fatalf("an empty node must accept a child FA: %v", err)
+	}
+	_, err = h.svc.AddFAMember(ctx, superScope(), faNode.ID, &mechops.FaMember{ResourceID: res.ID})
 	if !errors.Is(err, errs.ErrInvalid) {
-		t.Fatalf("err = %v, want invalid_argument (节点型只挂子功能体)", err)
+		t.Fatalf("err = %v, want invalid_argument (节点型已由子功能体组成，不再挂设备)", err)
 	}
 }
 

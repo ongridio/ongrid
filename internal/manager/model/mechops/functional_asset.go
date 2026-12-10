@@ -22,8 +22,9 @@ const (
 	FaPatternChannel = "channel"
 	// FaPatternSegment 区段型：一段区段（隧道照明段、通风段）。
 	FaPatternSegment = "segment"
-	// FaPatternNode 节点型：只挂子功能体的层级节点（隧道 → 照明段/通风段），
-	// 不允许直接挂资源成员。
+	// FaPatternNode 节点型：层级节点（隧道 → 照明段/通风段）。子节点优先是 FA；
+	// 同一节点不得既挂子 FA 又挂设备（D-04）—— 空节点可先挂设备或先挂子 FA，
+	// 选定一类后另一类即锁死。
 	FaPatternNode = "node"
 	// FaPatternSystem 系统型：一组对等服务（双 RSU、双中心服务器）。
 	FaPatternSystem = "system"
