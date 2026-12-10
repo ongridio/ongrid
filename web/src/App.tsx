@@ -58,6 +58,8 @@ const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
 const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
 const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
 const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
+const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
+const MeChOpsLedgerCheckPage = lazy(() => import('@/pages/mechops/LedgerCheck'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -202,6 +204,8 @@ export default function App() {
         <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
         <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
         <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
+        <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
+        <Route path="/mechops/ledger-checks" element={<MeChOpsLedgerCheckPage />} />
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
             unified page; the operator picks the type chip themselves. */}

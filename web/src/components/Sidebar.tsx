@@ -38,6 +38,8 @@ import {
   Network,
   PinOff,
   Settings2,
+  FileSignature,
+  ClipboardCheck,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { OngridLogo } from './OngridLogo';
@@ -303,11 +305,15 @@ export function Sidebar() {
     { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('站点管理', 'Sites') },
     { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
     { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
+    // 契约是「类型 → 采集」之间的准入层：没有在用契约，非 ICMP 采集会被 409 挡住，
+    // 所以它紧跟类型目录、排在采集配置之前。
+    { key: 'mechops-contracts', to: '/mechops/contracts', icon: FileSignature, label: tr('数据契约', 'Data contracts') },
     { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集配置', 'Collection') },
     { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警中心', 'MechOps alerts') },
     { key: 'mechops-rules', to: '/mechops/rules', icon: ListChecks, label: tr('告警规则', 'Alert rules') },
     { key: 'mechops-diagnosis', to: '/mechops/diagnosis', icon: Share2, label: tr('故障定位', 'Diagnosis') },
     { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
+    { key: 'mechops-ledger-checks', to: '/mechops/ledger-checks', icon: ClipboardCheck, label: tr('台账抽检', 'Ledger checks') },
     { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
     { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },
   ].filter((item) => menuCanRead(mechopsView, item.to));

@@ -668,6 +668,12 @@ export const ALLOWED_PROTOCOLS: Record<string, string[]> = {
   tunnel_device: ['modbus_tcp', 'serial_drycontact', 'snmp'],
   network_device: ['snmp', 'icmp'],
   datacenter_env: ['modbus_tcp', 'snmp', 'serial_drycontact'],
+  // T-02 added these four to the backend allow-list; the SPA mirror was behind,
+  // which left the contract form with an empty protocol picker for them.
+  lane_device: ['modbus_tcp', 'snmp', 'icmp'],
+  gantry_device: ['snmp', 'http_probe', 'icmp'],
+  power_device: ['modbus_tcp', 'snmp', 'serial_drycontact'],
+  service_area_device: ['snmp', 'http_probe', 'icmp'],
 };
 
 // maxImportRows mirrors maxImportRows in biz/mechops/resource_uc.go (FR-104).
@@ -747,3 +753,130 @@ export const SUBTYPE_LABELS: Record<string, [string, string]> = {
   smoke: ['烟感', 'Smoke'],
   power_distribution: ['配电', 'Power distribution'],
 };
+
+// ---------------------------------------------------------------------------
+// 数据契约（FR-101 / T-03）
+//
+// 契约把「一类设备 + 一个厂商型号 + 一个协议」的接入方式固定下来：点表模板、
+// 状态映射、3 条冒烟用例、owner、版本、适用固件。唯一键是
+// (resource_type, vendor, model, version)，重复时后端返回 409
+// mechops.contract_conflict，contract_code 重复也是同一个码。
+// ---------------------------------------------------------------------------
+export type ContractTestCase = { name: string; input: string; expected: string };
+
+export type DataContract = {
+  id: number;
+  contract_code: string;
+  resource_type: string;
+  vendor: string;
+  model: string;
+  protocol: string;
+  point_table_template_json: string;
+  state_mapping_json: string;
+  test_cases_json: string;
+  firmware_range: string;
+  version: number;
+  owner: string;
+  status: 'draft' | 'active' | 'retired';
+  created_at?: string;
+  updated_at?: string;
+};
+
+export type ContractTestResult = {
+  valid: boolean;
+  problems: string[];
+  cases: { name: string; passed: boolean; detail?: string }[];
+  activated: boolean;
+  contract?: DataContract;
+};
+
+/** CONTRACT_STATUS_LABELS mirrors the backend's 3-state contract lifecycle. */
+export const CONTRACT_STATUS_LABELS: Record<string, [string, string]> = {
+  draft: ['草稿', 'Draft'],
+  active: ['在用', 'Active'],
+  retired: ['停用', 'Retired'],
+};
+
+export const listDataContracts = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<DataContract>>('GET', `${base}/data-contracts${qs(p)}`);
+export const getDataContract = (id: number) => request<DataContract>('GET', `${base}/data-contracts/${id}`);
+export const createDataContract = (body: Partial<DataContract>) =>
+  request<DataContract>('POST', `${base}/data-contracts`, body);
+export const updateDataContract = (id: number, body: Partial<DataContract>) =>
+  request<DataContract>('PATCH', `${base}/data-contracts/${id}`, body);
+export const testDataContract = (id: number, body: { cases: { name: string; passed: boolean; detail?: string }[]; activate?: boolean }) =>
+  request<ContractTestResult>('POST', `${base}/data-contracts/${id}/test`, body);
+
+// ---------------------------------------------------------------------------
+// 台账质量抽检（FR-107 / T-07 + T-08）
+//
+// 抽样键是「类型 × 管理中心」，每层 30 条、单次 ≤300，同 random_seed 复现同一批；
+// 准确率 = 正确 ÷ 已判定（未判定不进分母）。提交后整单只读；存在未关闭整改单时
+// 提交返回 409。
+// ---------------------------------------------------------------------------
+export type LedgerCheckItemResult = 'pending' | 'correct' | 'wrong';
+
+export type LedgerCheckItem = {
+  id: number;
+  check_id: number;
+  resource_id: number;
+  stratum: string;
+  result: LedgerCheckItemResult;
+  error_type: string;
+  note: string;
+  order_id?: number;
+};
+
+export type LedgerAccuracy = {
+  correct: number;
+  wrong: number;
+  pending: number;
+  decided: number;
+  accuracy: number;
+  accuracy_set: boolean;
+};
+
+export type LedgerCheck = {
+  id: number;
+  check_code: string;
+  period: string;
+  random_seed: number;
+  state: 'draft' | 'submitted';
+  accuracy?: number;
+  submitted_at?: string;
+  created_by?: number;
+  created_at?: string;
+};
+
+export type LedgerCheckDetail = {
+  check: LedgerCheck;
+  items: LedgerCheckItem[];
+  accuracy: LedgerAccuracy;
+};
+
+/** LEDGER_ERROR_LABELS is the closed 6-class error taxonomy of FR-107. */
+export const LEDGER_ERROR_LABELS: Record<string, [string, string]> = {
+  missing: ['台账缺失（现场有、账上没有）', 'Missing from ledger'],
+  extra: ['台账多余（账上有、现场没有）', 'Not present in the field'],
+  field_wrong: ['字段错误（IP/序列号/型号）', 'Wrong field value'],
+  location_wrong: ['位置错误（点位/桩号/车道）', 'Wrong location'],
+  type_wrong: ['类型错误（类型/子类型归错）', 'Wrong type'],
+  retired_present: ['退役未销账（已拆仍在役）', 'Retired but still listed'],
+};
+
+export const listLedgerChecks = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<LedgerCheck>>('GET', `${base}/ledger-checks${qs(p)}`);
+export const createLedgerCheck = (body: { period?: string; random_seed?: number; check_code?: string }) =>
+  request<LedgerCheckDetail>('POST', `${base}/ledger-checks`, body);
+export const getLedgerCheck = (id: number) =>
+  request<LedgerCheckDetail>('GET', `${base}/ledger-checks/${id}`);
+export const updateLedgerItem = (checkId: number, itemId: number, body: {
+  result?: LedgerCheckItemResult;
+  error_type?: string;
+  note?: string;
+  order_id?: number;
+  create_order?: boolean;
+  remediation_title?: string;
+}) => request<LedgerCheckItem>('PATCH', `${base}/ledger-checks/${checkId}/items/${itemId}`, body);
+export const submitLedgerCheck = (id: number) =>
+  request<LedgerCheckDetail>('POST', `${base}/ledger-checks/${id}/submit`);
