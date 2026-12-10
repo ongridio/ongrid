@@ -91,11 +91,26 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	tunnel, err := bootstrapTunnel(rootCtx, cfg, log, &cleanup, storage, iam, devices, alerts, telemetry)
+	mechops, err := bootstrapMechOps(rootCtx, cfg, log, reg, storage, iam, alerts, telemetry, devices, notifyRouter)
+	if err != nil {
+		return err
+	}
+	tunnel, err := bootstrapTunnel(rootCtx, cfg, log, &cleanup, storage, iam, devices, alerts, telemetry, mechops)
 	if err != nil {
 		return err
 	}
 	aiops := bootstrapAIOps(cfg, log, notifyRouter, storage, settings, models, devices, alerts, telemetry, tunnel)
+	// #59 EP-6 action skills: the skill service is owned by aiops, which is
+	// assembled after mechops (aiops needs tunnel, tunnel needs mechops), so
+	// the port is attached here instead of inside bootstrapMechOps.
+	//
+	// Guarded: bootstrapMechOps returns an empty module when
+	// ONGRID_MECHOPS_ENABLED=false, so domainSvc is nil in the default
+	// configuration. Calling the setter unconditionally dereferences the nil
+	// receiver and panics at boot (hit on the 10.7.30.47 rollout).
+	if mechops.domainSvc != nil {
+		mechops.domainSvc.SetSkillPort(newSkillAdapter(aiops.skillSvc))
+	}
 	knowledge := bootstrapKnowledge(rootCtx, cfg, log, storage, settings, telemetry, aiops)
 	runtime := bootstrapRuntime(rootCtx, cfg, log, reg, tracing, models, devices, telemetry, tunnel, aiops, settings)
 	automation := bootstrapAutomation(rootCtx, cfg, log, reg, notifyRouter, &cleanup, storage, settings, models, alerts, telemetry, aiops, runtime)
@@ -106,11 +121,11 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	http, err := buildHTTPServers(cfg, log, reg, iam, settings, devices, telemetry, tunnel, aiops, runtime, imbridge, automation, system, extensions, external)
+	http, err := buildHTTPServers(cfg, log, reg, iam, settings, devices, telemetry, tunnel, aiops, runtime, imbridge, automation, system, extensions, external, mechops)
 	if err != nil {
 		return err
 	}
-	return runWorkers(rootCtx, cfg, log, notifyRouter, storage, settings, devices, alerts, telemetry, aiops, runtime, automation, http, external)
+	return runWorkers(rootCtx, cfg, log, notifyRouter, storage, settings, devices, alerts, telemetry, aiops, runtime, automation, http, external, mechops)
 }
 
 // startupCleanup preserves the original reverse shutdown order.

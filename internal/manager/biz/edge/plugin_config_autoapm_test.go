@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	model "github.com/ongridio/ongrid/internal/manager/model/edge"
 	"github.com/ongridio/ongrid/internal/pkg/autoapm"
+	"strings"
 	"testing"
 )
 
@@ -105,6 +107,46 @@ func TestAutoAPMEnvironmentInheritanceAndSavedOptions(t *testing.T) {
 	}
 	if len(options.Environments) != 3 || options.Environments[1] != "production" {
 		t.Fatalf("cluster environments should remain reusable: %+v", options)
+	}
+}
+
+// multiSpecRepo returns hand-written specs so one test can represent several
+// devices, which the single-row fake cannot.
+type multiSpecRepo struct {
+	PluginConfigRepo
+	specs []string
+}
+
+func (r multiSpecRepo) ListAutoAPMSpecs(context.Context) ([]string, error) { return r.specs, nil }
+
+func TestAutoAPMOptionsCountsServiceNamesPerHost(t *testing.T) {
+	ctx := context.Background()
+	repo := multiSpecRepo{specs: []string{
+		`{"targets":[{"executable":"/usr/bin/java","port":8080,"service_name":"java-8080"},{"executable":"/opt/order","port":9000,"service_name":"order-api"}]}`,
+		`{"targets":[{"executable":"/usr/bin/java","port":8080,"service_name":"java-8080"}]}`,
+		`{"targets":[{"executable":"/usr/bin/java","port":8080,"service_name":"java-8080"},{"executable":"/usr/bin/java","port":8081,"service_name":"java-8080"}]}`,
+		`{"targets":[{"executable":"/opt/blank","port":7000,"service_name":""}]}`,
+		`{"environment":"production","kubernetes":{"rules":[{"namespace":"kube-system"}]}}`,
+	}}
+	uc := NewPluginConfigUC(repo, nil, fakeEndpointResolver{}, nil)
+	options, err := uc.AutoAPMOptions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three devices use java-8080; the third one has two such targets but is
+	// still a single host, so the count must stay 3 rather than 4.
+	if options.ServiceNames["java-8080"] != 3 {
+		t.Fatalf("java-8080 hosts = %d, want 3", options.ServiceNames["java-8080"])
+	}
+	if options.ServiceNames["order-api"] != 1 {
+		t.Fatalf("order-api hosts = %d, want 1", options.ServiceNames["order-api"])
+	}
+	// Names already reused across hosts are the ones worth warning about.
+	if _, ok := options.ServiceNames[""]; ok {
+		t.Fatal("empty service name must not be counted")
+	}
+	if len(options.ServiceNames) != 2 {
+		t.Fatalf("service names = %+v, want only java-8080 and order-api", options.ServiceNames)
 	}
 }
 
@@ -279,5 +321,34 @@ func TestKubernetesTelemetryIdentityIsManagerOwned(t *testing.T) {
 		if snapshot.Configs["logs"].Spec["cluster_id"] != "132" {
 			t.Fatal("container logs lost their existing unified identity")
 		}
+	}
+}
+
+// TestAutoAPMRejectsSpecLargerThanTheStorageColumn proves the byte guard is wired
+// into the write path: spec_json is MySQL TEXT, so an oversized spec must fail
+// here with a fixable error instead of reaching the database as Error 1406.
+func TestAutoAPMRejectsSpecLargerThanTheStorageColumn(t *testing.T) {
+	ctx := context.Background()
+	uc := NewPluginConfigUC(newFakePluginConfigRepo(), nil, fakeEndpointResolver{}, nil)
+	targets := func(count int, pathLen int) []interface{} {
+		out := make([]interface{}, count)
+		for i := range out {
+			out[i] = map[string]interface{}{
+				"executable":   fmt.Sprintf("/opt/service-%d", i+1),
+				"port":         i + 1,
+				"service_name": fmt.Sprintf("service-%d", i+1),
+				"log_path":     fmt.Sprintf("/var/log/%0*d/app.log", pathLen, i),
+			}
+		}
+		return out
+	}
+	// The largest selection observed in production stays writable.
+	if _, err := uc.Set(ctx, 1, "autoapm", SetInput{Spec: map[string]interface{}{"targets": targets(105, 20)}}); err != nil {
+		t.Fatalf("requirement-sized spec rejected: %v", err)
+	}
+	// A spec inside the count cap but past the column size is rejected at write time.
+	_, err := uc.Set(ctx, 1, "autoapm", SetInput{Spec: map[string]interface{}{"targets": targets(350, 200)}})
+	if err == nil || !strings.Contains(err.Error(), "60000") || !strings.Contains(err.Error(), "storage limit") {
+		t.Fatalf("oversized spec accepted by the write path: %v", err)
 	}
 }

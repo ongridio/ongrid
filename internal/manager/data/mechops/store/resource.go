@@ -1,0 +1,502 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// Repo is the single GORM implementation behind every biz/mechops consumer
+// interface. Splitting it per entity would multiply constructors without
+// adding testability (the biz layer already tests against interfaces).
+type Repo struct {
+	db *gorm.DB
+}
+
+// Compile-time proof that one repository still satisfies every consumer
+// interface. cmd/ongrid/bootstrap_mechops.go hands the same *Repo to all of
+// them, so a missing method would only surface when the binary is built —
+// and the manager binary cannot be built on every developer machine (the
+// embedding package needs cgo). These assertions keep the guarantee local.
+var (
+	_ biz.ResourceRepo = (*Repo)(nil)
+	_ biz.ContractRepo = (*Repo)(nil)
+	_ biz.FaRepo       = (*Repo)(nil)
+)
+
+// New builds the repository.
+func New(db *gorm.DB) *Repo { return &Repo{db: db} }
+
+func (r *Repo) ctx(ctx context.Context) *gorm.DB { return dbx.WithContext(ctx, r.db) }
+
+func notFoundOr(err error, what string) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("%w: %s", errs.ErrNotFound, what)
+	}
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Resource types
+// ---------------------------------------------------------------------------
+
+func (r *Repo) CreateType(ctx context.Context, t *mechops.ResourceType) error {
+	return r.createHonoringEnabled(ctx, t, t.Enabled)
+}
+
+func (r *Repo) UpdateType(ctx context.Context, t *mechops.ResourceType) error {
+	return r.ctx(ctx).Model(&mechops.ResourceType{}).Where("id = ?", t.ID).
+		Select("display_name_zh", "display_name_en", "icon_key", "spec_schema_json",
+			"subtype_defs_json", "status_source", "sort_order", "enabled", "updated_at").
+		Updates(t).Error
+}
+
+func (r *Repo) GetType(ctx context.Context, name string) (*mechops.ResourceType, error) {
+	var out mechops.ResourceType
+	err := r.ctx(ctx).Where("name = ? AND delete_marker = 0", name).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "resource type "+name)
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListTypes(ctx context.Context, p biz.Page, category string, enabled *bool) ([]*mechops.ResourceType, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.ResourceType{}).Where("delete_marker = 0")
+	if category != "" {
+		q = q.Where("category = ?", category)
+	}
+	if enabled != nil {
+		q = q.Where("enabled = ?", *enabled)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.ResourceType
+	if err := q.Order("sort_order asc").Order("id asc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) CreateMetricDef(ctx context.Context, m *mechops.MetricDef) error {
+	return r.createHonoringEnabled(ctx, m, m.Enabled)
+}
+
+func (r *Repo) ListMetricDefs(ctx context.Context, p biz.Page, resourceType string) ([]*mechops.MetricDef, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.MetricDef{}).Where("delete_marker = 0")
+	if resourceType != "" {
+		q = q.Where("resource_type = ?", resourceType)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.MetricDef
+	if err := q.Order("resource_type asc").Order("sort_order asc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) ListAlertLevels(ctx context.Context) ([]*mechops.AlertLevel, error) {
+	var out []*mechops.AlertLevel
+	if err := r.ctx(ctx).Where("delete_marker = 0").Order("priority asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Sites
+// ---------------------------------------------------------------------------
+
+func (r *Repo) CreateSite(ctx context.Context, s *mechops.Site) error {
+	return r.createHonoringEnabled(ctx, s, s.Enabled)
+}
+
+func (r *Repo) UpdateSite(ctx context.Context, s *mechops.Site) error {
+	return r.ctx(ctx).Model(&mechops.Site{}).Where("id = ? AND delete_marker = 0", s.ID).
+		Select("name_zh", "name_en", "site_type", "stake_number", "route_seq",
+			"layout_x", "layout_y", "geo_json", "props_json", "sort_order", "enabled", "updated_at").
+		Updates(s).Error
+}
+
+func (r *Repo) DeleteSite(ctx context.Context, id uint64) error {
+	res := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).
+		Delete(&mechops.Site{})
+	return res.Error
+}
+
+func (r *Repo) GetSite(ctx context.Context, id uint64) (*mechops.Site, error) {
+	var out mechops.Site
+	err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "site")
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListSites(ctx context.Context, p biz.Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.Site{}).Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	if siteType != "" {
+		q = q.Where("site_type = ?", siteType)
+	}
+	if sectionCode != "" {
+		q = q.Where("section_code = ?", sectionCode)
+	}
+	if parentID != nil {
+		q = q.Where("parent_id = ?", *parentID)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.Site
+	if err := q.Order("section_code asc").Order("sort_order asc").Order("id asc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// ListScreenSites projects mechops_sites ⨝ mechops_resources ⨝
+// mechops_status_current into the big-screen schematic rows (FR-802).
+//
+// Only sites that actually carry resources are returned: an empty site is not
+// a node on 路网态势, and joining status_current means "unknown" is a real
+// status bucket rather than "no row". Ordering is the contract the SPA relies
+// on for the degraded SVG — section, then route_seq (NULLs last), then the
+// manual sort_order, then id — so two managers render the same line.
+func (r *Repo) ListScreenSites(ctx context.Context, domains []string, sectionCode string, limit int) ([]biz.ScreenSiteRow, int64, error) {
+	if limit <= 0 {
+		limit = 120
+	}
+	scope := func() *gorm.DB {
+		q := r.ctx(ctx).Table("mechops_sites s").
+			Joins("JOIN mechops_resources r ON r.site_id = s.id AND r.delete_marker = 0 AND r.enabled = 1").
+			Joins("JOIN mechops_status_current sc ON sc.resource_id = r.id").
+			Where("s.delete_marker = 0 AND s.enabled = 1")
+		if len(domains) > 0 {
+			q = q.Where("s.dom IN ?", domains)
+		}
+		if sectionCode != "" {
+			q = q.Where("s.section_code = ?", sectionCode)
+		}
+		return q
+	}
+
+	var total int64
+	if err := scope().Distinct("s.id").Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	q := scope().
+		Select(`s.id AS site_id, s.site_code, s.name_zh, s.name_en, s.site_type, s.section_code,
+			s.route_seq, s.layout_x, s.layout_y,
+			COUNT(sc.resource_id) AS total,
+			COALESCE(SUM(CASE WHEN sc.status = 'online' THEN 1 ELSE 0 END), 0) AS online,
+			COALESCE(SUM(CASE WHEN sc.status = 'degraded' THEN 1 ELSE 0 END), 0) AS degraded,
+			COALESCE(SUM(CASE WHEN sc.status = 'offline' THEN 1 ELSE 0 END), 0) AS offline,
+			COALESCE(SUM(CASE WHEN sc.status = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown,
+			COALESCE(SUM(CASE WHEN sc.status = 'maintenance' THEN 1 ELSE 0 END), 0) AS maintenance`).
+		Group("s.id").
+		Order("s.section_code ASC").
+		Order("CASE WHEN s.route_seq IS NULL THEN 1 ELSE 0 END ASC").
+		Order("s.route_seq ASC").
+		Order("s.sort_order ASC").
+		Order("s.id ASC").
+		Limit(limit)
+	var rows []biz.ScreenSiteRow
+	if err := q.Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	return rows, total, nil
+}
+
+func (r *Repo) AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error) {
+	q := r.ctx(ctx).Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	var out []*mechops.Site
+	if err := q.Order("section_code asc").Order("sort_order asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SiteParentIndex is the three-column projection used by subtree resolution
+// (see biz SiteRepo.SiteParentIndex). It exists as a separate method rather
+// than a flag on AllSites because the two callers want different things:
+// SiteTree renders every field of every node, while the ledger's site filter
+// only walks parent_id and matches site_code — and the ledger pays this cost
+// on every poll of every online operator that has a tunnel filter set, so the
+// text columns (props_json, name_zh, geo_json) must stay in the database.
+func (r *Repo) SiteParentIndex(ctx context.Context, domains []string) ([]biz.SiteParentRow, error) {
+	q := r.ctx(ctx).Table("mechops_sites").Select("id", "parent_id", "site_code").Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	var out []biz.SiteParentRow
+	if err := q.Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *Repo) CountSiteChildren(ctx context.Context, id uint64) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.Site{}).Where("parent_id = ? AND delete_marker = 0", id).Count(&n).Error
+	return n, err
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+func (r *Repo) CreateResource(ctx context.Context, res *mechops.Resource) error {
+	// createHonoringEnabled already maps a UNIQUE violation (resource_code) onto
+	// errs.ErrConflict → 409 mechops.conflict (D-1).
+	return r.createHonoringEnabled(ctx, res, res.Enabled)
+}
+
+func (r *Repo) UpdateResource(ctx context.Context, res *mechops.Resource) error {
+	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", res.ID).
+		Select("name", "subtype", "site_id", "site_code", "section_code", "dom", "edge_id",
+			"device_id", "node_id", "collect_target_id", "ip", "port", "protocol",
+			"credential_ref", "vendor", "model", "serial_no", "owner_team",
+			"maintenance_vendor", "stake_number", "props_json", "labels_json",
+			"enabled", "updated_at").
+		Updates(res).Error
+}
+
+func (r *Repo) DeleteResource(ctx context.Context, id uint64) error {
+	return r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).Delete(&mechops.Resource{}).Error
+}
+
+func (r *Repo) GetResource(ctx context.Context, id uint64) (*mechops.Resource, error) {
+	var out mechops.Resource
+	err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "resource")
+	}
+	return &out, nil
+}
+
+func (r *Repo) GetResourceByCode(ctx context.Context, code string) (*mechops.Resource, error) {
+	var out mechops.Resource
+	err := r.ctx(ctx).Where("resource_code = ? AND delete_marker = 0", code).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "resource code "+code)
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mechops.Resource, int64, error) {
+	db := r.ctx(ctx).Model(&mechops.Resource{}).Where("delete_marker = 0")
+	if len(q.Domains) > 0 {
+		db = db.Where("dom IN ?", q.Domains)
+	}
+	if q.ResourceType != "" {
+		db = db.Where("resource_type = ?", q.ResourceType)
+	}
+	if q.Subtype != "" {
+		db = db.Where("subtype = ?", q.Subtype)
+	}
+	if q.Status != "" {
+		db = db.Where("status = ?", q.Status)
+	}
+	// SiteIDs is the resolved form of a site filter: the site plus every
+	// descendant (see biz ResourceQuery). The exact-match branch below stays as
+	// the fallback for callers that hand a raw code straight to the repo.
+	if len(q.SiteIDs) > 0 {
+		db = db.Where("site_id IN ?", q.SiteIDs)
+	} else if q.SiteCode != "" {
+		db = db.Where("site_code = ?", q.SiteCode)
+	}
+	if q.SectionCode != "" {
+		db = db.Where("section_code = ?", q.SectionCode)
+	}
+	if q.Keyword != "" {
+		like := "%" + q.Keyword + "%"
+		db = db.Where("name LIKE ? OR resource_code LIKE ?", like, like)
+	}
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	order := "id desc"
+	if q.SortBy != "" {
+		dir := "asc"
+		if q.Order == "desc" {
+			dir = "desc"
+		}
+		order = q.SortBy + " " + dir
+	}
+	var out []*mechops.Resource
+	if err := db.Order(order).Limit(q.PageSize).Offset(q.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func (r *Repo) CountResourcesBySite(ctx context.Context, siteID uint64) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.Resource{}).
+		Where("site_id = ? AND delete_marker = 0", siteID).Count(&n).Error
+	return n, err
+}
+
+func (r *Repo) SetResourceRetired(ctx context.Context, id uint64) error {
+	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", id).
+		Updates(map[string]any{"status": mechops.StatusRetired, "enabled": false}).Error
+}
+
+func (r *Repo) UpdateStatusSnapshot(ctx context.Context, resourceID uint64, status, reachability, health, availability string, seenAt *time.Time) error {
+	updates := map[string]any{
+		"status": status, "reachability": reachability,
+		"health": health, "availability": availability,
+	}
+	if seenAt != nil {
+		updates["last_seen_at"] = *seenAt
+	}
+	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", resourceID).
+		Updates(updates).Error
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle & asset changes (FR-102)
+// ---------------------------------------------------------------------------
+
+// SetLifecycleState writes mechops_resources.lifecycle_state only.
+//
+// It is a dedicated UPDATE rather than a full-row UpdateResource because a
+// lifecycle move (retire a device) races with unrelated ledger edits (rename,
+// new IP); a full-row write would resurrect the stale values it read before.
+func (r *Repo) SetLifecycleState(ctx context.Context, id uint64, state string) error {
+	res := r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", id).
+		Updates(map[string]any{"lifecycle_state": state})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return notFoundOr(gorm.ErrRecordNotFound, "resource")
+	}
+	return nil
+}
+
+func (r *Repo) CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error {
+	return r.ctx(ctx).Create(c).Error
+}
+
+// UpdateAssetChange rewrites only the verification outcome of one event. The
+// rest of the row is immutable: an asset change is a historical fact.
+func (r *Repo) UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error {
+	res := r.ctx(ctx).Model(&mechops.AssetChange{}).Where("id = ?", c.ID).
+		Select("verification_state", "verification_json").Updates(c)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return notFoundOr(gorm.ErrRecordNotFound, "asset change")
+	}
+	return nil
+}
+
+// ListAssetChanges returns the change events that touch one resource, either
+// as the old or as the new side — "旧设备历史可查" means both directions.
+func (r *Repo) ListAssetChanges(ctx context.Context, p biz.Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error) {
+	db := r.ctx(ctx).Model(&mechops.AssetChange{})
+	if resourceID != 0 {
+		db = db.Where("old_resource_id = ? OR new_resource_id = ?", resourceID, resourceID)
+	}
+	if changeType != "" {
+		db = db.Where("change_type = ?", changeType)
+	}
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.AssetChange
+	if err := db.Order("occurred_at desc").Order("id desc").
+		Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// ---------------------------------------------------------------------------
+// Discovery candidates (read-only reuse of network_discovery_candidates)
+// ---------------------------------------------------------------------------
+
+func (r *Repo) ListCandidates(ctx context.Context, p biz.Page, status string) ([]*biz.DiscoveryCandidate, int64, error) {
+	type row struct {
+		ID               uint64
+		ObservationKey   string
+		IPAddress        string
+		MAC              string
+		InterfaceName    string
+		Source           string
+		Status           string
+		Confidence       uint8
+		FirstSeenAt      time.Time
+		LastSeenAt       time.Time
+		PromotedDeviceID *uint64
+	}
+	q := r.ctx(ctx).Table("network_discovery_candidates")
+	if status != "" {
+		q = q.Where("status = ?", status)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var rows []row
+	if err := q.Order("last_seen_at desc").Limit(p.PageSize).Offset(p.Offset()).Scan(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	out := make([]*biz.DiscoveryCandidate, 0, len(rows))
+	for _, x := range rows {
+		out = append(out, &biz.DiscoveryCandidate{
+			ID: x.ID, ObservationKey: x.ObservationKey, IPAddress: x.IPAddress, MAC: x.MAC,
+			InterfaceName: x.InterfaceName, Source: x.Source, Status: x.Status,
+			Confidence: x.Confidence, FirstSeenAt: x.FirstSeenAt, LastSeenAt: x.LastSeenAt,
+			PromotedTo: x.PromotedDeviceID,
+		})
+	}
+	return out, total, nil
+}
+
+func (r *Repo) GetCandidate(ctx context.Context, id uint64) (*biz.DiscoveryCandidate, error) {
+	var row struct {
+		ID               uint64
+		ObservationKey   string
+		IPAddress        string
+		MAC              string
+		Status           string
+		PromotedDeviceID *uint64
+	}
+	if err := r.ctx(ctx).Table("network_discovery_candidates").Where("id = ?", id).First(&row).Error; err != nil {
+		return nil, notFoundOr(err, "discovery candidate")
+	}
+	return &biz.DiscoveryCandidate{ID: row.ID, ObservationKey: row.ObservationKey, IPAddress: row.IPAddress, MAC: row.MAC, Status: row.Status, PromotedTo: row.PromotedDeviceID}, nil
+}
+
+func (r *Repo) MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error {
+	return r.ctx(ctx).Table("network_discovery_candidates").Where("id = ?", id).
+		Updates(map[string]any{"status": "promoted", "promoted_device_id": resourceID}).Error
+}

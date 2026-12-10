@@ -11,6 +11,7 @@ import (
 	managerbizpromwrite "github.com/ongridio/ongrid/internal/manager/biz/promwrite"
 	managerbizsetting "github.com/ongridio/ongrid/internal/manager/biz/setting"
 	manageraiopsdata "github.com/ongridio/ongrid/internal/manager/data/aiops/store"
+	managerapmdata "github.com/ongridio/ongrid/internal/manager/data/apm"
 	managerdevicedata "github.com/ongridio/ongrid/internal/manager/data/device/store"
 	managerlogsdata "github.com/ongridio/ongrid/internal/manager/data/logs/store"
 	managerserveragenttrace "github.com/ongridio/ongrid/internal/manager/server/agenttrace"
@@ -83,14 +84,20 @@ func bootstrapTelemetry(rootCtx context.Context, cfg *config.Config, log *slog.L
 		}
 		promwriteClient = pkgpromwrite.NewWithResolverAndHTTPClient(settings.promResolver, promHTTPClient, log.With(slog.String("comp", "promwrite")))
 		promQueryClient = pkgpromquery.NewWithResolverAndHTTPClient(settings.promResolver, promHTTPClient, log.With(slog.String("comp", "promquery")))
+		ingestOpts := make([]managerbizpromwrite.Option, 0, 1)
+		if cfg.Prom.HighCardinalityFilter {
+			ingestOpts = append(ingestOpts, managerbizpromwrite.WithHighCardinalityFilter())
+		}
 		promwriteIngester = managerbizpromwrite.NewIngester(
 			promwriteClient,
 			log.With(slog.String("comp", "promwrite-ingest")),
+			ingestOpts...,
 		)
 		log.Info("prom enabled",
 			slog.String("query_fallback", settings.queryFallback),
 			slog.String("write_fallback", cfg.Prom.RemoteWriteURL),
 			slog.Bool("tls_insecure", cfg.Prom.TLSInsecure),
+			slog.Bool("high_cardinality_filter", cfg.Prom.HighCardinalityFilter),
 			slog.String("note", "URLs, auth and TLS hot-reload from system_settings"),
 		)
 	} else {
@@ -176,7 +183,7 @@ func bootstrapTelemetry(rootCtx context.Context, cfg *config.Config, log *slog.L
 	if traceQuery != nil {
 		apmTraces = traceQuery
 	}
-	apmService := managerbizapm.New(apmProm, apmTraces, logsBackendSvc).WithClusterScopes(devices.topologyUC)
+	apmService := managerbizapm.New(apmProm, apmTraces, logsBackendSvc).WithClusterScopes(devices.topologyUC).WithHosts(managerapmdata.NewHostResolver(storage.db))
 	apmHandler := managerserverapm.NewHandler(apmService, log)
 	agentTraceService := managerbizagenttrace.New(apmTraces)
 	agentTraceHandler := managerserveragenttrace.NewHandler(agentTraceService, log)
