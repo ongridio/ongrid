@@ -40,6 +40,7 @@ import {
   Settings2,
   FileSignature,
   ClipboardCheck,
+  Component,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { OngridLogo } from './OngridLogo';
@@ -304,6 +305,8 @@ export function Sidebar() {
     // 站点是资产台账的前置（站点 → 资产），所以排在台账之前。
     { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('站点管理', 'Sites') },
     { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
+    // 功能体紧跟在台账后面：台账是「一台台设备」，功能体是「这些设备组成了什么服务」。
+    { key: 'mechops-functional-assets', to: '/mechops/functional-assets', icon: Component, label: tr('功能体建模', 'Functional assets') },
     { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
     // 契约是「类型 → 采集」之间的准入层：没有在用契约，非 ICMP 采集会被 409 挡住，
     // 所以它紧跟类型目录、排在采集配置之前。

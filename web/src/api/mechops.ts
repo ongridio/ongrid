@@ -691,6 +691,33 @@ export const RESOURCE_TYPE_LABELS: Record<string, [string, string]> = {
   datacenter_env: ['机房动环', 'Data Center'],
 };
 
+/**
+ * MECHOPS_NEW_TYPE_LABELS 是 T-02 新增的 4 类（seed_catalog.go 的 seedTypes
+ * 第 10~13 行）。功能体模板的槽位会写这四类的名字，缺映射时槽位会显示成
+ * 「lane_device」这种机器码。
+ *
+ * 为什么**不**并进 RESOURCE_TYPE_LABELS：那张表被告警中心的「资源类型」筛选
+ * 整表铺成下拉选项（Alerts.tsx），条数会从 10 涨到 14，把共享 Select 推过
+ * `options.length > 10` 的阈值、切成 Combobox 路径 —— 那是在改别的页面的交互，
+ * 已有验收用例（Alerts「sends resource_type and section_code…」）随之变红。
+ * 并入的正解是让 Combobox 路径可被测试驱动，那是共享组件的事，不是 T-10 的
+ * 范围；在那之前，需要念出这四类的页面各自取这里。
+ */
+export const MECHOPS_NEW_TYPE_LABELS: Record<string, [string, string]> = {
+  lane_device: ['车道设备', 'Lane Device'],
+  gantry_device: ['门架设备', 'Gantry Device'],
+  power_device: ['供配电设备', 'Power Device'],
+  service_area_device: ['服务区设备', 'Service Area Device'],
+};
+
+/**
+ * resourceTypeLabel resolves a type key to its tr() pair, covering both the
+ * 9-class original table and the 4 classes added by T-02.
+ */
+export function resourceTypeLabelPair(type: string): [string, string] {
+  return RESOURCE_TYPE_LABELS[type] ?? MECHOPS_NEW_TYPE_LABELS[type] ?? [type, type];
+}
+
 // SUBTYPE_LABELS is the display name of every subtype key declared in the
 // seeded resource-type catalog (internal/manager/data/mechops/store/
 // seed_catalog.go, seedTypes[].subtypes). The catalog itself only carries the
@@ -752,6 +779,29 @@ export const SUBTYPE_LABELS: Record<string, [string, string]> = {
   water_leak: ['漏水检测', 'Water leak'],
   smoke: ['烟感', 'Smoke'],
   power_distribution: ['配电', 'Power distribution'],
+  // T-02 新增 4 类的子类型（seed_catalog.go）。功能体模板的槽位按「类型/子类型」
+  // 声明所需设备（fa_template.go），所以要能把 lane_controller 这类键念成人话。
+  lane_controller: ['车道控制器', 'Lane controller'],
+  etc_antenna: ['ETC 天线', 'ETC antenna'],
+  barrier_gate: ['栏杆机', 'Barrier gate'],
+  loop_detector: ['线圈检测器', 'Loop detector'],
+  lane_camera: ['车道摄像机', 'Lane camera'],
+  weigh_in_motion: ['动态称重', 'Weigh in motion'],
+  rsu: ['RSU', 'RSU'],
+  gantry_camera: ['门架摄像机', 'Gantry camera'],
+  gantry_controller: ['门架控制器', 'Gantry controller'],
+  weight_sensor: ['称重传感器', 'Weight sensor'],
+  toll_antenna: ['收费天线', 'Toll antenna'],
+  transformer: ['变压器', 'Transformer'],
+  distribution_panel: ['配电柜', 'Distribution panel'],
+  generator: ['发电机', 'Generator'],
+  eps: ['EPS 应急电源', 'EPS'],
+  lightning_protection: ['防雷器', 'Lightning protection'],
+  charging_pile: ['充电桩', 'Charging pile'],
+  info_kiosk: ['信息查询终端', 'Info kiosk'],
+  parking_guidance: ['停车诱导', 'Parking guidance'],
+  sewage_treatment: ['污水处理', 'Sewage treatment'],
+  area_lighting: ['区域照明', 'Area lighting'],
 };
 
 // ---------------------------------------------------------------------------
@@ -880,3 +930,235 @@ export const updateLedgerItem = (checkId: number, itemId: number, body: {
 }) => request<LedgerCheckItem>('PATCH', `${base}/ledger-checks/${checkId}/items/${itemId}`, body);
 export const submitLedgerCheck = (id: number) =>
   request<LedgerCheckDetail>('POST', `${base}/ledger-checks/${id}/submit`);
+
+// ---------------------------------------------------------------------------
+// 功能体（FR-104 / T-05 + T-06）
+//
+// 功能体是「资源之上的聚合视图」，不是第 14 类资源：一条车道、一座隧道由若干
+// 台账设备按角色组合而成，状态由成员推导，功能体自己没有采集通道也没有协议。
+//
+// 建模的四条硬规则（biz/mechops/fa_uc.go 的实现口径，前端只负责别让运营撞墙）：
+//   1. 先定模式（4 种）再定成员 —— 模式决定状态算法，成员只填角色/权重；
+//   2. 成员角色三态 required / redundant / optional，redundant 必须带冗余组；
+//   3. 节点型的组成互斥（D-04）：同一节点不得既挂子功能体又挂设备；
+//   4. 模板不等于实例 —— 实例必须现场确认（confirmed_at）才进入状态推导。
+//
+// 边界值来自 model/mechops/functional_asset.go：层级 1~3、成员 1~50、
+// min_required 1~50、关键度 1~5。前端镜像这几个数只为把输入框的上下界与
+// 后端的 400 对齐，真正的权威仍是后端。
+// ---------------------------------------------------------------------------
+
+/** FaPattern is the closed 4-mode set (先定模式，再定成员). */
+export type FaPattern = 'channel' | 'segment' | 'node' | 'system';
+
+/** FaState is the closed 5-state dictionary of a functional asset. */
+export type FaState = 'normal' | 'degraded' | 'down' | 'maintenance' | 'unknown';
+
+/** FaMemberRole is the closed 3-role set. */
+export type FaMemberRole = 'required' | 'optional' | 'redundant';
+
+/** FaRedundancyMode is the FA-level redundancy declaration. */
+export type FaRedundancyMode = 'none' | 'n_of_m' | 'group';
+
+export const FA_LEVEL_MIN = 1;
+export const FA_LEVEL_MAX = 3;
+export const FA_MEMBER_MIN = 1;
+export const FA_MEMBER_MAX = 50;
+export const FA_CRITICALITY_MIN = 1;
+export const FA_CRITICALITY_MAX = 5;
+
+/** FunctionalAsset mirrors model/mechops/functional_asset.go:FunctionalAsset. */
+export type FunctionalAsset = {
+  id: number;
+  fa_code: string;
+  fa_type: string;
+  template_code: string;
+  fa_level: number;
+  pattern: FaPattern;
+  parent_fa_id?: number | null;
+  site_id: number;
+  site_code: string;
+  section_code: string;
+  dom: string;
+  criticality_weight: number;
+  redundancy_mode: FaRedundancyMode;
+  min_required: number;
+  state: FaState;
+  state_reason: string;
+  state_mode_override: string;
+  confirmed_at?: string | null;
+  enabled: boolean;
+  computed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+/** FaMember mirrors model/mechops/functional_asset.go:FaMember. */
+export type FaMember = {
+  id: number;
+  fa_id: number;
+  resource_id: number;
+  member_role: FaMemberRole;
+  redundancy_group: string;
+  weight: number;
+  created_at?: string;
+  updated_at?: string;
+};
+
+/** FaDetail is GET /fa/{id}: the asset plus its member rows (biz.FADetail). */
+export type FaDetail = FunctionalAsset & { members: FaMember[] };
+
+/** FaTemplateMember is one slot of PRD 附录 B — never carries a resource id. */
+export type FaTemplateMember = {
+  label: string;
+  resource_type: string;
+  subtype: string;
+  role: FaMemberRole;
+  redundancy_group?: string;
+  qty: number;
+  weight: number;
+};
+
+/**
+ * FaTemplate is one row of PRD 附录 B, served read-only (the catalog is a code
+ * asset under version control, not a table — model/mechops/fa_template.go).
+ * `min_rule` is the 最小可用 column verbatim, so the resolved integer in
+ * `min_required` can always be traced back to the PRD wording.
+ */
+export type FaTemplate = {
+  code: string;
+  ord: number;
+  name_zh: string;
+  name_en: string;
+  fa_type: string;
+  pattern: FaPattern;
+  fa_level: number;
+  member_policy: 'resource' | 'child_fa';
+  min_required: number;
+  redundancy_mode: FaRedundancyMode;
+  criticality_weight: number;
+  kpi: string[];
+  min_rule: string;
+  members: FaTemplateMember[];
+  child_fa_types?: string[];
+};
+
+/**
+ * FaTemplateView is one catalog row plus the two facts the modeling wizard
+ * needs: how many device slots it expects, and whether this build can bind
+ * ledger devices to it at all (biz.FaTemplateView).
+ */
+export type FaTemplateView = FaTemplate & {
+  member_slots: number;
+  required_slots: number;
+  device_composable: boolean;
+  blocked_reason?: string;
+};
+
+/** FaTemplateSlot is one expected slot of an instantiated template. */
+export type FaTemplateSlot = {
+  label: string;
+  resource_type: string;
+  subtype: string;
+  role: FaMemberRole;
+  qty: number;
+  bound_resource_ids?: number[];
+};
+
+/** InstantiateFaResult is the response of POST /fa/templates/{code}/instantiate. */
+export type InstantiateFaResult = {
+  fa: FunctionalAsset;
+  members: FaMember[];
+  slots: FaTemplateSlot[];
+  missing_required: number;
+  child_fa_types?: string[];
+};
+
+/** FA_PATTERN_LABELS mirrors the 4 modeling modes. */
+export const FA_PATTERN_LABELS: Record<string, [string, string]> = {
+  channel: ['通道型', 'Channel'],
+  segment: ['区段型', 'Segment'],
+  node: ['节点型', 'Node'],
+  system: ['系统型', 'System'],
+};
+
+/** FA_PATTERN_ORDER is the picker order (建模向导第 1 步). */
+export const FA_PATTERN_ORDER: FaPattern[] = ['channel', 'segment', 'node', 'system'];
+
+/**
+ * FA_PATTERN_HINTS is the one-sentence explanation the mode picker shows.
+ * "先定模式，再定成员" only works if the operator can tell the four apart at
+ * the moment of choosing — the words 通道/区段/节点/系统 alone do not say
+ * which one a tunnel lighting section is.
+ */
+export const FA_PATTERN_HINTS: Record<string, [string, string]> = {
+  channel: [
+    '一条通道或车道：成员串行可用才算正常，坏一台就断链',
+    'One lane or channel: members are serial, one broken link takes the whole path down',
+  ],
+  segment: [
+    '一段区段（隧道照明段、通风段）：成员并联，按最少可用数判定',
+    'One section such as a lighting or ventilation run: members are parallel, judged by the minimum-available count',
+  ],
+  node: [
+    '层级节点（隧道 → 照明段/通风段）：由子功能体组成，不直接挂设备',
+    'A hierarchy node (tunnel → lighting/ventilation sections): composed of child functional assets, not of devices',
+  ],
+  system: [
+    '一组对等服务（双 RSU、双中心服务器）：主备或 N 取 M',
+    'A set of peer services (dual RSU, dual core servers): active/standby or N-of-M',
+  ],
+};
+
+/** FA_STATE_LABELS mirrors the 5-state FA dictionary. */
+export const FA_STATE_LABELS: Record<string, [string, string]> = {
+  normal: ['正常', 'Normal'],
+  degraded: ['降级', 'Degraded'],
+  down: ['故障', 'Down'],
+  maintenance: ['维护中', 'Maintenance'],
+  unknown: ['未知', 'Unknown'],
+};
+
+/** FA_MEMBER_ROLE_LABELS mirrors the 3-role set, with the rule each one means. */
+export const FA_MEMBER_ROLE_LABELS: Record<string, [string, string]> = {
+  required: ['必需（少一件就不算服务）', 'Required (service needs every one)'],
+  optional: ['可选（坏了只降级）', 'Optional (failure only degrades)'],
+  redundant: ['冗余（按组算 N 取 M）', 'Redundant (N-of-M within a group)'],
+};
+
+/** FA_REDUNDANCY_LABELS mirrors the 3 redundancy modes. */
+export const FA_REDUNDANCY_LABELS: Record<string, [string, string]> = {
+  none: ['无冗余', 'No redundancy'],
+  n_of_m: ['N 取 M', 'N of M'],
+  group: ['分组冗余', 'Grouped redundancy'],
+};
+
+export const listFAs = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<FunctionalAsset>>('GET', `${base}/fa${qs(p)}`);
+export const getFA = (id: number) => request<FaDetail>('GET', `${base}/fa/${id}`);
+export const createFA = (body: Partial<FunctionalAsset>) =>
+  request<FunctionalAsset>('POST', `${base}/fa`, body);
+export const updateFA = (id: number, body: Partial<FunctionalAsset>) =>
+  request<FunctionalAsset>('PATCH', `${base}/fa/${id}`, body);
+export const deleteFA = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/fa/${id}`);
+export const listFAMembers = (id: number) =>
+  request<Page<FaMember>>('GET', `${base}/fa/${id}/members`);
+export const addFAMember = (id: number, body: Partial<FaMember>) =>
+  request<FaMember>('POST', `${base}/fa/${id}/members`, body);
+export const removeFAMember = (id: number, resourceId: number) =>
+  request<{ ok: boolean }>('DELETE', `${base}/fa/${id}/members/${resourceId}`);
+export const confirmFA = (id: number) => request<FunctionalAsset>('POST', `${base}/fa/${id}/confirm`);
+
+export const listFaTemplates = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<FaTemplateView>>('GET', `${base}/fa/templates${qs(p)}`);
+export const getFaTemplate = (code: string) =>
+  request<FaTemplate>('GET', `${base}/fa/templates/${code}`);
+/** instantiateFaTemplate creates a NEW (unconfirmed) functional asset from a template. */
+export const instantiateFaTemplate = (code: string, body: {
+  fa_code: string;
+  site_id: number;
+  parent_fa_id?: number;
+  criticality_weight?: number;
+  resource_ids?: number[];
+}) => request<InstantiateFaResult>('POST', `${base}/fa/templates/${code}/instantiate`, body);
+

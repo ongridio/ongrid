@@ -45,7 +45,7 @@ const FlowEditorPage = lazy(() => import('@/pages/FlowEditor'));
 const KnowledgePage = lazy(() => import('@/pages/Knowledge'));
 const KnowledgeReposPage = lazy(() => import('@/pages/KnowledgeRepos'));
 const TopologyPage = lazy(() => import('@/pages/Topology'));
-// 机电运维（模块代号 mechops）— 12 页面，大屏脱离 Layout 全屏。
+// 机电运维（模块代号 mechops）— 14 个侧栏页面 + 功能体详情，大屏脱离 Layout 全屏。
 const MeChOpsScreenPage = lazy(() => import('@/pages/mechops/Screen'));
 const MeChOpsOverviewPage = lazy(() => import('@/pages/mechops/Overview'));
 const MeChOpsSitesPage = lazy(() => import('@/pages/mechops/Sites'));
@@ -60,6 +60,8 @@ const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
 const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
 const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
 const MeChOpsLedgerCheckPage = lazy(() => import('@/pages/mechops/LedgerCheck'));
+const MeChOpsFunctionalAssetsPage = lazy(() => import('@/pages/mechops/FunctionalAssets'));
+const MeChOpsFaDetailPage = lazy(() => import('@/pages/mechops/FaDetail'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -206,6 +208,9 @@ export default function App() {
         <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
         <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
         <Route path="/mechops/ledger-checks" element={<MeChOpsLedgerCheckPage />} />
+        {/* 功能体建模：列表 → 详情（四个建模步骤都在详情页）。 */}
+        <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
+        <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
             unified page; the operator picks the type chip themselves. */}

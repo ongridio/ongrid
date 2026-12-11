@@ -156,11 +156,21 @@ describe('Sidebar configurable sections', () => {
 describe('Sidebar mechops menu gating', () => {
   const PERMISSIONS_URL = '/api/v1/mechops/permissions/me';
 
-  /** MENU_PATHS is the 12 entries the mechops group lists, in sidebar order. */
+  /**
+   * MENU_PATHS is every entry the mechops group lists, in sidebar order.
+   *
+   * 这份清单必须跟着侧栏一起长：它是「全部可读」用例的输入，也是
+   * 「只显示可读的三项」用例里 can_read=false 的来源。少了哪一条，menuCanRead
+   * 就会对那条 fail-open（不在 payload 里的路径一律可见），于是「只显示三项」
+   * 会多出几个入口、「全部不可读」也不再全隐 —— 这个用例从 T-09 起就是这样
+   * 红着的（当时新增了数据契约与台账抽检两条却没人更新清单），T-10 又加了
+   * 功能体建模，一并补齐：15 条。
+   */
   const MENU_PATHS = [
     '/mechops/screen', '/mechops/overview', '/mechops/sites', '/mechops/resources',
-    '/mechops/types', '/mechops/collect', '/mechops/alerts', '/mechops/rules',
-    '/mechops/diagnosis', '/mechops/orders', '/mechops/audit', '/mechops/views',
+    '/mechops/functional-assets', '/mechops/types', '/mechops/contracts', '/mechops/collect',
+    '/mechops/alerts', '/mechops/rules', '/mechops/diagnosis', '/mechops/orders',
+    '/mechops/ledger-checks', '/mechops/audit', '/mechops/views',
   ];
 
   /** payloadFor builds a /permissions/me body where exactly `readable` is readable. */
@@ -197,14 +207,15 @@ describe('Sidebar mechops menu gating', () => {
     );
   });
 
-  it('显示全部 12 个入口当每一项都可读', async () => {
+  it('显示全部 15 个入口当每一项都可读', async () => {
     server.use(http.get(PERMISSIONS_URL, () => HttpResponse.json(payloadFor(MENU_PATHS))));
 
     render(<MemoryRouter><Sidebar /></MemoryRouter>);
 
-    await waitFor(() => expect(mechopsLinks()).toHaveLength(12));
-    for (const name of ['运维大屏', '总览', '站点管理', '资产台账', '类型与指标', '采集配置',
-      '告警中心', '告警规则', '故障定位', '处置工单', '日志留痕', '视图模板']) {
+    await waitFor(() => expect(mechopsLinks()).toHaveLength(MENU_PATHS.length));
+    for (const name of ['运维大屏', '总览', '站点管理', '资产台账', '功能体建模', '类型与指标',
+      '数据契约', '采集配置', '告警中心', '告警规则', '故障定位', '处置工单',
+      '台账抽检', '日志留痕', '视图模板']) {
       expect(screen.getByRole('link', { name })).toBeInTheDocument();
     }
   });
@@ -238,12 +249,12 @@ describe('Sidebar mechops menu gating', () => {
     expect(screen.getByRole('link', { name: '网络设备' })).toBeInTheDocument();
   });
 
-  it('权限接口失败时 fail-open：12 个入口照常显示', async () => {
+  it('权限接口失败时 fail-open：15 个入口照常显示', async () => {
     server.use(http.get(PERMISSIONS_URL, () => new HttpResponse('boom', { status: 500 })));
 
     render(<MemoryRouter><Sidebar /></MemoryRouter>);
 
-    await waitFor(() => expect(mechopsLinks()).toHaveLength(12));
+    await waitFor(() => expect(mechopsLinks()).toHaveLength(MENU_PATHS.length));
     expect(screen.getByRole('link', { name: '资产台账' })).toBeInTheDocument();
   });
 });
