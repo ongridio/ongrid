@@ -382,9 +382,15 @@ func TestSRS81_15_Note(t *testing.T) {
 
 // TestSRS81_16_AvailabilityFormulaIsExact is SRS 8.1 #16 (FR-304 / Q-4).
 //
-// 构造 6 态各 N 条后 GET /availability：分母 = online+degraded+offline；
-// maintenance/unknown/retired 计入 =0；可用率 = (online+degraded)/分母，
-// 误差 0（用可整除的构成，避免浮点容差）。
+// 构造 6 态各 N 条后 GET /availability：
+//
+//	分母 = online + degraded + offline + unknown
+//	分子 = online + degraded
+//	剔除 = maintenance（不在检修期背锅）+ retired（退役不进分母）
+//
+// unknown 进分母是 FR-105 边界第 1 条：缺数据不等于没故障。这条在 ISSUE-04
+// 之前是反的（unknown 分子分母都不计），S1 开工前已按 PRD 修正，此处断言随之
+// 从 75% 改为 50%。用可整除的构成避免浮点容差。
 func TestSRS81_16_AvailabilityFormulaIsExact(t *testing.T) {
 	h := newHarnessWith(t, fixtures.AvailabilityOptions())
 
@@ -396,10 +402,10 @@ func TestSRS81_16_AvailabilityFormulaIsExact(t *testing.T) {
 			t.Fatalf("fixture %s = %d, want %d", status, counts[status], n)
 		}
 	}
-	denom := counts["online"] + counts["degraded"] + counts["offline"]
+	denom := counts["online"] + counts["degraded"] + counts["offline"] + counts["unknown"]
 	wantRate := float64(counts["online"]+counts["degraded"]) / float64(denom) * 100
-	if wantRate != 75 {
-		t.Fatalf("expected rate = %v, want exactly 75 (chosen to avoid rounding)", wantRate)
+	if wantRate != 50 {
+		t.Fatalf("expected rate = %v, want exactly 50 (chosen to avoid rounding)", wantRate)
 	}
 
 	got := h.do(http.MethodGet, "/v1/mechops/availability", nil, super)
@@ -417,8 +423,8 @@ func TestSRS81_16_AvailabilityFormulaIsExact(t *testing.T) {
 		} `json:"items"`
 	}
 	got.JSON(t, &full)
-	if rate := full.Items[0].AvailabilityPct; rate != 75 {
-		t.Fatalf("availability_pct = %v, want 75 (maintenance/unknown/retired must be excluded from the denominator)", rate)
+	if rate := full.Items[0].AvailabilityPct; rate != 50 {
+		t.Fatalf("availability_pct = %v, want 50 (unknown enters the denominator but never the numerator; maintenance/retired leave the denominator)", rate)
 	}
 }
 

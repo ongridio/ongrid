@@ -197,15 +197,16 @@ func TestPermissionsMePayload(t *testing.T) {
 		caller  caller
 		wantDom []string
 		// wantObjs is the expected obj:act count; superuser/section operators
-		// resolve all 32 (superuser short-circuit / casbin grant on their dom,
-		// plus the 4 S0 keys that reach them through the role bridge).
+		// resolve all 34 (superuser short-circuit / casbin grant on their dom,
+		// plus the 4 S0 keys and the 2 S1 keys that reach them through the role
+		// bridge).
 		wantObjs int
 		// readOnlyMeans every menu item must report can_write=false.
 		readOnly bool
 	}{
-		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 32, false},
-		{"section operator", sectionA, []string{fixtures.DomA}, 32, false},
-		{"foreign section", sectionB, []string{fixtures.DomB}, 32, false},
+		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 34, false},
+		{"section operator", sectionA, []string{fixtures.DomA}, 34, false},
+		{"foreign section", sectionB, []string{fixtures.DomB}, 34, false},
 		{"viewer", viewer, nil, len(viewerObjs), true},
 	}
 	for _, tc := range cases {
@@ -216,12 +217,14 @@ func TestPermissionsMePayload(t *testing.T) {
 			}
 			var p payload
 			got.JSON(t, &p)
-			// 12 entries: the ten original pages plus /mechops/sites and
-			// /mechops/rules, which the SPA sidebar already linked to while
-			// /permissions/me still omitted them (so those two entries could
-			// never be filtered and the client had to guess).
-			if len(p.Menu) != 12 {
-				t.Fatalf("menu items = %d, want 12", len(p.Menu))
+			// 14 entries: the ten original pages, /mechops/sites and /mechops/rules
+			// (which the SPA sidebar already linked to while /permissions/me had
+			// no entry for them), plus the 2 T-56/T-24 adds — h5 (现场端) and
+			// inspection (现场巡检). The count is asserted here rather than
+			// derived from len(p.Menu) so that "someone added a menu and forgot
+			// the client" still fails loudly.
+			if len(p.Menu) != 14 {
+				t.Fatalf("menu items = %d, want 14", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {

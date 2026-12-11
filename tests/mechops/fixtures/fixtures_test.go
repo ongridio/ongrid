@@ -17,8 +17,8 @@ func TestCatalogMatchesFrozenContract(t *testing.T) {
 	if len(ResourceTypeNames) != 13 {
 		t.Fatalf("resource types = %d, want 13 (PRD 3.1)", len(ResourceTypeNames))
 	}
-	if len(ObjActs) != 32 {
-		t.Fatalf("obj:act = %d, want 32 (28 + the 4 S0 keys)", len(ObjActs))
+	if len(ObjActs) != 34 {
+		t.Fatalf("obj:act = %d, want 34 (28 + 4 S0 + 2 S1: h5:use / inspection:write)", len(ObjActs))
 	}
 	if len(Levels) != 4 {
 		t.Fatalf("levels = %d, want 4", len(Levels))

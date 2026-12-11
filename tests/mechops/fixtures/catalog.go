@@ -34,13 +34,14 @@ var ResourceTypeNames = []string{
 }
 
 // ObjActs is the frozen permission surface: the original 28 entries of
-// HLD 11.2.1 plus the 4 the S0 slice introduces (FR-101 contracts:write,
-// FR-104 fa:list / fa:write, FR-107 ledger:write). Assertion #64 still expects
-// 78 casbin policy rows because the casbin seed matrix
-// (internal/iam/biz/authz) is deliberately NOT extended in this slice: the new
-// keys resolve through the role bridge, and T-51 rewrites both matrices to the
-// full 44-key surface in one go. This list must NOT be sourced from the code
-// under test.
+// HLD 11.2.1, the 4 the S0 slice introduces (FR-101 contracts:write,
+// FR-104 fa:list / fa:write, FR-107 ledger:write), and the 2 that T-56/T-24
+// add for the field app (h5:use for the H5 session, inspection:write for the
+// field inspection path). Assertion #64 still expects 78 casbin policy rows
+// because the casbin seed matrix (internal/iam/biz/authz) is deliberately NOT
+// extended in this slice: the new keys resolve through the role bridge, and
+// T-51 rewrites both matrices to the full surface in one go. This list must
+// NOT be sourced from the code under test.
 var ObjActs = []string{
 	"mechops:types:list", "mechops:types:write",
 	"mechops:sites:list", "mechops:sites:write",
@@ -55,6 +56,8 @@ var ObjActs = []string{
 	"mechops:views:list", "mechops:views:write", "mechops:screen:view",
 	// S0 additions.
 	"mechops:contracts:write", "mechops:fa:list", "mechops:fa:write", "mechops:ledger:write",
+	// S1 additions (T-56 F 角色 / T-24 H5 会话).
+	"mechops:h5:use", "mechops:inspection:write",
 }
 
 // Level is one row of the 4-level priority catalog (FR-401 / assertion #18).
