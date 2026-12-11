@@ -1,0 +1,174 @@
+// 现场端（H5）验收 —— T-24。
+//
+// 断言落在"现场技师看到什么"和"服务端被调了几次"上，不碰 className：
+//   1. code 换 session 在 StrictMode 下只发一次（否则第二个请求必然 40029）；
+//   2. 换成功后 code 从地址栏消失（否则刷新即失效）；
+//   3. device_unbound 给的是"找调度确认"，不是裸 403；
+//   4. 设备卡把编码/名称/状态念出来。
+
+import { StrictMode } from 'react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { http, HttpResponse } from 'msw';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { server } from '@/test/msw-server';
+import H5DeviceCard from './H5DeviceCard';
+import H5Entry, { extractScannedCode } from './H5Entry';
+import H5Gate from './H5Gate';
+
+const SESSION_URL = '/api/v1/mechops/h5/session';
+const DEVICE_URL = '/api/v1/mechops/h5/devices/:code';
+
+const device = {
+  id: 12,
+  resource_code: 'HF-RSU-001',
+  name: '合福 K12 上行 RSU',
+  resource_type: 'network_device',
+  subtype: 'rsu',
+  site_code: 'HF-K12',
+  section_code: 'G3',
+  stake_number: 'K12+300',
+  status: 'online',
+  reachability: 'reachable',
+  health: 'good',
+  lifecycle_state: 'in_service',
+  vendor: '华为',
+  model: 'RSU-6200',
+  serial_no: 'SN-0001',
+  ip: '10.7.30.11',
+  owner_team: '合肥机电所',
+  last_seen_at: '2026-12-11T09:30:00+08:00',
+};
+
+beforeEach(() => {
+  // H5Gate 直接读 window.location，测试靠 pushState 造出「从企微带 code 回来」的现场。
+  window.history.pushState({}, '', '/mechops/h5');
+});
+
+describe('H5Gate', () => {
+  it('code 换 session 在 StrictMode 下只发一次，并把 code 从地址栏清掉', async () => {
+    let calls = 0;
+    server.use(
+      http.post(SESSION_URL, async () => {
+        calls += 1;
+        return HttpResponse.json({ user_name: '张三', worker_no: 'W-1001', expires_in: 28800 });
+      })
+    );
+    window.history.pushState({}, '', '/mechops/h5?code=once-only');
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/mechops/h5']}>
+          <Routes>
+            <Route path="/mechops/h5" element={<H5Gate />}>
+              <Route index element={<div>entry</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </StrictMode>
+    );
+
+    await waitFor(() => expect(screen.getByTestId('h5-worker-no')).toHaveTextContent('W-1001'));
+    expect(calls).toBe(1);
+    expect(window.location.search).not.toContain('code=');
+  });
+
+  it('企微账号没有平台映射时给出可操作的提示，而不是空白页', async () => {
+    server.use(
+      http.post(SESSION_URL, () =>
+        HttpResponse.json({ error: 'forbidden: no platform account', code: 'mechops.forbidden' }, { status: 403 })
+      )
+    );
+    window.history.pushState({}, '', '/mechops/h5?code=unmapped');
+
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5']}>
+        <Routes>
+          <Route path="/mechops/h5" element={<H5Gate />}>
+            <Route index element={<div>entry</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/开通|provision/i);
+  });
+});
+
+describe('H5Entry', () => {
+  it('输入设备编码后进入设备卡路由', async () => {
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5']}>
+        <Routes>
+          <Route path="/mechops/h5" element={<H5Entry />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await userEvent.type(screen.getByLabelText(/设备编码|Device code/), 'HF-RSU-001');
+    await userEvent.click(screen.getByRole('button', { name: /查看设备|Open device/ }));
+
+    expect(await screen.findByText('device-page')).toBeInTheDocument();
+  });
+
+  it('扫码结果既接受纯编码，也从链接里取出编码', () => {
+    expect(extractScannedCode('HF-RSU-001')).toBe('HF-RSU-001');
+    expect(extractScannedCode('https://ops.example.com/mechops/h5/devices/HF-RSU-002')).toBe('HF-RSU-002');
+    expect(extractScannedCode('https://ops.example.com/s?code=HF-RSU-003')).toBe('HF-RSU-003');
+    expect(extractScannedCode('   ')).toBe('');
+  });
+});
+
+describe('H5DeviceCard', () => {
+  const renderCard = (code = 'HF-RSU-001') =>
+    render(
+      <MemoryRouter initialEntries={[`/mechops/h5/devices/${code}`]}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code" element={<H5DeviceCard />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+  it('渲染设备身份与位置', async () => {
+    server.use(http.get(DEVICE_URL, () => HttpResponse.json(device)));
+    renderCard();
+
+    expect(await screen.findByText('合福 K12 上行 RSU')).toBeInTheDocument();
+    expect(screen.getByTestId('h5-device-code')).toHaveTextContent('HF-RSU-001');
+    expect(screen.getByText('K12+300')).toBeInTheDocument();
+    expect(screen.getByText(/华为 · RSU-6200/)).toBeInTheDocument();
+  });
+
+  it('device_unbound 引导找调度，且不给"重试"（重试也不会变）', async () => {
+    server.use(
+      http.get(DEVICE_URL, () =>
+        HttpResponse.json(
+          { error: 'conflict: device_unbound: HF-RSU-009 is not in the ledger', code: 'mechops.conflict' },
+          { status: 409 }
+        )
+      )
+    );
+    renderCard('HF-RSU-009');
+
+    expect(await screen.findByText(/无法打开这台设备|cannot be opened/)).toBeInTheDocument();
+    expect(screen.getByText(/调度|dispatcher/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /重试|Retry/ })).toBeNull();
+  });
+
+  it('网络失败可以重试', async () => {
+    let calls = 0;
+    server.use(
+      http.get(DEVICE_URL, () => {
+        calls += 1;
+        return calls === 1 ? HttpResponse.error() : HttpResponse.json(device);
+      })
+    );
+    renderCard();
+
+    expect(await screen.findByText(/连不上服务器|Cannot reach the server/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /重试|Retry/ }));
+    expect(await screen.findByText('合福 K12 上行 RSU')).toBeInTheDocument();
+  });
+});

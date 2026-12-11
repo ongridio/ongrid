@@ -62,6 +62,8 @@ const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
 const MeChOpsLedgerCheckPage = lazy(() => import('@/pages/mechops/LedgerCheck'));
 const MeChOpsFunctionalAssetsPage = lazy(() => import('@/pages/mechops/FunctionalAssets'));
 const MeChOpsFaDetailPage = lazy(() => import('@/pages/mechops/FaDetail'));
+// 现场端（H5）— T-24。全屏、无 Layout、无 RequireAuth：凭据是 HttpOnly cookie。
+const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -132,6 +134,12 @@ export default function App() {
           </RequireAuth>
         }
       />
+      {/* 现场端（H5，T-24）：全屏、无 Layout、**无 RequireAuth**。
+          身份来自企微 OAuth 换来的 HttpOnly cookie，SPA 的 localStorage 里没有
+          token —— 套 RequireAuth 会直接把它踢到 /login，现场就是打不开。
+          两条路由写在一起是因为 /mechops/h5 不带尾斜杠时不会命中 /* 。 */}
+      <Route path="/mechops/h5" element={<MeChOpsH5Page />} />
+      <Route path="/mechops/h5/*" element={<MeChOpsH5Page />} />
       <Route
         element={
           <RequireAuth>
