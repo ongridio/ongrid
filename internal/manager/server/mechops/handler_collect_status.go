@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"time"
 
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
@@ -458,4 +459,56 @@ func (h *Handler) panels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeItems(w, items, total)
+}
+
+// ---------------------------------------------------------------------------
+// 三档遥测（FR-201 / T-15）
+//
+// GET  /collect/tiers/preview   只读：给定筛选条件，各档会覆盖多少台、命中谁
+// POST /collect/tiers/apply     按档位折算周期并走既有 dispatch（generation+1）
+//
+// 预览不写库：它是"如果这么配会怎样"的问句，运营看完不一定会点应用。
+// ---------------------------------------------------------------------------
+
+func (h *Handler) previewTiers(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	limit, err := intParam(r.URL.Query().Get("limit"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().PreviewCollectTiers(r.Context(), sc, biz.TierPreviewQuery{
+		SectionCode:  r.URL.Query().Get("section_code"),
+		SiteCode:     r.URL.Query().Get("site_code"),
+		ResourceType: r.URL.Query().Get("resource_type"),
+		Limit:        limit,
+	})
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) applyTiers(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		EdgeID     uint64 `json:"edge_id"`
+		Generation int64  `json:"generation"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().ApplyEdgeTiers(r.Context(), in.EdgeID, in.Generation)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsCollectDispatch, strconv.FormatUint(in.EdgeID, 10), "",
+		map[string]any{"edge_id": in.EdgeID, "generation": out.Generation, "tiers": true})
+	writeJSON(w, http.StatusOK, out)
 }

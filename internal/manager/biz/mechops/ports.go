@@ -311,6 +311,11 @@ type CollectRepo interface {
 	ListTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error)
 	TargetsByEdge(ctx context.Context, edgeID uint64) ([]*mechops.CollectTarget, error)
 	MarkDispatched(ctx context.Context, edgeID uint64, generation int64) error
+	// UpdateTargetTier writes the derived tier + interval into the target's
+	// spec_override_json (T-15). It is a narrow column update: a tier pass must
+	// not clobber the rest of the target row, and it must never insert rows —
+	// "重复下发 generation+1 不新增行" depends on targets staying put.
+	UpdateTargetTier(ctx context.Context, targetID uint64, tier string, intervalSeconds int) error
 	ApplyTargetHealth(ctx context.Context, edgeID uint64, health []TargetHealth) error
 }
 

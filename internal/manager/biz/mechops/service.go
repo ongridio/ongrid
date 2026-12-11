@@ -129,6 +129,9 @@ type Service struct {
 	projectionTick time.Duration
 	// escalationTick is the same kind of knob for the FR-405 timeout scan.
 	escalationTick time.Duration
+	// t2 holds the on-demand deep-dive sessions (T-15). Process-local by design:
+	// S1 runs one manager, and a restart is allowed to drop deep-dive sessions.
+	t2 *t2SessionStore
 }
 
 // SetInvestigatorPort wires the alert AI-report port after construction
@@ -179,6 +182,12 @@ const defaultMaxSiteFilterIDs = 20000
 
 // New builds the domain service and applies defensive defaults.
 func New(opts Options) *Service {
+	s := newService(opts)
+	s.t2 = newT2SessionStore()
+	return s
+}
+
+func newService(opts Options) *Service {
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}

@@ -404,14 +404,26 @@ func (s *Service) buildEdgeSpec(ctx context.Context, edgeID uint64, generation i
 		if err != nil {
 			continue
 		}
+		override := parseJSONObject(t.SpecOverrideJSON)
 		merged := parseJSONObject(profile.SpecJSON)
-		for k, v := range parseJSONObject(t.SpecOverrideJSON) {
+		for k, v := range override {
+			// tier / interval_seconds 是 manager 侧的档位概念（T-15），不进
+			// Edge 的适配器参数对象 —— 它们只影响下面的 IntervalSeconds。
+			if k == TierOverrideKey || k == TierIntervalOverrideKey {
+				continue
+			}
 			merged[k] = v
+		}
+		// 三档配置生效点：target 上带的档位周期覆盖 profile 的默认周期。
+		// 队列里没有档位（老目标 / 从未分档）时保持 profile 的行为不变。
+		interval := profile.IntervalSeconds
+		if n := jsonPositiveInt(override[TierIntervalOverrideKey]); n > 0 {
+			interval = n
 		}
 		item := targetSpec{
 			ID: t.TargetKey, ProfileID: t.ProfileID, Protocol: profile.Protocol,
 			AdapterKey: profile.AdapterKey, Endpoint: t.Endpoint,
-			IntervalSeconds: profile.IntervalSeconds, TimeoutMS: profile.TimeoutMS,
+			IntervalSeconds: interval, TimeoutMS: profile.TimeoutMS,
 			RetryMax: profile.RetryMax, Spec: merged, CredentialRef: profile.CredentialRef,
 		}
 		if t.ResourceID != nil {
@@ -588,4 +600,26 @@ func probeEndpoint(ctx context.Context, profile *mechops.CollectProfile, endpoin
 		return err
 	}
 	return conn.Close()
+}
+
+// jsonPositiveInt reads a positive int out of a decoded JSON value.
+//
+// JSON 解出来是 float64（encoding/json 的默认），但 spec_override_json 也可能
+// 被别的写者塞成字符串；两种都接受，非正数一律当"没有覆盖"。
+func jsonPositiveInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 {
+			return int(n)
+		}
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	}
+	return 0
 }

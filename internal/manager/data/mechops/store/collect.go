@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -148,4 +150,31 @@ func (r *Repo) ApplyTargetHealth(ctx context.Context, edgeID uint64, health []bi
 		Columns:   []clause.Column{{Name: "id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"state", "last_error", "last_collect_at"}),
 	}).Create(&rows).Error
+}
+
+// UpdateTargetTier merges the derived tier + interval into spec_override_json.
+//
+// 只更新这一列：档位是派生值，既不改 profile_id（那是 uk_target 的一部分，
+// 换档就等于换行），也不碰 enabled/state。已有 override 的其他键原样保留。
+func (r *Repo) UpdateTargetTier(ctx context.Context, targetID uint64, tier string, intervalSeconds int) error {
+	t, err := r.GetTarget(ctx, targetID)
+	if err != nil {
+		return err
+	}
+	override := map[string]any{}
+	if strings.TrimSpace(t.SpecOverrideJSON) != "" {
+		if err := json.Unmarshal([]byte(t.SpecOverrideJSON), &override); err != nil {
+			// 坏 JSON 不让整次下发失败：重建一个干净的覆盖对象即可。
+			override = map[string]any{}
+		}
+	}
+	override["tier"] = tier
+	override["interval_seconds"] = intervalSeconds
+	raw, err := json.Marshal(override)
+	if err != nil {
+		return err
+	}
+	return r.ctx(ctx).Model(&mechops.CollectTarget{}).
+		Where("id = ? AND delete_marker = 0", targetID).
+		Update("spec_override_json", string(raw)).Error
 }

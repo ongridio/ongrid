@@ -171,7 +171,12 @@ type FunctionalAsset struct {
 	// 为什么快照而不是运行时读模板：PRD FR-104 规则 4「模板变更不自动改已确认
 	// 实例」。模板是代码资产，随版本发布就会变；实例必须留住它被建模那天的口径，
 	// 否则一次发版会悄悄改掉全场功能体的判定标准，而且没人能从数据上发现。
-	RedundancyRulesJSON string                `gorm:"column:redundancy_rules_json;type:text;not null;default:'{}'" json:"redundancy_rules_json"`
+	RedundancyRulesJSON string `gorm:"column:redundancy_rules_json;type:text;not null;default:'{}'" json:"redundancy_rules_json"`
+	// CollectTierOverride 是这个功能体对三档遥测的人工覆盖（T-15）。
+	// 取值 ''（不覆盖）/ T0 / T1 / T2；非法值在写入口就被归一成 ''（配置类的
+	// 脏值不能让采集停摆，也不该让一个拼错的档位把设备推成 5 秒深采）。
+	// 存在功能体上而不是设备上：运营是按"这条服务有多重要"来调档的，不是逐台调。
+	CollectTierOverride string                `gorm:"column:collect_tier_override;size:8;not null;default:''" json:"collect_tier_override"`
 	MinRequired         int                   `gorm:"column:min_required;not null;default:1" json:"min_required"`
 	State               string                `gorm:"column:state;size:16;not null;default:unknown;index:idx_fa_dom,priority:2" json:"state"`
 	StateReason         string                `gorm:"column:state_reason;size:255;not null;default:''" json:"state_reason"`

@@ -119,6 +119,9 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "DELETE", "/collect/targets/{id}", "mechops:collect:write", h.deleteTarget)
 	h.r(r, "POST", "/collect/targets/{id}/test", "mechops:collect:test", h.testTarget)
 	h.r(r, "POST", "/collect/dispatch", "mechops:collect:dispatch", h.dispatch)
+	// T-15 三档遥测：预览只读；应用复用 dispatch 的 generation 语义。
+	h.r(r, "GET", "/collect/tiers/preview", "mechops:collect:list", h.previewTiers)
+	h.r(r, "POST", "/collect/tiers/apply", "mechops:collect:dispatch", h.applyTiers)
 	h.r(r, "GET", "/collect/adapters", "mechops:collect:list", h.listAdapters)
 	h.r(r, "GET", "/collect/health", "mechops:collect:list", h.collectHealth)
 

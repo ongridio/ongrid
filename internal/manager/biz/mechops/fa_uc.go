@@ -281,6 +281,13 @@ func (s *Service) UpdateFA(ctx context.Context, sc Scope, id uint64, patch *mech
 		}
 		cur.CriticalityWeight = patch.CriticalityWeight
 	}
+	// 三档遥测的人工覆盖（T-15）：非法值不报错，一律归一成空串（回落全局规则）。
+	// 空串同样是合法输入 —— 它表示"清掉覆盖"，所以不能用 `!= ""` 判断是否要处理
+	// （那会让覆盖永远清不掉）。判断依据是"这次 PATCH 是否表达了这个字段"，
+	// 由调用方决定：PATCH 结构体里该字段非空就写，空就保留。
+	if patch.CollectTierOverride != "" {
+		cur.CollectTierOverride = NormalizeCollectTier(patch.CollectTierOverride)
+	}
 	if patch.StateModeOverride != "" {
 		if !mechops.IsValidFaPattern(patch.StateModeOverride) {
 			return nil, invalid("state_mode_override must be one of %v", mechops.AllFaPatterns())
