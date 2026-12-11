@@ -18,11 +18,33 @@ import (
 
 // Config is the top-level runtime configuration shared by ongrid and
 // ongrid-edge. Fields unused by one binary are simply ignored.
+// WeComConfig carries the enterprise-WeChat OAuth settings (T-24).
+//
+// BaseURL 可覆盖是为了测试：指向 httptest.Server 就能在**没有真凭据**的情况下
+// 把 OAuth 链路（access_token 缓存、getuserinfo、错误分流）整条跑通。
+type WeComConfig struct {
+	CorpID  string
+	Secret  string
+	AgentID string
+	BaseURL string
+}
+
+// H5Enabled reports whether the H5 (field) routes can be registered.
+func (w WeComConfig) H5Enabled() bool {
+	return w.CorpID != "" && w.Secret != "" && w.AgentID != ""
+}
+
 type Config struct {
 	ExternalMCP ExternalMCPConfig
 	HTTPAddr    string
 	MetricsAddr string
 	TunnelAddr  string
+
+	// WeCom is the enterprise-WeChat integration used by the field (F) H5 app
+	// (T-24). All three of CorpID/Secret/AgentID must be present for the H5
+	// routes to be registered — a PC console must not fail to boot because the
+	// WeCom tenant is not configured yet.
+	WeCom WeComConfig
 
 	// PublicURL is the canonical https URL operators use to reach this
 	// manager from outside the docker network. Used to compose data
@@ -708,6 +730,11 @@ func Load() (*Config, error) {
 	c.Skills.ExternalDirs = getEnvCSV("ONGRID_SKILLS_EXTERNAL_DIRS", nil)
 
 	// Highway mechanical/electrical operations domain (HLD 9.1, 19 settings).
+	c.WeCom.CorpID = getEnv("ONGRID_WECOM_CORP_ID", "")
+	c.WeCom.Secret = getEnv("ONGRID_WECOM_SECRET", "")
+	c.WeCom.AgentID = getEnv("ONGRID_WECOM_AGENT_ID", "")
+	c.WeCom.BaseURL = getEnv("ONGRID_WECOM_BASE_URL", "https://qyapi.weixin.qq.com")
+
 	c.MechOps.Enabled = getEnvBool("ONGRID_MECHOPS_ENABLED", false)
 	c.MechOps.DefaultCollectIntervalSeconds = getEnvInt("ONGRID_MECHOPS_DEFAULT_COLLECT_INTERVAL_SECONDS", 60)
 	c.MechOps.CollectMinIntervalSeconds = getEnvInt("ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS", 15)

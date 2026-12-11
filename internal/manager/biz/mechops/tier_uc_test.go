@@ -618,6 +618,11 @@ func (f *fakeResourceRepo) ListResources(_ context.Context, q ResourceQuery) ([]
 		if q.ResourceType != "" && r.ResourceType != q.ResourceType {
 			continue
 		}
+		// 与 store 的谓词同语义：FieldUserID 非空时只看"我扫过的"（fake 没有工单
+		// 表，工单来源那半边由 store 用例覆盖）。
+		if q.FieldUserID != "" && r.LastScannedBy != q.FieldUserID {
+			continue
+		}
 		out = append(out, r)
 	}
 	for i := 1; i < len(out); i++ {
@@ -626,4 +631,14 @@ func (f *fakeResourceRepo) ListResources(_ context.Context, q ResourceQuery) ([]
 		}
 	}
 	return out, int64(len(out)), nil
+}
+
+// GetResourceByCode 是 H5 设备绑定（T-24）走的读路径，s0 的 fake 没实现。
+func (f *fakeResourceRepo) GetResourceByCode(_ context.Context, code string) (*mechops.Resource, error) {
+	for _, r := range f.byID {
+		if r.ResourceCode == code {
+			return r, nil
+		}
+	}
+	return nil, errs.ErrNotFound
 }

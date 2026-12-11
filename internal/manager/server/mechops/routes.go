@@ -123,6 +123,7 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/collect/tiers/preview", "mechops:collect:list", h.previewTiers)
 	h.r(r, "POST", "/collect/tiers/apply", "mechops:collect:dispatch", h.applyTiers)
 	h.r(r, "GET", "/collect/adapters", "mechops:collect:list", h.listAdapters)
+
 	h.r(r, "GET", "/collect/health", "mechops:collect:list", h.collectHealth)
 
 	// C. status
@@ -189,6 +190,18 @@ func (h *Handler) Register(r chi.Router) {
 }
 
 // r registers one method+path with its obj:act guard.
+// RegisterH5 mounts the field (H5) endpoints.
+//
+// 单独一个入口而不是并进 Register：H5 路由组要**额外允许 cookie 鉴权**
+// （企微内嵌浏览器拿不到 Authorization header），而 PC 组必须保持"只认
+// header"。两组用不同的中间件实例，注册入口分开才不会被误并。
+func (h *Handler) RegisterH5(r chi.Router) {
+	// 登录端点不挂 obj:act：它用 OAuth code 换身份，调用者此时还没有任何权限。
+	h.r(r, "POST", "/h5/session", "", h.h5Session)
+	// 设备卡读要 h5:use —— 只有 F 有这个键。
+	h.r(r, "GET", "/h5/devices/{code}", "mechops:h5:use", h.h5Device)
+}
+
 func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFunc) {
 	wrapped := h.guard(objAct, fn)
 	switch method {
@@ -312,6 +325,10 @@ func mapError(err error) (int, string) {
 		return http.StatusBadRequest, "mechops.invalid_argument"
 	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):
 		return http.StatusTooManyRequests, "mechops.rate_limited"
+	case errors.Is(err, biz.ErrH5Upstream):
+		// T-24：企微侧不可达（超时 / 5xx / access_token 拿不到）。
+		// 与"code 无效"分开：前者该告警运维、该重试；后者是用户重开页面的事。
+		return http.StatusBadGateway, "mechops.h5_upstream_unavailable"
 	case errors.Is(err, errs.ErrEdgeOffline):
 		// HLD 6.5 / SRS 5.3 name the 503 code `mechops.dependency_unavailable`
 		// (Edge 离线 / Prometheus 不可用 / 采集通道拥塞 share it).

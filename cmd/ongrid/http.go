@@ -6,6 +6,7 @@ import (
 
 	chi "github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
+	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	managerserveraudit "github.com/ongridio/ongrid/internal/manager/server/audit"
 	managermiddleware "github.com/ongridio/ongrid/internal/manager/server/middleware"
 	pagesserver "github.com/ongridio/ongrid/internal/manager/server/pages"
@@ -173,6 +174,20 @@ func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Regi
 			external.tokens.Register(protected)
 			registerProtected(protected)
 		})
+
+		// T-24 现场端（H5）：单独一组，**只有这一组允许 cookie 鉴权**。
+		// PC 组保持 auth.Middleware（AllowCookie=false）—— 不要因为 H5 的
+		// 需要放松全局：cookie 会被浏览器自动带上，等于重新引入 CSRF 面。
+		// 企微配置不全时整组不挂（H5Enabled=false），PC 控制台照常工作。
+		if mechops != nil && mechops.enabled && mechops.handler != nil && mechops.h5Enabled {
+			api.Group(func(h5 chi.Router) {
+				h5.Use(auth.MiddlewareWithOptions(iam.signer, auth.Options{
+					AllowCookie: true,
+					CookieName:  bizmechops.H5SessionCookieName,
+				}))
+				mechops.handler.RegisterH5(h5)
+			})
+		}
 	})
 
 	// Public (unauthenticated) report share route: /r/{token}. Mounted

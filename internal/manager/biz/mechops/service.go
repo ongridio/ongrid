@@ -81,6 +81,12 @@ type Options struct {
 	FAState FAStateFeed
 	// FAStateHistory owns mechops_fa_state_history (append-only, 180d retention).
 	FAStateHistory FAStateHistoryRepo
+	// H5Identity exchanges WeCom OAuth codes for platform identities (T-24).
+	// nil = the H5 login endpoint reports not-wired (and the routes are not
+	// registered at all when the WeCom config is incomplete).
+	H5Identity H5IdentityPort
+	// H5Issuer signs the 8h H5 session token.
+	H5Issuer H5SessionIssuerPort
 	// RuleStages persists the alert-rule lifecycle stage (T-19). nil = the
 	// governance use cases report not-wired. 存储缺口见 governance_uc.go 的说明。
 	RuleStages RuleStageRepo
@@ -140,6 +146,16 @@ type Service struct {
 	// t2 holds the on-demand deep-dive sessions (T-15). Process-local by design:
 	// S1 runs one manager, and a restart is allowed to drop deep-dive sessions.
 	t2 *T2SessionStore
+}
+
+// SetH5Ports wires the field (H5) identity chain after construction.
+//
+// 为什么需要 setter：企微配置在启动时才确定，而 Options 是构造时传入的值。
+// 传 nil 的 identity/issuer 会让 CreateH5Session 报 not-wired（而不是拿空身份
+// 继续），所以"没配"和"配错了"都能立刻看出来。
+func (s *Service) SetH5Ports(identity H5IdentityPort, issuer H5SessionIssuerPort) {
+	s.dep.H5Identity = identity
+	s.dep.H5Issuer = issuer
 }
 
 // SetInvestigatorPort wires the alert AI-report port after construction

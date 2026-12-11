@@ -37,6 +37,7 @@ import (
 // mechopsModule is the wiring surface consumed by http.go and workers.go.
 type mechopsModule struct {
 	enabled   bool
+	h5Enabled bool
 	handler   *mechopsserver.Handler
 	service   *mechopssvc.Service
 	domainSvc *bizmechops.Service
@@ -147,6 +148,21 @@ func bootstrapMechOps(
 		Log:          log,
 	})
 	svc := mechopssvc.New(domain, iamAdapter)
+	// T-24 现场端：企微 OAuth 适配器 + 复用平台签发器。
+	// 三个必填项缺一就整组不挂（mod.h5Enabled=false），服务照常启动 ——
+	// PC 控制台不该因为企微没配就起不来。
+	if cfg.WeCom.H5Enabled() {
+		wecom := mechopssvc.NewWeComOAuth(mechopssvc.WeComSettings{
+			CorpID: cfg.WeCom.CorpID, Secret: cfg.WeCom.Secret,
+			AgentID: cfg.WeCom.AgentID, BaseURL: cfg.WeCom.BaseURL,
+		})
+		// ⚠️ 企微 userid → 平台用户的映射表**还没有**（T-43 统一身份时才建）。
+		// 现在传 nil resolver：所有登录都返回 403 h5_identity_unmapped，
+		// 而不是靠"userid 恰好是数字"去猜一个平台用户。
+		domain.SetH5Ports(wecom, mechopssvc.NewSignerIssuer(iam.signer))
+		mod.h5Enabled = true
+	}
+
 	mod.enabled = true
 	mod.handler = mechopsserver.New(svc)
 	mod.service = svc

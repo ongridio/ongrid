@@ -19,9 +19,35 @@ import (
 // No DB lookup is performed. Per-route role checks live in the
 // iam / manager HTTP handlers which have access to tenantctx.From.
 func Middleware(signer *Signer) func(http.Handler) http.Handler {
+	return MiddlewareWithOptions(signer, Options{})
+}
+
+// Options tunes the bearer policy per route group.
+type Options struct {
+	// AllowCookie 允许从 HttpOnly cookie 里取 token（T-24 的 H5 端点）。
+	//
+	// 默认 false，**只给 H5 路由组开**：cookie 会被浏览器自动带上，等于重新
+	// 引入 CSRF 面；PC 控制台维持"只认 Authorization header"，不要因为 H5
+	// 的需求放松全局。
+	AllowCookie bool
+	// CookieName is the cookie to read when AllowCookie is set.
+	CookieName string
+}
+
+// MiddlewareWithOptions is Middleware with the per-group cookie switch.
+func MiddlewareWithOptions(signer *Signer, opts Options) func(http.Handler) http.Handler {
+	cookieName := opts.CookieName
+	if cookieName == "" {
+		cookieName = "ongrid_h5_token"
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tok := extractBearer(r)
+			if tok == "" && opts.AllowCookie {
+				if c, err := r.Cookie(cookieName); err == nil {
+					tok = c.Value
+				}
+			}
 			if tok == "" {
 				http.Error(w, "missing bearer token", http.StatusUnauthorized)
 				return
