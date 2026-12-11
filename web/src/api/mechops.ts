@@ -470,6 +470,13 @@ export const statusOverview = (section_code?: string) =>
 // retired are excluded from the denominator, so availability_pct is not simply
 // online/total. MTBF/MTTR are hours/minutes; ack_p95 is the acknowledgement P95.
 export type AvailabilityPoint = {
+  /**
+   * bucket 是时间桶标识（day/week → `YYYY-MM-DD`，week 取该周周一；month →
+   * `YYYY-MM`）。ISSUE-03 之前后端忽略 granularity，这个字段不存在，同一 key
+   * 只有一行；现在同一 key 会按桶出现多行 —— 用 key 单独做列表 key 会重复，
+   * 必须拼上 bucket。
+   */
+  bucket?: string;
   key: string;
   availability_pct: number;
   mtbf_hours: number;

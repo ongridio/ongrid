@@ -103,4 +103,41 @@ describe('mechops overview availability report', () => {
 
     expect(await screen.findByText('暂无可用率数据')).toBeInTheDocument();
   });
+
+  // ISSUE-03 之后 /availability 会按 day/week/month 真分桶：同一个分组会按时间
+  // 出现多行。这组用例钉住两件事 —— 每行带得出日期、以及 React 的列表 key
+  // 不能再用 row.key 单独做（否则同屏出现重复 key，列表会错位且只在控制台警告）。
+  it('renders one row per bucket and shows the trend chart when the API buckets', async () => {
+    server.use(
+      http.get(`${BASE}/availability`, () =>
+        HttpResponse.json({
+          items: [
+            { bucket: '2026-12-01', key: 'camera', availability_pct: 99.9, mtbf_hours: 24, mttr_minutes: 10, ack_p95_seconds: 5 },
+            { bucket: '2026-12-02', key: 'camera', availability_pct: 98.1, mtbf_hours: 12, mttr_minutes: 20, ack_p95_seconds: 6 },
+          ],
+          total: 2,
+        })
+      )
+    );
+
+    render(<MeChopsOverview />);
+
+    const heading = await screen.findByText('可用率与 SLA');
+    const section = heading.closest('section')!;
+    expect(within(section).getByText('2026-12-01')).toBeInTheDocument();
+    expect(within(section).getByText('2026-12-02')).toBeInTheDocument();
+    // 同一个「摄像机」出现两次（两天各一行）—— 这正是分桶后的正常形态。
+    expect(within(section).getAllByText('摄像机')).toHaveLength(2);
+    expect(within(section).getByText('98.10%')).toBeInTheDocument();
+    expect(screen.getByTestId('availability-trend')).toBeInTheDocument();
+  });
+
+  it('hides the date column and the chart when the API returns no buckets', async () => {
+    render(<MeChopsOverview />);
+    await screen.findByText('可用率与 SLA');
+
+    // 不分桶时表头没有「时间」列，也不该出现一个画不出趋势的空图。
+    expect(screen.queryByText('时间')).toBeNull();
+    expect(screen.queryByTestId('availability-trend')).toBeNull();
+  });
 });

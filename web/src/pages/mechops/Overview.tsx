@@ -1,14 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Button, PageHeader, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
+import { chartTooltipStyle, chartTooltipLabelStyle } from '@/lib/chartTheme';
 import {
   availability, availabilityExportUrl, listAlerts, listOrders, listSites, statusOverview,
   RESOURCE_TYPE_LABELS,
   type AvailabilityPoint, type Incident, type Overview, type WorkOrder,
 } from '@/api/mechops';
 import { KpiCard, LevelChip, MeTable, InTableEmpty, PageEmpty, StaleBanner, StatusChip, OrderStatusChip, blockState, relativeTime, formatTime } from './_shared';
+
+// 曲线配色与 apm 页面共用同一组色值：同一个产品里两套图表配色，运维会以为是
+// 两种不同的度量。
+const TREND_COLORS = ['#6366f1', '#0ea5e9', '#d97706', '#10b981', '#a855f7', '#e11d48'];
 
 // Overview — 总览：KPI + 九类资源健康 + 最新告警 + 处置进度。
 // Reads /status/overview (the derived summary table), never the raw current
@@ -70,6 +76,33 @@ export default function MeChopsOverview() {
   const kpi = data?.kpi ?? {};
   // 路段筛选会同时收窄 KPI 与三张子表，是这一页唯一的筛选维度（空值 = 全部路段）。
   const filtered = section !== '';
+
+  // 趋势曲线的宽表整形：API 给的是长表 (bucket, key, pct)，recharts 要宽表。
+  //
+  // 刻意不做「总计」序列：可用率是比率，只有各分组的 pct、没有各自样本数时，
+  // 总量 **不能** 由平均 pct 得出（Σup / Σdenom ≠ mean(pct)，分组样本量不等时
+  // 会明显偏）。想要一条总计曲线，得让后端返回一个带计数的汇总行，那是数据
+  // 契约的事；在这里用平均值糊一条看着对的线，比没有这条线更坏。
+  const trend = useMemo(() => {
+    const buckets = Array.from(
+      new Set(availabilityRows.map((r) => r.bucket).filter(Boolean) as string[])
+    ).sort();
+    if (buckets.length === 0) return null;
+    const keys = Array.from(new Set(availabilityRows.map((r) => r.key)));
+    const byBucket = new Map<string, Record<string, string | number>>();
+    for (const b of buckets) byBucket.set(b, { bucket: b });
+    for (const r of availabilityRows) {
+      if (!r.bucket) continue;
+      byBucket.get(r.bucket)![r.key] = r.availability_pct;
+    }
+    return { rows: buckets.map((b) => byBucket.get(b)!), keys };
+  }, [availabilityRows]);
+
+  const seriesLabel = (key: string) =>
+    groupBy === 'type'
+      ? tr(...(RESOURCE_TYPE_LABELS[key] ?? ([key, key] as [string, string])))
+      : key || tr('全部', 'All');
+
   // KPI 卡在 data 为空时渲染 0，和 /mechops/screen 一样属于伪数据：首次拉取
   // 失败时整块换成错误卡，轮询失败则保留上一轮真实数字并标注可能已过期。
   const pageState = blockState({ error, rowCount: data ? 1 : 0, loading, hasFilters: filtered });
@@ -205,18 +238,55 @@ export default function MeChopsOverview() {
               }}>{tr('导出 CSV', 'Export CSV')}</Button>
             </div>
           </div>
-          <MeTable head={[tr('分组', 'Group'), tr('可用率', 'Availability'), tr('MTBF', 'MTBF'), tr('MTTR', 'MTTR'), tr('响应 P95', 'Ack P95')]}>
+          {/* 趋势曲线：只在后端真的分桶时出现（有 bucket）。不分桶时这一块
+              隐藏 —— 单点画不出趋势，画出来只是一条无意义的水平线。 */}
+          {trend ? (
+            <div className="mb-3 h-56 w-full" data-testid="availability-trend">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={trend.rows} margin={{ left: 0, right: 12, top: 5, bottom: 0 }}>
+                  <CartesianGrid stroke="rgb(var(--border))" strokeDasharray="3 3" />
+                  <XAxis dataKey="bucket" tick={{ fontSize: 10, fill: 'rgb(var(--text-muted))' }} minTickGap={24} />
+                  {/* 下界跟着数据走：可用率实际长期在 99% 附近，固定 0~100 会把
+                      所有曲线压在顶端一条线上，波动看不出来。上界仍是 100。 */}
+                  <YAxis
+                    width={46}
+                    domain={[(min: number) => Math.max(0, Math.floor(min) - 1), 100]}
+                    tick={{ fontSize: 10, fill: 'rgb(var(--text-muted))' }}
+                    tickFormatter={(v: number) => `${v}%`}
+                  />
+                  <Tooltip
+                    contentStyle={chartTooltipStyle}
+                    labelStyle={chartTooltipLabelStyle}
+                    formatter={(value: number, name: string) => [`${value.toFixed(2)}%`, name]}
+                  />
+                  {trend.keys.map((k, i) => (
+                    // connectNulls 刻意关掉：某天某个分组没有样本时线要断开。
+                    // 连起来看着漂亮，但那是把「没采到数」画成了「一直正常」。
+                    <Line key={k} type="monotone" dataKey={k} name={seriesLabel(k)}
+                      stroke={TREND_COLORS[i % TREND_COLORS.length]} strokeWidth={1.5}
+                      dot={false} connectNulls={false} isAnimationActive={false} />
+                  ))}
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          ) : null}
+          <MeTable head={trend
+            ? [tr('时间', 'Bucket'), tr('分组', 'Group'), tr('可用率', 'Availability'), tr('MTBF', 'MTBF'), tr('MTTR', 'MTTR'), tr('响应 P95', 'Ack P95')]
+            : [tr('分组', 'Group'), tr('可用率', 'Availability'), tr('MTBF', 'MTBF'), tr('MTTR', 'MTTR'), tr('响应 P95', 'Ack P95')]}>
             {availabilityRows.length === 0 ? (
               <SubEmpty filtered={filtered}
                 title={tr('暂无可用率数据', 'No availability data')}
                 hint={tr('状态历史累积后按天/周/月汇总', 'Rolled up from status history once it accumulates')} />
             ) : availabilityRows.map((row) => {
-              const label = groupBy === 'type'
-                ? tr(...(RESOURCE_TYPE_LABELS[row.key] ?? [row.key, row.key] as [string, string]))
-                : row.key || tr('全部', 'All');
+              // key 必须带上 bucket：分桶后同一个分组会按时间出现多行，只用
+              // row.key 会让 React 拿到重复 key（列表错位/丢行，且只在控制台警告）。
+              const rowKey = `${row.bucket ?? ''}|${row.key}`;
               return (
-                <tr key={row.key} className="border-b border-zinc-800/40 last:border-0">
-                  <td className="px-3 py-2 text-zinc-200">{label}</td>
+                <tr key={rowKey} className="border-b border-zinc-800/40 last:border-0">
+                  {trend ? (
+                    <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-400">{row.bucket}</td>
+                  ) : null}
+                  <td className="px-3 py-2 text-zinc-200">{seriesLabel(row.key)}</td>
                   <td className={`px-3 py-2 tabular-nums ${row.availability_pct >= 99 ? 'text-emerald-300' : row.availability_pct >= 95 ? 'text-amber-300' : 'text-red-300'}`}>
                     {row.availability_pct.toFixed(2)}%
                   </td>
@@ -229,9 +299,13 @@ export default function MeChopsOverview() {
           </MeTable>
         </section>
 
+        {/* 口径说明必须与后端 SQL 一致（store/status.go 的 Availability）。
+            这句话原来写的是「maintenance / unknown / retired 不计入分母」，
+            ISSUE-04 修完之后 unknown 是**计入分母、不计入分子**的 —— 页面留着
+            旧说法会让运维按错的口径解读数字，而数字本身是对的，最难查。 */}
         <div className="text-[11px] text-zinc-600">
-          {tr('说明：可用率分子为 online+degraded，maintenance / unknown / retired 不计入分母。',
-            'Availability counts online+degraded as up; maintenance / unknown / retired are excluded from the denominator.')}
+          {tr('说明：可用率分子为 online+degraded；unknown 计入分母但不计入分子（缺数据按不可用计）；maintenance / retired 不计入分母。',
+            'Availability counts online+degraded as up. Unknown enters the denominator but never the numerator (no data means unavailable); maintenance / retired stay out of the denominator.')}
         </div>
         </>
         )}
