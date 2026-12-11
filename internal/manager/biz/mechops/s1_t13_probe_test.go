@@ -592,7 +592,7 @@ type s1f13WhitelistFA struct {
 // 两条路径各司其职才是真实契约。
 func (f *s1f13WhitelistFA) ApplyFAStateTransition(_ context.Context, id uint64, t FAStateTransition) error {
 	row := f.rows[id]
-	_ = t.State // MUT：不写实体
+	row.State, row.StateReason = t.State, t.StateReason
 	if !t.ComputedAt.IsZero() {
 		computed := t.ComputedAt
 		row.ComputedAt = &computed
