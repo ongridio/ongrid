@@ -127,13 +127,17 @@ func bootstrapMechOps(
 		// T-13：状态循环的实时取数与流水。同一个 store.Repo 实现两个端口。
 		FAState:        repo,
 		FAStateHistory: repo,
-		Audit:          repo,
-		IAM:            iamAdapter,
-		Metrics:        newMetricAdapter(telemetry.promQueryClient),
-		Notify:         newNotifyAdapter(notifyRouter, alerts, log),
-		EdgeConfig:     edgeConfig,
-		Topology:       newTopologyAdapter(devices, log),
-		Edges:          newEdgeDeviceAdapter(devices),
+		// T-19：规则生命周期三列（lifecycle_stage / stage_entered_at / stage_reason）。
+		// 误报率与噪声预算两个端口的实现分别在 T-21 / T-20，现在留空 —— 空端口
+		// 会让 canary 一律被拦住（"尚无标注数据"），这正是期望的行为。
+		RuleStages: repo,
+		Audit:      repo,
+		IAM:        iamAdapter,
+		Metrics:    newMetricAdapter(telemetry.promQueryClient),
+		Notify:     newNotifyAdapter(notifyRouter, alerts, log),
+		EdgeConfig: edgeConfig,
+		Topology:   newTopologyAdapter(devices, log),
+		Edges:      newEdgeDeviceAdapter(devices),
 		// MetricWriter publishes the domain's own counters through the
 		// package-level vectors RegisterMetrics registered above.
 		MetricWriter: bizmechops.PromMetricWriter{},

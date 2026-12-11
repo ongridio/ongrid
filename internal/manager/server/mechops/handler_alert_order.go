@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
@@ -664,4 +666,53 @@ func (h *Handler) extensionSkills(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
+// ---------------------------------------------------------------------------
+// 规则生命周期（FR-403 治理 / T-19）
+//
+// POST /rule-templates/{code}/stage
+//   body: {"action":"promote|demote|retire|evaluate","reason":"..."}
+//
+// 四种动作走同一个端点：它们都是"把这个阶段从哪儿挪到哪儿"，分成四个 URL 只会
+// 让权限与审计分散。每次成功都写一行审计（action 复用 rules:update 的
+// mechops.rule_template.update，payload 带 from/to/reason）。
+// ---------------------------------------------------------------------------
+
+func (h *Handler) ruleStage(w http.ResponseWriter, r *http.Request) {
+	code := chi.URLParam(r, "code")
+	var in struct {
+		Action string `json:"action"`
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	now := time.Now()
+	dom := h.svc.Domain()
+	var (
+		out *biz.RuleStageTransition
+		err error
+	)
+	switch in.Action {
+	case "promote":
+		out, err = dom.PromoteToShadow(r.Context(), code, in.Reason, now)
+	case "demote":
+		out, err = dom.DemoteToShadow(r.Context(), code, in.Reason, now)
+	case "retire":
+		out, err = dom.RetireRule(r.Context(), code, in.Reason, now)
+	case "evaluate":
+		out, err = dom.EvaluateRuleStage(r.Context(), code, now)
+	default:
+		writeErr(w, r, invalidErr("action must be one of promote / demote / retire / evaluate"))
+		return
+	}
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsRuleTemplateUpdate, code, "",
+		map[string]any{"stage_from": out.From, "stage_to": out.To, "reason": out.Reason, "manual": out.Manual})
+	writeJSON(w, http.StatusOK, out)
 }

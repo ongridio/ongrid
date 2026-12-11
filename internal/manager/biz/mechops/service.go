@@ -81,14 +81,22 @@ type Options struct {
 	FAState FAStateFeed
 	// FAStateHistory owns mechops_fa_state_history (append-only, 180d retention).
 	FAStateHistory FAStateHistoryRepo
-	Ledger         LedgerRepo
-	Audit          AuditPort
-	IAM            IAMDomainPort
-	Metrics        MetricPort
-	Notify         NotifyPort
-	EdgeConfig     EdgeConfigPort
-	Topology       TopologyPort
-	Skills         SkillPort
+	// RuleStages persists the alert-rule lifecycle stage (T-19). nil = the
+	// governance use cases report not-wired. 存储缺口见 governance_uc.go 的说明。
+	RuleStages RuleStageRepo
+	// FalsePositive comes from T-21's annotation loop; nil = "no data yet"
+	// (which blocks canary on purpose, never treated as 0%).
+	FalsePositive FalsePositiveRatePort
+	// NoiseBudget comes from T-20; nil = 0 exceeded days.
+	NoiseBudget NoiseBudgetPort
+	Ledger      LedgerRepo
+	Audit       AuditPort
+	IAM         IAMDomainPort
+	Metrics     MetricPort
+	Notify      NotifyPort
+	EdgeConfig  EdgeConfigPort
+	Topology    TopologyPort
+	Skills      SkillPort
 	// Edges gates collection dispatch on host-bound edges (S-9). nil = the
 	// gate is skipped (unit tests / binaries without the devices module).
 	Edges EdgeDevicePort

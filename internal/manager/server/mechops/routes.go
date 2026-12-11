@@ -143,6 +143,8 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "DELETE", "/rule-templates/{id}", "mechops:alerts:write", h.deleteRuleTemplate)
 	h.r(r, "POST", "/rule-templates/{id}/preview", "mechops:alerts:write", h.previewRuleTemplate)
 	h.r(r, "POST", "/rule-templates/{id}/instantiate", "mechops:alerts:write", h.instantiateRuleTemplate)
+	// T-19：规则生命周期。四种动作一个端点（promote/demote/retire/evaluate）。
+	h.r(r, "POST", "/rule-templates/{code}/stage", "mechops:alerts:write", h.ruleStage)
 	h.r(r, "GET", "/alerts", "mechops:alerts:list", h.listAlerts)
 	h.r(r, "GET", "/alerts/{id}", "mechops:alerts:list", h.getAlert)
 	h.r(r, "POST", "/alerts/{id}/ack", "mechops:alerts:ack", h.ackAlert)

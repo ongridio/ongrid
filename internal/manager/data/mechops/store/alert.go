@@ -11,8 +11,8 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
-	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // ---------------------------------------------------------------------------
@@ -33,6 +33,11 @@ func (r *Repo) CreateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) 
 // template_code, resource_type and created_by are intentionally absent: they are
 // the rule's identity (see biz.UpdateRuleTemplate), and omitting them here means
 // even a mistaken caller cannot move them.
+//
+// 生命周期三列（lifecycle_stage / stage_entered_at / stage_reason）同样不在
+// Select 列表里：它们只由 store.SetRuleStage 写（见 store/rule_stage.go）。
+// 加进来会让规则编辑器每保存一次就把阶段打回 candidate —— 改动一个阈值就要
+// 重走两周影子期。加列时请把它当成不变量，而不是漏项。
 func (r *Repo) UpdateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) error {
 	return r.ctx(ctx).Model(&mechops.RuleTemplate{}).Where("id = ? AND delete_marker = 0", t.ID).
 		Select("name_zh", "name_en", "level_code", "metric_name", "expr_template",
