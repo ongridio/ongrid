@@ -24,7 +24,7 @@ type tunnelModule struct {
 	webshellHandler *managerwebshellserver.Handler
 }
 
-func bootstrapTunnel(rootCtx context.Context, cfg *config.Config, log *slog.Logger, cleanup *startupCleanup, storage *storageModule, iam *iamModule, devices *devicesModule, alerts *alertsModule, telemetry *telemetryModule) (*tunnelModule, error) {
+func bootstrapTunnel(rootCtx context.Context, cfg *config.Config, log *slog.Logger, cleanup *startupCleanup, storage *storageModule, iam *iamModule, devices *devicesModule, alerts *alertsModule, telemetry *telemetryModule, mechops *mechopsModule) (*tunnelModule, error) {
 	// Frontierbound service-end SDK: opens a long-lived service connection
 	// to the upstream frontier broker (a separate docker container) and
 	// installs lifecycle callbacks + reverse-call handlers. aiops tools
@@ -60,6 +60,13 @@ func bootstrapTunnel(rootCtx context.Context, cfg *config.Config, log *slog.Logg
 	// exists. Until this point UpgradeAgent surfaced a "not wired" error
 	// — by design, because we don't accept HTTP traffic until later.
 	devices.edgeSvc.SetEdgeCaller(fbClient)
+	// mechops credential channel (D-4): the tunnel client only exists here, so
+	// the mechops edge-config adapter is handed it once. write_mechops_secrets
+	// then has a real transport; before this point dispatch reports
+	// ErrNotWiredYet rather than silently dropping credentials.
+	if mechops != nil && mechops.edgeConfig != nil {
+		mechops.edgeConfig.SetCaller(fbClient)
+	}
 	telemetry.apmService.WithReceivers(managerapmdata.NewReceiverResolver(devices.k8sUC, devices.edgeDeviceRepo, fbClient), log.With(slog.String("comp", "apm")))
 	telemetry.agentTraceService.WithReceivers(manageragenttracedata.NewReceiverResolver(managerapmdata.NewReceiverResolver(devices.k8sUC, devices.edgeDeviceRepo, fbClient)))
 	devices.networkDiscoveryUC.SetEdgeCaller(fbClient)
@@ -83,8 +90,9 @@ func bootstrapTunnel(rootCtx context.Context, cfg *config.Config, log *slog.Logg
 	if err := managersvcfb.Install(rootCtx, fbClient, managersvcfb.Wiring{
 		EdgeAuthn:      devices.edgeAuthn,
 		EdgeUC:         devices.edgeUC,
+		TargetHealthSink: newMechopsTargetHealthSink(mechops),
 		MetricIngester: alerts.metricIngestSvc,
-		PromIngester:   promWiring,
+		PromIngester:   mechopsPromIngester(mechops, promWiring),
 		PluginConfigUC: devices.pluginConfigUC,
 		PluginSecrets:  telemetry.logsBackendSvc,
 		WebshellRouter: webshellRouter,

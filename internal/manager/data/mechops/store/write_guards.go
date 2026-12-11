@@ -1,0 +1,80 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// ---------------------------------------------------------------------------
+// GORM bool-with-default write helper (v0.9 D-4 regression)
+// ---------------------------------------------------------------------------
+//
+// Every "enabled" column in this domain is declared `gorm:"...;default:true"`.
+// GORM deliberately OMITS a zero-valued field that carries a DDL default from
+// the INSERT column list (callbacks.ConvertToCreateValues: default-value fields
+// are only appended when they are non-zero). `false` is the zero value of bool,
+// so:
+//
+//	Enabled: false → INSERT without an `enabled` column → DB DEFAULT 1
+//
+// i.e. asking for "disabled" silently produced "enabled". The alert-side
+// consequence was severe: mechops mirror rules in alert_rules came out
+// enabled=true, so the 5-minute alert ticker evaluated every mirrored rule a
+// second time (F-01 double evaluation / event storm), and an operator could
+// never actually disable a catalog row.
+//
+// The companion rule for UPDATE paths: struct-based Updates need the column in
+// an explicit `Select(...)` list, because ConvertToAssignments only writes a
+// zero value when the column was explicitly selected (`if ok || !isZero`).
+// Those call sites select "enabled" directly.
+
+// createHonoringEnabled inserts row and pins enabled=false when asked for.
+// Callers pass the same value they put into the struct so the intent is
+// explicit at the call site (no reflection).
+func (r *Repo) createHonoringEnabled(ctx context.Context, row any, enabled bool) error {
+	if err := r.ctx(ctx).Create(row).Error; err != nil {
+		return uniqueViolation(err)
+	}
+	if enabled {
+		return nil
+	}
+	// Model(row) carries the primary key GORM just filled in, so this is a
+	// single-row UPDATE of exactly one column (map semantics → false written).
+	return r.ctx(ctx).Model(row).Update("enabled", false).Error
+}
+
+// ---------------------------------------------------------------------------
+// Unique-constraint → 409 (v0.9 D-1)
+// ---------------------------------------------------------------------------
+
+// uniqueViolation maps a driver-level duplicate-key failure onto
+// errs.ErrConflict so the HTTP layer answers 409 mechops.conflict instead of
+// 500 mechops.internal (HLD 6.5 already maps ErrConflict → 409; only the
+// store-level detection was missing).
+//
+// Matches the sqlite ("UNIQUE constraint failed"), MySQL ("Duplicate entry ...
+// for key", error 1062) and Postgres ("duplicate key value violates unique
+// constraint") wordings. The original driver text is preserved in the wrapped
+// message so biz-level heuristics (isDuplicate) keep working.
+func uniqueViolation(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errs.ErrConflict) {
+		return err
+	}
+	msg := strings.ToLower(err.Error())
+	isDup := strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "duplicate key value") ||
+		strings.Contains(msg, "duplicate") ||
+		strings.Contains(msg, "err 1062")
+	if !isDup {
+		return err
+	}
+	return fmt.Errorf("%w: %s", errs.ErrConflict, err.Error())
+}

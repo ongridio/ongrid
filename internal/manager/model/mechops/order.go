@@ -1,0 +1,60 @@
+package mechops
+
+import (
+	"time"
+
+	"gorm.io/plugin/soft_delete"
+)
+
+// WorkOrder carries the dispatch → accept → handle → verify → close loop.
+// One order may cover many resources: primary_resource_id is the resource the
+// alert pointed at, resource_ids_json is the impact set.
+type WorkOrder struct {
+	ID                uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	OrderNo           string                `gorm:"column:order_no;size:64;not null;uniqueIndex:uk_order_no,priority:1" json:"order_no"`
+	Title             string                `gorm:"column:title;size:255;not null" json:"title"`
+	PrimaryResourceID uint64                `gorm:"column:primary_resource_id;not null;index:idx_order_res" json:"primary_resource_id"`
+	ResourceIDsJSON   string                `gorm:"column:resource_ids_json;type:text;not null" json:"resource_ids_json"`
+	IncidentID        *uint64               `gorm:"column:incident_id;index:idx_order_incident" json:"incident_id,omitempty"`
+	LevelCode         string                `gorm:"column:level_code;size:8;not null;default:P3;index:idx_order_status,priority:2" json:"level_code"`
+	Status            string                `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1;index:idx_order_assignee,priority:2" json:"status"`
+	AssigneeID        *uint64               `gorm:"column:assignee_id;index:idx_order_assignee,priority:1" json:"assignee_id,omitempty"`
+	AssigneeTeam      string                `gorm:"column:assignee_team;size:64;not null;default:''" json:"assignee_team"`
+	SectionCode       string                `gorm:"column:section_code;size:64;not null;default:'';index:idx_order_dom,priority:2" json:"section_code"`
+	SiteCode          string                `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
+	Dom               string                `gorm:"column:dom;size:64;not null;default:'';index:idx_order_dom,priority:1" json:"dom"`
+	FaultStartedAt    *time.Time            `gorm:"column:fault_started_at;index:idx_order_fault" json:"fault_started_at,omitempty"`
+	AcknowledgedAt    *time.Time            `gorm:"column:acknowledged_at" json:"acknowledged_at,omitempty"`
+	ResolvedAt        *time.Time            `gorm:"column:resolved_at" json:"resolved_at,omitempty"`
+	ClosedAt          *time.Time            `gorm:"column:closed_at" json:"closed_at,omitempty"`
+	DowntimeMinutes   *int                  `gorm:"column:downtime_minutes" json:"downtime_minutes,omitempty"`
+	RootCause         string                `gorm:"column:root_cause;size:512;not null;default:''" json:"root_cause"`
+	Resolution        string                `gorm:"column:resolution;size:1024;not null;default:''" json:"resolution"`
+	ImpactScopeJSON   string                `gorm:"column:impact_scope_json;type:text;not null" json:"impact_scope_json"`
+	AttachmentsJSON   string                `gorm:"column:attachments_json;type:text;not null" json:"attachments_json"`
+	PropsJSON         string                `gorm:"column:props_json;type:text;not null" json:"props_json"`
+	ReviewJSON        string                `gorm:"column:review_json;type:text;not null" json:"review_json"`
+	CreatedAt         time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt         time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt         *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker      soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_order_no,priority:2" json:"-"`
+}
+
+func (WorkOrder) TableName() string { return "mechops_work_orders" }
+
+// WorkOrderEvent is the append-only state-transition log of one order.
+type WorkOrderEvent struct {
+	ID         uint64    `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	OrderID    uint64    `gorm:"column:order_id;not null;index:idx_woe_order,priority:1" json:"order_id"`
+	EventType  string    `gorm:"column:event_type;size:32;not null;index:idx_woe_type" json:"event_type"`
+	FromStatus string    `gorm:"column:from_status;size:24;not null;default:''" json:"from_status"`
+	ToStatus   string    `gorm:"column:to_status;size:24;not null;default:''" json:"to_status"`
+	ActorID    *uint64   `gorm:"column:actor_id;index:idx_woe_actor" json:"actor_id,omitempty"`
+	ActorName  string    `gorm:"column:actor_name;size:128;not null;default:''" json:"actor_name"`
+	Source     string    `gorm:"column:source;size:32;not null;default:ui" json:"source"`
+	PayloadJSON string   `gorm:"column:payload_json;type:text;not null" json:"payload_json"`
+	Note       string    `gorm:"column:note;size:1024;not null;default:''" json:"note"`
+	CreatedAt  time.Time `gorm:"column:created_at;autoCreateTime;index:idx_woe_order,priority:2" json:"created_at"`
+}
+
+func (WorkOrderEvent) TableName() string { return "mechops_work_order_events" }

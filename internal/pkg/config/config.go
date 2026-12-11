@@ -63,6 +63,7 @@ type Config struct {
 	Profiles       ProfilesConfig
 	PacketCapture  PacketCaptureConfig
 	Skills         SkillsConfig
+	MechOps        MechOpsConfig
 }
 
 // ExternalMCPConfig controls the independent PAT-authenticated integration.
@@ -226,6 +227,70 @@ type NotifyWebhookConfig struct {
 	Secret  string
 }
 
+// MechOpsConfig carries the 19 ONGRID_MECHOPS_* startup settings of the
+// highway mechanical/electrical operations domain (HLD 9.1). All values are
+// read once at process start; runtime tunables live in system_settings.
+type MechOpsConfig struct {
+	// Enabled gates the whole domain: no routes, no workers, no collection.
+	// env: ONGRID_MECHOPS_ENABLED; default false (gradual rollout).
+	Enabled bool
+	// DefaultCollectIntervalSeconds is the profile default period.
+	// env: ONGRID_MECHOPS_DEFAULT_COLLECT_INTERVAL_SECONDS; default 60.
+	DefaultCollectIntervalSeconds int
+	// CollectMinIntervalSeconds rejects templates polled faster than this.
+	// env: ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS; default 15.
+	CollectMinIntervalSeconds int
+	// StatusEvalIntervalSeconds is the timeout fallback scan period.
+	// env: ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS; default 30.
+	StatusEvalIntervalSeconds int
+	// RuleEvalSeconds is the mechops-owned rule evaluator period (5..300).
+	// env: ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS; default 10.
+	RuleEvalSeconds int
+	// OfflineTimeoutSeconds is the single offline criterion's time bound.
+	// env: ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS; default 180.
+	OfflineTimeoutSeconds int
+	// DegradedConsecutiveFailures is the consecutive-failure threshold.
+	// env: ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES; default 3.
+	DegradedConsecutiveFailures int
+	// StateDebounceSeconds constrains only the return-to-online edge.
+	// env: ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS; default 60.
+	StateDebounceSeconds int
+	// StatusHistoryRetentionDays drives the history/scope cleanup sweep.
+	// env: ONGRID_MECHOPS_STATUS_HISTORY_RETENTION_DAYS; default 90.
+	StatusHistoryRetentionDays int
+	// AlertStormWindowSeconds is the storm-shaping window.
+	// env: ONGRID_MECHOPS_ALERT_STORM_WINDOW_SECONDS; default 60.
+	AlertStormWindowSeconds int
+	// AlertStormMaxPerWindow caps how many new incidents are admitted per
+	// storm window; the evaluator groups the suppressed tail by dedupe_key.
+	// env: ONGRID_MECHOPS_ALERT_STORM_MAX_PER_WINDOW; default 50.
+	AlertStormMaxPerWindow int
+	// MaxCollectTargetsPerEdge is the per-edge backpressure ceiling.
+	// env: ONGRID_MECHOPS_MAX_COLLECT_TARGETS_PER_EDGE; default 250.
+	MaxCollectTargetsPerEdge int
+	// WorkerConcurrency is the status/dispatch worker fan-out.
+	// env: ONGRID_MECHOPS_WORKER_CONCURRENCY; default 4.
+	WorkerConcurrency int
+	// ScreenRefreshSeconds is the big-screen default poll period.
+	// env: ONGRID_MECHOPS_SCREEN_REFRESH_SECONDS; default 15.
+	ScreenRefreshSeconds int
+	// ScreenFullscreenRoute is the full-screen route constant.
+	// env: ONGRID_MECHOPS_SCREEN_FULLSCREEN_ROUTE; default /mechops/screen.
+	ScreenFullscreenRoute string
+	// ImpactMaxDepth bounds the topology walk.
+	// env: ONGRID_MECHOPS_IMPACT_MAX_DEPTH; default 6.
+	ImpactMaxDepth int
+	// MetricLabelAllowlist is the 4 Edge-side business label whitelist.
+	// env: ONGRID_MECHOPS_METRIC_LABEL_ALLOWLIST.
+	MetricLabelAllowlist []string
+	// MigrateSeedCatalogs toggles catalog upserts during migration.
+	// env: ONGRID_MECHOPS_MIGRATE_SEED_CATALOGS; default true.
+	MigrateSeedCatalogs bool
+	// FeatureFlags is the comma-separated gradual-rollout key list.
+	// env: ONGRID_MECHOPS_FEATURE_FLAGS; default empty.
+	FeatureFlags []string
+}
+
 // AlertConfig controls built-in host monitoring alert evaluation. The
 // evaluator consumes the closed-set HostMetricPoint fast path, so these
 // rules work in both embedded and scrape collector modes.
@@ -298,6 +363,13 @@ type PromConfig struct {
 	// the TSDB's cert. Empty = use system roots.
 	// env: ONGRID_PROM_TLS_CA_FILE; default empty.
 	TLSCAPath string
+
+	// HighCardinalityFilter drops known high-cardinality, low-value metric
+	// families at the manager-side ingest boundary before remote_write.
+	// Opt-in so existing deployments keep every sample by default; turning
+	// it off needs only an env change plus a restart (no rebuild).
+	// env: ONGRID_PROM_HIGH_CARDINALITY_FILTER; default false.
+	HighCardinalityFilter bool
 }
 
 // FrontierClientConfig drives the manager-side service-end SDK that dials
@@ -587,6 +659,7 @@ func Load() (*Config, error) {
 	c.Prom.QueryURL = getEnv("ONGRID_PROM_QUERY_URL", "")
 	c.Prom.TLSInsecure = getEnvBool("ONGRID_PROM_TLS_INSECURE", false)
 	c.Prom.TLSCAPath = getEnv("ONGRID_PROM_TLS_CA_FILE", "")
+	c.Prom.HighCardinalityFilter = getEnvBool("ONGRID_PROM_HIGH_CARDINALITY_FILTER", false)
 	c.Grafana.InternalRootURL = getEnv("ONGRID_GRAFANA_INTERNAL_URL", "http://grafana:3000/grafana")
 	c.Grafana.BootstrapUser = getEnv("ONGRID_GRAFANA_BOOTSTRAP_USER", "admin")
 	c.Grafana.BootstrapPassword = getEnv("ONGRID_GRAFANA_BOOTSTRAP_PASSWORD", "")
@@ -633,6 +706,28 @@ func Load() (*Config, error) {
 	c.ExternalMCP.WritesEnabled = getEnvBool("ONGRID_EXTERNAL_MCP_WRITES_ENABLED", false)
 	c.ExternalMCP.AllowedOrigins = getEnvCSV("ONGRID_EXTERNAL_MCP_ALLOWED_ORIGINS", nil)
 	c.Skills.ExternalDirs = getEnvCSV("ONGRID_SKILLS_EXTERNAL_DIRS", nil)
+
+	// Highway mechanical/electrical operations domain (HLD 9.1, 19 settings).
+	c.MechOps.Enabled = getEnvBool("ONGRID_MECHOPS_ENABLED", false)
+	c.MechOps.DefaultCollectIntervalSeconds = getEnvInt("ONGRID_MECHOPS_DEFAULT_COLLECT_INTERVAL_SECONDS", 60)
+	c.MechOps.CollectMinIntervalSeconds = getEnvInt("ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS", 15)
+	c.MechOps.StatusEvalIntervalSeconds = getEnvInt("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", 30)
+	c.MechOps.RuleEvalSeconds = clampInt(getEnvInt("ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS", 10), 5, 300)
+	c.MechOps.OfflineTimeoutSeconds = getEnvInt("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS", 180)
+	c.MechOps.DegradedConsecutiveFailures = getEnvInt("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES", 3)
+	c.MechOps.StateDebounceSeconds = getEnvInt("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS", 60)
+	c.MechOps.StatusHistoryRetentionDays = getEnvInt("ONGRID_MECHOPS_STATUS_HISTORY_RETENTION_DAYS", 90)
+	c.MechOps.AlertStormWindowSeconds = getEnvInt("ONGRID_MECHOPS_ALERT_STORM_WINDOW_SECONDS", 60)
+	c.MechOps.AlertStormMaxPerWindow = getEnvInt("ONGRID_MECHOPS_ALERT_STORM_MAX_PER_WINDOW", 50)
+	c.MechOps.MaxCollectTargetsPerEdge = getEnvInt("ONGRID_MECHOPS_MAX_COLLECT_TARGETS_PER_EDGE", 250)
+	c.MechOps.WorkerConcurrency = getEnvInt("ONGRID_MECHOPS_WORKER_CONCURRENCY", 4)
+	c.MechOps.ScreenRefreshSeconds = getEnvInt("ONGRID_MECHOPS_SCREEN_REFRESH_SECONDS", 15)
+	c.MechOps.ScreenFullscreenRoute = getEnv("ONGRID_MECHOPS_SCREEN_FULLSCREEN_ROUTE", "/mechops/screen")
+	c.MechOps.ImpactMaxDepth = getEnvInt("ONGRID_MECHOPS_IMPACT_MAX_DEPTH", 6)
+	c.MechOps.MetricLabelAllowlist = getEnvCSV("ONGRID_MECHOPS_METRIC_LABEL_ALLOWLIST",
+		[]string{"resource_id", "resource_type", "site_code", "section_code"})
+	c.MechOps.MigrateSeedCatalogs = getEnvBool("ONGRID_MECHOPS_MIGRATE_SEED_CATALOGS", true)
+	c.MechOps.FeatureFlags = getEnvCSV("ONGRID_MECHOPS_FEATURE_FLAGS", nil)
 
 	return c, nil
 }
@@ -752,4 +847,15 @@ func getEnvDuration(key string, def time.Duration) time.Duration {
 		return time.Duration(n) * time.Second
 	}
 	return def
+}
+
+// clampInt bounds v into [lo, hi].
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }

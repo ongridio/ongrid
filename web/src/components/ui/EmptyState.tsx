@@ -16,11 +16,16 @@ type Props = {
   /** EmptyState: replaces inner layout classes (default fixed h-60).
    * EmptyStateCard: adds classes to the outer Card; keep shared inner layout. */
   className?: string;
+  /** Live-region role for the block. A failure card is the only announcement a
+   *  screen reader gets when a region has no rows, so callers pass "alert"
+   *  there; the ordinary empty states leave it undefined. */
+  role?: 'alert' | 'status';
 };
 
-export function EmptyState({ icon: Icon, title, hint, action, className }: Props) {
+export function EmptyState({ icon: Icon, title, hint, action, className, role }: Props) {
   return (
     <div
+      role={role}
       className={
         className ??
         'flex h-60 flex-col items-center justify-center gap-2 text-center'

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	chi "github.com/go-chi/chi/v5"
+	chimw "github.com/go-chi/chi/v5/middleware"
 	managerserveraudit "github.com/ongridio/ongrid/internal/manager/server/audit"
 	managermiddleware "github.com/ongridio/ongrid/internal/manager/server/middleware"
 	pagesserver "github.com/ongridio/ongrid/internal/manager/server/pages"
@@ -23,7 +24,7 @@ type httpModule struct {
 	metricsServer *httpserver.Server
 }
 
-func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Registry, iam *iamModule, settings *settingsModule, devices *devicesModule, telemetry *telemetryModule, tunnel *tunnelModule, aiops *aiopsModule, runtime *runtimeModule, imbridge *imbridgeModule, automation *automationModule, system *systemModule, extensions *extensionsModule, external *externalMCPModule) (*httpModule, error) {
+func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Registry, iam *iamModule, settings *settingsModule, devices *devicesModule, telemetry *telemetryModule, tunnel *tunnelModule, aiops *aiopsModule, runtime *runtimeModule, imbridge *imbridgeModule, automation *automationModule, system *systemModule, extensions *extensionsModule, external *externalMCPModule, mechops *mechopsModule) (*httpModule, error) {
 	promProxySvc := managersvcprom.New(iam.signer)
 	// Wire the cloud-Prom query client into the proxy handler so the
 	// SPA's Monitor page can issue range queries through the same
@@ -96,6 +97,9 @@ func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Regi
 		extensions.approvalHandler.Register(protected)
 		promProxyHandler.RegisterProtected(protected)
 		managerserveraudit.NewHandler(settings.auditUC).Register(protected)
+		if mechops != nil && mechops.enabled && mechops.handler != nil {
+			mechops.handler.Register(protected)
+		}
 		automation.reportHandler.Register(protected)
 		automation.flowHandler.Register(protected)
 		aiops.packetCaptureHandler.Register(protected)
@@ -119,6 +123,11 @@ func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Regi
 	// ADR-026 self-obs HTTP metrics — runs after OTel so chi has populated
 	// RouteContext before we read RoutePattern for the histogram label.
 	mux.Use(managermiddleware.MetricsMiddleware)
+	// RequestID — must sit OUTSIDE the audit middleware: audit rows carry the
+	// id (middleware/audit.go: chimw.GetReqID), and a middleware can only read
+	// headers/values installed by the ones it wraps (D-13). chi falls back to
+	// honouring an upstream X-Request-Id, which nginx already forwards.
+	mux.Use(chimw.RequestID)
 	// HLD-010 audit middleware — captures mutating requests + auth failures.
 	// Handlers can supersede the heuristic by calling middleware.SetAuditEvent.
 	mux.Use(managermiddleware.AuditMiddleware(settings.auditUC))

@@ -134,6 +134,11 @@ type PipelineEvaluator struct {
 	// tests is too).
 	firingSnapshot map[string]map[string]struct{}
 
+	// reconciledRules tracks rule keys whose persisted open incidents have
+	// been loaded into firingSnapshot at least once in this process. Same
+	// ownership as firingSnapshot (evaluatePromQuery only, single goroutine).
+	reconciledRules map[string]bool
+
 	log *slog.Logger
 	now func() time.Time
 }
@@ -153,21 +158,22 @@ func NewPipelineEvaluator(opts PipelineEvaluatorOpts) *PipelineEvaluator {
 		opts.Now = func() time.Time { return time.Now().UTC() }
 	}
 	return &PipelineEvaluator{
-		uc:             opts.Usecase,
-		rules:          opts.Rules,
-		notifier:       opts.Notifier,
-		resolver:       opts.Resolver,
-		inhibitor:      opts.Inhibitor,
-		channels:       append([]string(nil), opts.DefaultChannels...),
-		cooldown:       opts.Cooldown,
-		interval:       opts.Interval,
-		edges:          opts.EdgeLister,
-		prom:           opts.PromQuerier,
-		logq:           opts.LogQuerier,
-		logSearcher:    opts.LogSearcher,
-		deviceIdentity: opts.DeviceIdentityResolver,
-		log:            opts.Log,
-		now:            opts.Now,
+		uc:              opts.Usecase,
+		rules:           opts.Rules,
+		notifier:        opts.Notifier,
+		resolver:        opts.Resolver,
+		inhibitor:       opts.Inhibitor,
+		channels:        append([]string(nil), opts.DefaultChannels...),
+		cooldown:        opts.Cooldown,
+		interval:        opts.Interval,
+		edges:           opts.EdgeLister,
+		prom:            opts.PromQuerier,
+		logq:            opts.LogQuerier,
+		logSearcher:     opts.LogSearcher,
+		deviceIdentity:  opts.DeviceIdentityResolver,
+		reconciledRules: map[string]bool{},
+		log:             opts.Log,
+		now:             opts.Now,
 	}
 }
 
@@ -347,13 +353,14 @@ func (e *PipelineEvaluator) evaluatePromQuery(ctx context.Context, now time.Time
 			dedupeKey := fmt.Sprintf("pipeline:%s:%s", rule.RuleKey, labelSetKey(ent.Metric))
 			fired[dedupeKey] = struct{}{}
 			summary := fmt.Sprintf("%s: %s ⇒ %s (value=%s)", rule.RuleKey, rule.Expr, labelSetKey(ent.Metric), valStr)
-			// Extract device_id from result labels when present — host-scope
-			// rules require it for FiringInput validation, and the new
-			// device-aware queries (`by (device_id)`) carry it as a label
-			// on every series. Best-effort: malformed values fall through
-			// and validateFiring rejects with a clear message.
+			// Host-scope rules always carry a device. Global rules whose
+			// subject IS a single device (device_offline) are included so the
+			// built-in inhibitor can tie derived host alerts to the offline
+			// root cause. monitoring_pipeline rules stay NULL on purpose:
+			// incident ownership there is a red line (see
+			// notification_readable_test.go).
 			var devID *uint64
-			if scope == model.RuleScopeHost {
+			if scope == model.RuleScopeHost || rule.RuleKey == "device_offline" || rule.RuleKey == "edge_offline" {
 				if v, ok := ent.Metric["device_id"]; ok && v != "" {
 					if id, err := strconv.ParseUint(v, 10, 64); err == nil && id > 0 {
 						devID = &id
@@ -396,6 +403,20 @@ func (e *PipelineEvaluator) evaluatePromQuery(ctx context.Context, now time.Time
 		if e.firingSnapshot == nil {
 			e.firingSnapshot = map[string]map[string]struct{}{}
 		}
+		// Cold-start reconciliation: firingSnapshot is process-local, so
+		// incidents left open by a previous process (e.g. a manager
+		// restart) never appear in the sweep and stay open forever even
+		// after the condition clears. Seed them once per rule, after a
+		// successful Prom query, so the sweep below can resolve them.
+		if !e.reconciledRules[rule.RuleKey] {
+			if err := e.seedOpenIncidents(ctx, rule.RuleKey); err != nil {
+				e.log.Warn("alert: cold-start reconcile failed",
+					slog.String("rule", rule.RuleKey),
+					slog.Any("err", err))
+			} else {
+				e.reconciledRules[rule.RuleKey] = true
+			}
+		}
 		prev := e.firingSnapshot[rule.RuleKey]
 		for prevKey := range prev {
 			if _, stillFiring := fired[prevKey]; stillFiring {
@@ -414,55 +435,76 @@ func (e *PipelineEvaluator) evaluatePromQuery(ctx context.Context, now time.Time
 	}
 }
 
+// seedOpenIncidents loads incidents that were left open by a previous
+// process (or before this rule was enabled) into the recovery snapshot,
+// so the existing sweep resolves them once the condition clears.
+//
+// Guards: only rows still status=open for this rule, and only
+// pipeline-owned dedupe keys. Rules that are no longer enabled never reach
+// evaluatePromQuery, so their incidents are left untouched. Reconciliation
+// runs once per rule per process, after that rule's Prom query succeeded —
+// a query failure leaves the snapshot untouched and retries next tick.
+// The DB read is paged and kept in a temporary set until every page is
+// read, so a partial failure cannot resolve anything with half the data.
+func (e *PipelineEvaluator) seedOpenIncidents(ctx context.Context, ruleKey string) error {
+	if e.uc == nil {
+		return nil
+	}
+	prefix := "pipeline:" + ruleKey + ":"
+	const pageSize = 500
+	seeded := make(map[string]struct{})
+	for offset := 0; ; offset += pageSize {
+		rows, err := e.uc.ListIncidents(ctx, IncidentFilter{
+			Status:  model.IncidentStatusOpen,
+			RuleKey: ruleKey,
+			Limit:   pageSize,
+			Offset:  offset,
+		})
+		if err != nil {
+			return fmt.Errorf("list open %q incidents: %w", ruleKey, err)
+		}
+		for _, inc := range rows {
+			if inc == nil || inc.Status != model.IncidentStatusOpen {
+				continue
+			}
+			if !strings.HasPrefix(inc.DedupeKey, prefix) {
+				continue
+			}
+			seeded[inc.DedupeKey] = struct{}{}
+		}
+		if len(rows) < pageSize {
+			break
+		}
+	}
+	if e.firingSnapshot == nil {
+		e.firingSnapshot = map[string]map[string]struct{}{}
+	}
+	if e.firingSnapshot[ruleKey] == nil {
+		e.firingSnapshot[ruleKey] = map[string]struct{}{}
+	}
+	for key := range seeded {
+		e.firingSnapshot[ruleKey][key] = struct{}{}
+	}
+	return nil
+}
+
 func (e *PipelineEvaluator) notify(ctx context.Context, res *FiringResult, summary, source string, at time.Time) {
 	if res == nil || res.Incident == nil {
 		return
 	}
-	msg := notify.Message{
-		Subject:    summary,
-		Severity:   notify.Severity(res.Incident.Severity),
-		Source:     source,
-		DedupeKey:  res.Incident.DedupeKey,
-		OccurredAt: at,
-		Labels: map[string]string{
-			"rule":        res.Incident.Rule,
-			"incident_id": fmt.Sprintf("%d", res.Incident.ID),
-		},
-	}
-	// Preserve application identity for notification routing and correlation.
-	// Control labels such as incident_id/rule still come from the incident.
-	if labels, err := res.Incident.Labels(); err != nil {
-		e.log.Warn("alert: decode notification identity failed", slog.Uint64("incident_id", res.Incident.ID), slog.Any("err", err))
-	} else {
-		for _, key := range []string{"service", "service_namespace", "deployment_environment_name", "service_instance_id", "span_name"} {
-			if value, ok := labels[key]; ok {
-				msg.Labels[key] = value
-			}
-		}
-	}
-	if res.Incident.DeviceID != nil {
-		deviceID := *res.Incident.DeviceID
-		msg.Labels["device_id"] = fmt.Sprintf("%d", deviceID)
-		if e.deviceIdentity != nil {
-			identity, err := e.deviceIdentity(ctx, deviceID)
-			if err != nil {
-				e.log.Warn("alert: resolve device identity for notification failed",
-					slog.Uint64("device_id", deviceID), slog.Any("err", err))
-			} else if display := deviceDisplay(identity); display != "" {
-				msg.Subject = strings.ReplaceAll(msg.Subject,
-					fmt.Sprintf("device_id=%d", deviceID), "device="+display)
-				if identity.Hostname != "" {
-					msg.Labels["device_hostname"] = identity.Hostname
-				}
-				if identity.IPAddress != "" {
-					msg.Labels["device_ip"] = identity.IPAddress
-				}
-			}
-		}
-	}
-	if msg.Severity == "" {
-		msg.Severity = notify.SeverityWarning
-	}
+	// Decode labels + resolve the device for display, then render the shared
+	// readable message. Both steps are best-effort and never drop the
+	// notification; dedupe keys, incident ownership, inhibition and recovery
+	// are untouched. The same renderer runs on the retry path
+	// (buildIncidentMessage), so the two cannot drift.
+	dev := resolveIncidentDevice(ctx, res.Incident, e.deviceIdentity, e.log)
+	msg := renderIncidentMessage(notificationRender{
+		Incident: res.Incident,
+		Summary:  summary,
+		Source:   source,
+		At:       at,
+		Device:   dev,
+	})
 	e.uc.MaybeNotify(ctx, res, msg, NotifyOpts{
 		Notifier:        e.notifier,
 		Resolver:        e.resolver,
