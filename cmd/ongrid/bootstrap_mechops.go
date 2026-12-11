@@ -121,16 +121,19 @@ func bootstrapMechOps(
 		// S0 / FR-101 + FR-104. Both are served by the same *store.Repo — the
 		// repository is one GORM implementation behind every consumer interface,
 		// so wiring is a matter of handing it over once per interface.
-		Contracts:  repo,
-		FA:         repo,
-		Ledger:     repo,
-		Audit:      repo,
-		IAM:        iamAdapter,
-		Metrics:    newMetricAdapter(telemetry.promQueryClient),
-		Notify:     newNotifyAdapter(notifyRouter, alerts, log),
-		EdgeConfig: edgeConfig,
-		Topology:   newTopologyAdapter(devices, log),
-		Edges:      newEdgeDeviceAdapter(devices),
+		Contracts: repo,
+		FA:        repo,
+		Ledger:    repo,
+		// T-13：状态循环的实时取数与流水。同一个 store.Repo 实现两个端口。
+		FAState:        repo,
+		FAStateHistory: repo,
+		Audit:          repo,
+		IAM:            iamAdapter,
+		Metrics:        newMetricAdapter(telemetry.promQueryClient),
+		Notify:         newNotifyAdapter(notifyRouter, alerts, log),
+		EdgeConfig:     edgeConfig,
+		Topology:       newTopologyAdapter(devices, log),
+		Edges:          newEdgeDeviceAdapter(devices),
 		// MetricWriter publishes the domain's own counters through the
 		// package-level vectors RegisterMetrics registered above.
 		MetricWriter: bizmechops.PromMetricWriter{},

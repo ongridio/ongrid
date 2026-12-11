@@ -147,6 +147,9 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			}
 			wg, wctx := errgroup.WithContext(egCtx)
 			wg.Go(func() error { return mechops.domainSvc.RunStatusLoop(wctx) })
+			// T-13：功能体状态推导。同样是有状态 worker（要维护抖动抑制的
+			// pending），所以和状态机一组，靠 advisory lock 保证单实例。
+			wg.Go(func() error { return mechops.domainSvc.RunFAStateLoop(wctx, mechops.FAStateLoopDefaults()) })
 			wg.Go(func() error { return mechops.domainSvc.RunSummaryLoop(wctx, 30*time.Second) })
 			wg.Go(func() error { return mechops.domainSvc.RunCleanupLoop(wctx) })
 			wg.Go(func() error { return mechops.domainSvc.RunEvaluatorLoop(wctx) })

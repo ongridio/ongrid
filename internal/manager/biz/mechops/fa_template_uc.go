@@ -165,6 +165,10 @@ func (s *Service) InstantiateFaTemplate(ctx context.Context, sc Scope, code stri
 		CriticalityWeight: criticality,
 		RedundancyMode:    tpl.RedundancyMode,
 		MinRequired:       tpl.MinRequired,
+		// D-06：把模板里「只约束某个冗余组」的那部分快照到实例上。
+		// 模板是代码资产、随发版变化，而实例必须留住建模当天的口径
+		// （FR-104 规则 4）；状态循环读实例这一列，不再回头读模板。
+		RedundancyRulesJSON: SnapshotRedundancyRules(tpl.RedundancyRules),
 	}
 	// CreateFA owns every modeling rule (site denormalisation, domain check,
 	// parent level/pattern, min_required bounds), so instantiation cannot drift

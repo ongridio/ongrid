@@ -152,30 +152,37 @@ const (
 // site_code / section_code / dom are denormalised from the site row exactly like
 // mechops_resources, so a FA list filtered by section or domain never joins.
 type FunctionalAsset struct {
-	ID                uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
-	FaCode            string                `gorm:"column:fa_code;size:64;not null;uniqueIndex:uk_fa_code,priority:1" json:"fa_code"`
-	FaType            string                `gorm:"column:fa_type;size:64;not null;index:idx_fa_type,priority:1" json:"fa_type"`
-	TemplateCode      string                `gorm:"column:template_code;size:64;not null;default:''" json:"template_code"`
-	FaLevel           int                   `gorm:"column:fa_level;not null;default:1" json:"fa_level"`
-	Pattern           string                `gorm:"column:pattern;size:16;not null" json:"pattern"`
-	ParentFaID        *uint64               `gorm:"column:parent_fa_id;index:idx_fa_parent" json:"parent_fa_id,omitempty"`
-	SiteID            uint64                `gorm:"column:site_id;not null;index:idx_fa_site" json:"site_id"`
-	SiteCode          string                `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
-	SectionCode       string                `gorm:"column:section_code;size:64;not null;default:'';index:idx_fa_section" json:"section_code"`
-	Dom               string                `gorm:"column:dom;size:64;not null;default:'';index:idx_fa_dom,priority:1" json:"dom"`
-	CriticalityWeight int                   `gorm:"column:criticality_weight;not null;default:3" json:"criticality_weight"`
-	RedundancyMode    string                `gorm:"column:redundancy_mode;size:16;not null;default:none" json:"redundancy_mode"`
-	MinRequired       int                   `gorm:"column:min_required;not null;default:1" json:"min_required"`
-	State             string                `gorm:"column:state;size:16;not null;default:unknown;index:idx_fa_dom,priority:2" json:"state"`
-	StateReason       string                `gorm:"column:state_reason;size:255;not null;default:''" json:"state_reason"`
-	StateModeOverride string                `gorm:"column:state_mode_override;size:16;not null;default:''" json:"state_mode_override"`
-	ConfirmedAt       *time.Time            `gorm:"column:confirmed_at" json:"confirmed_at,omitempty"`
-	Enabled           bool                  `gorm:"column:enabled;not null;default:true;index:idx_fa_type,priority:2" json:"enabled"`
-	ComputedAt        *time.Time            `gorm:"column:computed_at;index:idx_fa_computed" json:"computed_at,omitempty"`
-	CreatedAt         time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
-	UpdatedAt         time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
-	DeletedAt         *time.Time            `gorm:"column:deleted_at" json:"-"`
-	DeleteMarker      soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_fa_code,priority:2" json:"-"`
+	ID                uint64  `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	FaCode            string  `gorm:"column:fa_code;size:64;not null;uniqueIndex:uk_fa_code,priority:1" json:"fa_code"`
+	FaType            string  `gorm:"column:fa_type;size:64;not null;index:idx_fa_type,priority:1" json:"fa_type"`
+	TemplateCode      string  `gorm:"column:template_code;size:64;not null;default:''" json:"template_code"`
+	FaLevel           int     `gorm:"column:fa_level;not null;default:1" json:"fa_level"`
+	Pattern           string  `gorm:"column:pattern;size:16;not null" json:"pattern"`
+	ParentFaID        *uint64 `gorm:"column:parent_fa_id;index:idx_fa_parent" json:"parent_fa_id,omitempty"`
+	SiteID            uint64  `gorm:"column:site_id;not null;index:idx_fa_site" json:"site_id"`
+	SiteCode          string  `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
+	SectionCode       string  `gorm:"column:section_code;size:64;not null;default:'';index:idx_fa_section" json:"section_code"`
+	Dom               string  `gorm:"column:dom;size:64;not null;default:'';index:idx_fa_dom,priority:1" json:"dom"`
+	CriticalityWeight int     `gorm:"column:criticality_weight;not null;default:3" json:"criticality_weight"`
+	RedundancyMode    string  `gorm:"column:redundancy_mode;size:16;not null;default:none" json:"redundancy_mode"`
+	// RedundancyRulesJSON 是实例化时从模板快照下来的「组名 → 组内最小可用数」，
+	// 形如 {"rsu":1}（D-06）。空对象表示"没有组规则，用 n=1 兜底"。
+	//
+	// 为什么快照而不是运行时读模板：PRD FR-104 规则 4「模板变更不自动改已确认
+	// 实例」。模板是代码资产，随版本发布就会变；实例必须留住它被建模那天的口径，
+	// 否则一次发版会悄悄改掉全场功能体的判定标准，而且没人能从数据上发现。
+	RedundancyRulesJSON string                `gorm:"column:redundancy_rules_json;type:text;not null;default:'{}'" json:"redundancy_rules_json"`
+	MinRequired         int                   `gorm:"column:min_required;not null;default:1" json:"min_required"`
+	State               string                `gorm:"column:state;size:16;not null;default:unknown;index:idx_fa_dom,priority:2" json:"state"`
+	StateReason         string                `gorm:"column:state_reason;size:255;not null;default:''" json:"state_reason"`
+	StateModeOverride   string                `gorm:"column:state_mode_override;size:16;not null;default:''" json:"state_mode_override"`
+	ConfirmedAt         *time.Time            `gorm:"column:confirmed_at" json:"confirmed_at,omitempty"`
+	Enabled             bool                  `gorm:"column:enabled;not null;default:true;index:idx_fa_type,priority:2" json:"enabled"`
+	ComputedAt          *time.Time            `gorm:"column:computed_at;index:idx_fa_computed" json:"computed_at,omitempty"`
+	CreatedAt           time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt           time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt           *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker        soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_fa_code,priority:2" json:"-"`
 }
 
 func (FunctionalAsset) TableName() string { return "mechops_functional_assets" }

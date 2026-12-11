@@ -37,6 +37,7 @@ func allModels() []any {
 		&mechops.DataContract{},
 		&mechops.FunctionalAsset{},
 		&mechops.FaMember{},
+		&mechops.FaStateHistory{},
 		&mechops.AssetChange{},
 		&mechops.LedgerCheck{},
 		&mechops.LedgerCheckItem{},
@@ -59,7 +60,7 @@ func allModels() []any {
 //
 // Every column this slice adds to an existing table is NULL or carries a
 // server-side default (resources.data_contract_id NULL,
-// resources.lifecycle_state 'in_service', resources.manufacturer ''), which is
+// resources.lifecycle_state 'in_service', resources.manufacturer ”), which is
 // what keeps a rolling release safe: an old process that has not learned the
 // column yet keeps writing rows the new one can read.
 func Migrate(db *gorm.DB, seed bool) error {

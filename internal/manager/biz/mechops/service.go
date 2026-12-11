@@ -76,14 +76,19 @@ type Options struct {
 	FA FaRepo
 	// Ledger owns mechops_ledger_checks / mechops_ledger_check_items (FR-107).
 	// nil = the ledger use cases report not-wired.
-	Ledger     LedgerRepo
-	Audit      AuditPort
-	IAM        IAMDomainPort
-	Metrics    MetricPort
-	Notify     NotifyPort
-	EdgeConfig EdgeConfigPort
-	Topology   TopologyPort
-	Skills     SkillPort
+	// FAState is the live feed of the functional-asset state loop (T-13).
+	// nil = RunFAStateLoop reports not-wired instead of busy-looping on a nil port.
+	FAState FAStateFeed
+	// FAStateHistory owns mechops_fa_state_history (append-only, 180d retention).
+	FAStateHistory FAStateHistoryRepo
+	Ledger         LedgerRepo
+	Audit          AuditPort
+	IAM            IAMDomainPort
+	Metrics        MetricPort
+	Notify         NotifyPort
+	EdgeConfig     EdgeConfigPort
+	Topology       TopologyPort
+	Skills         SkillPort
 	// Edges gates collection dispatch on host-bound edges (S-9). nil = the
 	// gate is skipped (unit tests / binaries without the devices module).
 	Edges EdgeDevicePort

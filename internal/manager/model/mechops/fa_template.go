@@ -54,12 +54,12 @@ type FaTemplate struct {
 	Code string `json:"code"`
 	// Ord is the 1-based row number of PRD 附录 B; kept so a test (and a
 	// reviewer) can assert "18 rows, numbered 1..18" without trusting order.
-	Ord       int    `json:"ord"`
-	NameZh    string `json:"name_zh"`
-	NameEn    string `json:"name_en"`
-	FaType    string `json:"fa_type"`
-	Pattern   string `json:"pattern"`
-	FaLevel   int    `json:"fa_level"`
+	Ord          int    `json:"ord"`
+	NameZh       string `json:"name_zh"`
+	NameEn       string `json:"name_en"`
+	FaType       string `json:"fa_type"`
+	Pattern      string `json:"pattern"`
+	FaLevel      int    `json:"fa_level"`
 	MemberPolicy string `json:"member_policy"`
 	// MinRequired is the 最小可用 column, resolved to an integer count:
 	// "3/3" → 3, "≥2/3 风机" → 2, "单路径可用"/"回路可用" → 1.
@@ -72,11 +72,18 @@ type FaTemplate struct {
 	KPI []string `json:"kpi"`
 	// MinRule is the 最小可用 column verbatim, so the resolved integer above
 	// can always be traced back to the PRD wording.
-	MinRule string `json:"min_rule"`
+	MinRule string             `json:"min_rule"`
 	Members []FaTemplateMember `json:"members"`
 	// ChildFaTypes (member_policy=child_fa only) lists the sub functional
 	// assets a tunnel is composed of, in modeling order.
 	ChildFaTypes []string `json:"child_fa_types,omitempty"`
+	// RedundancyRules 是 MinRule 里**只约束某一个冗余组**的那部分，组名 → 该组
+	// 的最小可用台数（D-06）。由 init() 从 MinRule 解析后填入，规则见
+	// min_rule.go 的 ResolveRedundancyRules：解析不出就是 nil，不猜。
+	// 实例化时这份 map 会被序列化快照进 functional_assets.redundancy_rules_json
+	// ——模板改了不影响已确认实例（PRD FR-104 规则 4）。
+	// 只读：map 是共享的，调用方不要就地修改。
+	RedundancyRules map[string]int `json:"redundancy_rules,omitempty"`
 }
 
 // faTemplates is the 18-row catalog of PRD 附录 B, in table order.
@@ -373,4 +380,13 @@ func (t FaTemplate) RequiredSlots() int {
 		n += q
 	}
 	return n
+}
+
+// init fills RedundancyRules from MinRule once. 模板是静态代码资产（不建表），
+// 所以这里不是"启动时从库里读"，而是"编译进去的 18 行文本解析一次"。
+// 解析失败留下 nil，由 DeriveFAState 的 n=1 兜底 —— 不做任何文本猜测。
+func init() {
+	for i := range faTemplates {
+		faTemplates[i].RedundancyRules = faTemplates[i].ResolveRedundancyRules()
+	}
 }
