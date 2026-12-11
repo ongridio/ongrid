@@ -53,4 +53,12 @@ type FAStateHistoryRepo interface {
 	AppendFAStateHistory(ctx context.Context, h *mechops.FaStateHistory) error
 	ListFAStateHistory(ctx context.Context, faID uint64, limit int) ([]*mechops.FaStateHistory, error)
 	PruneFAStateHistory(ctx context.Context, before time.Time, limit int) (int64, error)
+
+	// ListFAStateHistoryWindow 返回 from 时刻之前（含）最后一条迁移，加上
+	// (from, to] 区间内的全部迁移（T-14 的 SA 用）。
+	//
+	// 为什么要带上窗口之前那一条：流水只有"状态变了"才写，窗口开头那一刻的
+	// 状态不会自己出现在区间里。少这一条，整段开头会被算成 unknown —— SA 偏低，
+	// 而且偏得没有规律（取决于窗口怎么切），这种错最难被发现。
+	ListFAStateHistoryWindow(ctx context.Context, faID uint64, from, to time.Time) ([]*mechops.FaStateHistory, error)
 }

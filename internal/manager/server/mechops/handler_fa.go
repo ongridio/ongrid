@@ -271,6 +271,69 @@ func intParam(raw string) (int, error) {
 	return v, nil
 }
 
+// GET /fa/availability —— 功能体加权可用率（T-14 / FR-105）。
+//
+// 参数：
+//
+//	fa_id         单条模式；省略则按 section_code / site_code 批量出
+//	from, to      RFC3339 或 unix 秒，必填（窗口上限 366 天）
+//	section_code  批量模式的收窄条件
+//	site_code     同上
+//	limit         批量上限（默认 200，硬上限 500）
+//
+// 返回按时间轴重放算出的加权可用率 —— 不是"当前状态快照"。想知道某台功能体
+// 这个月 SA 是多少、为什么掉了，看这个端点；想知道现在好不好，看 /fa/{id}。
+func (h *Handler) faAvailability(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	q := r.URL.Query()
+	from, err := svc.Time(q.Get("from"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	to, err := svc.Time(q.Get("to"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	// 窗口不给默认值：一个"默认本月"的 SA 接口会在跨月那天被误读成"上个月
+	// 的报表"，而且不同人默认的月初定义还不一样（自然月 / 计费月）。
+	if from == nil || to == nil {
+		writeErr(w, r, errors.Join(errs.ErrInvalid, errors.New("from and to are required")))
+		return
+	}
+	faID, err := svc.UintPtr(q.Get("fa_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	limit, err := intParam(q.Get("limit"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	in := biz.FaSaQuery{
+		From:        *from,
+		To:          *to,
+		SectionCode: q.Get("section_code"),
+		SiteCode:    q.Get("site_code"),
+		Limit:       limit,
+	}
+	if faID != nil {
+		in.FaID = *faID
+	}
+	rep, err := h.svc.Domain().FAAvailability(r.Context(), sc, in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
 // ---------------------------------------------------------------------------
 // 功能体模板（FR-104 / PRD 附录 B）
 // ---------------------------------------------------------------------------

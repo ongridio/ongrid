@@ -68,6 +68,31 @@ func (h *fakeHistory) PruneFAStateHistory(_ context.Context, _ time.Time, _ int)
 	return 0, nil
 }
 
+// ListFAStateHistoryWindow 是 T-14 加的读法：窗口前最后一条 + 窗口内全部。
+// 这里按真实实现的语义筛，避免"测试替身比实现宽松"掩盖拼接错误。
+func (h *fakeHistory) ListFAStateHistoryWindow(_ context.Context, faID uint64, from, to time.Time) ([]*mechops.FaStateHistory, error) {
+	out := make([]*mechops.FaStateHistory, 0, len(h.rows))
+	var prev *mechops.FaStateHistory
+	for _, r := range h.rows {
+		if r.FunctionalAssetID != faID {
+			continue
+		}
+		if !r.OccurredAt.After(from) {
+			if prev == nil || r.OccurredAt.After(prev.OccurredAt) {
+				prev = r
+			}
+			continue
+		}
+		if !r.OccurredAt.After(to) {
+			out = append(out, r)
+		}
+	}
+	if prev != nil {
+		out = append([]*mechops.FaStateHistory{prev}, out...)
+	}
+	return out, nil
+}
+
 // fakeFA implements just the FA repo method the loop needs (UpdateFA).
 type fakeFA struct {
 	FaRepo

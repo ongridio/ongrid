@@ -88,6 +88,9 @@ func (h *Handler) Register(r chi.Router) {
 
 	// A3. functional assets (FR-104).
 	h.r(r, "GET", "/fa", "mechops:fa:list", h.listFA)
+	// /fa/availability 必须注册在 /fa/{id} 之前：chi 静态段本身优先，但把它
+	// 摆在前面能让"这条不是详情页"在路由表上一眼可见。
+	h.r(r, "GET", "/fa/availability", "mechops:fa:list", h.faAvailability)
 	h.r(r, "POST", "/fa", "mechops:fa:write", h.createFA)
 	h.r(r, "GET", "/fa/{id}", "mechops:fa:list", h.getFA)
 	h.r(r, "PATCH", "/fa/{id}", "mechops:fa:write", h.updateFA)

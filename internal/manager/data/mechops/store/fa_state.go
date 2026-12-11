@@ -37,6 +37,32 @@ func (r *Repo) ListFAStateHistory(ctx context.Context, faID uint64, limit int) (
 	return out, nil
 }
 
+// ListFAStateHistoryWindow returns the window replay input for T-14's SA:
+// the last transition at or before `from`, plus everything in (from, to].
+//
+// 两次查询而不是一次 UNION：SQLite 与 MySQL 8 都能写窗口函数，但这个库同时
+// 支持两者（见 migrate.go 的分支），用 ROW_NUMBER 会让"同一份代码两个引擎"
+// 的边界变复杂。代价是**每台功能体两次查询**，所以上层把批量上限钳在 500。
+func (r *Repo) ListFAStateHistoryWindow(ctx context.Context, faID uint64, from, to time.Time) ([]*mechops.FaStateHistory, error) {
+	out := make([]*mechops.FaStateHistory, 0, 64)
+	// Find 而不是 First：没有记录时 First 会返回 ErrRecordNotFound，把"窗口前
+	// 没有任何流水"（首次观测的功能体）当成错误。
+	var prev mechops.FaStateHistory
+	if err := r.ctx(ctx).Where("functional_asset_id = ? AND occurred_at <= ?", faID, from).
+		Order("occurred_at desc, id desc").Limit(1).Find(&prev).Error; err != nil {
+		return nil, err
+	}
+	if prev.ID != 0 {
+		out = append(out, &prev)
+	}
+	var rows []*mechops.FaStateHistory
+	if err := r.ctx(ctx).Where("functional_asset_id = ? AND occurred_at > ? AND occurred_at <= ?", faID, from, to).
+		Order("occurred_at asc, id asc").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return append(out, rows...), nil
+}
+
 // PruneFAStateHistory deletes rows older than `before`, at most `limit` per call.
 //
 // 与 PruneHistory 同一形状（先按 id 取出这一批再按 id 删）：一条 DELETE 扫掉
