@@ -174,6 +174,16 @@ type ContractQuery struct {
 }
 
 // FaRepo owns mechops_functional_assets / mechops_fa_members (FR-104).
+// FAStateTransition 是一次状态推导要落库的全部内容。
+type FAStateTransition struct {
+	State       string
+	StateReason string
+	ComputedAt  time.Time
+	// History 为 nil 表示本次没有状态变化：仍然要更新 computed_at（否则
+	// "多久没算过"看不出来，子功能体的 unknown 超时会误判），但不写流水。
+	History *mechops.FaStateHistory
+}
+
 type FaRepo interface {
 	CreateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
 	UpdateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
@@ -191,6 +201,14 @@ type FaRepo interface {
 	// FAsOfResource returns the functional assets one resource is a member of.
 	// The 换机 flow uses it to copy the membership onto the replacement device.
 	FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, error)
+
+	// ApplyFAStateTransition 原子地写流水并更新实体的当前状态（T-13）。
+	//
+	// 为什么必须是一个方法、一个事务：状态推导一拍里要做两件事——推进
+	// functional_assets 的 state/state_reason/computed_at，以及（有变化时）追加
+	// 一行流水。分开写会出现"流水说变了、实体没变"（或者反过来），而抖动抑制的
+	// pending 已经在内存里推进，下一拍不会重试，这条功能体的状态就**永远补不回来**。
+	ApplyFAStateTransition(ctx context.Context, faID uint64, t FAStateTransition) error
 }
 
 // LedgerRepo owns mechops_ledger_checks / mechops_ledger_check_items (FR-107).

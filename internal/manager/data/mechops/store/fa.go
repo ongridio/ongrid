@@ -39,6 +39,41 @@ func (r *Repo) UpdateFA(ctx context.Context, fa *mechops.FunctionalAsset) error 
 	return nil
 }
 
+// ApplyFAStateTransition 原子地写"实体当前状态"与"一行流水"（T-13）。
+//
+// 为什么不用 UpdateFA：那条路径的列白名单刻意不含 state / state_reason /
+// computed_at —— PATCH 建模表单不能写状态，否则 UI 能把一条坏掉的服务写成
+// normal（这是对的，不要为了省事放宽它）。
+//
+// 为什么两件事必须同事务：流水是"变更历史"，实体是"当前状态"，两者描述同一件
+// 事。分开写一旦第二步失败，就会出现"流水说变了、实体没变"，而抖动抑制的
+// pending 已经推进，下一拍不会重试 → 这条功能体的状态永远补不回来（隧道由子
+// FA 组成，子件恒 unknown → 父恒 down）。
+func (r *Repo) ApplyFAStateTransition(ctx context.Context, faID uint64, t biz.FAStateTransition) error {
+	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&mechops.FunctionalAsset{}).
+			Where("id = ? AND delete_marker = 0", faID).
+			Updates(map[string]any{
+				"state":        t.State,
+				"state_reason": t.StateReason,
+				"computed_at":  t.ComputedAt,
+				"updated_at":   t.ComputedAt,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return notFoundOr(gorm.ErrRecordNotFound, "functional asset")
+		}
+		if t.History != nil {
+			if err := tx.Create(t.History).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // DeleteFA soft-deletes the FA and every member row it owns. Members are
 // children of the FA: leaving them behind would make CountMembers of a
 // resurrected fa_code wrong and leak rows nothing can reach.

@@ -72,6 +72,14 @@ func (h *fakeHistory) PruneFAStateHistory(_ context.Context, _ time.Time, _ int)
 type fakeFA struct {
 	FaRepo
 	updates int
+	// applied 记录每次 ApplyFAStateTransition 的入参，让"回写到底写了什么"在
+	// 单元测试里可观测（这正是之前漏掉 P1 的原因：只数次数看不出写了哪些列）。
+	applied []FAStateTransition
+	// hist 是同一个 Service 的流水 fake：回写与流水现在是一件事，
+	// 测试里也让它们落在同一个 fake 上，才能断言"两者一致"。
+	hist *fakeHistory
+	// failApply 模拟事务失败。
+	failApply bool
 }
 
 func (f *fakeFA) UpdateFA(context.Context, *mechops.FunctionalAsset) error {
@@ -79,7 +87,20 @@ func (f *fakeFA) UpdateFA(context.Context, *mechops.FunctionalAsset) error {
 	return nil
 }
 
+func (f *fakeFA) ApplyFAStateTransition(_ context.Context, _ uint64, t FAStateTransition) error {
+	if f.failApply {
+		return errors.New("apply transition failed")
+	}
+	f.applied = append(f.applied, t)
+	if t.History != nil && f.hist != nil {
+		f.hist.rows = append(f.hist.rows, t.History)
+		f.hist.appended++
+	}
+	return nil
+}
+
 func newStateService(feed *fakeFeed, hist *fakeHistory, fa *fakeFA) *Service {
+	fa.hist = hist
 	return New(Options{
 		FA:             fa,
 		FAState:        feed,
@@ -551,5 +572,96 @@ func TestInstantiateWithoutGroupRuleStoresEmptyObject(t *testing.T) {
 	if out.FunctionalAsset.RedundancyRulesJSON != "{}" {
 		t.Fatalf("无组规则的模板写成 %q, want {}（唯一一种「没有规则」的表示）",
 			out.FunctionalAsset.RedundancyRulesJSON)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T-13 P1：流水与实体必须一致（同一次写回里两件事一起落）
+// ---------------------------------------------------------------------------
+
+// TestFAStateWriteBackKeepsHistoryAndEntityInSync 驱动一整拍，断言"流水最后一行
+// 的 to_state"与"实体当前状态"是同一个值。
+//
+// 修复前：流水走 AppendFAStateHistory、实体走 UpdateFA（白名单不含 state）→
+// 流水说 degraded、实体仍是 unknown，而 pending 已推进，下一拍不会重试，永远补
+// 不回来。这条用例替换掉 QA 那个用"白名单 fake"驱动的版本（见交付说明）。
+func TestFAStateWriteBackKeepsHistoryAndEntityInSync(t *testing.T) {
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	fa := faOf(7, mechops.FaPatternSegment, 1, "{}")
+	fa.State = mechops.FaStateUnknown
+	feed := &fakeFeed{
+		fas: []*mechops.FunctionalAsset{fa},
+		live: map[uint64]*FALiveState{7: {Members: []FAMemberSnapshot{
+			member(71, mechops.FaMemberRequired, mechops.StatusOnline, now),
+		}}},
+	}
+	hist := &fakeHistory{}
+	faRepo := &fakeFA{}
+	svc := newStateService(feed, hist, faRepo)
+
+	if err := svc.RunFAStateTick(context.Background(), cfgFast, map[uint64]FAStatePending{}, now); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if len(hist.rows) != 1 {
+		t.Fatalf("流水 = %d 行, want 1", len(hist.rows))
+	}
+	if len(faRepo.applied) != 1 {
+		t.Fatalf("回写 = %d 次, want 1", len(faRepo.applied))
+	}
+	applied := faRepo.applied[0]
+	if applied.History == nil {
+		t.Fatal("状态变化了却没带流水")
+	}
+	if applied.State != applied.History.ToState {
+		t.Fatalf("同一次写回里两份状态不一致：entity=%q history.to_state=%q",
+			applied.State, applied.History.ToState)
+	}
+	if hist.rows[0].ToState != applied.State {
+		t.Fatalf("流水 to_state=%q 与实体 %q 不一致", hist.rows[0].ToState, applied.State)
+	}
+	if applied.ComputedAt.IsZero() {
+		t.Fatal("computed_at 没写（子功能体的 unknown 超时会因此误判）")
+	}
+}
+
+// TestFAStateWriteBackRefreshesComputedAtWhenUnchanged 覆盖"无变化也要刷新
+// computed_at"：否则一条状态长期不变的子 FA 会被父当成"很久没评估过"。
+func TestFAStateWriteBackRefreshesComputedAtWhenUnchanged(t *testing.T) {
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	fa := faOf(8, mechops.FaPatternSegment, 1, "{}")
+	feed := &fakeFeed{
+		fas: []*mechops.FunctionalAsset{fa},
+		live: map[uint64]*FALiveState{8: {Members: []FAMemberSnapshot{
+			member(81, mechops.FaMemberRequired, mechops.StatusOnline, now),
+		}}},
+	}
+	hist := &fakeHistory{}
+	faRepo := &fakeFA{}
+	svc := newStateService(feed, hist, faRepo)
+	pending := map[uint64]FAStatePending{}
+
+	// 第一拍：首次评估 → 写一行流水。
+	if err := svc.RunFAStateTick(context.Background(), cfgFast, pending, now); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	// 第二拍：状态没变 → 不写流水，但仍要回写（刷新 computed_at）。
+	later := now.Add(time.Minute)
+	feed.live[8] = &FALiveState{Members: []FAMemberSnapshot{
+		member(81, mechops.FaMemberRequired, mechops.StatusOnline, later),
+	}}
+	if err := svc.RunFAStateTick(context.Background(), cfgFast, pending, later); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if len(hist.rows) != 1 {
+		t.Fatalf("流水 = %d 行, want 1（状态没变不写流水）", len(hist.rows))
+	}
+	if len(faRepo.applied) != 2 {
+		t.Fatalf("回写 = %d 次, want 2（没变化也要刷新 computed_at）", len(faRepo.applied))
+	}
+	if faRepo.applied[1].History != nil {
+		t.Fatal("无变化的回写却带了流水")
+	}
+	if !faRepo.applied[1].ComputedAt.Equal(later) {
+		t.Fatalf("computed_at = %v, want %v", faRepo.applied[1].ComputedAt, later)
 	}
 }

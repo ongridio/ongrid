@@ -167,22 +167,26 @@ func (s *Service) evaluateOneFA(ctx context.Context, cfg FAStateLoopConfig, pend
 		UnknownTimeout: cfg.UnknownTimeout,
 		Debounce:       cfg.Debounce,
 	})
-	if decision.Changed {
-		if row := FAStateHistoryRow(fa, decision, now); row != nil {
-			if err := s.dep.FAStateHistory.AppendFAStateHistory(ctx, row); err != nil {
-				return err
-			}
-		}
-		// 生效状态也要回写实体：页面读的是 functional_assets.state，
-		// 只写流水会让列表永远停在未知。
-		fa.State = decision.State
-		fa.StateReason = truncateReason(decision.Reason)
-		applied := now.UTC()
-		fa.ComputedAt = &applied
-		if err := s.dep.FA.UpdateFA(ctx, fa); err != nil {
-			return err
-		}
+	// 实体状态与流水一起落（同事务）。**每一拍都要写**，不只是有变化时：
+	// computed_at 是"上次评估时刻"，子功能体的 unknown 超时就是靠它判断
+	// "这条子件还在被算吗"。只在小变化时写，会让一个状态长期不变的子件看起来
+	// 像"很久没评估过"，进而被判成 unknown → 父节点（隧道）恒 down。
+	transition := FAStateTransition{
+		State:       decision.State,
+		StateReason: truncateReason(decision.Reason),
+		ComputedAt:  now.UTC(),
 	}
+	if decision.Changed {
+		transition.History = FAStateHistoryRow(fa, decision, now)
+	}
+	if err := s.dep.FA.ApplyFAStateTransition(ctx, fa.ID, transition); err != nil {
+		return err
+	}
+	// 内存里的对象也同步一份，调用方（测试/日志）拿到的 fa 与实际一致。
+	fa.State = decision.State
+	fa.StateReason = transition.StateReason
+	applied := transition.ComputedAt
+	fa.ComputedAt = &applied
 	// 必须**总是**记住已生效状态：Next.State 就是下一拍的"原状态"，抖判要拿它
 	// 做比较。早先这里在"没有候选"时把条目删掉，结果下一拍 Prev.State 为空、
 	// 被当成首次评估，于是每拍都写一行流水（10 次同状态 10 行）。

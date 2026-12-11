@@ -25,14 +25,18 @@ type FaStateHistory struct {
 	ID uint64 `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	// FunctionalAssetID + OccurredAt 是复合索引：页面按一条功能体的时间线读，
 	// 清理按时间扫，两个方向都被这一个索引覆盖。
-	FunctionalAssetID uint64    `gorm:"column:functional_asset_id;not null;index:idx_fsh_fa,priority:1" json:"functional_asset_id"`
-	FaCode            string    `gorm:"column:fa_code;size:64;not null;default:''" json:"fa_code"`
-	FromState         string    `gorm:"column:from_state;size:16;not null;default:''" json:"from_state"`
-	ToState           string    `gorm:"column:to_state;size:16;not null" json:"to_state"`
-	Reason            string    `gorm:"column:reason;size:64;not null;default:''" json:"reason"`
-	Score             float64   `gorm:"column:score;type:decimal(5,4);not null;default:0" json:"score"`
-	OccurredAt        time.Time `gorm:"column:occurred_at;not null;index:idx_fsh_fa,priority:2;index:idx_fsh_occurred" json:"occurred_at"`
-	CreatedAt         time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	FunctionalAssetID uint64 `gorm:"column:functional_asset_id;not null;index:idx_fsh_fa,priority:1" json:"functional_asset_id"`
+	FaCode            string `gorm:"column:fa_code;size:64;not null;default:''" json:"fa_code"`
+	// FromState 为空串表示**首次观测**（这条功能体第一次被评估），不是"从正常
+	// 变过来"。重启后内存里的 pending 归零，第一拍会为每台功能体再写一行
+	// FromState="" —— 读端（时间线）看到它应当理解为"重新开始观测"，而不是一次
+	// 状态迁移；不要据此统计"故障次数"。
+	FromState  string    `gorm:"column:from_state;size:16;not null;default:''" json:"from_state"`
+	ToState    string    `gorm:"column:to_state;size:16;not null" json:"to_state"`
+	Reason     string    `gorm:"column:reason;size:64;not null;default:''" json:"reason"`
+	Score      float64   `gorm:"column:score;type:decimal(5,4);not null;default:0" json:"score"`
+	OccurredAt time.Time `gorm:"column:occurred_at;not null;index:idx_fsh_fa,priority:2;index:idx_fsh_occurred" json:"occurred_at"`
+	CreatedAt  time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
 }
 
 func (FaStateHistory) TableName() string { return "mechops_fa_state_history" }

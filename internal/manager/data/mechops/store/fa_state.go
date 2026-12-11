@@ -131,6 +131,18 @@ func (r *Repo) LoadLiveState(ctx context.Context, faID uint64) (*biz.FALiveState
 		live.Members = append(live.Members, snap)
 	}
 	for _, c := range children {
+		// 子功能体的"上次观测"取 computed_at，而不是 updated_at。
+		//
+		// computed_at 的语义是**上次评估时刻**：T-13 的循环每一拍都会写它
+		// （ApplyFAStateTransition，即使状态没变化也刷新），所以它天然是
+		// unknown 超时需要的那个量 —— "这条子件还在被算吗"。
+		//
+		// 不取 updated_at：那一列只在人编辑建模表单时变，一条稳定运行三周的
+		// 子 FA 会是三周前的时间戳，父节点会把它当"没数据"判 unknown → 隧道恒 down。
+		//
+		// 也不能取"父本次评估的时间"：那等于把所有子件都当成永远新鲜，一个根本
+		// 没被评估过（被跳过、被删、循环挂了）的子件就永远不会变成 unknown ——
+		// 把埋点掐掉比误判更糟。
 		observed := c.UpdatedAt
 		if c.ComputedAt != nil {
 			observed = *c.ComputedAt
