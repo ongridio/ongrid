@@ -124,15 +124,20 @@ func TestSubmitCheckOnlyLocksTheTargetRow(t *testing.T) {
 	}
 }
 
-// TestUpdateItemIsNotGuardedByTheCheckState documents the current layering: the
-// DB write of an item does not carry the check's state in its predicate, so
-// "提交后不可改" is a biz-layer rule only. Any future code path that calls
-// UpdateItem directly (a worker, a bulk import) bypasses the lock silently.
+// TestUpdateItemIsGuardedByTheCheckState 记录「store 层到底防不防」。
 //
-// The test asserts today's behaviour so the gap is visible and a future
-// hardening (adding a state join / predicate) is a deliberate change, not an
-// accident.
-func TestUpdateItemIsNotGuardedByTheCheckState(t *testing.T) {
+// 本用例原本叫 TestUpdateItemIsNotGuardedByTheCheckState，断言的是**旧现状**：
+// 明细的 UPDATE 不带所属单据的状态谓词，"提交后不可改"只是 biz 层的规矩，任何
+// 绕开 biz 的调用方（worker / 批量导入 / 修复脚本）都能悄悄改掉已提交单据的
+// 明细，于是 accuracy 与明细对不上。
+//
+// ISSUE-06（S1 P 批）把谓词下沉进了 UPDATE 本身：
+//
+//	... AND check_id IN (SELECT id FROM mechops_ledger_checks WHERE state='draft')
+//
+// 结论因此从「不防」翻成「防」，用例保留同样的意图（这是分层边界的记录点），
+// 只翻转断言。
+func TestUpdateItemIsGuardedByTheCheckState(t *testing.T) {
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -154,24 +159,24 @@ func TestUpdateItemIsNotGuardedByTheCheckState(t *testing.T) {
 	}
 	items[0].Result = mechops.LedgerItemWrong
 	items[0].ErrorType = mechops.LedgerErrorMissing
-	if err := repo.UpdateItem(ctx, items[0]); err != nil {
-		t.Fatalf("store 层直接改已提交明细被拒（这是收紧，需同步更新本用例与其注释）：%v", err)
+	// 关键断言：绕过 biz 直接写已提交单据的明细，必须被数据库层拒绝，而且
+	// 错误必须能映射成 409（errs.ErrConflict）—— 与 biz 层的 conflict 同一语义。
+	if err := repo.UpdateItem(ctx, items[0]); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("store 层直接改已提交明细应返回 conflict，得到：%v", err)
 	}
 	after, err := repo.ListItems(ctx, check.ID)
 	if err != nil {
 		t.Fatalf("list after: %v", err)
 	}
-	if after[0].Result != mechops.LedgerItemWrong {
-		t.Fatalf("item result = %q, want wrong（本用例断言的是「store 层不设防」这一现状）", after[0].Result)
+	if after[0].Result != mechops.LedgerItemPending {
+		t.Fatalf("item result = %q, want pending（已提交单据的明细一行都不该被改）", after[0].Result)
 	}
-	// The stored accuracy now disagrees with the items: this is exactly the
-	// "账实不符" the biz-layer lock prevents. Recorded here so the risk is
-	// explicit rather than theoretical.
+	// accuracy 与明细仍然一致：这正是把谓词下沉到 store 层要保住的东西。
 	counts, err := repo.CountItemsByResult(ctx, check.ID)
 	if err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if counts[mechops.LedgerItemWrong] != 1 {
-		t.Fatalf("counts = %+v, want one wrong item", counts)
+	if counts[mechops.LedgerItemWrong] != 0 {
+		t.Fatalf("counts = %+v, want no wrong item（被拒的写入不该落库）", counts)
 	}
 }

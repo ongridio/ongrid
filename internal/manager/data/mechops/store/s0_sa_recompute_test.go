@@ -148,12 +148,12 @@ func TestAvailabilityMaintenanceStaysOutOfDenominator(t *testing.T) {
 
 	got := availabilityOfSection(t, repo, from, to)
 	if got.AvailabilityPct != 100 {
-		// 记录性用例：FR-105 的口径属 T-12~T-14（S1），不在 T-04 验收行内，
-		// 因此 skip 而不是让 T-04 的回归红灯。数字写在 skip 理由里，避免被忽略。
-		t.Skipf("FR-105 口径偏差（非 T-04 验收项，属 S1 T-12~T-14）：可用率 = %.2f, "+
-			"按「检修剔出分母」应为 100.00。SQL 的 WHERE 只加了 "+
-			"`r.lifecycle_state <> 'retired'`，没有排除 maintenance，"+
-			"检修窗口内掉线的设备仍进分母。", got.AvailabilityPct)
+		// ISSUE-04（S1 P 批）已修：原来这里 t.Skipf 记录口径偏差，现在改成真断言。
+		// skip 会让"数字又回去了"这件事显示成绿 —— 那正是 S0 一批假绿的成因。
+		t.Fatalf("可用率 = %.2f, 按「检修剔出分母」应为 100.00。"+
+			" SQL 的 WHERE 必须同时排除 r.lifecycle_state='maintenance' 与 "+
+			"h.to_status='maintenance' 两类样本，否则检修窗口内的掉线会进分母。",
+			got.AvailabilityPct)
 	}
 }
 
@@ -182,10 +182,9 @@ func TestAvailabilityUnknownIsCountedAsUnavailable(t *testing.T) {
 
 	got := availabilityOfSection(t, repo, from, to)
 	if got.AvailabilityPct != 50 {
-		// 记录性用例，原因同上：unknown 口径属 FR-105 / S1。
-		t.Skipf("FR-105 口径偏差（非 T-04 验收项，属 S1 T-12~T-14）：可用率 = %.2f，"+
-			"按「unknown 按不可用计」应为 50.00。SQL 只把 online/degraded 算 up、"+
-			"offline 算 down，unknown 迁移既不进分子也不进分母。", got.AvailabilityPct)
+		// ISSUE-04 已修，同上：skip 换成断言。
+		t.Fatalf("可用率 = %.2f，按「unknown 按不可用计」应为 50.00。"+
+			" unknown 必须进分母、不进分子（缺数据不等于正常）。", got.AvailabilityPct)
 	}
 }
 

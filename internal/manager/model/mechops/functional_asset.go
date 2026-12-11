@@ -185,10 +185,23 @@ func (FunctionalAsset) TableName() string { return "mechops_functional_assets" }
 // uk_fa_member(fa_id, resource_id, delete_marker) is what makes "同一 FA 内
 // resource_id 不重复" a database invariant, not just a pre-flight check.
 type FaMember struct {
-	ID              uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
-	FaID            uint64                `gorm:"column:fa_id;not null;uniqueIndex:uk_fa_member,priority:1;index:idx_fam_fa" json:"fa_id"`
-	ResourceID      uint64                `gorm:"column:resource_id;not null;uniqueIndex:uk_fa_member,priority:2;index:idx_fam_res" json:"resource_id"`
-	MemberRole      string                `gorm:"column:member_role;size:16;not null" json:"member_role"`
+	ID         uint64 `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	FaID       uint64 `gorm:"column:fa_id;not null;uniqueIndex:uk_fa_member,priority:1;index:idx_fam_fa" json:"fa_id"`
+	ResourceID uint64 `gorm:"column:resource_id;not null;uniqueIndex:uk_fa_member,priority:2;index:idx_fam_res" json:"resource_id"`
+	// MemberRole carries a database-level CHECK on top of the biz-layer guard.
+	//
+	// 为什么不能只靠 biz：AddFAMember 会拒非法角色，但 store 是任何脚本、导入
+	// 任务、修复脚本都能到达的最后一层。种进 'primary' 这种值的行不会报错，
+	// 状态推导（biz.DeriveFAState）把它当 unknown 处理 —— 静默错算，比报错难查
+	// 得多。T-12 的三种角色语义（required 每个都必需 / redundant 组内 n 台 /
+	// optional 只降级）也是靠这个封闭集合才成立的。
+	//
+	// 两个部署前提：
+	//   - SQLite：AutoMigrate 加 CHECK 要**重建表**（rename → create → copy →
+	//     drop），行数据保留，但迁移期间该表不可写；已验证重复执行幂等。
+	//   - MySQL：CHECK 只有 8.0.16+ 才真正强制，低版本会解析后静默忽略。
+	//     也就是说这个约束在低版本 MySQL 上退化成注释 —— biz 层的校验仍是必须的。
+	MemberRole      string                `gorm:"column:member_role;size:16;not null;check:chk_fa_member_role,member_role IN ('required','optional','redundant')" json:"member_role"`
 	RedundancyGroup string                `gorm:"column:redundancy_group;size:32;not null;default:''" json:"redundancy_group"`
 	Weight          float64               `gorm:"column:weight;type:decimal(4,2);not null;default:1.00" json:"weight"`
 	CreatedAt       time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`

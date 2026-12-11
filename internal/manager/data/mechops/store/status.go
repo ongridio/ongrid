@@ -257,14 +257,36 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 	case "vendor":
 		groupCol = "COALESCE(NULLIF(r.vendor, ''), 'unknown')"
 	}
+	// 分母口径（PRD 3.1 状态字典 + FR-105 的三条边界）：
+	//
+	//   up      online / degraded —— degraded 是"服务可用但冗余受损"，按 PRD 计 0.5，
+	//           本函数算的是「可用次数占比」，所以它与 online 同样进分子。
+	//   down    offline —— 一次真实故障。
+	//   unknown 缺数据不等于正常，**进分母不进分子**（FR-105 边界第 1 条）。
+	//           它单独计数而不是并进 down_cnt：unknown 不是一次故障，不能拿去
+	//           除 MTTR/MTBF（那会把"没采到数"算成"修了多久"）。
+	//   剔除    retired（退役不进分母）与检修窗口内的样本（"检修不背锅"）。
+	//
+	// ⚠️ 检修窗口的取数来源：**现有表里没有计划窗口的起止时间**（
+	// mechops_work_orders 只有 fault_started_at/acknowledged_at/resolved_at/
+	// closed_at 这些实际发生时刻，没有计划窗口；也没有独立的检修计划表）。
+	// 因此这里用两个可得的代理信号：
+	//   1. r.lifecycle_state = 'maintenance' —— 该资源当前处于检修生命周期；
+	//   2. h.to_status = 'maintenance'       —— 这条样本本身就落在检修状态里；
+	//      （对应"工单驱动、lifecycle 仍是 in_service"的那种检修）
+	// 两个信号都不是时间窗口：一个长期停检后复役的资源，历史上正常运行的样本
+	// 也会被一起剔出分母（可用率虚高）。真正的窗口判定需要计划起止时间，
+	// 属数据模型缺口，已作为 ISSUE-04 的遗留项上报，**没有擅自加列**。
 	sql := `SELECT ` + groupCol + ` AS grp,
 		SUM(CASE WHEN h.to_status IN ('online','degraded') THEN 1 ELSE 0 END) AS up_cnt,
 		SUM(CASE WHEN h.to_status = 'offline' THEN 1 ELSE 0 END) AS down_cnt,
+		SUM(CASE WHEN h.to_status = 'unknown' THEN 1 ELSE 0 END) AS unknown_cnt,
 		COUNT(*) AS total_cnt
 		FROM mechops_status_history h
 		JOIN mechops_resources r ON r.id = h.resource_id AND r.delete_marker = 0
 		WHERE h.observed_at >= ? AND h.observed_at <= ?
-		  AND r.lifecycle_state <> 'retired'`
+		  AND r.lifecycle_state NOT IN ('retired','maintenance')
+		  AND h.to_status <> 'maintenance'`
 	args := []any{q.From, q.To}
 	if q.SectionCode != "" {
 		sql += " AND r.section_code = ?"
@@ -277,17 +299,19 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 	sql += " GROUP BY " + groupCol + " ORDER BY grp ASC"
 
 	var rows []struct {
-		Grp      string
-		UpCnt    int64
-		DownCnt  int64
-		TotalCnt int64
+		Grp        string
+		UpCnt      int64
+		DownCnt    int64
+		UnknownCnt int64
+		TotalCnt   int64
 	}
 	if err := r.ctx(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]mechops.AvailabilityPoint, 0, len(rows))
 	for _, row := range rows {
-		denom := row.UpCnt + row.DownCnt
+		// unknown 进分母、不进分子：缺数据的时段按"不可用"计入，而不是当它不存在。
+		denom := row.UpCnt + row.DownCnt + row.UnknownCnt
 		pct := 0.0
 		if denom > 0 {
 			pct = float64(row.UpCnt) / float64(denom) * 100

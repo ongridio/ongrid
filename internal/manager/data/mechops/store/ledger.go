@@ -123,15 +123,39 @@ func (r *Repo) GetItem(ctx context.Context, checkID, itemID uint64) (*mechops.Le
 // UpdateItem writes only the judgement columns. The sampled resource identity
 // (check_id / resource_id / stratum) is immutable: changing it after the fact
 // would let an operator re-roll a bad sample.
+// UpdateItem writes one judged row, but only while its check is still a draft.
+//
+// 「提交后不可改」（FR-107）原来只由 biz 层守（SubmitLedgerCheck 之后
+// UpdateLedgerItem 会判 state != draft → 409）。store 是任何调用方都能到达的
+// 最后一层：脚本、将来的批量导入、并发请求都绕得开 biz，而一旦写入落库，
+// 已提交单据的准确率就与明细不一致了。
+//
+// 谓词写进同一条 UPDATE，不做"先查 state 再写"：查完到写之间另一条连接可能
+// 刚把单子提交（TOCTOU），而单条 UPDATE 的谓词在数据库里是原子的。
 func (r *Repo) UpdateItem(ctx context.Context, item *mechops.LedgerCheckItem) error {
 	res := r.ctx(ctx).Model(&mechops.LedgerCheckItem{}).
 		Where("id = ? AND check_id = ? AND delete_marker = 0", item.ID, item.CheckID).
+		Where("check_id IN (SELECT id FROM mechops_ledger_checks WHERE state = ? AND delete_marker = 0)",
+			mechops.LedgerCheckDraft).
 		Select("result", "error_type", "note", "order_id", "updated_at").
 		Updates(item)
 	if res.Error != nil {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		// 0 行有两种原因，必须分开：明细不存在（404）与所属单据已提交（409）。
+		// 这个判别只在失败路径上多一次读，不影响正常写入，也不构成 TOCTOU ——
+		// 写已经带着谓词执行完了。
+		var exists int64
+		if err := r.ctx(ctx).Model(&mechops.LedgerCheckItem{}).
+			Where("id = ? AND check_id = ? AND delete_marker = 0", item.ID, item.CheckID).
+			Count(&exists).Error; err != nil {
+			return err
+		}
+		if exists > 0 {
+			return fmt.Errorf("%w: ledger check item %d belongs to a submitted check",
+				errs.ErrConflict, item.ID)
+		}
 		return notFoundOr(gorm.ErrRecordNotFound, "ledger check item")
 	}
 	return nil
