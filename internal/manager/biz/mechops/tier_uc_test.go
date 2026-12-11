@@ -401,87 +401,217 @@ func TestFATierOverrideRejectsGarbageAtWriteTime(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// T2 深采会话
+// T2 深采会话（T2SessionStore）
+//
+// 七条验收里跟会话有关的五条：≤5、过期释放、过期后不再抬档、只有列出的 FA
+// 被抬档、并发不 panic 不超限。
 // ---------------------------------------------------------------------------
 
-func TestT2SessionLimitPerEdge(t *testing.T) {
-	svc := New(Options{})
-	ctx := context.Background()
-	now := time.Now().UTC()
+func TestT2SessionStoreLimitPerEdge(t *testing.T) {
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	store := NewT2SessionStore(func() time.Time { return now })
 
 	for i := 0; i < MaxT2SessionsPerEdge; i++ {
-		if _, err := svc.StartT2Session(ctx, 7, nil, time.Hour, now); err != nil {
+		if _, err := store.Create(7, []uint64{1}, time.Hour); err != nil {
 			t.Fatalf("第 %d 个会话创建失败：%v", i+1, err)
 		}
 	}
-	_, err := svc.StartT2Session(ctx, 7, nil, time.Hour, now)
+	_, err := store.Create(7, []uint64{1}, time.Hour)
 	if !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("第 6 个会话返回 %v, want conflict（PRD：≤5 会话/Edge）", err)
+		t.Fatalf("第 6 个会话返回 %v, want errs.ErrConflict（PRD：≤5 会话/Edge）", err)
 	}
 	// 另一条 Edge 不受影响。
-	if _, err := svc.StartT2Session(ctx, 8, nil, time.Hour, now); err != nil {
+	if _, err := store.Create(8, []uint64{1}, time.Hour); err != nil {
 		t.Fatalf("另一条 Edge 被误拦：%v", err)
 	}
 }
 
-func TestT2SessionExpiryFreesTheSlot(t *testing.T) {
-	svc := New(Options{})
-	ctx := context.Background()
-	now := time.Now().UTC()
-
-	for i := 0; i < MaxT2SessionsPerEdge; i++ {
-		if _, err := svc.StartT2Session(ctx, 7, nil, time.Minute, now); err != nil {
-			t.Fatalf("create: %v", err)
-		}
-	}
-	// 一小时后：全部过期 → 名额自动释放（惰性清理），不需要谁去手动结束。
-	later := now.Add(2 * time.Hour)
-	if _, err := svc.StartT2Session(ctx, 7, nil, time.Hour, later); err != nil {
-		t.Fatalf("过期会话没有释放名额：%v", err)
-	}
-	if got := svc.ActiveT2Sessions(ctx, 7, later); len(got) != 1 {
-		t.Fatalf("过期清理后活跃会话 = %d, want 1", len(got))
+func TestT2SessionRequiresAtLeastOneFA(t *testing.T) {
+	store := NewT2SessionStore(nil)
+	// 空 FaIDs 等于"整条边深采"，与 FA 级语义矛盾 —— 直接拒。
+	if _, err := store.Create(7, nil, time.Hour); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("空 FaIDs 返回 %v, want invalid", err)
 	}
 }
 
-func TestT2SessionDrivesTierT2(t *testing.T) {
+func TestT2SessionStoreExpiryFreesSlot(t *testing.T) {
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	store := NewT2SessionStore(func() time.Time { return now })
+
+	for i := 0; i < MaxT2SessionsPerEdge; i++ {
+		if _, err := store.Create(7, []uint64{1}, time.Minute); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+	// 时间推到 2 小时后：会话全部过期，名额自动释放（惰性清理）。
+	now = now.Add(2 * time.Hour)
+	if _, err := store.Create(7, []uint64{1}, time.Hour); err != nil {
+		t.Fatalf("过期会话没有释放名额：%v", err)
+	}
+	if got := store.ActiveFor(7); len(got) != 1 {
+		t.Fatalf("清理后活跃会话 = %d, want 1", len(got))
+	}
+}
+
+// TestT2SessionOnlyBumpsListedFAs 是「会话是 FA 级不是 Edge 级」的守卫：
+// 同一台 Edge 上两个 FA，会话只点名其中一个，另一个必须保持原档。
+func TestT2SessionOnlyBumpsListedFAs(t *testing.T) {
 	ctx := context.Background()
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
 	res := newFakeResourceRepo()
-	env := res.add(&mechops.Resource{ResourceCode: "TH-S", ResourceType: "datacenter_env", Dom: "dom-a"}, mechops.LifecycleInService)
+	// 两台 datacenter_env：不建模时都是 T0；只有被会话点名的那个 FA 才该变 T2。
+	thA := res.add(&mechops.Resource{ResourceCode: "TH-A", ResourceType: "datacenter_env", Dom: "dom-a"}, mechops.LifecycleInService)
+	thB := res.add(&mechops.Resource{ResourceCode: "TH-B", ResourceType: "datacenter_env", Dom: "dom-a"}, mechops.LifecycleInService)
+
+	fa := newFakeFaRepo()
+	faA := &mechops.FunctionalAsset{
+		FaCode: "FA-A", FaType: "comm_station", Pattern: mechops.FaPatternSegment, FaLevel: 1,
+		SiteID: 1, SiteCode: "SITE-1", SectionCode: "SEC-1", Dom: "dom-a",
+		CriticalityWeight: 3, RedundancyMode: mechops.FaRedundancyNone, MinRequired: 1,
+		State: mechops.FaStateUnknown, Enabled: true,
+	}
+	faB := &mechops.FunctionalAsset{
+		FaCode: "FA-B", FaType: "comm_station", Pattern: mechops.FaPatternSegment, FaLevel: 1,
+		SiteID: 1, SiteCode: "SITE-1", SectionCode: "SEC-1", Dom: "dom-a",
+		CriticalityWeight: 3, RedundancyMode: mechops.FaRedundancyNone, MinRequired: 1,
+		State: mechops.FaStateUnknown, Enabled: true,
+	}
+	for _, f := range []*mechops.FunctionalAsset{faA, faB} {
+		if err := fa.CreateFA(ctx, f); err != nil {
+			t.Fatalf("create fa: %v", err)
+		}
+	}
+	if err := fa.AddMember(ctx, &mechops.FaMember{FaID: faA.ID, ResourceID: thA.ID, MemberRole: mechops.FaMemberRequired, Weight: 1}); err != nil {
+		t.Fatalf("add member A: %v", err)
+	}
+	if err := fa.AddMember(ctx, &mechops.FaMember{FaID: faB.ID, ResourceID: thB.ID, MemberRole: mechops.FaMemberRequired, Weight: 1}); err != nil {
+		t.Fatalf("add member B: %v", err)
+	}
+
 	collect := &tierFakeCollect{
 		profiles: map[uint64]*mechops.CollectProfile{
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &env.ID, EdgeID: 7, TargetKey: "th-s", SpecOverrideJSON: "{}"},
+			{ID: 11, ProfileID: 1, ResourceID: &thA.ID, EdgeID: 7, TargetKey: "th-a", SpecOverrideJSON: "{}"},
+			{ID: 12, ProfileID: 1, ResourceID: &thB.ID, EdgeID: 7, TargetKey: "th-b", SpecOverrideJSON: "{}"},
 		},
 	}
-	svc := newTierService(collect, &tierFakeEdgeConfig{}, res, newFakeFaRepo())
+	svc := newTierService(collect, &tierFakeEdgeConfig{}, res, fa)
+	svc.t2 = NewT2SessionStore(func() time.Time { return now })
 
-	// 无会话：T0。
+	if _, err := svc.t2.Create(7, []uint64{faA.ID}, time.Hour); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
 	preview, err := svc.PreviewCollectTiers(ctx, superScope(), TierPreviewQuery{EdgeID: 7})
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
-	if preview.Rows[0].Tier != TierT0 {
-		t.Fatalf("无会话 = %s, want T0", preview.Rows[0].Tier)
+	byCode := map[string]TierPreviewRow{}
+	for _, row := range preview.Rows {
+		byCode[row.ResourceCode] = row
 	}
-
-	if _, err := svc.StartT2Session(ctx, 7, nil, time.Hour, time.Now().UTC()); err != nil {
-		t.Fatalf("start session: %v", err)
+	if got := byCode["TH-A"]; got.Tier != TierT2 || got.Reason != TierReasonSession {
+		t.Fatalf("被点名的 FA 成员 = %s/%s, want T2/t2_session", got.Tier, got.Reason)
 	}
-	preview, err = svc.PreviewCollectTiers(ctx, superScope(), TierPreviewQuery{EdgeID: 7})
-	if err != nil {
-		t.Fatalf("preview after session: %v", err)
-	}
-	if preview.Rows[0].Tier != TierT2 || preview.Rows[0].Reason != TierReasonSession {
-		t.Fatalf("会话中 = %s/%s, want T2/t2_session", preview.Rows[0].Tier, preview.Rows[0].Reason)
+	if got := byCode["TH-B"]; got.Tier != TierT0 {
+		t.Fatalf("同一台 Edge 上未被点名的 FA 成员 = %s, want T0（会话是 FA 级的）", got.Tier)
 	}
 }
 
-// ListResources 是 PreviewCollectTiers 走的读路径，s0 的 fake 没实现（它只服务
-// 单条资源的用例），这里补一个只按类型过滤的最小实现 —— 预览本来就只需要"一批
-// 资源"，不需要分页/站点子树。
+// TestT2SessionExpiryStopsBumping 用注入时钟推进验证：过期后不再抬档。
+func TestT2SessionExpiryStopsBumping(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+	res := newFakeResourceRepo()
+	th := res.add(&mechops.Resource{ResourceCode: "TH-E", ResourceType: "datacenter_env", Dom: "dom-a"}, mechops.LifecycleInService)
+	fa := newFakeFaRepo()
+	f := &mechops.FunctionalAsset{
+		FaCode: "FA-E", FaType: "comm_station", Pattern: mechops.FaPatternSegment, FaLevel: 1,
+		SiteID: 1, SiteCode: "SITE-1", SectionCode: "SEC-1", Dom: "dom-a",
+		CriticalityWeight: 3, RedundancyMode: mechops.FaRedundancyNone, MinRequired: 1,
+		State: mechops.FaStateUnknown, Enabled: true,
+	}
+	if err := fa.CreateFA(ctx, f); err != nil {
+		t.Fatalf("create fa: %v", err)
+	}
+	if err := fa.AddMember(ctx, &mechops.FaMember{FaID: f.ID, ResourceID: th.ID, MemberRole: mechops.FaMemberRequired, Weight: 1}); err != nil {
+		t.Fatalf("add member: %v", err)
+	}
+	collect := &tierFakeCollect{
+		profiles: map[uint64]*mechops.CollectProfile{
+			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
+		},
+		targets: []*mechops.CollectTarget{
+			{ID: 11, ProfileID: 1, ResourceID: &th.ID, EdgeID: 7, TargetKey: "th-e", SpecOverrideJSON: "{}"},
+		},
+	}
+	svc := newTierService(collect, &tierFakeEdgeConfig{}, res, fa)
+	svc.t2 = NewT2SessionStore(func() time.Time { return now })
+
+	if _, err := svc.t2.Create(7, []uint64{f.ID}, time.Minute); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if got := svc.PreviewRowsTier(ctx, t, TierPreviewQuery{EdgeID: 7}); got != TierT2 {
+		t.Fatalf("会话有效期内 = %s, want T2", got)
+	}
+	now = now.Add(2 * time.Minute) // 会话过期
+	if got := svc.PreviewRowsTier(ctx, t, TierPreviewQuery{EdgeID: 7}); got != TierT0 {
+		t.Fatalf("会话过期后 = %s, want T0（过期后不再抬档）", got)
+	}
+}
+
+// PreviewRowsTier 取预览里唯一一行的档位，省掉每个用例重复展开。
+func (s *Service) PreviewRowsTier(ctx context.Context, t *testing.T, q TierPreviewQuery) string {
+	t.Helper()
+	p, err := s.PreviewCollectTiers(ctx, superScope(), q)
+	if err != nil {
+		t.Fatalf("preview: %v", err)
+	}
+	if len(p.Rows) != 1 {
+		t.Fatalf("预览行数 = %d, want 1", len(p.Rows))
+	}
+	return p.Rows[0].Tier
+}
+
+// TestT2SessionConcurrentAccess 用并发读写验证 RWMutex 真的护住了（本机 cgo
+// 关闭跑不了 -race，所以这里靠"不 panic + 不超限"兜底，并在 CI 上用 -race 复跑）。
+func TestT2SessionConcurrentAccess(t *testing.T) {
+	store := NewT2SessionStore(nil)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(3)
+		go func(i int) {
+			defer wg.Done()
+			sess, err := store.Create(uint64(100+i%4), []uint64{1}, time.Hour)
+			if err == nil {
+				_ = store.End(sess.ID)
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			_ = store.ActiveFor(100)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = store.ActiveForFA(100, 1)
+		}()
+	}
+	wg.Wait()
+
+	for edge := uint64(100); edge < 104; edge++ {
+		if got := len(store.ActiveFor(edge)); got > MaxT2SessionsPerEdge {
+			t.Fatalf("edge %d 上有 %d 个会话，超过了上限 %d", edge, got, MaxT2SessionsPerEdge)
+		}
+	}
+}
+
+// ListResources 是 PreviewCollectTiers 走的读路径，s0 的 fake 只服务单条资源的
+// 用例，这里补一个最小实现（按类型过滤 + 按 id 排序，保证断言可复现）。
 func (f *fakeResourceRepo) ListResources(_ context.Context, q ResourceQuery) ([]*mechops.Resource, int64, error) {
 	out := make([]*mechops.Resource, 0, len(f.byID))
 	for _, r := range f.byID {
@@ -490,44 +620,10 @@ func (f *fakeResourceRepo) ListResources(_ context.Context, q ResourceQuery) ([]
 		}
 		out = append(out, r)
 	}
-	// map 迭代无序 → 按 id 排序，让断言可复现。
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && out[j].ID < out[j-1].ID; j-- {
 			out[j], out[j-1] = out[j-1], out[j]
 		}
 	}
 	return out, int64(len(out)), nil
-}
-
-// TestT2SessionConcurrentAccess 用并发读写验证 RWMutex 真的护住了：
-// 会话是被 HTTP 处理器和状态循环同时访问的，漏锁会在这里被 -race 抓住。
-func TestT2SessionConcurrentAccess(t *testing.T) {
-	svc := New(Options{})
-	ctx := context.Background()
-	now := time.Now().UTC()
-
-	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		wg.Add(3)
-		go func(i int) {
-			defer wg.Done()
-			_, _ = svc.StartT2Session(ctx, uint64(100+i%4), nil, time.Minute, now)
-		}(i)
-		go func() {
-			defer wg.Done()
-			_ = svc.ActiveT2Sessions(ctx, 100, now)
-		}()
-		go func() {
-			defer wg.Done()
-			_ = svc.t2ActiveForFA(100, 1, now)
-		}()
-	}
-	wg.Wait()
-
-	// 每条 Edge 都不该超过上限（并发创建也必须守住）。
-	for edge := uint64(100); edge < 104; edge++ {
-		if got := len(svc.ActiveT2Sessions(ctx, edge, now)); got > MaxT2SessionsPerEdge {
-			t.Fatalf("edge %d 上有 %d 个会话，超过了上限 %d", edge, got, MaxT2SessionsPerEdge)
-		}
-	}
 }

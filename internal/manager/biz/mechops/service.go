@@ -131,7 +131,7 @@ type Service struct {
 	escalationTick time.Duration
 	// t2 holds the on-demand deep-dive sessions (T-15). Process-local by design:
 	// S1 runs one manager, and a restart is allowed to drop deep-dive sessions.
-	t2 *t2SessionStore
+	t2 *T2SessionStore
 }
 
 // SetInvestigatorPort wires the alert AI-report port after construction
@@ -183,7 +183,7 @@ const defaultMaxSiteFilterIDs = 20000
 // New builds the domain service and applies defensive defaults.
 func New(opts Options) *Service {
 	s := newService(opts)
-	s.t2 = newT2SessionStore()
+	s.t2 = NewT2SessionStore(nil)
 	return s
 }
 

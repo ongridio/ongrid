@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -263,7 +262,6 @@ func (s *Service) PreviewCollectTiers(ctx context.Context, sc Scope, q TierPrevi
 		ByTier:    map[string]int{TierT0: 0, TierT1: 0, TierT2: 0},
 		Rows:      make([]TierPreviewRow, 0, len(resources)),
 	}
-	now := time.Now().UTC()
 	for _, res := range resources {
 		fa := s.primaryFAOf(ctx, res.ID)
 		faCode, criticality, override := "", 0, ""
@@ -277,7 +275,7 @@ func (s *Service) PreviewCollectTiers(ctx context.Context, sc Scope, q TierPrevi
 			FaOverride:    override,
 			// 会话可以覆盖整条 Edge（FaIDs 为空），所以不属于任何功能体的设备
 			// 也要查一次 —— 否则"给这台边上全部深采"对没建模的设备不生效。
-			T2SessionActive: s.t2ActiveForFA(q.EdgeID, faID, now),
+			T2SessionActive: s.t2.ActiveForFA(q.EdgeID, faID),
 		})
 		out.ByTier[decision.Tier]++
 		out.Rows = append(out.Rows, TierPreviewRow{
@@ -348,7 +346,6 @@ func (s *Service) ApplyEdgeTiers(ctx context.Context, edgeID uint64, generation 
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
 	for _, t := range targets {
 		if t.ResourceID == nil {
 			continue
@@ -366,7 +363,7 @@ func (s *Service) ApplyEdgeTiers(ctx context.Context, edgeID uint64, generation 
 			input.FaOverride = fa.CollectTierOverride
 		}
 		// 会话覆盖整条 Edge 时，没建模的设备同样适用（见预览侧的同一句注释）。
-		input.T2SessionActive = s.t2ActiveForFA(edgeID, faID, now)
+		input.T2SessionActive = s.t2.ActiveForFA(edgeID, faID)
 		decision := ClassifyTier(input)
 		if err := s.dep.Collect.UpdateTargetTier(ctx, t.ID, decision.Tier, decision.IntervalSeconds); err != nil {
 			return nil, err
