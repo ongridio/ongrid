@@ -45,7 +45,10 @@ func appendHistory(t *testing.T, repo *Repo, resourceID uint64, toStatus string,
 func availabilityOfSection(t *testing.T, repo *Repo, from, to time.Time) mechops.AvailabilityPoint {
 	t.Helper()
 	points, err := repo.Availability(context.Background(), biz.AvailabilityQuery{
-		From: from, To: to, Granularity: "day", GroupBy: "section",
+		// 不分桶：本文件的每条用例都是在复算**分母口径**（retired / maintenance /
+		// unknown），与时间粒度无关。ISSUE-03 修复前 "day" 被忽略，现在会真分桶，
+		// 跨天的算例会被拆成多行 —— 分桶行为见 availability_bucket_test.go。
+		From: from, To: to, GroupBy: "section",
 	})
 	if err != nil {
 		t.Fatalf("availability: %v", err)
@@ -188,10 +191,14 @@ func TestAvailabilityUnknownIsCountedAsUnavailable(t *testing.T) {
 	}
 }
 
-// TestAvailabilityIgnoresGranularity 检查 /availability 的 granularity 参数
-// 是否真的被使用：接口与文档都说 day/week/month，但 SQL 里没有分桶表达式。
-// 这条不是 T-04 的验收项，记录下来避免被当成「已支持按天出曲线」。
-func TestAvailabilityIgnoresGranularity(t *testing.T) {
+// TestAvailabilityBucketsByDay 是 ISSUE-03 的验收。
+//
+// 这条用例原来是 TestAvailabilityIgnoresGranularity —— 它当时**记录**了缺陷：
+// 接口与文档都说 day/week/month，SQL 里却没有分桶表达式，三天的数据只返回
+// 一个点，前端按点画曲线是一条直线。ISSUE-03 修好之后，同一个算例要给出
+// 三个点；把它从"记录缺陷"改成"验证修复"，缺陷若回归就会红而不是只在日志里
+// 说一句。
+func TestAvailabilityBucketsByDay(t *testing.T) {
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -199,21 +206,30 @@ func TestAvailabilityIgnoresGranularity(t *testing.T) {
 	repo := New(db)
 	res := seedResource(t, repo, "CAM-G", "dom-a", mechops.LifecycleInService)
 
-	from := time.Now().UTC().Add(-72 * time.Hour)
+	// 固定日期而不是 time.Now()：分桶是**日历**行为，用相对当前时刻的窗口
+	// 会让"跨几个日历日"随执行时刻变化，测试在 UTC 零点附近会随机红。
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	to := from.Add(72 * time.Hour)
-	// 3 天各一行 online，若按 day 分桶应有 3 个点。
 	for d := 0; d < 3; d++ {
-		appendHistory(t, repo, res.ID, mechops.StatusOnline, from.Add(time.Duration(d*24)*time.Hour+time.Hour))
+		appendHistory(t, repo, res.ID, mechops.StatusOnline, from.Add(time.Duration(d*24+1)*time.Hour))
 	}
+
 	points, err := repo.Availability(context.Background(), biz.AvailabilityQuery{
 		From: from, To: to, Granularity: "day", GroupBy: "section",
 	})
 	if err != nil {
 		t.Fatalf("availability: %v", err)
 	}
-	if len(points) == 1 {
-		t.Logf("确认：granularity=day 但只返回 1 个点（%+v），说明 SQL 未按天分桶，"+
-			"返回的是整个窗口的单一汇总。T-04 未要求分桶，但前端若按点画曲线会是一条直线。",
-			points[0])
+	if len(points) != 3 {
+		t.Fatalf("points = %d, want 3（三天数据按 day 分桶，每天一个点）", len(points))
+	}
+	wantBuckets := []string{"2026-12-01", "2026-12-02", "2026-12-03"}
+	for i, want := range wantBuckets {
+		if points[i].Bucket != want {
+			t.Fatalf("points[%d].bucket = %q, want %q", i, points[i].Bucket, want)
+		}
+		if points[i].AvailabilityPct != 100 {
+			t.Fatalf("points[%d] = %.2f, want 100（每天只有 online 样本）", i, points[i].AvailabilityPct)
+		}
 	}
 }

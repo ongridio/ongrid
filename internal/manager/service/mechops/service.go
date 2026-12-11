@@ -156,6 +156,7 @@ func (s *Service) AvailabilityExportCSV(ctx context.Context, sc biz.Scope, from,
 	out := make([][]string, 0, len(points))
 	for _, p := range points {
 		out = append(out, []string{
+			p.Bucket,
 			p.Key,
 			strconv.FormatFloat(p.AvailabilityPct, 'f', 2, 64),
 			strconv.FormatFloat(p.MTBFHours, 'f', 2, 64),
@@ -167,7 +168,11 @@ func (s *Service) AvailabilityExportCSV(ctx context.Context, sc biz.Scope, from,
 }
 
 // AvailabilityExportHeader is the header of /availability/export.
-var AvailabilityExportHeader = []string{"key", "availability_pct", "mtbf_hours", "mttr_minutes", "ack_p95_seconds"}
+//
+// bucket 是 ISSUE-03 加的第一列：分桶之后一行只代表"某天的某段"，没有时间列
+// 的 CSV 会变成一堆同名行（同一条 key 出现 N 次），谁也没法在 Excel 里排序或
+// 做透视图。不带 granularity 导出时这一列为空，老看板按列名字取值不会错位。
+var AvailabilityExportHeader = []string{"bucket", "key", "availability_pct", "mtbf_hours", "mttr_minutes", "ack_p95_seconds"}
 
 // AtoiDefault parses an int query value with a fallback.
 func AtoiDefault(raw string, def int) int { return atoiDefault(raw, def) }

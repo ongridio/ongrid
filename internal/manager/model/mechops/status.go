@@ -64,6 +64,15 @@ func (StatusSummary) TableName() string { return "mechops_status_summary" }
 
 // AvailabilityPoint is the read model of GET /availability (not persisted).
 type AvailabilityPoint struct {
+	// Bucket is the time bucket this row belongs to: `YYYY-MM-DD` for
+	// granularity=day/week (week is identified by its Monday) and `YYYY-MM` for
+	// month. Empty string = the caller asked for no bucketing, i.e. one row per
+	// key covering the whole window (the pre-ISSUE-03 behaviour).
+	//
+	// 用字符串而不是 time.Time：桶是"日历格子"不是时刻，序列化成时间戳会让
+	// 前端多一次时区换算，而 UTC+8 的客户端把 `2026-12-01T00:00:00Z` 显示成
+	// 12-01 08:00 之后，日曲线的第一个点就落到了第二天。
+	Bucket          string  `json:"bucket,omitempty"`
 	Key             string  `json:"key"`
 	AvailabilityPct float64 `json:"availability_pct"`
 	MTBFHours       float64 `json:"mtbf_hours"`

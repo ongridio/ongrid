@@ -201,7 +201,12 @@ func TestAvailabilityExcludesRetiredResources(t *testing.T) {
 		}
 	}
 	points, err := repo.Availability(ctx, biz.AvailabilityQuery{
-		From: now.Add(-time.Hour), To: now.Add(time.Hour), Granularity: "day", GroupBy: "section",
+		// Granularity 刻意留空：这条用例验证的是**分母口径**（retired 不进分母），
+		// 不验证分桶。ISSUE-03 修好之前 "day" 是被静默忽略的，所以写不写都一样；
+		// 修好之后 day 会真分桶，MTBF/MTTR 的时长基准从「整窗」变成「一天」，
+		// 下面按整窗复算的断言就不再成立 —— 那是另一件事，由
+		// availability_bucket_test.go 覆盖，不该混在这里。
+		From: now.Add(-time.Hour), To: now.Add(time.Hour), GroupBy: "section",
 	})
 	if err != nil {
 		t.Fatalf("availability: %v", err)

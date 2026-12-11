@@ -277,7 +277,22 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 	// 两个信号都不是时间窗口：一个长期停检后复役的资源，历史上正常运行的样本
 	// 也会被一起剔出分母（可用率虚高）。真正的窗口判定需要计划起止时间，
 	// 属数据模型缺口，已作为 ISSUE-04 的遗留项上报，**没有擅自加列**。
-	sql := `SELECT ` + groupCol + ` AS grp,
+	// 分桶（ISSUE-03）：granularity 为空时保持旧行为 —— 每个 grp 一行、覆盖整窗；
+	// 给了粒度就变成每个 (桶, grp) 一行。
+	//
+	// 桶用「日历格子」而不是滑动窗口：日报要能和运维的排班表、工单日期对上，
+	// 滑动 24h 窗口永远对不上"昨天"。
+	bucketCol := bucketColumn(r.db.Dialector.Name(), q.Granularity)
+	selectCols := groupCol + " AS grp, "
+	groupByCols := groupCol
+	orderBy := "grp ASC"
+	if bucketCol != "" {
+		selectCols = bucketCol + " AS bucket, " + groupCol + " AS grp, "
+		groupByCols = bucketCol + ", " + groupCol
+		orderBy = "bucket ASC, grp ASC"
+	}
+
+	sql := `SELECT ` + selectCols + `
 		SUM(CASE WHEN h.to_status IN ('online','degraded') THEN 1 ELSE 0 END) AS up_cnt,
 		SUM(CASE WHEN h.to_status = 'offline' THEN 1 ELSE 0 END) AS down_cnt,
 		SUM(CASE WHEN h.to_status = 'unknown' THEN 1 ELSE 0 END) AS unknown_cnt,
@@ -296,9 +311,10 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 		sql += " AND r.dom IN ?"
 		args = append(args, q.Domains)
 	}
-	sql += " GROUP BY " + groupCol + " ORDER BY grp ASC"
+	sql += " GROUP BY " + groupByCols + " ORDER BY " + orderBy
 
 	var rows []struct {
+		Bucket     string
 		Grp        string
 		UpCnt      int64
 		DownCnt    int64
@@ -308,6 +324,18 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 	if err := r.ctx(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
+	// MTBF/MTTR 的分母是「这段时间」而不是「这个窗口」：分桶后若继续用整窗
+	// 时长，日报里的 MTBF 会变成周报的 7 倍，而它看起来完全正常。
+	//
+	// 首末桶可能不满（窗口从 12:00 开始，首桶只有 12 小时），这里按整桶算，
+	// 最多偏一个桶的量级。要精确到小时，得让桶带上 from/to 的裁剪信息，
+	// 属报表精度问题，不在 ISSUE-03 范围内 —— 但必须写出来，否则下一个人会
+	// 拿它当精确值做 SLA 考核。
+	spanHours := q.To.Sub(q.From).Hours()
+	if q.Granularity != "" {
+		spanHours = nominalBucketHours(q.Granularity)
+	}
+
 	out := make([]mechops.AvailabilityPoint, 0, len(rows))
 	for _, row := range rows {
 		// unknown 进分母、不进分子：缺数据的时段按"不可用"计入，而不是当它不存在。
@@ -318,17 +346,67 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 		}
 		mtbf := 0.0
 		if row.DownCnt > 0 {
-			mtbf = q.To.Sub(q.From).Hours() / float64(row.DownCnt)
+			mtbf = spanHours / float64(row.DownCnt)
 		}
 		mttr := 0.0
 		if row.DownCnt > 0 {
-			mttr = q.To.Sub(q.From).Minutes() / float64(row.DownCnt)
+			mttr = spanHours * 60 / float64(row.DownCnt)
 		}
 		out = append(out, mechops.AvailabilityPoint{
-			Key: row.Grp, AvailabilityPct: round2(pct), MTBFHours: round2(mtbf), MTTRMinutes: round2(mttr),
+			Bucket: row.Bucket, Key: row.Grp,
+			AvailabilityPct: round2(pct), MTBFHours: round2(mtbf), MTTRMinutes: round2(mttr),
 		})
 	}
 	return out, nil
+}
+
+// bucketColumn maps observed_at onto a calendar bucket for the given dialect.
+//
+// 为什么不用窗口函数把两张引擎的写法统一：day/week/month 的"周从周一开始"
+// 在两边分别是 WEEKDAY() 与 strftime('%w')，没有一个公共表达式能同时表达；
+// 而在 Go 里分桶需要先把样本拉回来，那是几十万行的事。所以这里接受一处
+// 引擎分支，换成前端拿到的 bucket 字符串两边完全一样。
+func bucketColumn(dialect, granularity string) string {
+	if granularity == "" {
+		return ""
+	}
+	sqlite := dialect == "sqlite"
+	switch granularity {
+	case "day":
+		if sqlite {
+			return "strftime('%Y-%m-%d', h.observed_at)"
+		}
+		return "DATE_FORMAT(h.observed_at, '%Y-%m-%d')"
+	case "week":
+		// 桶 key 取该周**周一**的日期，两边一致。
+		// SQLite：%w 是 0(周日)..6(周六)，(w+6)%7 把周一映射到 0，再往前减。
+		if sqlite {
+			return "strftime('%Y-%m-%d', h.observed_at, '-' || ((strftime('%w', h.observed_at) + 6) % 7) || ' days')"
+		}
+		// MySQL：WEEKDAY() 本来就是周一=0。
+		return "DATE_FORMAT(DATE_SUB(h.observed_at, INTERVAL WEEKDAY(h.observed_at) DAY), '%Y-%m-%d')"
+	case "month":
+		if sqlite {
+			return "strftime('%Y-%m', h.observed_at)"
+		}
+		return "DATE_FORMAT(h.observed_at, '%Y-%m')"
+	}
+	return ""
+}
+
+// nominalBucketHours is the span a bucket is assumed to cover when computing
+// MTBF/MTTR. month uses 30 days —— 2 月与 31 天的月份会有 ±1 天误差，
+// 这是 MTBF 这个指标本身的粒度限制，不是实现缺陷。
+func nominalBucketHours(granularity string) float64 {
+	switch granularity {
+	case "day":
+		return 24
+	case "week":
+		return 24 * 7
+	case "month":
+		return 24 * 30
+	}
+	return 0
 }
 
 func round2(v float64) float64 {
