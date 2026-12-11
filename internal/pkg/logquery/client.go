@@ -146,7 +146,7 @@ func (c *Client) QueryRange(ctx context.Context, opts QueryRangeOptions) (*Query
 	}
 	q.Set("limit", strconv.Itoa(limit))
 	if opts.Step > 0 {
-		q.Set("step", opts.Step.String())
+		q.Set("step", strconv.FormatFloat(opts.Step.Seconds(), 'f', -1, 64))
 	}
 	dir := opts.Direction
 	if dir == "" {
