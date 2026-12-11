@@ -1,0 +1,107 @@
+package mechops
+
+import (
+	"strconv"
+	"strings"
+)
+
+// ---------------------------------------------------------------------------
+// F（现场技师）的行级隔离（S-11 / T-56）
+//
+// 角色只回答"能不能做这件事"（功能权限），回答不了"能看到哪些行"。F 的两条
+// 行级约束在这里：
+//
+//	工单：只看 assignee_id = 我
+//	设备：看 我名下工单里的设备 ∪ last_scanned_by = 我
+//
+// 三条设计线：
+//
+//  1. **只对 F 生效**。AllDomains / 域过滤对其它角色一个字都不变 —— 隔离做错
+//     方向的代价是"所有人裸奔"，比不做隔离还糟。所以判定只有一处：
+//     Scope.FieldOnly()，且它只认角色，不认别的标志位。
+//  2. **过滤下推到 SQL**（单语句谓词）。先查后过滤在分页下会少页：把别人的行
+//     取回来再丢，页大小就对不上了，前端会看到"这一页只有 2 条"。
+//  3. **身份字符串只有一种写法**：Scope.UserID 的十进制字符串。
+//     架构师点名的坑：写侧存企微 userid（如 "zhangsan"）、读侧比对
+//     strconv.FormatUint(Scope.UserID)，**永远不相等且不报错**。所以 T-25 写
+//     last_scanned_by 时必须用同一个函数 FieldUserID(sc)。
+// ---------------------------------------------------------------------------
+
+// FieldOnly reports whether row-level isolation applies to this caller.
+//
+// 只认角色，不看任何请求参数：行级隔离不能是可选项，否则一个拼错的 header
+// 就能让现场端看到全场。
+func (s Scope) FieldOnly() bool {
+	return MechopsRole(s.Role) == RoleField
+}
+
+// FieldUserID is the canonical identity string written to / compared against
+// last_scanned_by. 只有一个写法，写侧读侧都调它 —— 两边各自拼字符串是这类
+// bug 的唯一来源。
+func FieldUserID(sc Scope) string {
+	if sc.UserID == 0 {
+		return ""
+	}
+	return strconv.FormatUint(sc.UserID, 10)
+}
+
+// ListOrdersQuery is the storage query for the order list.
+//
+// AssigneeID 非 0 时只返回该负责人名下的工单（F 的行级隔离）。用 0 而不是
+// 指针：0 是"没有用户"，本来也不该匹配到任何人的工单。
+type ListOrdersQuery struct {
+	Page        Page
+	Domains     []string
+	Status      string
+	LevelCode   string
+	SectionCode string
+	AssigneeID  uint64
+}
+
+// OrderListQuery builds the storage query from the caller's scope.
+//
+// 这里是"F 只看到自己的单"的唯一入口：其它角色 AssigneeID 恒为 0，
+// SQL 里那条谓词根本不会出现。
+func OrderListQuery(sc Scope, p Page, status, levelCode, sectionCode string) ListOrdersQuery {
+	q := ListOrdersQuery{
+		Page: p, Status: status, LevelCode: levelCode, SectionCode: sectionCode,
+	}
+	q.Domains, _ = domFilter(sc)
+	if sc.FieldOnly() {
+		q.AssigneeID = sc.UserID
+	}
+	return q
+}
+
+// ResourceQueryForField narrows a resource query to what an F may see.
+//
+// 非 F 原样返回（FieldUserID 为空 = 不加谓词），这条是"别把隔离做成裸奔"的
+// 反方向保证：隔离只做加法，不做减法。
+func ResourceQueryForField(sc Scope, q ResourceQuery) ResourceQuery {
+	if sc.FieldOnly() {
+		q.FieldUserID = FieldUserID(sc)
+	}
+	return q
+}
+
+// FieldVisibleResourceIDsClause is the SQL predicate used for F's device list.
+//
+//	设备可见 = 我名下工单里的设备 ∪ 我扫过的设备
+//
+// 两个来源用一条 WHERE 表达（不是两次查询再合并）：合并要处理去重与分页，
+// 而 SQL 的 OR 天然做完了。子查询走 idx_order_assignee（assignee_id 上已有
+// 索引），last_scanned_by 走单列索引（迁移时加的 idx_res_scanned）。
+const FieldVisibleResourceIDsClause = `(id IN (SELECT primary_resource_id FROM mechops_work_orders
+	WHERE assignee_id = ? AND delete_marker = 0) OR last_scanned_by = ?)`
+
+// FieldVisibleResourceArgs returns the bind values of the clause above (the
+// user id appears twice: once for the order subquery, once for last_scanned_by).
+func FieldVisibleResourceArgs(userID string) []any {
+	return []any{userID, userID}
+}
+
+// normalizeScannedBy trims and lowercases a scanned-by value on read, so a
+// row written by an older integration (mixed case) still matches.
+func normalizeScannedBy(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}

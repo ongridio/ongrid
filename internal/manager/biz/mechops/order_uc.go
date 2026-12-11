@@ -10,14 +10,14 @@ import (
 // ListOrders returns the work-order page.
 func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, status, levelCode, sectionCode string) ([]*mechops.WorkOrder, int64, error) {
 	p.Normalize()
-	domains, _ := domFilter(sc)
 	if status != "" && !mechops.IsValidOrderStatus(status) {
 		return nil, 0, invalid("invalid status")
 	}
 	if levelCode != "" && !mechops.IsValidLevelCode(levelCode) {
 		return nil, 0, invalid("invalid level_code")
 	}
-	return s.dep.Orders.ListOrders(ctx, p, domains, status, levelCode, sectionCode)
+	// F 只看到自己的单：谓词在这里生成（AssigneeID），下推到 SQL（field_scope.go）。
+	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, status, levelCode, sectionCode))
 }
 
 // OrderDetail bundles the order with its event chain.

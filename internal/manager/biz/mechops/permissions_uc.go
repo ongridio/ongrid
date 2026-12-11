@@ -37,6 +37,9 @@ var allObjActs = []string{
 	"mechops:contracts:write",
 	"mechops:fa:list", "mechops:fa:write",
 	"mechops:ledger:write",
+	// S1 T-56/T-24 additions. 这两个键不给 F 之外的任何角色（见 roleFallback），
+	// 但必须先进入封闭集合，否则 Allowed() 会在第一行就把它们判成 unknown。
+	"mechops:h5:use", "mechops:inspection:write",
 }
 
 // AllObjActs returns the permission keys (read-only copy).
@@ -103,10 +106,29 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		{Key: "orders", Path: "/mechops/orders", ObjAct: "mechops:orders:list"},
 		{Key: "audit", Path: "/mechops/audit", ObjAct: "mechops:audit:list"},
 		{Key: "views", Path: "/mechops/views", ObjAct: "mechops:views:list"},
+		// T-24：现场端（F）的两个入口。h5 是设备卡/扫码，inspection 是巡检执行；
+		// 普通角色没有 h5:use / inspection:write，CanRead 自然是 false。
+		{Key: "h5", Path: "/mechops/h5", ObjAct: "mechops:h5:use"},
+		{Key: "inspection", Path: "/mechops/inspection", ObjAct: "mechops:inspection:write"},
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)
 		out.Menu[i].CanWrite = containsString(out.Objs, strings.TrimSuffix(out.Menu[i].ObjAct, ":list")+":write")
+	}
+	// F 的菜单只留三件事：设备卡/扫码、我的工单、巡检执行。
+	//
+	// 用白名单裁剪而不是靠 CanRead 过滤：F 也有 resources:list（要能读设备卡），
+	// 只按权限过滤会让"资产台账"整页出现在现场端 —— 那是一个能翻全场设备的入口，
+	// 与"只看自己名下的"这条行级约束自相矛盾。
+	if sc.FieldOnly() {
+		allow := map[string]bool{"h5": true, "orders": true, "inspection": true}
+		field := out.Menu[:0]
+		for _, item := range out.Menu {
+			if allow[item.Key] {
+				field = append(field, item)
+			}
+		}
+		out.Menu = field
 	}
 	return out, nil
 }
@@ -176,6 +198,9 @@ const (
 	RoleOperator = "mechops_operator"
 	RoleSection  = "mechops_section"
 	RoleViewer   = "mechops_viewer"
+	// RoleField 是 F（现场技师）：只做执行与上报，不碰台账/规则/抽检。
+	// 它同时是**唯一**会触发行级隔离的角色（见 Scope.FieldOnly）。
+	RoleField = "mechops_field"
 )
 
 // MechopsRole maps a caller's platform role onto the namespaced mechops role.
@@ -191,6 +216,8 @@ func MechopsRole(role string) string {
 		return RoleSection
 	case RoleViewer, "viewer":
 		return RoleViewer
+	case RoleField, "field", "technician", "field_engineer", "inspector":
+		return RoleField
 	default:
 		return role
 	}
@@ -232,6 +259,22 @@ var roleFallback = map[string][]string{
 		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
 		"mechops:screen:view", "mechops:types:list", "mechops:fa:list",
+	},
+	// F（现场技师）：设备卡/扫码（h5:use）、我的工单（orders:read/write）、
+	// 巡检执行（inspection:write）。
+	//
+	// 刻意**不给**的键，都是"现场不决策"的那一类：
+	//   resources:write  改台账 —— 现场只上报，台账由路段管理员维护
+	//   fa:write         功能体建模 —— 建模是服务端的事
+	//   contracts:*      数据契约 —— 管理面
+	//   ledger:*         台账质量抽检 —— 抽检必须由不由被抽检方做
+	//   alerts:write     告警规则 —— 规则治理不在一线
+	RoleField: {
+		"mechops:resources:list",
+		"mechops:fa:list",
+		"mechops:orders:list", "mechops:orders:write",
+		"mechops:sites:list",
+		"mechops:h5:use", "mechops:inspection:write",
 	},
 }
 

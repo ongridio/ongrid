@@ -160,6 +160,14 @@ type Resource struct {
 	WarrantyUntil     *time.Time `gorm:"column:warranty_until;type:date" json:"warranty_until,omitempty"`
 	OwnerTeam         string     `gorm:"column:owner_team;size:64;not null;default:''" json:"owner_team"`
 	MaintenanceVendor string     `gorm:"column:maintenance_vendor;size:128;not null;default:''" json:"maintenance_vendor"`
+	// 现场扫码痕迹（FR-106 / T-56）。
+	//
+	// LastScannedBy 存的是**平台用户的十进制字符串**（biz.FieldUserID(sc)），
+	// 不是企微 userid：架构师点名的坑是同一条记录两种写法 —— 写侧存 "zhangsan"、
+	// 读侧比对 strconv.FormatUint(Scope.UserID) 会永远不相等且不报错，现场端
+	// 会"看不到自己刚扫过的设备"，还查不出原因。写侧（T-25）也必须用同一个函数。
+	LastScannedBy string     `gorm:"column:last_scanned_by;size:64;not null;default:'';index:idx_res_scanned" json:"last_scanned_by"`
+	LastScannedAt *time.Time `gorm:"column:last_scanned_at" json:"last_scanned_at,omitempty"`
 	// DataContractID binds the asset to the data contract it was commissioned
 	// with (FR-101). Nil = "no contract bound"; the collection gate then falls
 	// back to (resource_type, vendor, model) lookup.

@@ -296,7 +296,10 @@ type DiscoveryCandidate struct {
 // ResourceQuery is the whitelisted filter set of GET /resources.
 type ResourceQuery struct {
 	Page
-	Domains      []string
+	Domains []string
+	// FieldUserID 非空时只返回"我名下工单的设备 ∪ 我扫过的设备"（F 的行级隔离，
+	// 见 field_scope.go）。空串 = 不加谓词，其它角色的行为一个字不变。
+	FieldUserID  string
 	ResourceType string
 	Subtype      string
 	Status       string
@@ -541,7 +544,9 @@ type DeliveryRow struct {
 type OrderRepo interface {
 	CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
 	GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error)
-	ListOrders(ctx context.Context, p Page, domains []string, status, levelCode, sectionCode string) ([]*mechops.WorkOrder, int64, error)
+	// ListOrders 用结构化查询而不是六个位置参数：F 的 assignee 谓词是**可选**的，
+	// 位置参数里塞一个"0 表示不过滤"的 uint64 比名字更难读（也更容易传错位）。
+	ListOrders(ctx context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error)
 	UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
 	ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error)
 }

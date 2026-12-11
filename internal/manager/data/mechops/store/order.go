@@ -29,11 +29,17 @@ func (r *Repo) GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, err
 	return &out, nil
 }
 
-func (r *Repo) ListOrders(ctx context.Context, p biz.Page, domains []string, status, levelCode, sectionCode string) ([]*mechops.WorkOrder, int64, error) {
+func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mechops.WorkOrder, int64, error) {
 	q := r.ctx(ctx).Model(&mechops.WorkOrder{}).Where("delete_marker = 0")
-	if len(domains) > 0 {
-		q = q.Where("dom IN ?", domains)
+	if len(in.Domains) > 0 {
+		q = q.Where("dom IN ?", in.Domains)
 	}
+	// F 的行级隔离：单语句谓词。先查后过滤在分页下会少页（把别人的行取回来
+	// 再丢掉，页大小就对不上），所以这里必须下推到 SQL。
+	if in.AssigneeID > 0 {
+		q = q.Where("assignee_id = ?", in.AssigneeID)
+	}
+	p, status, levelCode, sectionCode := in.Page, in.Status, in.LevelCode, in.SectionCode
 	if status != "" {
 		q = q.Where("status = ?", status)
 	}

@@ -311,6 +311,11 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	if len(q.Domains) > 0 {
 		db = db.Where("dom IN ?", q.Domains)
 	}
+	// F 的行级隔离（T-56）：只看"我名下工单的设备 ∪ 我扫过的设备"。
+	// 单语句谓词，不走"先查后过滤"——分页下那会少页。
+	if q.FieldUserID != "" {
+		db = db.Where(biz.FieldVisibleResourceIDsClause, biz.FieldVisibleResourceArgs(q.FieldUserID)...)
+	}
 	if q.ResourceType != "" {
 		db = db.Where("resource_type = ?", q.ResourceType)
 	}
