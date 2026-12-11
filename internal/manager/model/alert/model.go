@@ -33,6 +33,11 @@ const (
 	EventTypeNotificationSent   = "notification_sent"
 	EventTypeNotificationFailed = "notification_failed"
 	EventTypeInhibited          = "inhibited"
+	// EventTypeEscalated is written by the mechops domain when an alert is
+	// escalated (v0.9 D-2, assembly touchpoint ⑯). It lives here rather
+	// than in model/mechops so the alert event-type vocabulary has a
+	// single authoritative home (S-3).
+	EventTypeEscalated = "escalated"
 	// EventTypeAIInitialDiagnosis is written by the proactive AI
 	// investigator (P2) when an incident first fires. The Message column
 	// holds a 3-paragraph LLM-authored initial diagnosis: situation

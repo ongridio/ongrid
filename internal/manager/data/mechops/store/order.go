@@ -1,0 +1,81 @@
+package store
+
+import (
+	"context"
+	"time"
+
+	"gorm.io/gorm"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+func (r *Repo) CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error {
+	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(o).Error; err != nil {
+			return err
+		}
+		ev.OrderID = o.ID
+		ev.CreatedAt = time.Now()
+		return tx.Create(ev).Error
+	})
+}
+
+func (r *Repo) GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error) {
+	var out mechops.WorkOrder
+	if err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error; err != nil {
+		return nil, notFoundOr(err, "work order")
+	}
+	return &out, nil
+}
+
+func (r *Repo) ListOrders(ctx context.Context, p biz.Page, domains []string, status, levelCode, sectionCode string) ([]*mechops.WorkOrder, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.WorkOrder{}).Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	if status != "" {
+		q = q.Where("status = ?", status)
+	}
+	if levelCode != "" {
+		q = q.Where("level_code = ?", levelCode)
+	}
+	if sectionCode != "" {
+		q = q.Where("section_code = ?", sectionCode)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var out []*mechops.WorkOrder
+	if err := q.Order("id desc").Limit(p.PageSize).Offset(p.Offset()).Find(&out).Error; err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// UpdateOrder writes the order row and appends its transition event in one
+// transaction so the event chain can never diverge from the status column.
+func (r *Repo) UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error {
+	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&mechops.WorkOrder{}).Where("id = ? AND delete_marker = 0", o.ID).
+			Select("status", "assignee_id", "assignee_team", "acknowledged_at", "resolved_at",
+				"closed_at", "downtime_minutes", "root_cause", "resolution", "review_json",
+				"impact_scope_json", "attachments_json", "props_json", "updated_at").
+			Updates(o).Error; err != nil {
+			return err
+		}
+		ev.OrderID = o.ID
+		ev.CreatedAt = time.Now()
+		return tx.Create(ev).Error
+	})
+}
+
+func (r *Repo) ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error) {
+	var out []*mechops.WorkOrderEvent
+	if err := r.ctx(ctx).Where("order_id = ?", orderID).
+		Order("created_at asc").Order("id asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}

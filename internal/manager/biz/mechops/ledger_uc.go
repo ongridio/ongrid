@@ -1,0 +1,468 @@
+package mechops
+
+import (
+	"context"
+	"fmt"
+	"hash/fnv"
+	"math/rand"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// ---------------------------------------------------------------------------
+// 台账质量抽检（FR-107 / T-07 + T-08）
+//
+// 抽检的四个口径全部落在这里，不散落到 handler：
+//
+//  1. 分层：`类型 × 管理中心`。管理中心用 section_code 承载（点位树里
+//     management_office 的 section_code 会被子站点与资源继承，FR-103「路段降为
+//     属性」），所以一个 (resource_type, section_code) 就是一个抽样层。
+//  2. 每层 30 条、单次 ≤300：层内取 min(30, 层大小)，全局按层键排序累计到 300。
+//  3. 同 random_seed 复现同一批：每层独立 RNG，种子 = f(seed, 层键)。层内先按
+//     resource_id 排序再洗牌，因此结果与输入顺序、map 遍历顺序都无关 —— 换台机器、
+//     换一次查询顺序，同种子取到的还是同一批。
+//  4. 未判定不入分母：准确率 = correct ÷ (correct + wrong)，pending 不参与。
+// ---------------------------------------------------------------------------
+
+// LedgerAccuracy is the computed accuracy of one check.
+type LedgerAccuracy struct {
+	Correct  int64   `json:"correct"`
+	Wrong    int64   `json:"wrong"`
+	Pending  int64   `json:"pending"`
+	Decided  int64   `json:"decided"`
+	Accuracy float64 `json:"accuracy"`
+	// AccuracySet is false when nothing has been judged yet: the caller must
+	// report "未判定" rather than 0%, because a 0% would be read as "all wrong".
+	AccuracySet bool `json:"accuracy_set"`
+}
+
+// LedgerDetail is GET /ledger-checks/{id}: the check, its items and the live
+// accuracy (recomputed from the items, never read from the stored column).
+type LedgerDetail struct {
+	Check    *mechops.LedgerCheck       `json:"check"`
+	Items    []*mechops.LedgerCheckItem `json:"items"`
+	Accuracy LedgerAccuracy             `json:"accuracy"`
+}
+
+// CreateLedgerCheckInput is the body of POST /ledger-checks.
+type CreateLedgerCheckInput struct {
+	Period string `json:"period"`
+	// RandomSeed 0 means "derive one from the period" — still reproducible,
+	// because the derivation is a pure function of the period string.
+	RandomSeed int64  `json:"random_seed"`
+	CheckCode  string `json:"check_code"`
+}
+
+// ListLedgerChecks returns the check page.
+func (s *Service) ListLedgerChecks(ctx context.Context, sc Scope, p Page, period, state string) ([]*mechops.LedgerCheck, int64, error) {
+	if err := s.requireLedger(); err != nil {
+		return nil, 0, err
+	}
+	p.Normalize()
+	if state != "" && !mechops.IsValidLedgerCheckState(state) {
+		return nil, 0, invalid("state must be one of draft / submitted")
+	}
+	domains, _ := domFilter(sc)
+	return s.dep.Ledger.ListChecks(ctx, p, period, state, domains)
+}
+
+// GetLedgerCheck returns one check with its items and live accuracy.
+func (s *Service) GetLedgerCheck(ctx context.Context, sc Scope, id uint64) (*LedgerDetail, error) {
+	if err := s.requireLedger(); err != nil {
+		return nil, err
+	}
+	check, err := s.dep.Ledger.GetCheck(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.dep.Ledger.ListItems(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireCheckScope(ctx, sc, id); err != nil {
+		return nil, err
+	}
+	acc, err := s.ledgerAccuracy(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if items == nil {
+		items = []*mechops.LedgerCheckItem{}
+	}
+	return &LedgerDetail{Check: check, Items: items, Accuracy: acc}, nil
+}
+
+// CreateLedgerCheck draws one stratified sample and stores it as a draft.
+func (s *Service) CreateLedgerCheck(ctx context.Context, sc Scope, in *CreateLedgerCheckInput) (*LedgerDetail, error) {
+	if err := s.requireLedger(); err != nil {
+		return nil, err
+	}
+	if in == nil {
+		in = &CreateLedgerCheckInput{}
+	}
+	period := strings.TrimSpace(in.Period)
+	if period == "" {
+		period = defaultPeriod(time.Now())
+	}
+	seed := in.RandomSeed
+	if seed == 0 {
+		seed = seedFromString(period)
+	}
+	code := strings.TrimSpace(in.CheckCode)
+	if code == "" {
+		code = fmt.Sprintf("LC-%s-%d", period, seed%100000)
+	}
+	if existing, err := s.dep.Ledger.GetCheckByCode(ctx, code); err == nil && existing != nil {
+		return nil, conflict("ledger check %q already exists", code)
+	}
+	domains, _ := domFilter(sc)
+	candidates, err := s.dep.Ledger.SamplingCandidates(ctx, domains)
+	if err != nil {
+		return nil, err
+	}
+	picked := sampleStratified(candidates, seed)
+	if len(picked) == 0 {
+		return nil, invalid("no asset is eligible for sampling; check the lifecycle states and the caller's domains")
+	}
+	items := make([]*mechops.LedgerCheckItem, 0, len(picked))
+	strata := map[string]int{}
+	for _, p := range picked {
+		key := stratumKey(p.candidate.ResourceType, p.candidate.SectionCode)
+		strata[key]++
+		items = append(items, &mechops.LedgerCheckItem{
+			ResourceID: p.candidate.ResourceID,
+			Stratum:    key,
+			Result:     mechops.LedgerItemPending,
+		})
+	}
+	check := &mechops.LedgerCheck{
+		CheckCode:   code,
+		Period:      period,
+		RandomSeed:  seed,
+		StratumJSON: marshalJSON(strata),
+		State:       mechops.LedgerCheckDraft,
+		CreatedBy:   sc.UserID,
+	}
+	if err := s.dep.Ledger.CreateCheck(ctx, check, items); err != nil {
+		return nil, err
+	}
+	return s.GetLedgerCheck(ctx, sc, check.ID)
+}
+
+// pickedRow is one sampled asset plus the stratum it came from.
+type pickedRow struct {
+	candidate SamplingCandidate
+}
+
+// sampleStratified draws the sample: per-stratum seeded shuffle, 30 per
+// stratum, 300 overall. Deterministic for a given (candidates, seed).
+func sampleStratified(candidates []SamplingCandidate, seed int64) []pickedRow {
+	groups := map[string][]SamplingCandidate{}
+	for _, c := range candidates {
+		key := stratumKey(c.ResourceType, c.SectionCode)
+		groups[key] = append(groups[key], c)
+	}
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]pickedRow, 0, mechops.LedgerMaxItems)
+	for _, key := range keys {
+		if len(out) >= mechops.LedgerMaxItems {
+			break
+		}
+		group := groups[key]
+		// Sort by resource id so the shuffle input does not depend on the
+		// database's row order.
+		sort.Slice(group, func(i, j int) bool { return group[i].ResourceID < group[j].ResourceID })
+		rng := rand.New(rand.NewSource(seed ^ seedFromString(key)))
+		rng.Shuffle(len(group), func(i, j int) { group[i], group[j] = group[j], group[i] })
+		n := len(group)
+		if n > mechops.LedgerStratumSize {
+			n = mechops.LedgerStratumSize
+		}
+		for i := 0; i < n && len(out) < mechops.LedgerMaxItems; i++ {
+			out = append(out, pickedRow{candidate: group[i]})
+		}
+	}
+	return out
+}
+
+// defaultPeriod formats the current quarter as "YYYY-Qn". A Go time layout
+// cannot express "Q1" (the "1" is the month token, which is how "2006-Q1"
+// silently produced "2026-Q12"), so the quarter is computed by hand.
+func defaultPeriod(now time.Time) string {
+	return fmt.Sprintf("%d-Q%d", now.Year(), (int(now.Month())-1)/3+1)
+}
+
+// stratumKey is the sampling stratum: 类型 × 管理中心（section_code）.
+func stratumKey(resourceType, sectionCode string) string {
+	section := sectionCode
+	if section == "" {
+		section = "unknown"
+	}
+	return resourceType + "|" + section
+}
+
+// seedFromString derives a stable int64 from an arbitrary string.
+func seedFromString(v string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(v))
+	return int64(h.Sum64() & 0x7fffffffffffffff)
+}
+
+// UpdateLedgerItemInput is the body of PATCH /ledger-checks/{id}/items/{itemId}.
+//
+// OrderID links an existing remediation order; CreateOrder asks the use case to
+// open a new 整改工单 for this item and store its id. Both are optional.
+type UpdateLedgerItemInput struct {
+	Result           string  `json:"result"`
+	ErrorType        string  `json:"error_type"`
+	Note             string  `json:"note"`
+	OrderID          *uint64 `json:"order_id,omitempty"`
+	CreateOrder      bool    `json:"create_order,omitempty"`
+	RemediationTitle string  `json:"remediation_title,omitempty"`
+}
+
+// UpdateLedgerItem judges one sampled asset (T-08: draft only).
+func (s *Service) UpdateLedgerItem(ctx context.Context, sc Scope, checkID, itemID uint64, in *UpdateLedgerItemInput) (*mechops.LedgerCheckItem, error) {
+	if err := s.requireLedger(); err != nil {
+		return nil, err
+	}
+	check, err := s.dep.Ledger.GetCheck(ctx, checkID)
+	if err != nil {
+		return nil, err
+	}
+	// 提交后不可改（FR-107）：整单锁定，不只锁 accuracy。
+	if check.State != mechops.LedgerCheckDraft {
+		return nil, conflict("ledger check %s is %s and can no longer be modified", check.CheckCode, check.State)
+	}
+	item, err := s.dep.Ledger.GetItem(ctx, checkID, itemID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.dep.Resources.GetResource(ctx, item.ResourceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, err
+	}
+	result := strings.ToLower(strings.TrimSpace(in.Result))
+	if result == "" {
+		result = item.Result
+	}
+	if !mechops.IsValidLedgerItemResult(result) {
+		return nil, invalid("result must be one of %v",
+			[]string{mechops.LedgerItemPending, mechops.LedgerItemCorrect, mechops.LedgerItemWrong})
+	}
+	errorType := strings.ToLower(strings.TrimSpace(in.ErrorType))
+	switch {
+	case result == mechops.LedgerItemWrong:
+		// 判错必须归类：6 类之外不收，否则整改单无法聚合。
+		if !mechops.IsValidLedgerErrorType(errorType) {
+			return nil, invalid("error_type must be one of %v when the item is judged wrong",
+				mechops.AllLedgerErrorTypes())
+		}
+	case errorType != "" && !mechops.IsValidLedgerErrorType(errorType):
+		return nil, invalid("error_type must be one of %v", mechops.AllLedgerErrorTypes())
+	case result != mechops.LedgerItemWrong && errorType != "":
+		// 判对/未判定却带错误类，说明前端状态错乱，直接拒绝而不是静默清空。
+		return nil, invalid("error_type is only allowed when result is %q", mechops.LedgerItemWrong)
+	}
+	item.Result = result
+	item.ErrorType = errorType
+	item.Note = strings.TrimSpace(in.Note)
+	if in.OrderID != nil && *in.OrderID != 0 {
+		if _, err := s.dep.Orders.GetOrder(ctx, *in.OrderID); err != nil {
+			return nil, err
+		}
+		item.OrderID = in.OrderID
+	}
+	if in.CreateOrder {
+		if result != mechops.LedgerItemWrong {
+			return nil, invalid("a remediation order can only be opened for an item judged %q", mechops.LedgerItemWrong)
+		}
+		order, err := s.createRemediationOrder(ctx, sc, check, item, res, in.RemediationTitle)
+		if err != nil {
+			return nil, err
+		}
+		item.OrderID = &order.ID
+	}
+	if err := s.dep.Ledger.UpdateItem(ctx, item); err != nil {
+		return nil, err
+	}
+	return item, nil
+}
+
+// SubmitLedgerCheck locks the check (T-08).
+//
+// The lock is a single UPDATE guarded by state='draft', so two concurrent
+// submits cannot both succeed; the loser gets 409.
+func (s *Service) SubmitLedgerCheck(ctx context.Context, sc Scope, checkID uint64) (*LedgerDetail, error) {
+	if err := s.requireLedger(); err != nil {
+		return nil, err
+	}
+	check, err := s.dep.Ledger.GetCheck(ctx, checkID)
+	if err != nil {
+		return nil, err
+	}
+	items, err := s.dep.Ledger.ListItems(ctx, checkID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireCheckScope(ctx, sc, checkID); err != nil {
+		return nil, err
+	}
+	if check.State != mechops.LedgerCheckDraft {
+		return nil, conflict("ledger check %s is already submitted", check.CheckCode)
+	}
+	// 存在未关闭整改单时不得提交（FR-107）：整改没关就关账，等于把已知错误
+	// 计进准确率。
+	open, err := s.openRemediationOrders(ctx, items)
+	if err != nil {
+		return nil, err
+	}
+	if len(open) > 0 {
+		return nil, conflict(
+			"%d remediation order(s) are still open (%s); close them before submitting",
+			len(open), strings.Join(open, ", "))
+	}
+	acc, err := s.ledgerAccuracy(ctx, checkID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	check.State = mechops.LedgerCheckSubmitted
+	check.SubmittedAt = &now
+	if acc.AccuracySet {
+		check.Accuracy = &acc.Accuracy
+	}
+	if err := s.dep.Ledger.SubmitCheck(ctx, check); err != nil {
+		return nil, err
+	}
+	return s.GetLedgerCheck(ctx, sc, checkID)
+}
+
+// openRemediationOrders returns the order numbers of still-open remediation
+// orders attached to one check's items.
+func (s *Service) openRemediationOrders(ctx context.Context, items []*mechops.LedgerCheckItem) ([]string, error) {
+	if s.dep.Orders == nil {
+		return nil, nil
+	}
+	out := []string{}
+	for _, item := range items {
+		if item.OrderID == nil {
+			continue
+		}
+		order, err := s.dep.Orders.GetOrder(ctx, *item.OrderID)
+		if err != nil {
+			return nil, err
+		}
+		if !isClosedOrderStatus(order.Status) {
+			out = append(out, order.OrderNo)
+		}
+	}
+	return out, nil
+}
+
+// isClosedOrderStatus reports whether an order no longer blocks the submit.
+// cancelled counts as closed: the整改 was withdrawn, which is a decision.
+func isClosedOrderStatus(status string) bool {
+	return status == mechops.OrderClosed || status == mechops.OrderCancelled
+}
+
+// createRemediationOrder opens the 整改工单 for one wrong item.
+//
+// It deliberately does NOT go through Service.CreateOrder: that path is the
+// alert-driven one and requires an incident (FR-401 "工单从告警来"). A ledger
+// remediation has no alert by nature, so it is a second, minimal creation path:
+// one repo write plus its created event. T-29/T-32 should unify the two when
+// the order module grows a proper "source" dimension.
+func (s *Service) createRemediationOrder(ctx context.Context, sc Scope, check *mechops.LedgerCheck, item *mechops.LedgerCheckItem, res *mechops.Resource, title string) (*mechops.WorkOrder, error) {
+	if s.dep.Orders == nil {
+		return nil, fmt.Errorf("%w: work orders are not wired", errs.ErrNotWiredYet)
+	}
+	if title == "" {
+		title = fmt.Sprintf("台账整改：%s（%s）", res.ResourceCode, item.ErrorType)
+	}
+	order := &mechops.WorkOrder{
+		OrderNo:           fmt.Sprintf("RL%s-%d", time.Now().Format("20060102150405"), item.ID),
+		Title:             title,
+		PrimaryResourceID: res.ID,
+		ResourceIDsJSON:   marshalJSON([]uint64{res.ID}),
+		LevelCode:         mechops.LevelP3,
+		Status:            mechops.OrderPending,
+		Dom:               res.Dom,
+		SectionCode:       res.SectionCode,
+		SiteCode:          res.SiteCode,
+		ImpactScopeJSON:   "{}",
+		AttachmentsJSON:   "[]",
+		PropsJSON:         marshalJSON(map[string]any{"source": "ledger_check", "check_code": check.CheckCode}),
+		ReviewJSON:        "{}",
+	}
+	ev := &mechops.WorkOrderEvent{
+		EventType:   mechops.WOEventCreated,
+		ToStatus:    mechops.OrderPending,
+		ActorID:     &sc.UserID,
+		ActorName:   sc.UserName,
+		Source:      mechops.EventSourceAPI,
+		PayloadJSON: marshalJSON(map[string]any{"ledger_check_id": check.ID, "ledger_item_id": item.ID}),
+		Note:        "台账抽检整改单",
+	}
+	if err := s.dep.Orders.CreateOrder(ctx, order, ev); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+// ledgerAccuracy computes 正确 ÷ 已判定 from the stored items.
+func (s *Service) ledgerAccuracy(ctx context.Context, checkID uint64) (LedgerAccuracy, error) {
+	counts, err := s.dep.Ledger.CountItemsByResult(ctx, checkID)
+	if err != nil {
+		return LedgerAccuracy{}, err
+	}
+	acc := LedgerAccuracy{
+		Correct: counts[mechops.LedgerItemCorrect],
+		Wrong:   counts[mechops.LedgerItemWrong],
+		Pending: counts[mechops.LedgerItemPending],
+	}
+	acc.Decided = acc.Correct + acc.Wrong
+	if acc.Decided > 0 {
+		acc.AccuracySet = true
+		acc.Accuracy = round2(float64(acc.Correct) / float64(acc.Decided) * 100)
+	}
+	return acc, nil
+}
+
+// requireCheckScope rejects a cross-domain read of one check: at least one
+// sampled asset must be inside the caller's domains, otherwise the check leaks
+// the existence of foreign assets (and its accuracy) to another section.
+//
+// One aggregate query instead of a per-item lookup: a check can hold 300 items
+// and this guard runs on every read.
+func (s *Service) requireCheckScope(ctx context.Context, sc Scope, checkID uint64) error {
+	domains, filtered := domFilter(sc)
+	if !filtered {
+		return nil
+	}
+	n, err := s.dep.Ledger.CountItemsInDomains(ctx, checkID, domains)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmtErrorf(errs.ErrForbidden, "mechops.forbidden")
+	}
+	return nil
+}
+
+// round2 rounds to two decimals (percentage points) the same way the
+// availability query does.
+func round2(v float64) float64 {
+	return float64(int64(v*100+0.5)) / 100
+}

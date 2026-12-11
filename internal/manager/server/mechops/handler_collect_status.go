@@ -1,0 +1,461 @@
+package mechops
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
+)
+
+// ---------------------------------------------------------------------------
+// B. collection
+// ---------------------------------------------------------------------------
+
+func (h *Handler) listProfiles(w http.ResponseWriter, r *http.Request) {
+	p := svc.Page(r.URL.Query().Get("page"), r.URL.Query().Get("page_size"))
+	items, total, err := h.svc.Domain().ListCollectProfiles(r.Context(), p,
+		r.URL.Query().Get("resource_type"), r.URL.Query().Get("protocol"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+func (h *Handler) createProfile(w http.ResponseWriter, r *http.Request) {
+	var in mechops.CollectProfile
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().SaveCollectProfile(r.Context(), &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsProfileCreate, strconv.FormatUint(out.ID, 10), out.Name,
+		map[string]any{"resource_type": out.ResourceType, "protocol": out.Protocol})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) updateProfile(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in mechops.CollectProfile
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	var before map[string]any
+	if cur, gerr := h.svc.Domain().GetCollectProfile(ctx, id); gerr == nil && cur != nil {
+		before = profileAuditView(cur)
+	}
+	out, err := h.svc.Domain().UpdateCollectProfile(ctx, id, &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsProfileUpdate, strconv.FormatUint(id, 10), out.Name,
+		auditChange(before, profileAuditView(out)))
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) deleteProfile(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	if err := h.svc.Domain().DeleteCollectProfile(r.Context(), id); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsProfileDelete, strconv.FormatUint(id, 10), "", nil)
+	writeOK(w)
+}
+
+func (h *Handler) listTargets(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	edgeID, err := svc.UintPtr(q.Get("edge_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	profileID, err := svc.UintPtr(q.Get("profile_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	items, total, err := h.svc.Domain().ListCollectTargets(r.Context(),
+		svc.Page(q.Get("page"), q.Get("page_size")), edgeID, q.Get("state"), profileID)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+func (h *Handler) createTarget(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	var in mechops.CollectTarget
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().CreateCollectTarget(r.Context(), sc, &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsTargetCreate, strconv.FormatUint(out.ID, 10), "",
+		map[string]any{"edge_id": out.EdgeID, "profile_id": out.ProfileID})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) deleteTarget(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	if err := h.svc.Domain().DeleteCollectTarget(r.Context(), sc, id); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsTargetDelete, strconv.FormatUint(id, 10), "", nil)
+	writeOK(w)
+}
+
+func (h *Handler) testTarget(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().TestTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		EdgeID     uint64 `json:"edge_id"`
+		Generation int64  `json:"generation"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().Dispatch(r.Context(), in.EdgeID, in.Generation)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsCollectDispatch, strconv.FormatUint(in.EdgeID, 10), "",
+		map[string]any{"edge_id": in.EdgeID, "generation": in.Generation})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) listAdapters(w http.ResponseWriter, r *http.Request) {
+	items := h.svc.Domain().ListAdapters(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
+func (h *Handler) collectHealth(w http.ResponseWriter, r *http.Request) {
+	edgeID, err := svc.UintPtr(r.URL.Query().Get("edge_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	items, total, err := h.svc.Domain().CollectHealth(r.Context(), edgeID)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+// ---------------------------------------------------------------------------
+// C. status
+// ---------------------------------------------------------------------------
+
+func (h *Handler) listStatusCurrent(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q := r.URL.Query()
+	items, total, err := h.svc.Domain().ListStatusCurrent(r.Context(), sc,
+		svc.Page(q.Get("page"), q.Get("page_size")),
+		q.Get("status"), q.Get("section_code"), q.Get("resource_type"), q.Get("subtype"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+func (h *Handler) getStatusCurrent(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "resourceId")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().GetStatusCurrent(r.Context(), sc, id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) listStatusHistory(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q := r.URL.Query()
+	resourceID, err := svc.UintPtr(q.Get("resource_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	from, err := svc.Time(q.Get("from"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	to, err := svc.Time(q.Get("to"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var rid uint64
+	if resourceID != nil {
+		rid = *resourceID
+	}
+	items, total, err := h.svc.Domain().ListStatusHistory(r.Context(), sc,
+		svc.Page(q.Get("page"), q.Get("page_size")), rid, from, to)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+func (h *Handler) queryMetrics(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q := r.URL.Query()
+	resourceID, err := svc.UintPtr(q.Get("resource_id"))
+	if err != nil || resourceID == nil {
+		writeErr(w, r, joinInvalid("resource_id is required"))
+		return
+	}
+	from, err := svc.Time(q.Get("from"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	to, err := svc.Time(q.Get("to"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	now := time.Now()
+	if from == nil {
+		f := now.Add(-1 * time.Hour)
+		from = &f
+	}
+	if to == nil {
+		to = &now
+	}
+	step := time.Duration(svc.AtoiDefault(q.Get("step"), 60)) * time.Second
+	out, err := h.svc.Domain().QueryMetrics(r.Context(), sc, *resourceID, q.Get("metric_name"), *from, *to, step)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	out, err := h.svc.Domain().Overview(r.Context(), sc, r.URL.Query().Get("section_code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) availability(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	from, to, err := parseWindow(r)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().Availability(r.Context(), sc, from, to,
+		r.URL.Query().Get("granularity"), r.URL.Query().Get("group_by"), r.URL.Query().Get("section_code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out, "total": len(out)})
+}
+
+func (h *Handler) exportAvailability(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	from, to, err := parseWindow(r)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	rows, err := h.svc.AvailabilityExportCSV(r.Context(), sc, from, to,
+		r.URL.Query().Get("granularity"), r.URL.Query().Get("group_by"), r.URL.Query().Get("section_code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="mechops-availability.csv"`)
+	_ = svc.CSV(w, svc.AvailabilityExportHeader, rows)
+	auditSuccess(r, auditmodel.ActionMechopsStatusExport, "", "", map[string]any{
+		"rows": len(rows), "granularity": r.URL.Query().Get("granularity"),
+		"group_by": r.URL.Query().Get("group_by"), "section_code": r.URL.Query().Get("section_code"),
+	})
+}
+
+func (h *Handler) manualStatus(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	var in struct {
+		ResourceID uint64 `json:"resource_id"`
+		Status     string `json:"status"`
+		Reason     string `json:"reason"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().ManualStatus(r.Context(), sc, in.ResourceID, in.Status, in.Reason)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsStatusManual, strconv.FormatUint(in.ResourceID, 10), "",
+		map[string]any{"status": in.Status, "reason": in.Reason})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func parseWindow(r *http.Request) (from, to time.Time, err error) {
+	f, err := svc.Time(r.URL.Query().Get("from"))
+	if err != nil {
+		return from, to, err
+	}
+	t, err := svc.Time(r.URL.Query().Get("to"))
+	if err != nil {
+		return from, to, err
+	}
+	now := time.Now()
+	if f == nil {
+		v := now.AddDate(0, 0, -7)
+		f = &v
+	}
+	if t == nil {
+		t = &now
+	}
+	return *f, *t, nil
+}
+
+func joinInvalid(msg string) error { return invalidErr(msg) }
+
+// ---------------------------------------------------------------------------
+// H. views & screen
+// ---------------------------------------------------------------------------
+
+func (h *Handler) listViews(w http.ResponseWriter, r *http.Request) {
+	items, total, err := h.svc.Domain().ListViewTemplates(r.Context(),
+		r.URL.Query().Get("scope"), r.URL.Query().Get("resource_type"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+func (h *Handler) createView(w http.ResponseWriter, r *http.Request) {
+	var in mechops.ViewTemplate
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().SaveViewTemplate(r.Context(), &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsViewTemplateCreate, strconv.FormatUint(out.ID, 10), out.TemplateCode,
+		map[string]any{"scope": out.Scope, "resource_type": out.ResourceType})
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) updateView(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in mechops.ViewTemplate
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	var before map[string]any
+	if cur, gerr := h.svc.Domain().GetViewTemplate(ctx, id); gerr == nil && cur != nil {
+		before = viewAuditView(cur)
+	}
+	out, err := h.svc.Domain().UpdateViewTemplate(ctx, id, &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsViewTemplateUpdate, strconv.FormatUint(id, 10), out.TemplateCode,
+		auditChange(before, viewAuditView(out)))
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) screen(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	out, err := h.svc.Domain().Screen(r.Context(), sc, r.URL.Query().Get("section_code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) viewsOverview(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	out, err := h.svc.Domain().ViewsOverview(r.Context(), sc, r.URL.Query().Get("section_code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) panels(w http.ResponseWriter, r *http.Request) {
+	items, total, err := h.svc.Domain().Panels(r.Context(), r.URL.Query().Get("scope"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}

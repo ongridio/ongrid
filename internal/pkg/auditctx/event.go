@@ -96,6 +96,71 @@ const (
 
 	ActionSkillInstall   = "skill_install"
 	ActionSkillUninstall = "skill_uninstall"
+
+	// mechops domain (v0.9 D-4). Follows the same <resource>_<verb>
+	// snake_case convention as every other action in this file so audit
+	// filters / reports that match on patterns stay uniform. Resource
+	// names are singular, mirroring incident_ack. Only user-meaningful
+	// operations get a constant — read paths stay un-audited.
+	ActionMechopsStatusExport    = "mechops_status_export"
+	ActionMechopsResourcesExport = "mechops_resources_export"
+	ActionMechopsAuditExport     = "mechops_audit_export"
+	ActionMechopsAlertAck        = "mechops_alert_ack"
+	ActionMechopsAlertSilence    = "mechops_alert_silence"
+	ActionMechopsAlertEscalate   = "mechops_alert_escalate"
+	ActionMechopsAlertResolve    = "mechops_alert_resolve"
+	ActionMechopsStatusManual    = "mechops_status_manual"
+	ActionMechopsCollectDispatch = "mechops_collect_dispatch"
+	ActionMechopsOrderCreate     = "mechops_order_create"
+	ActionMechopsOrderTransition = "mechops_order_transition"
+	ActionMechopsOrderReview     = "mechops_order_review"
+	ActionMechopsOrderAction     = "mechops_order_action"
+
+	// mechops catalog / ledger / collect / rule / view writes (v0.9 D-4
+	// follow-up). Same <resource>_<verb> convention; one constant per
+	// handler that actually changes state — validate/preview endpoints are
+	// pure reads and deliberately get none.
+	ActionMechopsResourceTypeCreate      = "mechops_resource_type_create"
+	ActionMechopsResourceTypeUpdate      = "mechops_resource_type_update"
+	ActionMechopsMetricDefCreate         = "mechops_metric_def_create"
+	ActionMechopsSiteCreate              = "mechops_site_create"
+	ActionMechopsSiteUpdate              = "mechops_site_update"
+	ActionMechopsSiteDelete              = "mechops_site_delete"
+	ActionMechopsResourceCreate          = "mechops_resource_create"
+	ActionMechopsResourceUpdate          = "mechops_resource_update"
+	ActionMechopsResourceDelete          = "mechops_resource_delete"
+	ActionMechopsResourceImport          = "mechops_resource_import"
+	ActionMechopsResourcePromote         = "mechops_resource_promote"
+	ActionMechopsProfileCreate           = "mechops_collect_profile_create"
+	ActionMechopsProfileUpdate           = "mechops_collect_profile_update"
+	ActionMechopsProfileDelete           = "mechops_collect_profile_delete"
+	ActionMechopsTargetCreate            = "mechops_collect_target_create"
+	ActionMechopsTargetDelete            = "mechops_collect_target_delete"
+	ActionMechopsRuleTemplateCreate      = "mechops_rule_template_create"
+	ActionMechopsRuleTemplateUpdate      = "mechops_rule_template_update"
+	ActionMechopsRuleTemplateDelete      = "mechops_rule_template_delete"
+	ActionMechopsRuleTemplateInstantiate = "mechops_rule_template_instantiate"
+	ActionMechopsViewTemplateCreate      = "mechops_view_template_create"
+	ActionMechopsViewTemplateUpdate      = "mechops_view_template_update"
+
+	// S0 slice (FR-101 契约 / FR-102 生命周期与变更 / FR-104 功能体 /
+	// FR-107 抽检). Same <resource>_<verb> convention. One constant per handler
+	// that changes state; the /permissions and list endpoints get none.
+	ActionMechopsContractCreate    = "mechops_data_contract_create"
+	ActionMechopsContractUpdate    = "mechops_data_contract_update"
+	ActionMechopsContractTest      = "mechops_data_contract_test"
+	ActionMechopsResourceLifecycle = "mechops_resource_lifecycle_update"
+	ActionMechopsAssetChangeCreate = "mechops_asset_change_create"
+	ActionMechopsFACreate          = "mechops_functional_asset_create"
+	ActionMechopsFAUpdate          = "mechops_functional_asset_update"
+	ActionMechopsFADelete          = "mechops_functional_asset_delete"
+	ActionMechopsFAConfirm         = "mechops_functional_asset_confirm"
+	ActionMechopsFAMemberAdd       = "mechops_functional_asset_member_add"
+	ActionMechopsFAMemberRemove    = "mechops_functional_asset_member_remove"
+	ActionMechopsFAInstantiate     = "mechops_functional_asset_instantiate"
+	ActionMechopsLedgerCheckCreate = "mechops_ledger_check_create"
+	ActionMechopsLedgerCheckItem   = "mechops_ledger_check_item_update"
+	ActionMechopsLedgerCheckSubmit = "mechops_ledger_check_submit"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list
@@ -115,4 +180,5 @@ const (
 	ResourceRAG      = "rag"
 	ResourceAudit    = "audit"
 	ResourceAuth     = "auth"
+	ResourceMechops  = "mechops"
 )
