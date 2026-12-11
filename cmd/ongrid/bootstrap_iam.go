@@ -21,6 +21,7 @@ import (
 )
 
 type iamModule struct {
+	authzEnf   *iambizauthz.Enforcer
 	userUC     *iambizuser.Usecase
 	signer     *auth.Signer
 	iamHandler *iamserver.Handler
@@ -139,7 +140,7 @@ func bootstrapIAM(rootCtx context.Context, cfg *config.Config, log *slog.Logger,
 	// lock the system administrator out.
 	authzMW := authzmw.New(authzEnf, log.With(slog.String("comp", "authzmw")))
 
-	return &iamModule{userUC: userUC,
+	return &iamModule{authzEnf: authzEnf, userUC: userUC,
 		signer:     signer,
 		iamHandler: iamHandler,
 		authzMW:    authzMW,

@@ -66,6 +66,7 @@
   .og-select-item[data-highlighted] { background-color: rgb(var(--text) / 0.07); }
   .og-select-item:focus-visible { outline: none; }
   .og-select-item[data-disabled] { @apply pointer-events-none opacity-50; }
+  .og-select-group-label { @apply px-2 pb-1 pt-2 text-[11px] font-medium text-text-faint; }
   .og-select-search { @apply flex h-10 items-center gap-2 border-b border-border px-3; }
   .og-select-search:focus-within { border-color: rgb(var(--text-muted)); }
   .og-select-search input { @apply h-full w-full min-w-0 flex-1 border-0 bg-transparent p-0 text-xs text-text shadow-none placeholder:text-text-faint; }
@@ -259,6 +260,24 @@ html.light .device-list-table,
 html.light .network-discovery-table { background-color: rgb(var(--card)); }
 html.light .device-list-table__header,
 html.light .network-discovery-table__header { background-color: rgb(248 250 252); }
+
+/* mechops 密集表格的固定操作列：tbody 的 td 用 `sticky right-0` 把图标钉在
+   右缘，表头也必须一起钉住 —— 否则英文长表在 1280 下要横向滚 92px 才看得见
+   「Actions」列名，一排图标上方没有标题（QA P3）。
+   sticky 单元格必须不透底，否则横向滚过的单元格会从它下面透出来。
+   底色 = 不透明的 --bg 打底 + 与相邻表头完全相同的那一层 tint：
+   深色是 bg-zinc-900/50，浅色是 --card-soft（index.css 里对
+   html.light .bg-zinc-900\/50 的映射）。用变量而不是写死色值，两套主题
+   的观感才和左右邻居一致、不会出现一块灰补丁。 */
+:root { --me-head-tint: rgb(24 24 27 / .5); }
+html.light { --me-head-tint: rgb(var(--card-soft)); }
+.me-actions-head {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background-color: rgb(var(--bg));
+  background-image: linear-gradient(var(--me-head-tint), var(--me-head-tint));
+}
 
 html.light .text-zinc-100         { color: rgb(var(--text)); }
 html.light .text-zinc-200         { color: rgb(var(--text)); }
@@ -994,3 +1013,11 @@ html.light .og-chip[data-tone="accent"] { color: rgb(67 56 202); }
     padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
   }
 }
+
+/* Device monitor hover card: scrollable when a panel has 50+ series.
+   Slim dark scrollbar so it stays legible on the dark tooltip surface. */
+.og-device-tooltip { scrollbar-width: thin; scrollbar-color: #52525b transparent; }
+.og-device-tooltip::-webkit-scrollbar { width: 7px; }
+.og-device-tooltip::-webkit-scrollbar-track { background: transparent; }
+.og-device-tooltip::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 4px; }
+.og-device-tooltip::-webkit-scrollbar-thumb:hover { background: #52525b; }
