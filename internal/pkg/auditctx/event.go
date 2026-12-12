@@ -172,6 +172,15 @@ const (
 	// 而不是备件主数据，所以用 part_issue 这个名词；"谁在哪张单上领了什么、
 	// 几个"由 payload 承载，不拆成多个动作名。
 	ActionMechopsPartIssue = "mechops_part_issue"
+
+	// T-21：写/改一条告警标注（POST /alerts/{id}/label）。命名遵
+	// <resource>_<verb> 与既有一致（resource 用单数 alert_label）。
+	//
+	// 为什么它必须留痕：标注可以覆写重写，而 is_true 同时是 T-19 规则准入用的
+	// 误报率分子 —— 一个人把 false 改成 true 就能把误报率打下来、把规则放行。
+	// 审计日志是这条链上唯一的防篡改线（没有删除接口，所以"抹掉标注"这条更
+	// 便宜的旁路不存在）。
+	ActionMechopsAlertLabel = "mechops_alert_label"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

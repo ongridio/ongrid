@@ -311,6 +311,16 @@ type MechOpsConfig struct {
 	// FeatureFlags is the comma-separated gradual-rollout key list.
 	// env: ONGRID_MECHOPS_FEATURE_FLAGS; default empty.
 	FeatureFlags []string
+	// SymptomWrite gates T-18 正式版的 Pass A（把设备告警聚成症状行并落库）。
+	//
+	// env: ONGRID_MECHOPS_SYMPTOM_WRITE; default **false**.
+	//
+	// 为什么默认关：发布顺序是"先惰性上线（新代码一条写都不发）→ 观察一拍 →
+	// 再打开开关"。打开需要重启持有 advisory lock 的实例（env 只在启动读一次）。
+	//
+	// 关掉它**只停 Pass A**：Pass B/C 继续收敛既有症状，否则回滚会留下一批永远
+	// 挂 open 的症状行（设计 §12-9 / §15.2）。
+	SymptomWrite bool
 }
 
 // AlertConfig controls built-in host monitoring alert evaluation. The
@@ -755,6 +765,10 @@ func Load() (*Config, error) {
 		[]string{"resource_id", "resource_type", "site_code", "section_code"})
 	c.MechOps.MigrateSeedCatalogs = getEnvBool("ONGRID_MECHOPS_MIGRATE_SEED_CATALOGS", true)
 	c.MechOps.FeatureFlags = getEnvCSV("ONGRID_MECHOPS_FEATURE_FLAGS", nil)
+	// T-18 正式版：症状落库开关。默认 false —— 新代码先完全惰性上线，确认
+	// alert_incidents.parent_id 与索引就位之后再打开。关掉只停 Pass A（建/更新
+	// 症状行），Pass B/C 继续收敛，所以"关开关"不会留下一批挂 open 的症状。
+	c.MechOps.SymptomWrite = getEnvBool("ONGRID_MECHOPS_SYMPTOM_WRITE", false)
 
 	return c, nil
 }
