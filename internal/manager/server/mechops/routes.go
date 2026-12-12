@@ -68,6 +68,11 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/resources/{id}", "mechops:resources:list", h.getResource)
 	h.r(r, "PATCH", "/resources/{id}", "mechops:resources:write", h.updateResource)
 	h.r(r, "DELETE", "/resources/{id}", "mechops:resources:write", h.deleteResource)
+	// T-28 二维码：打印留痕（写操作，但只记审计不改资产，因此用 write 键）。
+	// 扫码入口放在 /scan 下而不是 /resources/code/{code}：现场设备上印的
+	// 就是这个码，路径越短，手抄/手输的出错面越小。
+	h.r(r, "POST", "/resources/{id}/qrcode-print", "mechops:resources:write", h.printResourceQR)
+	h.r(r, "GET", "/scan/{code}", "mechops:resources:list", h.scanResource)
 	h.r(r, "POST", "/resources/import", "mechops:resources:write", h.importResources)
 	h.r(r, "GET", "/resources/export", "mechops:resources:export", h.exportResources)
 	h.r(r, "GET", "/discovery/candidates", "mechops:resources:write", h.listCandidates)

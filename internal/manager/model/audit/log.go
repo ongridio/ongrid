@@ -90,6 +90,7 @@ const (
 	ActionMechopsAlertEscalate           = auditctx.ActionMechopsAlertEscalate
 	ActionMechopsAlertResolve            = auditctx.ActionMechopsAlertResolve
 	ActionMechopsAlertExport             = auditctx.ActionMechopsAlertExport
+	ActionMechopsResourceQrPrint         = auditctx.ActionMechopsResourceQrPrint
 	ActionMechopsStatusManual            = auditctx.ActionMechopsStatusManual
 	ActionMechopsCollectDispatch         = auditctx.ActionMechopsCollectDispatch
 	ActionMechopsOrderCreate             = auditctx.ActionMechopsOrderCreate

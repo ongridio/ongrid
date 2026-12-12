@@ -141,6 +141,30 @@ func (s *Service) GetResource(ctx context.Context, sc Scope, id uint64) (*Resour
 	return detail, nil
 }
 
+// GetResourceByCode loads one ledger row by its business code (T-28 扫码).
+//
+// 用 code 而不是 id：现场标签打印一次要贴很多年，主键换库/重建就废了，
+// 而 resource_code 是运营自己定的资产编号。查不到就是 404，不做模糊匹配——
+// 扫了一个没登记的码必须一眼看出来，而不是跳到一台相近的设备上。
+func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) (*ResourceDetail, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, invalid("resource_code is required")
+	}
+	r, err := s.dep.Resources.GetResourceByCode(ctx, code)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, r.Dom); err != nil {
+		return nil, err
+	}
+	detail := &ResourceDetail{Resource: r}
+	if st, err := s.dep.Status.GetCurrent(ctx, r.ID); err == nil {
+		detail.Status = st
+	}
+	return detail, nil
+}
+
 // CreateResource validates the type, subtype, protocol and props schema, then
 // denormalises site_code / section_code / dom from the site row.
 func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Resource) (*mechops.Resource, error) {

@@ -112,6 +112,9 @@ const (
 	// ActionMechopsAlertExport 是红黑榜导出（T-20）。导出属于"用户可见的
 	// 一次性取数"，与其它 export 同待遇。
 	ActionMechopsAlertExport     = "mechops_alert_export"
+	// ActionMechopsResourceQrPrint 记一次二维码打印（T-28）。打印一次留一条，
+	// 用于回答"这张标签是谁什么时候贴上去的"。
+	ActionMechopsResourceQrPrint = "mechops_resource_qr_print"
 	ActionMechopsStatusManual    = "mechops_status_manual"
 	ActionMechopsCollectDispatch = "mechops_collect_dispatch"
 	ActionMechopsOrderCreate     = "mechops_order_create"

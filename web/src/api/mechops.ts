@@ -455,6 +455,16 @@ export const deleteSite = (id: number) => request<{ ok: boolean }>('DELETE', `${
 export const listResources = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<MeResource>>('GET', `${base}/resources${qs(p)}`);
 export const getResource = (id: number) => request<MeResource>('GET', `${base}/resources/${id}`);
+
+// T-28 二维码：打印一次记一条审计。content 由服务端返回，前端不用自己拼
+// resource_code —— 编号规则变了，两边各拼一次就会印出一批扫不开的标签。
+export const printResourceQr = (id: number) =>
+  request<{ content: string; resource_code: string; resource_id: number }>(
+    'POST', `${base}/resources/${id}/qrcode-print`);
+
+// 扫码入口：内容恒为 resource_code，未命中 404。
+export const scanResource = (code: string) =>
+  request<MeResource>('GET', `${base}/scan/${encodeURIComponent(code)}`);
 export const createResource = (body: Partial<MeResource>) => request<MeResource>('POST', `${base}/resources`, body);
 export const updateResource = (id: number, body: Partial<MeResource>) =>
   request<MeResource>('PATCH', `${base}/resources/${id}`, body);

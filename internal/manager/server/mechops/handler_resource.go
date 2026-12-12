@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -270,6 +271,50 @@ func (h *Handler) createResource(w http.ResponseWriter, r *http.Request) {
 	auditSuccess(r, auditmodel.ActionMechopsResourceCreate, strconv.FormatUint(out.ID, 10), out.Name,
 		map[string]any{"resource_code": out.ResourceCode, "resource_type": out.ResourceType})
 	writeJSON(w, http.StatusOK, out)
+}
+
+// scanResource  GET /scan/{code}
+//
+// T-28：扫的是贴在现场的二维码，内容恒为 resource_code（不是 URL，也不是
+// 主键）。未命中返回 404，不做前缀/模糊匹配。
+func (h *Handler) scanResource(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	out, err := h.svc.Domain().GetResourceByCode(r.Context(), sc, chi.URLParam(r, "code"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// printResourceQR  POST /resources/{id}/qrcode-print
+//
+// 打印一次记一条审计（T-28「打印 1 次 1 条留痕」）。不新增表、不改 resources：
+// 打印是"谁在什么时候贴的标签"，属于操作审计，不是资产状态——把它写进
+// asset_changes 会让"资产发生了什么变化"这条时间线上多出一堆无意义的行。
+//
+// 返回 content 让前端拿到服务端认可的码值：二维码内容必须来自后端，不能由
+// 前端拼 resource_code，否则改了编号规则两边就会不一致。
+func (h *Handler) printResourceQR(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	detail, err := h.svc.Domain().GetResource(r.Context(), sc, id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	code := strings.TrimSpace(detail.Resource.ResourceCode)
+	auditSuccess(r, auditmodel.ActionMechopsResourceQrPrint, strconv.FormatUint(id, 10),
+		detail.Resource.Name, map[string]any{"resource_code": code})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"content":       code,
+		"resource_code": code,
+		"resource_id":   id,
+	})
 }
 
 func (h *Handler) getResource(w http.ResponseWriter, r *http.Request) {
