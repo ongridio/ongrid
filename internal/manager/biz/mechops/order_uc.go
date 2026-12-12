@@ -1,0 +1,441 @@
+package mechops
+
+import (
+	"context"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// ListOrders returns the work-order page.
+//
+// T-29 起多收三个过滤键（fa_id / fault_family / incident_id）：
+//   - `fa_id` + `fault_family` 是判重键的读面（"这张 FA 的同族单有哪些"）；
+//   - `incident_id` 是症状转单的反查面（`GET /orders?incident_id=<symptomID>`，
+//     走 idx_order_incident）—— 症状单的 incident_id **就是症状行 id**。
+func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, f OrderListFilter) ([]*mechops.WorkOrder, int64, error) {
+	p.Normalize()
+	if f.Status != "" && !mechops.IsValidOrderStatus(f.Status) {
+		return nil, 0, invalid("invalid status")
+	}
+	if f.LevelCode != "" && !mechops.IsValidLevelCode(f.LevelCode) {
+		return nil, 0, invalid("invalid level_code")
+	}
+	// F 只看到自己的单：谓词在这里生成（AssigneeID），下推到 SQL（field_scope.go）。
+	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, f))
+}
+
+// OrderDetail bundles the order with its event chain plus the two derived
+// views of T-30 (cost / SLA).
+//
+// `Cost` 与 `SLA` **永远是派生值**，不是列：它们由工单行上的输入与快照算出来。
+// 指针 + omitempty 只是为了让"端口没装配的测试替身"也能构造出一个合法的
+// OrderDetail；生产路径上 GetOrder 一定填满两者（缺它们等于详情页少半个屏幕）。
+type OrderDetail struct {
+	Order  *mechops.WorkOrder        `json:"order"`
+	Events []*mechops.WorkOrderEvent `json:"events"`
+	// Cost 是四列成本的派生视图（T-30）。总成本不落库，所以它与分项不可能
+	// 对不上；`cost_known_cent` 与 `cost_total_cent` 给出的是两个不同的信息。
+	Cost *CostView `json:"cost,omitempty"`
+	// SLA 是按级别派生的达成状态（T-30）。`sla_due_at` 与派生状态都来自行上
+	// 的快照，所以工单关闭后它不再变化。
+	SLA *SLAView `json:"sla,omitempty"`
+}
+
+// GetOrder loads one order with a domain check.
+func (s *Service) GetOrder(ctx context.Context, sc Scope, id uint64) (*OrderDetail, error) {
+	o, err := s.dep.Orders.GetOrder(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, err
+	}
+	events, err := s.dep.Orders.ListOrderEvents(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildOrderDetail(o, events), nil
+}
+
+// buildOrderDetail 是 OrderDetail 的唯一构造点。
+//
+// 派生两段视图**不需要任何额外 IO**：成本来自行上的列与事件链里有没有
+// `part_issued`，SLA 来自行上的快照。这一点是刻意的 —— 它就是"可复算"的
+// 定义（不读 system_settings、不读其它表），把 settings 端口换成永远返回
+// error 的实现，这里的输出一个字节都不变。
+func (s *Service) buildOrderDetail(o *mechops.WorkOrder, events []*mechops.WorkOrderEvent) *OrderDetail {
+	d := &OrderDetail{Order: o, Events: events}
+	if o == nil {
+		return d
+	}
+	cost := decorateCost(o, events)
+	sla := decorateSLA(o, time.Now())
+	d.Cost = &cost
+	d.SLA = &sla
+	return d
+}
+
+// CreateOrder creates a work order by hand. It MUST reference an incident
+// (S-13: 本期不自动建单，也不允许无告警的孤儿工单), and the incident's
+// resource supplies the domain / section / impact scope.
+//
+// T-29 在同一个入口上加了四件事，都写在这里而不是新开一个
+// `CreateOrderWithOptions`（全仓只有一个调用方，多一个同名变体只会让下一个人
+// 纠结用哪个）：
+//
+//  1. **判重键从 incident 继承**（`fa_id` / `fault_family`），**不反查
+//     `FaIDsOfResources`**：T-18 的 evaluator 每拍已经把归属写死在告警行上，
+//     工单侧再算一次就是第二个真相源 —— 设备在"告警发生"与"建单"之间被移出 FA
+//     时，告警行有值而工单拿到 NULL，判重会静默失效。
+//  2. **24h 判重**（同 FA 同族已有在途单 → 409 `mechops.order_duplicate`），
+//     出口是 `bypass.Force` + ≥4 字理由（留痕进创建事件 payload）。
+//  3. **单号用 NewOrderNo()**：`MO+秒级时间戳` 在同一秒两次建单时必撞
+//     `uk_order_no` → 500。
+//  4. **props.source 补成 alert**（来源闭集，见 order_guards.go）。
+//  5. **故障起点 = `incident.first_fired_at`**：这是"这次故障从什么时候开始"的
+//     唯一事实。**截至 T-29**，本仓唯一的告警建单入口是
+//     `web/src/pages/mechops/Orders.tsx` 的手工表单（手填 incident_id），
+//     "建单时刻 − 告警首发"是人工响应时延（P3 可能以小时计）；取建单时刻会
+//     低估 MTTR。此前告警单的 `fault_started_at` 一直是 NULL，`downtime_minutes`
+//     （TransitionOrder 在 resolved 边上算）也就永远算不出来。
+//     调用方显式传 `fault_started_at` 时以调用方为准，且**不写**
+//     `props.fault_started_source`（来源不可考，见下段与 order_guards.go）。
+//
+// ⚠️ **手工单不动**，且两条路径写法不同：现场报修（report_uc）写
+// `time.Now().UTC()`，台账整改（ledger_uc）根本不写 `fault_started_at`。
+// 两者都**不写** `props.fault_started_source`；这个键缺失 = 没有可靠的故障
+// 起点，**T-30 不得据此计算 SLA**（详见 order_guards.go 的取值块）。
+func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrder, bypass DedupeBypass) (*mechops.WorkOrder, error) {
+	if in.IncidentID == nil || *in.IncidentID == 0 {
+		return nil, invalid("incident_id is required: work orders are always created from an alert")
+	}
+	inc, err := s.alertWithDomain(ctx, sc, *in.IncidentID)
+	if err != nil {
+		return nil, err
+	}
+	// 继承判重键（值拷贝，不与 alert 行共用指针）。
+	in.FaID = cloneUint64(inc.FaID)
+	in.FaultFamily = strings.TrimSpace(inc.FaultFamily)
+	resourceID := incidentResourceID(inc)
+	res, err := s.dep.Resources.GetResource(ctx, resourceID)
+	if err != nil {
+		return nil, err
+	}
+	if in.PrimaryResourceID == 0 {
+		in.PrimaryResourceID = res.ID
+	}
+	if in.Title == "" {
+		in.Title = inc.Title
+	}
+	if in.LevelCode == "" {
+		in.LevelCode = currentLevel(inc)
+	}
+	if !mechops.IsValidLevelCode(in.LevelCode) {
+		return nil, invalid("invalid level_code")
+	}
+	in.Dom = res.Dom
+	in.SectionCode = res.SectionCode
+	in.SiteCode = res.SiteCode
+	// 判重放在域校验之后：跨域的单不应该因为"命中判重"而暴露既有单的信息。
+	duplicateOf, err := s.checkOrderDedupe(ctx, sc, derefUint64(in.FaID), in.FaultFamily, bypass)
+	if err != nil {
+		return nil, err
+	}
+	if in.ResourceIDsJSON == "" || in.ResourceIDsJSON == "[]" {
+		in.ResourceIDsJSON = marshalJSON([]uint64{in.PrimaryResourceID})
+	}
+	in.Status = mechops.OrderPending
+	in.OrderNo = NewOrderNo()
+	in.ImpactScopeJSON = jsonOrEmpty(in.ImpactScopeJSON)
+	in.AttachmentsJSON = jsonOrEmptyArray(in.AttachmentsJSON)
+	// 故障起点：调用方没给时才从告警继承。
+	//
+	// `fault_started_source` **只在实际继承了 incident 的 first_fired_at 时写**。
+	// 调用方显式给了 fault_started_at 时那个值的来源不可考（可能来自现场口述、
+	// 上级工单、外部系统），标成 "incident" 会让 T-30 的 SLA 归因归错源。
+	// 语义已经闭合：**有键 = 来源可考（incident / symptom），无键 = 来源不可考**
+	// （手工单与显式传值同属后者）。
+	props := map[string]any{"source": OrderSourceAlert}
+	if in.FaultStartedAt == nil {
+		if started := timePtrNonZero(inc.FirstFiredAt); started != nil {
+			in.FaultStartedAt = started
+			props["fault_started_source"] = FaultStartedSourceIncident
+		}
+	}
+	// `props.source` 与故障起点无关（"这张单从哪来"），显式路径照写。
+	in.PropsJSON = withPropsDefaults(in.PropsJSON, props)
+	in.ReviewJSON = "{}"
+	in.ID = 0
+	// SLA 时限与到期时刻在**建单时冻结**（T-30）。四条建单路径都调同一个函数，
+	// 哪怕其中三条的 props 里没有 fault_started_source 于是必然是 no-op：
+	// 只有一条答案能回答"这张单为什么没有 sla_minutes"（见 order_sla_uc.go）。
+	s.stampSLAOnCreate(ctx, in)
+	payload := map[string]any{"incident_id": *in.IncidentID}
+	if in.FaID != nil {
+		payload["fa_id"] = *in.FaID
+	}
+	if in.FaultFamily != "" {
+		payload["fault_family"] = in.FaultFamily
+	}
+	duplicateID := uint64(0)
+	if duplicateOf != nil {
+		duplicateID = duplicateOf.ID
+	}
+	for k, v := range orderBypassPayload(bypass, duplicateID) {
+		payload[k] = v
+	}
+	ev := &mechops.WorkOrderEvent{
+		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
+		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
+		PayloadJSON: marshalJSON(payload),
+		Note:        "工作单创建",
+	}
+	if err := s.dep.Orders.CreateOrder(ctx, in, ev); err != nil {
+		// 并发兜底（T-27 的列与唯一索引）：带 client_op_id 的重复提交命中
+		// uk_order_client_op 时按"重放"返回既有单，而不是把约束错误抛给调用方。
+		if in.ClientOpID != nil && *in.ClientOpID != "" {
+			if existing, gerr := s.dep.Orders.GetOrderByClientOpID(ctx, *in.ClientOpID); gerr == nil && existing != nil {
+				return nil, &OrderConflictError{
+					Key:          OrderDedupeKey{FaID: derefUint64(existing.FaID), FaultFamily: existing.FaultFamily},
+					Existing:     existing,
+					RelatedCount: 1,
+				}
+			}
+		}
+		return nil, err
+	}
+	return in, nil
+}
+
+// orderTransitions 原为 closed edge set of HLD 7.4；T-30 增补两条边
+// （pending→escalated、assigned→escalated），理由见交付文档
+// deliverables/T-30-增量设计-v1.0.md §7.1。
+//
+// 为什么必须补：`escalated` 的唯一入边原本只有 `processing→escalated`，而
+// `processing` 意味着"有人接了并且正在干"。超时最该报警的恰恰是**没人接单**
+// —— P1 告警 22:00 建单、无人接、次日 06:00 仍 pending，SLA 早就 breach，
+// 却永远不会升级：验收字面通过，语义完全落空。
+//
+// 代价（必须一起量出来）：手工 `POST /orders/{id}/events` 的合法边集合也变宽
+// 了，调度可以把一张 pending 单直接升级。这是**想要的**语义（与自动升级一致）。
+// 事件类型沿用 `WOEventEscalated`，所以"人升的"与"系统升的"靠 source
+// （api / system）区分，不靠事件类型。
+//
+// ⚠️ 不要顺手改别的边：这张表是 HLD 7.4 的冻结规格，每加一条都要单独登记。
+var orderTransitions = map[string]map[string]string{
+	mechops.OrderPending:    {mechops.OrderAssigned: mechops.WOEventAssigned, mechops.OrderCancelled: mechops.WOEventCancelled, mechops.OrderEscalated: mechops.WOEventEscalated},
+	mechops.OrderAssigned:   {mechops.OrderProcessing: mechops.WOEventAcknowledged, mechops.OrderCancelled: mechops.WOEventCancelled, mechops.OrderEscalated: mechops.WOEventEscalated},
+	mechops.OrderProcessing: {mechops.OrderResolved: mechops.WOEventResolved, mechops.OrderEscalated: mechops.WOEventEscalated},
+	mechops.OrderEscalated:  {mechops.OrderProcessing: mechops.WOEventAcknowledged, mechops.OrderResolved: mechops.WOEventResolved},
+	mechops.OrderResolved:   {mechops.OrderClosed: mechops.WOEventClosed, mechops.OrderProcessing: mechops.WOEventReopened},
+}
+
+// TransitionOrder applies one state edge and appends its event atomically.
+//
+// `resolution` 是**唯一可选入参**（T-29）：非空时写进本次流转的同一个
+// UpdateOrder（`resolution` 列本来就在它的 Select 白名单里），用于满足关单
+// 第一道门禁"处置措施未填"。
+//
+// 为什么用变参而不是加一个 `TransitionOrderWithResolution` 变体、或把它塞进
+// 一个新的入参结构体：
+//   - 变体名 = 下一个人纠结用哪个（T-29 设计对 CreateOrder 已明确拒绝这种形状）；
+//   - 入参结构体要改 20+ 处调用点（含 4 个测试替身的用例），改动面远大于收益。
+//
+// 与门禁的顺序：**先写进内存、再过门禁**，所以"同一次请求里填了处置措施并能
+// 关单"是允许的；而门禁拒绝时整条 UPDATE 都不会发生（处置措施也不落库）——
+// 客户端重试时把表单里的值再发一次即可。**故意不做"先单独存一次"**：那会多出
+// 一条 note 事件，把 SRS 8.1 #25 断言的事件链（created→assigned→acknowledged
+// →resolved→closed）打成 6 条。
+func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toStatus, note string, resolution ...string) (*OrderDetail, error) {
+	o, err := s.dep.Orders.GetOrder(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, err
+	}
+	if len(resolution) > 0 {
+		if text := strings.TrimSpace(resolution[0]); text != "" {
+			if n := utf8.RuneCountInString(text); n > OrderResolutionMaxRunes {
+				return nil, invalid("resolution must be at most %d characters (got %d)",
+					OrderResolutionMaxRunes, n)
+			}
+			o.Resolution = text
+		}
+	}
+	if !mechops.IsValidOrderStatus(toStatus) {
+		return nil, invalid("invalid to_status")
+	}
+	edges, ok := orderTransitions[o.Status]
+	if !ok {
+		return nil, conflict("order %s is terminal", o.Status)
+	}
+	eventType, ok := edges[toStatus]
+	if !ok {
+		return nil, conflict("illegal transition %s -> %s", o.Status, toStatus)
+	}
+	// 关单三门前禁（T-29 把它们收进 checkCloseGates，顺序与理由见 order_guards.go）：
+	//
+	//	1. 处置措施（全量，零依赖）—— T-29 新增
+	//	2. 三问标注（全量，需读 mechops_alert_labels）—— T-21
+	//	3. P1/P2 复盘（分级，本地字段）—— 更早既有
+	//
+	// 只在 resolved→closed 这条边上（toStatus == closed 时，edges 已保证 from
+	// 状态是 resolved）：工单关闭是全仓唯一一条关单路径，也是 PRD 5.4
+	// 「工单关闭时强制回答三问」的字面落点。
+	//
+	// **不加在 incident 侧**：evaluator.go 与 sample_uc.go 都会调
+	// ResolveByDedupeKey 做系统自动恢复，没有用户在场也没有 UI 可以填三问，
+	// 加在那里会让"采集恢复后告警永远关不掉"。
+	//
+	// cancelled 不设门禁：取消的常见原因就是误报本身（告警是假的、单子作废），
+	// 而取消是先于排查的动作 —— 此时逼出来的只会是 unknown。
+	//
+	// **force 不在这里**：force 只放宽建单判重，关单门禁一律不放宽（半年后
+	// 有人问"为什么这张单没写处置措施就关了"，不能有一个"他按了强制"的答案）。
+	if toStatus == mechops.OrderClosed {
+		if err := s.checkCloseGates(ctx, o); err != nil {
+			return nil, err
+		}
+	}
+	from := o.Status
+	now := time.Now()
+	o.Status = toStatus
+	switch toStatus {
+	case mechops.OrderAssigned:
+		o.AssigneeID = &sc.UserID
+	case mechops.OrderProcessing:
+		if o.AcknowledgedAt == nil {
+			o.AcknowledgedAt = &now
+		}
+	case mechops.OrderResolved:
+		o.ResolvedAt = &now
+		if o.FaultStartedAt != nil {
+			mins := int(now.Sub(*o.FaultStartedAt).Minutes())
+			o.DowntimeMinutes = &mins
+		}
+	case mechops.OrderClosed:
+		o.ClosedAt = &now
+	}
+	payload := map[string]string{"note": note}
+	if strings.TrimSpace(o.Resolution) != "" {
+		// 只记"本次是否写入了处置措施"，不复制正文：正文在 resolution 列，
+		// 事件 payload 复制一遍会让同一句话有两个可能不一致的副本。
+		payload["resolution_set"] = "true"
+	}
+	ev := &mechops.WorkOrderEvent{
+		EventType: eventType, FromStatus: from, ToStatus: toStatus,
+		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
+		PayloadJSON: marshalJSON(payload), Note: note,
+	}
+	if err := s.dep.Orders.UpdateOrder(ctx, o, ev); err != nil {
+		return nil, err
+	}
+	return s.GetOrder(ctx, sc, id)
+}
+
+// ReviewInput is the POST /orders/{id}/review payload (FR-504).
+type ReviewInput struct {
+	RootCauseClass string   `json:"root_cause_class"`
+	Timeline       []string `json:"timeline"`
+	Improvements   []string `json:"improvements"`
+	SLAMet         bool     `json:"sla_met"`
+}
+
+// SubmitReview stores the post-incident review. Closing still requires a
+// separate transition so the guard is exercised on the resolved→closed edge.
+func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in ReviewInput) (*mechops.WorkOrder, error) {
+	o, err := s.dep.Orders.GetOrder(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, err
+	}
+	if o.Status != mechops.OrderResolved && o.Status != mechops.OrderProcessing {
+		return nil, conflict("review can only be submitted on processing or resolved orders")
+	}
+	mttr := 0.0
+	if o.FaultStartedAt != nil {
+		end := time.Now()
+		if o.ResolvedAt != nil {
+			end = *o.ResolvedAt
+		}
+		mttr = end.Sub(*o.FaultStartedAt).Minutes()
+	}
+	o.ReviewJSON = marshalJSON(map[string]any{
+		"root_cause_class": in.RootCauseClass,
+		"timeline":         in.Timeline,
+		"improvements":     in.Improvements,
+		"sla_met":          in.SLAMet,
+		"mttr_minutes":     mttr,
+		"reviewed_by":      sc.UserID,
+		"reviewed_at":      time.Now().Format(time.RFC3339),
+	})
+	ev := &mechops.WorkOrderEvent{
+		EventType: mechops.WOEventNote, FromStatus: o.Status, ToStatus: o.Status,
+		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
+		PayloadJSON: o.ReviewJSON, Note: "复盘提交",
+	}
+	if err := s.dep.Orders.UpdateOrder(ctx, o, ev); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+// ListSkills returns the registered EP-6 action skills.
+func (s *Service) ListSkills(ctx context.Context) ([]SkillInfo, error) {
+	if s.dep.Skills == nil {
+		return []SkillInfo{}, nil
+	}
+	return s.dep.Skills.List(ctx)
+}
+
+// RunOrderAction executes one EP-6 skill action and records it as an event.
+// Failed actions keep the scene: no automatic retry chain (FR-503).
+func (s *Service) RunOrderAction(ctx context.Context, sc Scope, id uint64, skillKey string, params map[string]any) (map[string]any, error) {
+	o, err := s.dep.Orders.GetOrder(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, err
+	}
+	if s.dep.Skills == nil {
+		return nil, fmtErrNotImplemented()
+	}
+	result, err := s.dep.Skills.Run(ctx, skillKey, params, sc.UserID)
+	// #59: the action event must be auditable on its own — what the operator
+	// expected, what actually happened, and how to undo it. expectation /
+	// rollback come from the action spec (params), result from the skill.
+	// #59: a failed action must be readable as "failed" from result alone —
+	// the error text goes in `error`, but `result` is the outcome field an
+	// operator/报表 reads first.
+	var resultField any = result
+	if err != nil {
+		resultField = "failed"
+	}
+	payload := marshalJSON(map[string]any{
+		"skill_key":   skillKey,
+		"params":      params,
+		"expectation": actionParam(params, "expectation"),
+		"result":      resultField,
+		"rollback":    actionParam(params, "rollback"),
+		"error":       errString(err),
+	})
+	ev := &mechops.WorkOrderEvent{
+		EventType: mechops.WOEventAction, FromStatus: o.Status, ToStatus: o.Status,
+		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceSkill,
+		PayloadJSON: payload, Note: skillKey,
+	}
+	if e := s.dep.Orders.UpdateOrder(ctx, o, ev); e != nil {
+		s.log.Warn("mechops: action event not persisted", "order", id, "err", e)
+	}
+	if err != nil {
+		return map[string]any{"error": err.Error()}, err
+	}
+	return result, nil
+}

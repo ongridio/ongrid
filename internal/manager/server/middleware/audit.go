@@ -2,9 +2,13 @@ package middleware
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
 
@@ -51,6 +55,11 @@ func AuditMiddleware(uc *audit.Usecase) func(http.Handler) http.Handler {
 			// ones whose handler explicitly stuffed user_id/email in
 			// SetAuditEvent (auth_login).
 			ctx = tenantctx.WithSlot(ctx)
+			// D-13: every audit row carries a request id. The manager mounts
+			// chi's RequestID ahead of this middleware; a chain assembled
+			// without it (tests, embedders) gets one here so audit_logs never
+			// stores an empty trace id.
+			ctx = ensureRequestID(ctx, ww, r)
 			next.ServeHTTP(ww, r.WithContext(ctx))
 
 			event, recorded := auditctx.GetAuditEvent(ctx)
@@ -66,6 +75,32 @@ func AuditMiddleware(uc *audit.Usecase) func(http.Handler) http.Handler {
 			uc.Emit(ctx, event)
 		})
 	}
+}
+
+// ensureRequestID returns ctx carrying a request id, honouring an upstream
+// X-Request-Id and leaving an already-present id untouched.
+func ensureRequestID(ctx context.Context, w http.ResponseWriter, r *http.Request) context.Context {
+	if chimw.GetReqID(ctx) != "" {
+		return ctx
+	}
+	id := strings.TrimSpace(r.Header.Get(chimw.RequestIDHeader))
+	if id == "" {
+		id = generateRequestID()
+	}
+	if w != nil {
+		w.Header().Set(chimw.RequestIDHeader, id)
+	}
+	return context.WithValue(ctx, chimw.RequestIDKey, id)
+}
+
+// generateRequestID produces a short, collision-resistant id for chains that
+// did not mount chi's RequestID.
+func generateRequestID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return "ongrid-" + hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("ongrid-%d", time.Now().UnixNano())
 }
 
 func enrichFromRequest(ev *audit.Event, r *http.Request, ctx context.Context, status int) {
@@ -88,7 +123,12 @@ func enrichFromRequest(ev *audit.Event, r *http.Request, ctx context.Context, st
 		ev.UserAgent = truncate(r.UserAgent(), 512)
 	}
 	if ev.RequestID == "" {
-		ev.RequestID = chimw.GetReqID(r.Context())
+		// Read from the enriched ctx, not r.Context(): the request id may have
+		// been injected by ensureRequestID after r was captured.
+		ev.RequestID = chimw.GetReqID(ctx)
+		if ev.RequestID == "" {
+			ev.RequestID = chimw.GetReqID(r.Context())
+		}
 	}
 	if ev.Status == "" {
 		ev.Status = statusBucket(status)

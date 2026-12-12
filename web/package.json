@@ -17,9 +17,11 @@
   "dependencies": {
     "@base-ui/react": "^1.8.0",
     "@dagrejs/dagre": "^3.0.0",
+    "@types/qrcode": "^1.5.6",
     "@xyflow/react": "^12.10.2",
     "js-yaml": "4.1.1",
     "lucide-react": "^0.460.0",
+    "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",

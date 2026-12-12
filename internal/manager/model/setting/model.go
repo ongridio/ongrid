@@ -43,6 +43,29 @@ const (
 	CategoryWebSearch = "websearch" // built-in web_search skill: Tavily key + future provider knobs
 	CategoryAgent     = "agent"     // AI agent behaviour toggles (write-action gate, …)
 	CategoryPlatform  = "platform"  // platform-wide infrastructure behaviour toggles
+	// CategoryMechopsCost 是机电运维的成本口径（T-30 / FR-406）。
+	//
+	// 为什么放在 system_settings 而不是 mechops 自己的表：这是**运维可改的运营
+	// 参数**（不同路段的人工单价差一倍以上），不是领域主数据；而"改参数不发版"
+	// 正是 system_settings 存在的理由。加类目不建表（mechops 表数 27 不变）。
+	CategoryMechopsCost = "mechops_cost"
+)
+
+// Well-known keys under CategoryMechopsCost.
+//
+// **不 seed、不硬编码默认值**：编造一个人工单价会让全国所有路段用同一个错数
+// 算成本，错的数字进报表、进绩效，半年后才在成本分析会上被发现，而且无法回滚
+// （历史单已按错费率冻了快照）。缺配置的正确定义是"不算"，不是"按默认值算"。
+//
+// 金额一律**整数分**：全链路整数，避开 DECIMAL / float 的方言差异。
+const (
+	// KeyMechopsLaborRateCentPerHour 人工费率，单位**分/小时**（整数）。
+	KeyMechopsLaborRateCentPerHour = "labor_rate_cent_per_hour"
+	// KeyMechopsDowntimeLossCentPerMinute 停机损失费率，单位**分/分钟**。
+	//
+	// 与人工费率分开两个键：一个是人力的钱，一个是"设施停着不挣钱"的钱；
+	// 混成一个会在"外委维修期间人工为 0 但停机损失很大"时算错。
+	KeyMechopsDowntimeLossCentPerMinute = "downtime_loss_cent_per_minute"
 )
 
 const CategoryObservability = "observability"

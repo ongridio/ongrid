@@ -1,0 +1,262 @@
+package mechops
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// ---------------------------------------------------------------------------
+// 功能体加权可用率（SA / FR-105 / T-14）
+//
+// SA = Σ(某状态持续时长 × 该状态系数) / Σ(计入分母的时长)
+//
+// 三个必须钉死的口径（PRD FR-105 + S1 方案 §2.4）：
+//
+//	normal      1.0
+//	degraded    0.5   —— "服务可用但冗余受损"
+//	down        0
+//	unknown     0     —— **但计入分母**：没采到数不等于没坏，缺数据一律按不可用
+//	maintenance 剔除  —— 分子分母都不进，检修期间不背锅
+//
+// ⚠️ 不要把这里换成 faConditionOf / factor()：那套是**成员级**条件的映射，
+// 它把 maintenance 归成 faCondDown（在状态推导里是对的：检修的成员不算可用），
+// 但拿它算 SA 会让"整月计划检修"变成 0 分，正是 FR-105 要避免的算法。
+//
+// 第二个容易错的地方：mechops_fa_state_history 存的是**状态迁移事件**（from→to），
+// 不是周期采样。所以每条记录的"持续时长"= 下一条的 occurred_at − 这一条的
+// occurred_at，窗口末尾那一段要延续到 to。直接把行数当样本数会得到完全不同的
+// 数（事件多 ≠ 状态差），这是本文件用「时间轴重放」而不是「计数」的原因。
+// ---------------------------------------------------------------------------
+
+// FaStateAvailabilityFactor returns (weight, countedInDenominator).
+//
+// counted=false 表示这个状态整体剔出分母（只有 maintenance 与空串走这里）。
+// 未识别的状态按 unknown 处理（0 分但计入分母）——与 faConditionOf 的取向一致：
+// 不认识的状态绝不能变成"一切正常"。
+func FaStateAvailabilityFactor(state string) (float64, bool) {
+	switch state {
+	case mechops.FaStateNormal:
+		return 1, true
+	case mechops.FaStateDegraded:
+		return 0.5, true
+	case mechops.FaStateMaintenance:
+		return 0, false
+	case mechops.FaStateDown, mechops.FaStateUnknown, "":
+		return 0, true
+	default:
+		return 0, true
+	}
+}
+
+// FAStateSeconds is the per-state residence time inside the window.
+type FAStateSeconds map[string]float64
+
+// FAAvailability is one functional asset's weighted availability over a window.
+type FAAvailability struct {
+	FAID        uint64    `json:"fa_id"`
+	FaCode      string    `json:"fa_code"`
+	FaType      string    `json:"fa_type"`
+	SiteCode    string    `json:"site_code"`
+	SectionCode string    `json:"section_code"`
+	WindowFrom  time.Time `json:"window_from"`
+	WindowTo    time.Time `json:"window_to"`
+	CountedSec  float64   `json:"counted_seconds"`
+	AvailSec    float64   `json:"available_seconds"`
+	// AvailabilityPct 是 0~100 的百分数，保留两位小数。
+	// CountedSec == 0（整窗都在检修，或窗口为空）时返回 nil 而不是 0 ——
+	// "没有可算的时间"与"可用率为 0"是两件事，前端要能分别显示。
+	AvailabilityPct *float64       `json:"availability_pct"`
+	StateSeconds    FAStateSeconds `json:"state_seconds"`
+}
+
+// FaSaQuery is the input of Service.FAAvailability.
+type FaSaQuery struct {
+	// FaID 为 0 表示按 section/site 批量出（报表用）。
+	FaID        uint64
+	From, To    time.Time
+	SectionCode string
+	SiteCode    string
+	// Limit 是批量模式的 FA 上限（默认 200，硬上限 500）。
+	Limit int
+}
+
+// FaSaReport is the batch result.
+type FaSaReport struct {
+	WindowFrom time.Time        `json:"window_from"`
+	WindowTo   time.Time        `json:"window_to"`
+	Items      []FAAvailability `json:"items"`
+	Total      int              `json:"total"`
+	// Truncated 表示还有 FA 没算进来（超过 Limit）。不静默截断：
+	// 报表少几台功能体而没有任何提示，比报错更难查。
+	Truncated bool `json:"truncated"`
+}
+
+// ComputeFAAvailability replays the state timeline of one FA over [from, to].
+//
+// history 可以是 ListFAStateHistoryWindow 的返回（含窗口起点之前最后一条），
+// 也可以是乱序的 —— 函数内部自己排序，调用方不必保证顺序。**但必须包含**
+// from 之前最后一条迁移，否则窗口开头的状态会被当成 unknown。历史不完整时
+// 结果偏保守（偏低），不会偏高。
+func ComputeFAAvailability(fa *mechops.FunctionalAsset, history []*mechops.FaStateHistory, from, to time.Time) FAAvailability {
+	out := FAAvailability{
+		WindowFrom:   from,
+		WindowTo:     to,
+		StateSeconds: FAStateSeconds{},
+	}
+	if fa != nil {
+		out.FAID = fa.ID
+		out.FaCode = fa.FaCode
+		out.FaType = fa.FaType
+		out.SiteCode = fa.SiteCode
+		out.SectionCode = fa.SectionCode
+	}
+	if !to.After(from) {
+		return out
+	}
+
+	rows := make([]*mechops.FaStateHistory, 0, len(history))
+	for _, h := range history {
+		if h != nil {
+			rows = append(rows, h)
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].OccurredAt.Equal(rows[j].OccurredAt) {
+			// 同一毫秒的多条：按 id 定序，保证同一份数据算出同一个数。
+			return rows[i].ID < rows[j].ID
+		}
+		return rows[i].OccurredAt.Before(rows[j].OccurredAt)
+	})
+
+	// 先把 from 及之前的迁移全部吃掉，得到窗口起点时的状态。
+	current := mechops.FaStateUnknown
+	cursor := from
+	idx := 0
+	for idx < len(rows) && !rows[idx].OccurredAt.After(from) {
+		if st := rows[idx].ToState; st != "" {
+			current = st
+		}
+		idx++
+	}
+	for ; idx < len(rows); idx++ {
+		h := rows[idx]
+		if h.OccurredAt.After(to) {
+			break
+		}
+		if h.OccurredAt.After(cursor) {
+			addStateSeconds(out.StateSeconds, current, h.OccurredAt.Sub(cursor))
+		}
+		cursor = h.OccurredAt
+		if h.ToState != "" {
+			current = h.ToState
+		}
+	}
+	if to.After(cursor) {
+		addStateSeconds(out.StateSeconds, current, to.Sub(cursor))
+	}
+
+	for state, sec := range out.StateSeconds {
+		factor, counted := FaStateAvailabilityFactor(state)
+		if !counted {
+			continue
+		}
+		out.CountedSec += sec
+		out.AvailSec += sec * factor
+	}
+	if out.CountedSec > 0 {
+		pct := roundSa(out.AvailSec / out.CountedSec * 100)
+		out.AvailabilityPct = &pct
+	}
+	return out
+}
+
+func addStateSeconds(dst FAStateSeconds, state string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if state == "" {
+		state = mechops.FaStateUnknown
+	}
+	dst[state] += d.Seconds()
+}
+
+// roundSa keeps two decimals without importing a decimal library.
+func roundSa(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+// FAAvailability computes SA for one FA, or for every FA in a section/site.
+//
+// 单条模式要求 fa_id；批量模式按 section_code / site_code 收窄，并受 Limit 约束。
+// 两种模式都走同一个 ComputeFAAvailability，避免"单条报表和汇总报表口径不同"。
+func (s *Service) FAAvailability(ctx context.Context, sc Scope, q FaSaQuery) (FaSaReport, error) {
+	rep := FaSaReport{WindowFrom: q.From, WindowTo: q.To, Items: []FAAvailability{}}
+	if err := s.requireFA(); err != nil {
+		return rep, err
+	}
+	if s.dep.FAStateHistory == nil {
+		return rep, fmt.Errorf("%w: fa state history is not wired", errs.ErrNotWiredYet)
+	}
+	if !q.To.After(q.From) {
+		return rep, invalid("to must be after from")
+	}
+	// 366 天上限：历史保留期是 180 天（FaStateHistoryRetentionDays），但月报要
+	// 能算"近一年"这种跨期同比。再长就没有数据可算，只会返回一堆 unknown。
+	if q.To.Sub(q.From) > 366*24*time.Hour {
+		return rep, invalid("window must not exceed 366 days")
+	}
+
+	domains, _ := domFilter(sc)
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	// 选出要算的 FA。单条模式直接 GetFA（顺带做存在性校验）；批量模式复用
+	// ListFAs 的过滤，保证与列表页看到的是同一批功能体。
+	var fas []*mechops.FunctionalAsset
+	if q.FaID != 0 {
+		fa, err := s.dep.FA.GetFA(ctx, q.FaID)
+		if err != nil {
+			return rep, err
+		}
+		if !domAllowed(sc, fa.Dom) {
+			return rep, errs.ErrForbidden
+		}
+		fas = []*mechops.FunctionalAsset{fa}
+	} else {
+		rows, _, err := s.dep.FA.ListFAs(ctx, FaQuery{
+			Page:        Page{Page: 1, PageSize: limit + 1},
+			Domains:     domains,
+			SectionCode: q.SectionCode,
+			SiteCode:    q.SiteCode,
+		})
+		if err != nil {
+			return rep, err
+		}
+		if len(rows) > limit {
+			rep.Truncated = true
+			rows = rows[:limit]
+		}
+		fas = rows
+	}
+
+	for _, fa := range fas {
+		history, err := s.dep.FAStateHistory.ListFAStateHistoryWindow(ctx, fa.ID, q.From, q.To)
+		if err != nil {
+			return rep, err
+		}
+		rep.Items = append(rep.Items, ComputeFAAvailability(fa, history, q.From, q.To))
+	}
+	rep.Total = len(rep.Items)
+	return rep, nil
+}

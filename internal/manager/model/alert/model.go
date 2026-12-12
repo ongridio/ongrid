@@ -33,6 +33,11 @@ const (
 	EventTypeNotificationSent   = "notification_sent"
 	EventTypeNotificationFailed = "notification_failed"
 	EventTypeInhibited          = "inhibited"
+	// EventTypeEscalated is written by the mechops domain when an alert is
+	// escalated (v0.9 D-2, assembly touchpoint ⑯). It lives here rather
+	// than in model/mechops so the alert event-type vocabulary has a
+	// single authoritative home (S-3).
+	EventTypeEscalated = "escalated"
 	// EventTypeAIInitialDiagnosis is written by the proactive AI
 	// investigator (P2) when an incident first fires. The Message column
 	// holds a 3-paragraph LLM-authored initial diagnosis: situation
@@ -219,7 +224,46 @@ type Incident struct {
 	// DeviceID is the host device this incident fired against. Renamed
 	// from EdgeID in May 2026 (entity split); the underlying integer
 	// matches the legacy edge_id 1:1 because the migration reuses it.
-	DeviceID        *uint64        `gorm:"column:device_id;index:idx_alert_incidents_device_id"`
+	DeviceID *uint64 `gorm:"column:device_id;index:idx_alert_incidents_device_id"`
+	// FaID 指向功能体（mechops_functional_assets.id）。**无法归属到功能体**的
+	// 告警为 NULL —— 注意不是"设备级告警一律为 NULL"：设备级告警只要该设备是
+	// 某个 FA 的成员，就应当回填。不用 0 当哨兵：0 和自增 id 无法区分，而
+	// "这条告警没有归属功能体"是一个需要被查询的真实状态（WHERE fa_id IS NULL，
+	// 归因覆盖率就是靠它算的）。
+	//
+	// 写入方只有 mechops 侧（data/mechops/store.UpsertIncidents 与存量补写
+	// SetIncidentFaIDs），alert 域只读不写。T-18 降级版新增，alert 域的
+	// biz/data 代码一行未改。
+	FaID *uint64 `gorm:"column:fa_id;index:idx_alert_incidents_fa_id"`
+	// FaultFamily 是故障族，取「为什么坏」这一根轴（unreachable /
+	// service_down / performance / alarm_input / collect_health / other），由
+	// mechops 侧从规则模板推导（biz/mechops/fault_family.go），alert 侧不做
+	// 枚举校验（未加 CHECK：MySQL 8.0.16 以下会静默忽略，见会签单 §6-1）。
+	//
+	// **不取子系统轴**（rsu_link / toll_lane）：同一座收费站的一次故障会同时
+	// 命中 RSU、栏杆机、费显、摄像机，按子系统分族会把它们拆成多组，症状收敛
+	// （6 条 → 1 条）永远不成立；"哪里坏"由 fa_id 表达，两者正交。
+	//
+	// 空串 = 未归类（DDL 默认值，只可能来自存量行 / 回滚期间的旧二进制），
+	// 新代码永不写空串：未命中映射写 other。
+	FaultFamily string `gorm:"column:fault_family;size:64;not null;default:''"`
+	// ParentID 指向「这条告警被并进的那条症状行」（alert_incidents.id，其
+	// scope_type='fa'）。T-18 正式版的第 3 列。
+	//
+	// 语义**只有一种**：parent_id IS NOT NULL ⇔ 本行是一条**证据行**；
+	// parent_id IS NULL ⇔ 本行不是证据行（普通设备告警，或症状行自己 ——
+	// 症状是父，所以它的 parent_id 永远为 NULL）。
+	//
+	// 写入方只有 mechops 域的 store.UpsertSymptoms（与 fa_id / fault_family
+	// 同一条边界：alert 域只读不写）。它**不在** UpsertIncidents 的 UPDATE 列
+	// 清单里 —— 这一点是这个关系能活下来的全部原因：evaluator 每 10s 一拍会用
+	// `Updates(map[string]any{...})` 覆写 labels_json（store/alert.go 的更新
+	// 分支无条件写 "labels_json"），任何写在 label 里的关联活不过一个评估拍。
+	//
+	// 为什么不是外键：本表无外键先例，且症状行的软删策略未定（本期不软删）。
+	// 为什么不是「父子工单」那类通用关系：列注释与设计 §4.2 都已写死它只表达
+	// 「证据行 → 症状行」，语义蔓延会让别处的父子查询悄悄命中它。
+	ParentID        *uint64        `gorm:"column:parent_id;index:idx_alert_incidents_parent_id"`
 	Title           string         `gorm:"column:title;size:256;not null;default:''"`
 	Scope           string         `gorm:"column:scope;size:32;not null;default:''"`
 	ScopeType       string         `gorm:"column:scope_type;size:32;not null;default:''"`
@@ -274,10 +318,10 @@ type Event struct {
 func (Event) TableName() string { return "alert_events" }
 
 type Silence struct {
-	ID           uint64         `gorm:"column:id;primaryKey;autoIncrement"`
-	Name         string         `gorm:"column:name;size:256;not null;default:''"`
-	Scope        string         `gorm:"column:scope;size:32;not null;default:''"`
-	ScopeType    string         `gorm:"column:scope_type;size:32;not null;default:''"`
+	ID        uint64 `gorm:"column:id;primaryKey;autoIncrement"`
+	Name      string `gorm:"column:name;size:256;not null;default:''"`
+	Scope     string `gorm:"column:scope;size:32;not null;default:''"`
+	ScopeType string `gorm:"column:scope_type;size:32;not null;default:''"`
 	// DeviceID renamed from EdgeID in May 2026 (entity split).
 	DeviceID     *uint64        `gorm:"column:device_id;index:idx_alert_silences_device_rule,priority:1"`
 	Rule         string         `gorm:"column:rule;size:128;not null;default:'';index:idx_alert_silences_device_rule,priority:2"`

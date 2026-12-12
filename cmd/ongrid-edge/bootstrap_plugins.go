@@ -12,6 +12,7 @@ import (
 	edgepluginautoapm "github.com/ongridio/ongrid/internal/edgeagent/plugins/autoapm"
 	edgeplugincustommetrics "github.com/ongridio/ongrid/internal/edgeagent/plugins/custommetrics"
 	edgeplugindatabasemetrics "github.com/ongridio/ongrid/internal/edgeagent/plugins/databasemetrics"
+	edgepluginmechops "github.com/ongridio/ongrid/internal/edgeagent/plugins/mechops"
 	edgepluginhostmetrics "github.com/ongridio/ongrid/internal/edgeagent/plugins/hostmetrics"
 	edgepluginlogs "github.com/ongridio/ongrid/internal/edgeagent/plugins/logs"
 	edgepluginmetrics "github.com/ongridio/ongrid/internal/edgeagent/plugins/metrics"
@@ -20,10 +21,11 @@ import (
 	edgeplugintraces "github.com/ongridio/ongrid/internal/edgeagent/plugins/traces"
 	"github.com/ongridio/ongrid/internal/pkg/config"
 	"github.com/ongridio/ongrid/internal/pkg/tunnel"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 )
 
-func startPlugins(ctx context.Context, cfg *config.Config, log *slog.Logger, client tunnel.Client, agent *edgebiz.Agent, k8sInfo *tunnel.KubernetesInfo, eg *errgroup.Group) {
+func startPlugins(ctx context.Context, cfg *config.Config, log *slog.Logger, client tunnel.Client, agent *edgebiz.Agent, k8sInfo *tunnel.KubernetesInfo, reg prometheus.Registerer, eg *errgroup.Group) {
 	telemetryGatewayEnabled := edgek8s.IsController(k8sInfo) && edgeconfig.EnvBool("ONGRID_K8S_TELEMETRY_GATEWAY_ENABLED", false)
 	if edgek8s.IsController(k8sInfo) && !telemetryGatewayEnabled {
 		log.Info("kubernetes controller: plugin runtime disabled",
@@ -51,6 +53,12 @@ func startPlugins(ctx context.Context, cfg *config.Config, log *slog.Logger, cli
 			}
 		} else {
 			edgeplugindatabasemetrics.RegisterSecretHandler(client, pluginLog)
+			edgepluginmechops.RegisterSecretHandler(client, pluginLog)
+			mechopsPlugin := edgepluginmechops.New(client, agent.EdgeID, pluginLog)
+			// S-14: expose the ring-buffer counters on the edge registry.
+			if err := mechopsPlugin.SetMetricsRegisterer(reg); err != nil {
+				pluginLog.Warn("mechops buffer metrics not exported", slog.Any("err", err))
+			}
 			autoAPM := edgepluginautoapm.New(pluginBinDir, pluginWorkDir, client, agent.EdgeID, pluginLog)
 			instanceReceiver = autoAPM
 			registered = []edgeplugins.Plugin{
@@ -80,6 +88,10 @@ func startPlugins(ctx context.Context, cfg *config.Config, log *slog.Logger, cli
 				// procmetrics plugin: subprocess process-exporter. Exposes
 				// namedprocess_namegroup_* at :9256.
 				edgepluginprocmetrics.New(pluginBinDir, pluginWorkDir, pluginLog),
+				// mechops plugin: 高速公路机电运维协议适配（8 种基准协议）。
+				// Disabled until the manager pushes a PluginConfig with
+				// enabled=true and a target list in Spec.
+				mechopsPlugin,
 			}
 		}
 		pluginNames := make([]string, 0, len(registered))

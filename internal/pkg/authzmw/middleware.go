@@ -28,6 +28,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
@@ -80,6 +81,7 @@ func (m *Middleware) Require(obj, act string) func(http.Handler) http.Handler {
 			}
 			if m.z == nil {
 				m.log.Error("authz: enforcer not initialized; failing closed for security")
+				auditDenied(r, obj, act)
 				http.Error(w, errs.ErrForbidden.Error(), http.StatusForbidden)
 				return
 			}
@@ -91,7 +93,25 @@ func (m *Middleware) Require(obj, act string) func(http.Handler) http.Handler {
 				slog.Uint64("user", t.UserID),
 				slog.String("obj", obj),
 				slog.String("act", act))
+			auditDenied(r, obj, act)
 			http.Error(w, errs.ErrForbidden.Error(), http.StatusForbidden)
 		})
 	}
+}
+
+// auditDenied records the unconditional denied audit row for both
+// fail-closed 403 branches above (S-18 / VP-1..VP-8, assembly
+// touchpoint ⑫). It is a no-op when no audit slot is installed — the
+// slot belongs to the manager's AuditMiddleware, which sits OUTSIDE
+// this middleware in cmd/ongrid/http.go, so in production every refusal
+// here lands in audit_logs. Tests and non-manager binaries that mount
+// authzmw without the audit middleware simply skip the write.
+func auditDenied(r *http.Request, obj, act string) {
+	auditctx.SetAuditEvent(r, auditctx.Event{
+		Action:       obj + ":" + act,
+		ResourceType: auditctx.ResourceAuth,
+		Status:       auditctx.StatusDenied,
+		ErrorCode:    "forbidden",
+		ErrorMessage: errs.ErrForbidden.Error(),
+	})
 }

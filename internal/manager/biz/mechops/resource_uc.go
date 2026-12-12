@@ -1,0 +1,512 @@
+package mechops
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// ResourceDetail is the GET /resources/{id} payload: the ledger row plus the
+// current status snapshot.
+type ResourceDetail struct {
+	*mechops.Resource
+	Status *mechops.StatusCurrent `json:"status_detail,omitempty"`
+}
+
+// ListResources returns the ledger page.
+func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) ([]*mechops.Resource, int64, error) {
+	q.Page.Normalize()
+	q.Domains, _ = domFilter(sc)
+	switch q.SortBy {
+	case "", "created_at", "name", "status", "resource_code", "last_seen_at", "updated_at":
+	default:
+		return nil, 0, invalid("unsupported sort_by %q", q.SortBy)
+	}
+	if q.Order != "" && q.Order != "asc" && q.Order != "desc" {
+		return nil, 0, invalid("order must be asc or desc")
+	}
+	if q.Status != "" && !mechops.IsValidStatus(q.Status) {
+		return nil, 0, invalid("invalid status")
+	}
+	empty, err := s.expandSiteSubtree(ctx, &q)
+	if err != nil {
+		return nil, 0, err
+	}
+	if empty {
+		// 站点不存在（或不在调用者的域内）：0 条。绝不能退化成「不加条件」
+		// —— 那会把整个台账当成「这个隧道里的设备」返回。
+		return []*mechops.Resource{}, 0, nil
+	}
+	return s.dep.Resources.ListResources(ctx, q)
+}
+
+// expandSiteSubtree turns q.SiteCode into q.SiteIDs — the site plus every
+// descendant — so filtering by a tunnel returns the devices mounted on the
+// stakes, lanes and cabinets inside it. `site_code = ?` alone matched only the
+// assets whose own site happened to be the tunnel, i.e. almost none of them.
+//
+// It reports empty=true when the code matched no visible site, which the two
+// callers turn into "no rows" rather than into "no filter".
+func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empty bool, err error) {
+	if q.SiteCode == "" {
+		return false, nil
+	}
+	ids, found, err := s.siteSubtreeIDs(ctx, q.Domains, q.SiteCode)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return true, nil
+	}
+	// 拒绝而不是截断：截断会让「这条隧道有 2.5 万台」变成一个看起来很正常的
+	// 错误数字，比报错更糟。判断发生在资源查询之前 —— 走到 resources DAO 时
+	// 这条 `site_id IN (...)` 才会撞上绑定变量上限，驱动报错原文（含表名/列名）
+	// 会经 500 透给前端。注意此时 SiteParentIndex 已经查过了（数量就是它算出来
+	// 的），被挡住的是资源查询本身。
+	if len(ids) > s.cfg.MaxSiteFilterIDs {
+		return false, invalid(
+			"site filter %q matches %d sites, above the %d limit; narrow it with section, resource_type or subtype",
+			q.SiteCode, len(ids), s.cfg.MaxSiteFilterIDs)
+	}
+	q.SiteIDs, q.SiteCode = ids, ""
+	return false, nil
+}
+
+// siteSubtreeIDs resolves one site code to the id set of that site plus all of
+// its descendants (breadth-first over parent_id).
+//
+// It reads the light site projection (SiteRepo.SiteParentIndex — id, parent_id
+// and site_code only) instead of the full rows: the ledger resolves one of
+// these on every 30s poll while a tunnel filter is active, and the columns it
+// does not read are the expensive ones (props_json is text). One scan beats a
+// query per tree level, and doing the BFS in memory keeps the store layer free
+// of new SQL. `WITH RECURSIVE` would compile on both dialects (SQLite 3.8.3+ and
+// MySQL 8 agree on the syntax), so it stays an option if subtrees keep growing:
+// it would drop the id list — and with it the bind-variable ceiling that
+// expandSiteSubtree guards against.
+//
+// site_code carries a unique index, so at most one non-deleted row can match
+// even when the caller can see several domains.
+func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode string) ([]uint64, bool, error) {
+	sites, err := s.dep.Sites.SiteParentIndex(ctx, domains)
+	if err != nil {
+		return nil, false, err
+	}
+	var rootID uint64
+	children := make(map[uint64][]uint64, len(sites))
+	for _, site := range sites {
+		if site.SiteCode == siteCode && rootID == 0 {
+			rootID = site.ID
+		}
+		if site.ParentID != nil {
+			children[*site.ParentID] = append(children[*site.ParentID], site.ID)
+		}
+	}
+	if rootID == 0 {
+		return nil, false, nil
+	}
+	ids := make([]uint64, 0, 16)
+	seen := map[uint64]bool{rootID: true}
+	queue := []uint64{rootID}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		ids = append(ids, id)
+		for _, child := range children[id] {
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			queue = append(queue, child)
+		}
+	}
+	return ids, true, nil
+}
+
+// GetResource loads one ledger row with a domain check.
+func (s *Service) GetResource(ctx context.Context, sc Scope, id uint64) (*ResourceDetail, error) {
+	r, err := s.dep.Resources.GetResource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, r.Dom); err != nil {
+		return nil, err
+	}
+	detail := &ResourceDetail{Resource: r}
+	if sc2, err := s.dep.Status.GetCurrent(ctx, id); err == nil {
+		detail.Status = sc2
+	}
+	return detail, nil
+}
+
+// GetResourceByCode loads one ledger row by its business code (T-28 扫码).
+//
+// 用 code 而不是 id：现场标签打印一次要贴很多年，主键换库/重建就废了，
+// 而 resource_code 是运营自己定的资产编号。查不到就是 404，不做模糊匹配——
+// 扫了一个没登记的码必须一眼看出来，而不是跳到一台相近的设备上。
+func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) (*ResourceDetail, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, invalid("resource_code is required")
+	}
+	r, err := s.dep.Resources.GetResourceByCode(ctx, code)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, r.Dom); err != nil {
+		return nil, err
+	}
+	detail := &ResourceDetail{Resource: r}
+	if st, err := s.dep.Status.GetCurrent(ctx, r.ID); err == nil {
+		detail.Status = st
+	}
+	return detail, nil
+}
+
+// CreateResource validates the type, subtype, protocol and props schema, then
+// denormalises site_code / section_code / dom from the site row.
+func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Resource) (*mechops.Resource, error) {
+	if strings.TrimSpace(in.ResourceCode) == "" || strings.TrimSpace(in.Name) == "" {
+		return nil, invalid("resource_code and name are required")
+	}
+	if in.SiteID == 0 {
+		return nil, invalid("site_id is required")
+	}
+	typ, err := s.dep.Types.GetType(ctx, in.ResourceType)
+	if err != nil {
+		return nil, err
+	}
+	if !typ.Enabled {
+		return nil, invalid("resource type %q is disabled", in.ResourceType)
+	}
+	if err := validateSubtype(typ, in.Subtype); err != nil {
+		return nil, err
+	}
+	site, err := s.dep.Sites.GetSite(ctx, in.SiteID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, site.Dom); err != nil {
+		return nil, err
+	}
+	in.SiteCode = site.SiteCode
+	in.SectionCode = site.SectionCode
+	in.Dom = site.Dom
+	if in.StakeNumber == "" {
+		in.StakeNumber = site.StakeNumber
+	}
+	if in.Protocol != "" {
+		if !mechops.IsValidProtocol(in.Protocol) {
+			return nil, invalid("invalid protocol")
+		}
+		if !mechops.ProtocolAllowed(in.ResourceType, in.Protocol) {
+			return nil, invalid("protocol %q is not allowed for type %q", in.Protocol, in.ResourceType)
+		}
+	}
+	if problems := validateAgainstSchema(typ.SpecSchemaJSON, in.PropsJSON); len(problems) > 0 {
+		return nil, invalid("props_json invalid: %s", strings.Join(problems, "; "))
+	}
+	in.ID = 0
+	in.LabelsJSON = jsonOrEmpty(in.LabelsJSON)
+	in.PropsJSON = jsonOrEmpty(in.PropsJSON)
+	if in.Status == "" {
+		in.Status = mechops.StatusUnknown
+	}
+	// FR-102 lifecycle: an asset created through the API is in service unless
+	// the caller says otherwise (a bulk import of "planning" rows does say so).
+	// The normalisation also keeps the response honest — without it the row
+	// would read back as in_service (the DB default) while the JSON body that
+	// created it said "".
+	if in.LifecycleState == "" {
+		in.LifecycleState = mechops.LifecycleInService
+	} else if !mechops.IsValidLifecycleState(in.LifecycleState) {
+		return nil, invalid("lifecycle_state must be one of %v", mechops.AllLifecycleStates())
+	}
+	// D-8: a plain bool cannot distinguish "omitted" from "false", so create
+	// always enables the row (import rows included — a CSV column that is
+	// absent everywhere must not silently disable the whole batch). Disable
+	// after import with PATCH /resources/{id}. The one exception is a row born
+	// retired (see below): "enabled" is meaningless for an asset that is not in
+	// service, and leaving it true keeps collection and alerting running.
+	in.Enabled = true
+	in.Reachability = mechops.ReachabilityUnknown
+	in.Health = mechops.HealthUnknown
+	in.Availability = mechops.AvailabilityUnknown
+	if err := s.dep.Resources.CreateResource(ctx, in); err != nil {
+		return nil, err
+	}
+	// A row created straight into retired (bulk import of decommissioned
+	// devices) must get the same side effects as PATCH .../lifecycle: without
+	// this the asset is excluded from the availability denominator yet keeps
+	// enabled=true, so collection and alerting never stop (QA S0-R2).
+	if in.LifecycleState == mechops.LifecycleRetired {
+		if err := s.dep.Resources.SetResourceRetired(ctx, in.ID); err != nil {
+			return nil, err
+		}
+		in.Status = mechops.StatusRetired
+		in.Enabled = false
+	}
+	return in, nil
+}
+
+func validateSubtype(typ *mechops.ResourceType, subtype string) error {
+	if subtype == "" {
+		return nil
+	}
+	var defs []string
+	if err := jsonUnmarshalStrings(typ.SubtypeDefsJSON, &defs); err != nil {
+		return nil
+	}
+	if len(defs) == 0 {
+		return nil
+	}
+	if !containsString(defs, subtype) {
+		return invalid("subtype %q is not declared by type %q", subtype, typ.Name)
+	}
+	return nil
+}
+
+// UpdateResource patches the ledger row.
+//
+// lifecycle_state is deliberately NOT patchable here: a lifecycle move has its
+// own endpoint (PATCH /resources/{id}/lifecycle) which validates the transition
+// table and the retire side effects. Accepting it here too would be a second,
+// weaker path to the same column.
+func (s *Service) UpdateResource(ctx context.Context, sc Scope, id uint64, patch *mechops.Resource) (*mechops.Resource, error) {
+	cur, err := s.dep.Resources.GetResource(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, cur.Dom); err != nil {
+		return nil, err
+	}
+	if patch.Name != "" {
+		cur.Name = patch.Name
+	}
+	if patch.Subtype != "" {
+		typ, err := s.dep.Types.GetType(ctx, cur.ResourceType)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateSubtype(typ, patch.Subtype); err != nil {
+			return nil, err
+		}
+		cur.Subtype = patch.Subtype
+	}
+	if patch.SiteID != 0 && patch.SiteID != cur.SiteID {
+		site, err := s.dep.Sites.GetSite(ctx, patch.SiteID)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireDomain(sc, site.Dom); err != nil {
+			return nil, err
+		}
+		cur.SiteID = site.ID
+		cur.SiteCode = site.SiteCode
+		cur.SectionCode = site.SectionCode
+		cur.Dom = site.Dom
+	}
+	if patch.IP != "" {
+		cur.IP = patch.IP
+	}
+	if patch.Port != nil {
+		cur.Port = patch.Port
+	}
+	if patch.Protocol != "" {
+		if !mechops.ProtocolAllowed(cur.ResourceType, patch.Protocol) {
+			return nil, invalid("protocol %q is not allowed for type %q", patch.Protocol, cur.ResourceType)
+		}
+		cur.Protocol = patch.Protocol
+	}
+	if patch.CredentialRef != "" {
+		cur.CredentialRef = patch.CredentialRef
+	}
+	if patch.Vendor != "" {
+		cur.Vendor = patch.Vendor
+	}
+	if patch.Model != "" {
+		cur.Model = patch.Model
+	}
+	if patch.SerialNo != "" {
+		cur.SerialNo = patch.SerialNo
+	}
+	if patch.OwnerTeam != "" {
+		cur.OwnerTeam = patch.OwnerTeam
+	}
+	if patch.MaintenanceVendor != "" {
+		cur.MaintenanceVendor = patch.MaintenanceVendor
+	}
+	if patch.StakeNumber != "" {
+		cur.StakeNumber = patch.StakeNumber
+	}
+	if patch.EdgeID != nil {
+		cur.EdgeID = patch.EdgeID
+	}
+	if patch.PropsJSON != "" {
+		typ, err := s.dep.Types.GetType(ctx, cur.ResourceType)
+		if err != nil {
+			return nil, err
+		}
+		if problems := validateAgainstSchema(typ.SpecSchemaJSON, patch.PropsJSON); len(problems) > 0 {
+			return nil, invalid("props_json invalid: %s", strings.Join(problems, "; "))
+		}
+		cur.PropsJSON = patch.PropsJSON
+	}
+	if patch.LabelsJSON != "" {
+		cur.LabelsJSON = patch.LabelsJSON
+	}
+	if err := s.dep.Resources.UpdateResource(ctx, cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+// DeleteResource retires the resource and soft-deletes the row (double write
+// per HLD 5.1.3).
+func (s *Service) DeleteResource(ctx context.Context, sc Scope, id uint64) error {
+	cur, err := s.dep.Resources.GetResource(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := requireDomain(sc, cur.Dom); err != nil {
+		return err
+	}
+	if err := s.dep.Resources.SetResourceRetired(ctx, id); err != nil {
+		return err
+	}
+	return s.dep.Resources.DeleteResource(ctx, id)
+}
+
+// ImportResult is the per-row回执 of POST /resources/import (FR-104).
+type ImportResult struct {
+	Created int              `json:"created"`
+	Skipped int              `json:"skipped"`
+	Errors  []ImportRowError `json:"errors"`
+}
+
+// ImportRowError carries the 1-based row number and field-level message.
+type ImportRowError struct {
+	Row     int    `json:"row"`
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
+
+// maxImportRows caps one batch at 1,000 rows (FR-104 v0.9).
+const maxImportRows = 1000
+
+// ImportResources validates and applies rows one by one; a bad row is
+// reported but never rolls back the good ones.
+func (s *Service) ImportResources(ctx context.Context, sc Scope, rows []*mechops.Resource) (*ImportResult, error) {
+	if len(rows) == 0 {
+		return nil, invalid("no rows supplied")
+	}
+	if len(rows) > maxImportRows {
+		return nil, invalid("batch exceeds %d rows; split the file", maxImportRows)
+	}
+	out := &ImportResult{Errors: []ImportRowError{}}
+	for i, row := range rows {
+		created, err := s.CreateResource(ctx, sc, row)
+		if err != nil {
+			if isDuplicate(err) {
+				out.Skipped++
+				continue
+			}
+			out.Errors = append(out.Errors, ImportRowError{Row: i + 1, Field: "row", Message: err.Error()})
+			continue
+		}
+		out.Created++
+		_ = created
+	}
+	return out, nil
+}
+
+// ExportRow is one CSV line of GET /resources/export (fixed column order).
+type ExportRow struct {
+	ResourceCode string
+	Name         string
+	ResourceType string
+	Subtype      string
+	Status       string
+	SiteCode     string
+	SectionCode  string
+	Dom          string
+	IP           string
+	Vendor       string
+	Model        string
+	SerialNo     string
+	CreatedAt    string
+}
+
+// ExportResources streams at most 50k rows through the caller's writer.
+func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery) ([]ExportRow, error) {
+	q.Page = Page{Page: 1, PageSize: 200}
+	q.Domains, _ = domFilter(sc)
+	out := []ExportRow{}
+	// 与列表同一套口径：导出必须按同样的子树过滤，否则导出文件和列表内容
+	// 对不上（这个接口和 listResources 读的是同一批 query 参数）。
+	empty, err := s.expandSiteSubtree(ctx, &q)
+	if err != nil {
+		return nil, err
+	}
+	if empty {
+		return out, nil
+	}
+	for {
+		batch, total, err := s.dep.Resources.ListResources(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range batch {
+			out = append(out, ExportRow{
+				ResourceCode: r.ResourceCode, Name: r.Name, ResourceType: r.ResourceType,
+				Subtype: r.Subtype, Status: r.Status, SiteCode: r.SiteCode,
+				SectionCode: r.SectionCode, Dom: r.Dom, IP: r.IP, Vendor: r.Vendor,
+				Model: r.Model, SerialNo: r.SerialNo, CreatedAt: r.CreatedAt.Format(time.RFC3339),
+			})
+		}
+		if int64(len(out)) >= total || len(batch) == 0 || len(out) >= 50000 {
+			break
+		}
+		q.Page.Page++
+	}
+	return out, nil
+}
+
+// ListCandidates returns discovery candidates for promotion (FR-104).
+func (s *Service) ListCandidates(ctx context.Context, p Page, status string) ([]*DiscoveryCandidate, int64, error) {
+	p.Normalize()
+	return s.dep.Resources.ListCandidates(ctx, p, status)
+}
+
+// PromoteCandidate turns a discovery candidate into a ledger resource. It
+// never overwrites an existing resource_code.
+func (s *Service) PromoteCandidate(ctx context.Context, sc Scope, id uint64, in *mechops.Resource) (*mechops.Resource, error) {
+	cand, err := s.dep.Resources.GetCandidate(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if cand.PromotedTo != nil {
+		return nil, conflict("candidate already promoted")
+	}
+	if in.IP == "" {
+		in.IP = cand.IPAddress
+	}
+	created, err := s.CreateResource(ctx, sc, in)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.dep.Resources.MarkCandidatePromoted(ctx, id, created.ID); err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func isDuplicate(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "unique constraint")
+}

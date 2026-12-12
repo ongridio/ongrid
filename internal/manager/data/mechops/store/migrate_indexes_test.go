@@ -1,0 +1,210 @@
+package store
+
+import (
+	"testing"
+
+	"gorm.io/gorm"
+
+	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
+)
+
+// indexSpec is one composite index declared by HLD 5.1 (表定义「索引」列) and
+// the exact left-to-right column order the document states. A column-swapped
+// index (priority:N missing or in the wrong order) still "exists" under the
+// right name, so the assertion below reads the real column order back from
+// SQLite instead of just asking whether the name exists.
+type indexSpec struct {
+	Table   string
+	Index   string
+	Columns []string
+}
+
+// documentedIndexes is every composite index the design documents spell out
+// (HLD 5.1.2 / 5.1.3 / 5.1.6 / 5.1.7 / 5.1.9 / 5.1.12, the T-55 spare tables
+// and T-29's dedupe key).
+var documentedIndexes = []indexSpec{
+	// mechops_sites (5.1.2)
+	{"mechops_sites", "idx_sites_stake", []string{"section_code", "stake_number"}},
+	{"mechops_sites", "idx_sites_route", []string{"section_code", "route_seq"}},
+	// mechops_resources (5.1.3)
+	{"mechops_resources", "idx_res_subtype", []string{"resource_type", "subtype", "status"}},
+	{"mechops_resources", "idx_res_section", []string{"section_code", "status"}},
+	{"mechops_resources", "idx_res_stake", []string{"section_code", "stake_number"}},
+	// mechops_collect_targets (5.1.6 field table)
+	//
+	// idx_target_edge deliberately carries (edge_id, enabled), not the
+	// (edge_id, state) of the 5.1.6 field table: the index has to serve the
+	// dispatch query documented in HLD 5.4
+	// (`WHERE edge_id=? AND enabled=1 AND generation>?`). Where 5.1.6 and 5.4
+	// contradict each other, the query pattern wins.
+	{"mechops_collect_targets", "idx_target_edge", []string{"edge_id", "enabled"}},
+	{"mechops_collect_targets", "idx_target_gen", []string{"edge_id", "generation"}},
+	// mechops_status_history (5.1.9)
+	{"mechops_status_history", "idx_sh_res_time", []string{"resource_id", "observed_at"}},
+	// mechops_work_orders (5.1.12)
+	{"mechops_work_orders", "idx_order_dom", []string{"dom", "section_code"}},
+	{"mechops_work_orders", "idx_order_assignee", []string{"assignee_id", "status"}},
+	// T-29 判重键。列序即查询谓词顺序（fa_id 等值 → fault_family 等值）。
+	//
+	// 这条必须钉住：判重是**硬 409**，列序写反（fault_family 在前）会让
+	// `WHERE fa_id=? AND fault_family=?` 退化成"扫全部同族的单再回表过滤"
+	// —— 索引看起来还在，`PRAGMA index_info` 也只有名字对不对，不看顺序就
+	// 发现不了。
+	{"mechops_work_orders", "idx_order_fa", []string{"fa_id", "fault_family"}},
+	// T-30 超时扫描（`WHERE sla_escalated_at IS NULL AND status IN (...) AND
+	// sla_due_at < now`）。列序同样钉住：等值谓词 sla_escalated_at 在前、
+	// 范围谓词 sla_due_at 在后，反过来会让范围列吃掉索引、等值列退化成过滤。
+	{"mechops_work_orders", "idx_order_sla", []string{"sla_escalated_at", "sla_due_at"}},
+	// T-55 备件域（§4.2 / §4.4.1）。
+	//
+	// uk_forecast 的四列顺序是全项目最关键的一条断言：业务键
+	// (spare_part_id, section_code, period_month) 后面必须跟 delete_marker，
+	// 因为 upsert 的
+	// `ON CONFLICT(spare_part_id,section_code,period_month,delete_marker)`
+	// 在 SQLite 上会与真实唯一索引逐列比对，少一列直接报错。
+	//
+	// ⚠️ 更正（QA 变异验证结论）：曾有一条注释说"漏掉 priority:4 会让 GORM
+	// 静默降级成同名四份单列索引，唯一性丢失"。**这是错的**。实测删掉
+	// delete_marker 的 priority:4 后，PRAGMA index_info(uk_forecast) 仍是四列
+	// 且顺序正确 —— GORM 收集同名索引列的顺序来自字段注册顺序，再按 priority
+	// 升序排序，priority 缺省只是让该列落在"未显式声明"的默认位置。
+	//
+	// 那为什么还要显式写 priority:N：它**锁住列序**。字段声明顺序一旦调整
+	// （比如把 delete_marker 挪到结构体中间），没有 priority 的索引列序会跟着
+	// 漂移，而 upsert 的 ON CONFLICT 目标写死四列，漂移后冲突目标与唯一索引
+	// 不再一一对应。本测试断言的是**列序**，不是"有没有降级"。
+	{"mechops_spare_forecasts", "uk_forecast", []string{"spare_part_id", "section_code", "period_month", "delete_marker"}},
+	// uk_ssl 同理：§4.2 原文只有 (part_id, location_id)，按项目铁律补 delete_marker。
+	{"mechops_spare_stock_levels", "uk_ssl", []string{"part_id", "location_id", "delete_marker"}},
+	// idx_sl_section 用 (section_code, location_type)：库位树/领用下拉的
+	// 真实谓词是 `section_code=? AND location_type IN (...)`。
+	{"mechops_stock_locations", "idx_sl_section", []string{"section_code", "location_type"}},
+	// ---- T-31 依赖的两条**既有**索引（不新增、不加列，只把"依赖"变成断言）----
+	//
+	// 为什么要把它们登记进来：根因候选的两条读路径（FaultHistoryByResources /
+	// ActiveIncidentsByResources）和生产环境的每一拍都靠它们，而它们是 alert 域
+	// 与 T-18 早先建的。没有任何断言的话，"改一个 gorm tag 让索引搬家"不会让
+	// 任何测试变红，只会在千万行表上表现为一次慢查询。
+	//
+	//	idx_alert_incidents_rule  同码历史的 `rule = ?`（单列，alert 域建的）
+	//	idx_scope_res             设备集合的 `primary_resource_id IN (...)`（单列，T-18 建的）
+	//
+	// alert_incidents 属于 alert 域，由 alert 模块自己的 migrator 建；本测试因此
+	// 在下面 AutoMigrate 一次 alert schema（与 alert_test.go 的既有做法一致）。
+	{"alert_incidents", "idx_alert_incidents_rule", []string{"rule"}},
+	{"mechops_alert_scope", "idx_scope_res", []string{"primary_resource_id"}},
+}
+
+// TestMigrateCreatesDocumentedCompositeIndexes is the guard for HLD 5.1: every
+// multi-column index must exist after AutoMigrate AND carry the documented
+// column order.
+//
+// What this test protects: **列序**. priority:N 缺省时 GORM 既不会拆成单列索引，
+// 也不会丢掉该列（本版本实测：删掉 priority:4 后 PRAGMA index_info 仍返回四列
+// 且顺序正确）；缺的是"这个列序是被显式锁住的"这条保证。字段声明顺序一变，
+// 无 priority 的索引列序就会跟着漂移，而 `ON CONFLICT(...)` 的列清单是写死的，
+// 漂移后两边的列不再一一对应。所以断言读的是真实列序，不是索引名是否存在。
+func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
+	// 用**隔离**库而不是 testDB(t)：本用例现在要 AutoMigrate alert 表，而
+	// testDB(t) 是包级共享的 `file::memory:?cache=shared`，把 alert_incidents
+	// 建进共享库会让同包其它用例看见一张它们没打算建的表（在并行跑多个包时
+	// 表现为一次未复现的偶发红）。索引断言本身与被谁共享无关。
+	db := newIsolatedDB(t)
+	// alert_incidents 由 alert 模块自己的 migrator 建（本域不拥有它），
+	// 但 T-31 的两条读路径依赖它的 idx_alert_incidents_rule —— 所以这里先把
+	// alert schema 建出来，再断言索引。
+	if err := db.AutoMigrate(&alertmodel.Incident{}); err != nil {
+		t.Fatalf("alert schema: %v", err)
+	}
+	if err := Migrate(db, false); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	for _, spec := range documentedIndexes {
+		t.Run(spec.Table+"/"+spec.Index, func(t *testing.T) {
+			got, err := indexColumns(db, spec.Index)
+			if err != nil {
+				t.Fatalf("PRAGMA index_info(%s): %v", spec.Index, err)
+			}
+			if len(got) == 0 {
+				t.Fatalf("index %s on %s is missing", spec.Index, spec.Table)
+			}
+			if len(got) != len(spec.Columns) {
+				t.Fatalf("index %s columns = %v, want %v (degraded to %d column(s))",
+					spec.Index, got, spec.Columns, len(got))
+			}
+			for i, want := range spec.Columns {
+				if got[i] != want {
+					t.Fatalf("index %s column %d = %q, want %q (full order %v)",
+						spec.Index, i, got[i], want, got)
+				}
+			}
+			// The index must be attached to the documented table, not merely
+			// exist somewhere in the schema.
+			name, err := indexTable(db, spec.Index)
+			if err != nil {
+				t.Fatalf("sqlite_master lookup for %s: %v", spec.Index, err)
+			}
+			if name != spec.Table {
+				t.Fatalf("index %s belongs to table %q, want %q", spec.Index, name, spec.Table)
+			}
+		})
+	}
+}
+
+// TestMigrateDoesNotIndexRetiredColumns is the negative half of the same
+// guard: the two columns that used to be mis-indexed under idx_target_edge /
+// idx_sh_res_time must no longer appear in those indexes, and the columns the
+// documented query patterns require must.
+func TestMigrateDoesNotIndexRetiredColumns(t *testing.T) {
+	db := testDB(t)
+	if err := Migrate(db, false); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	for _, tc := range []struct {
+		index   string
+		retired string
+	}{
+		// idx_target_edge serves `WHERE edge_id=? AND enabled=1`, so `state`
+		// must not be part of it (5.1.6 filed it there by mistake).
+		{"idx_target_edge", "state"},
+		{"idx_sh_res_time", "to_status"},
+	} {
+		cols, err := indexColumns(db, tc.index)
+		if err != nil {
+			t.Fatalf("PRAGMA index_info(%s): %v", tc.index, err)
+		}
+		for _, c := range cols {
+			if c == tc.retired {
+				t.Fatalf("index %s still covers the retired column %q (columns %v)",
+					tc.index, tc.retired, cols)
+			}
+		}
+	}
+}
+
+// indexColumns returns the indexed column names of one index in declaration
+// order (PRAGMA index_info orders by seqno).
+func indexColumns(db *gorm.DB, index string) ([]string, error) {
+	var rows []struct {
+		Seqno int
+		Cid   int
+		Name  string
+	}
+	if err := db.Raw(`SELECT seqno, cid, name FROM pragma_index_info(?) ORDER BY seqno`, index).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.Name)
+	}
+	return out, nil
+}
+
+// indexTable returns the table an index is attached to.
+func indexTable(db *gorm.DB, index string) (string, error) {
+	var tbl string
+	err := db.Raw(`SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?`, index).
+		Scan(&tbl).Error
+	return tbl, err
+}

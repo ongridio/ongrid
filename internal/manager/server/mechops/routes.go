@@ -1,0 +1,469 @@
+// Package mechops is the HTTP adapter of the highway operations domain: chi
+// routes, DTO binding, {items,total} envelopes and error-code mapping. It
+// contains no business rules.
+package mechops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	auditmw "github.com/ongridio/ongrid/internal/manager/server/middleware"
+	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// forbiddenAction is the audit action recorded when a 403 reaches writeErr
+// without an obj:act on the request context (i.e. the handler was mounted
+// outside the guard). Keeps the audit row canonical instead of blank.
+const forbiddenAction = "mechops.forbidden"
+
+// objActKey carries the route's required obj:act from guard down into
+// writeErr, so a service-level 403 (requireDomain returning
+// errs.ErrForbidden) is audited with the same identifier the permission
+// check used (S-18).
+type objActKey struct{}
+
+// objActFrom returns the obj:act stashed by guard, or "" when absent.
+func objActFrom(ctx context.Context) string {
+	v, _ := ctx.Value(objActKey{}).(string)
+	return v
+}
+
+// Handler bundles the mechops routes.
+type Handler struct {
+	svc *svc.Service
+}
+
+// New builds the handler.
+func New(s *svc.Service) *Handler { return &Handler{svc: s} }
+
+const basePath = "/v1/mechops"
+
+// Register attaches all 115 mechops endpoints to the protected router. Every
+// route is wrapped with its own obj:act guard; there is no catch-all.
+func (h *Handler) Register(r chi.Router) {
+	// A. resource catalog & ledger
+	h.r(r, "GET", "/resource-types", "mechops:types:list", h.listResourceTypes)
+	h.r(r, "POST", "/resource-types", "mechops:types:write", h.createResourceType)
+	h.r(r, "GET", "/resource-types/{name}", "mechops:types:list", h.getResourceType)
+	h.r(r, "PATCH", "/resource-types/{name}", "mechops:types:write", h.updateResourceType)
+	h.r(r, "POST", "/resource-types/validate", "mechops:types:write", h.validateResourceType)
+	h.r(r, "GET", "/metric-defs", "mechops:types:list", h.listMetricDefs)
+	h.r(r, "POST", "/metric-defs", "mechops:types:write", h.createMetricDef)
+
+	h.r(r, "GET", "/sites", "mechops:sites:list", h.listSites)
+	h.r(r, "GET", "/sites/tree", "mechops:sites:list", h.siteTree)
+	h.r(r, "POST", "/sites", "mechops:sites:write", h.createSite)
+	h.r(r, "PATCH", "/sites/{id}", "mechops:sites:write", h.updateSite)
+	h.r(r, "DELETE", "/sites/{id}", "mechops:sites:write", h.deleteSite)
+
+	h.r(r, "GET", "/resources", "mechops:resources:list", h.listResources)
+	h.r(r, "POST", "/resources", "mechops:resources:write", h.createResource)
+	h.r(r, "GET", "/resources/{id}", "mechops:resources:list", h.getResource)
+	h.r(r, "PATCH", "/resources/{id}", "mechops:resources:write", h.updateResource)
+	h.r(r, "DELETE", "/resources/{id}", "mechops:resources:write", h.deleteResource)
+	// T-28 二维码：打印留痕（写操作，但只记审计不改资产，因此用 write 键）。
+	// 扫码入口放在 /scan 下而不是 /resources/code/{code}：现场设备上印的
+	// 就是这个码，路径越短，手抄/手输的出错面越小。
+	h.r(r, "POST", "/resources/{id}/qrcode-print", "mechops:resources:write", h.printResourceQR)
+	h.r(r, "GET", "/scan/{code}", "mechops:resources:list", h.scanResource)
+	h.r(r, "POST", "/resources/import", "mechops:resources:write", h.importResources)
+	h.r(r, "GET", "/resources/export", "mechops:resources:export", h.exportResources)
+	h.r(r, "GET", "/discovery/candidates", "mechops:resources:write", h.listCandidates)
+	h.r(r, "POST", "/discovery/candidates/{id}/promote", "mechops:resources:write", h.promoteCandidate)
+	// FR-102 生命周期与变更事件。GET 用 resources:list，写用 resources:write：
+	// 生命周期是台账的一部分，不该要一个新键才能看。
+	h.r(r, "PATCH", "/resources/{id}/lifecycle", "mechops:resources:write", h.setResourceLifecycle)
+	h.r(r, "GET", "/resources/{id}/changes", "mechops:resources:list", h.listResourceChanges)
+	h.r(r, "POST", "/resources/{id}/changes", "mechops:resources:write", h.createResourceChange)
+
+	// A2. data contracts (FR-101). 读用 types:list（契约是类型目录的延伸），
+	// 写用 contracts:write（A 独有）。
+	h.r(r, "GET", "/data-contracts", "mechops:types:list", h.listDataContracts)
+	h.r(r, "POST", "/data-contracts", "mechops:contracts:write", h.createDataContract)
+	h.r(r, "GET", "/data-contracts/{id}", "mechops:types:list", h.getDataContract)
+	h.r(r, "PATCH", "/data-contracts/{id}", "mechops:contracts:write", h.updateDataContract)
+	h.r(r, "POST", "/data-contracts/{id}/test", "mechops:contracts:write", h.testDataContract)
+
+	// A3. functional assets (FR-104).
+	h.r(r, "GET", "/fa", "mechops:fa:list", h.listFA)
+	// /fa/availability 必须注册在 /fa/{id} 之前：chi 静态段本身优先，但把它
+	// 摆在前面能让"这条不是详情页"在路由表上一眼可见。
+	h.r(r, "GET", "/fa/availability", "mechops:fa:list", h.faAvailability)
+	h.r(r, "POST", "/fa", "mechops:fa:write", h.createFA)
+	h.r(r, "GET", "/fa/{id}", "mechops:fa:list", h.getFA)
+	h.r(r, "PATCH", "/fa/{id}", "mechops:fa:write", h.updateFA)
+	h.r(r, "DELETE", "/fa/{id}", "mechops:fa:write", h.deleteFA)
+	h.r(r, "GET", "/fa/{id}/members", "mechops:fa:list", h.listFAMembers)
+	h.r(r, "POST", "/fa/{id}/members", "mechops:fa:write", h.addFAMember)
+	h.r(r, "DELETE", "/fa/{id}/members/{resourceId}", "mechops:fa:write", h.removeFAMember)
+	h.r(r, "POST", "/fa/{id}/confirm", "mechops:fa:write", h.confirmFA)
+	// FR-104 模板（PRD 附录 B 的 18 类），只读目录 + 实例化。
+	h.r(r, "GET", "/fa/templates", "mechops:fa:list", h.listFaTemplates)
+	h.r(r, "GET", "/fa/templates/{code}", "mechops:fa:list", h.getFaTemplate)
+	h.r(r, "POST", "/fa/templates/{code}/instantiate", "mechops:fa:write", h.instantiateFaTemplate)
+
+	// A4. 台账质量抽检（FR-107）。读用 resources:list（抽检读的是台账），
+	// 写用 T-01 已登记的 ledger:write。
+	h.r(r, "GET", "/ledger-checks", "mechops:resources:list", h.listLedgerChecks)
+	h.r(r, "POST", "/ledger-checks", "mechops:ledger:write", h.createLedgerCheck)
+	h.r(r, "GET", "/ledger-checks/{id}", "mechops:resources:list", h.getLedgerCheck)
+	h.r(r, "PATCH", "/ledger-checks/{id}/items/{itemId}", "mechops:ledger:write", h.updateLedgerItem)
+	h.r(r, "POST", "/ledger-checks/{id}/submit", "mechops:ledger:write", h.submitLedgerCheck)
+
+	// A5. 备件消耗基线（T-55 / FR-606 数据侧）。读用 resources:list：
+	// 这是台账物资数据的读延伸，四角色都持该键；mechops:spare:list 的引入点
+	// 属 T-36/T-37（那时才有没有页面能加载之外的端点）。响应是报表结构，
+	// 不是 {items,total}（见 handler_spare.go）。
+	h.r(r, "GET", "/spare-forecasts", "mechops:resources:list", h.spareForecasts)
+
+	// B. collection
+	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
+	h.r(r, "POST", "/collect/profiles", "mechops:collect:write", h.createProfile)
+	h.r(r, "PATCH", "/collect/profiles/{id}", "mechops:collect:write", h.updateProfile)
+	h.r(r, "DELETE", "/collect/profiles/{id}", "mechops:collect:write", h.deleteProfile)
+	h.r(r, "GET", "/collect/targets", "mechops:collect:list", h.listTargets)
+	h.r(r, "POST", "/collect/targets", "mechops:collect:write", h.createTarget)
+	h.r(r, "DELETE", "/collect/targets/{id}", "mechops:collect:write", h.deleteTarget)
+	h.r(r, "POST", "/collect/targets/{id}/test", "mechops:collect:test", h.testTarget)
+	h.r(r, "POST", "/collect/dispatch", "mechops:collect:dispatch", h.dispatch)
+	// T-15 三档遥测：预览只读；应用复用 dispatch 的 generation 语义。
+	h.r(r, "GET", "/collect/tiers/preview", "mechops:collect:list", h.previewTiers)
+	h.r(r, "POST", "/collect/tiers/apply", "mechops:collect:dispatch", h.applyTiers)
+	h.r(r, "GET", "/collect/adapters", "mechops:collect:list", h.listAdapters)
+
+	h.r(r, "GET", "/collect/health", "mechops:collect:list", h.collectHealth)
+	// T-17 时序质量：四值原因分布 + 归一完整度（FR-206）。
+	h.r(r, "GET", "/collect/quality", "mechops:status:list", h.collectQuality)
+
+	// C. status
+	h.r(r, "GET", "/status/current", "mechops:status:list", h.listStatusCurrent)
+	h.r(r, "GET", "/status/current/{resourceId}", "mechops:status:list", h.getStatusCurrent)
+	h.r(r, "GET", "/status/history", "mechops:status:list", h.listStatusHistory)
+	h.r(r, "GET", "/status/metrics", "mechops:status:list", h.queryMetrics)
+	h.r(r, "GET", "/status/overview", "mechops:status:list", h.overview)
+	h.r(r, "GET", "/availability", "mechops:status:list", h.availability)
+	h.r(r, "GET", "/availability/export", "mechops:status:export", h.exportAvailability)
+	h.r(r, "PATCH", "/status/manual", "mechops:status:manual", h.manualStatus)
+
+	// D. alerts
+	h.r(r, "GET", "/alert-levels", "mechops:alerts:list", h.listAlertLevels)
+	h.r(r, "GET", "/rule-templates", "mechops:alerts:list", h.listRuleTemplates)
+	h.r(r, "POST", "/rule-templates", "mechops:alerts:write", h.createRuleTemplate)
+	h.r(r, "PATCH", "/rule-templates/{id}", "mechops:alerts:write", h.updateRuleTemplate)
+	h.r(r, "DELETE", "/rule-templates/{id}", "mechops:alerts:write", h.deleteRuleTemplate)
+	h.r(r, "POST", "/rule-templates/{id}/preview", "mechops:alerts:write", h.previewRuleTemplate)
+	h.r(r, "POST", "/rule-templates/{id}/instantiate", "mechops:alerts:write", h.instantiateRuleTemplate)
+	// T-19：规则生命周期。四种动作一个端点（promote/demote/retire/evaluate）。
+	h.r(r, "POST", "/rule-templates/{code}/stage", "mechops:alerts:write", h.ruleStage)
+	h.r(r, "GET", "/alerts", "mechops:alerts:list", h.listAlerts)
+	// T-20 红黑榜。放在 /alerts/{id} 之前：静态段优先，不依赖路由库的匹配顺序。
+	h.r(r, "GET", "/alerts/quality-board", "mechops:alerts:list", h.alertQualityBoard)
+	h.r(r, "GET", "/alerts/quality-board/export", "mechops:alerts:list", h.exportAlertQualityBoard)
+	// T-21 标注闭环（FR-305）。三条规矩：
+	//   ① 静态段 /alerts/labels/* 排在通配段 /alerts/{id} 之前（同 quality-board）；
+	//   ② 单条标注读写用 **orders 域键**，不用 alerts 域键 —— F（现场技师）有
+	//      orders:write/list、刻意没有 alerts:*，而关单门禁挂在 orders:write 上；
+	//      用 alerts 会让 F 陷入"必须先标注才能关单、但没有标注权限"的死锁。
+	//   ③ 聚合与导出用 alerts:list（与 quality-board/export 同一先例），零新增键。
+	h.r(r, "GET", "/alerts/labels/rate", "mechops:alerts:list", h.labelRate)
+	h.r(r, "GET", "/alerts/labels/export", "mechops:alerts:list", h.exportLabels)
+	h.r(r, "GET", "/alerts/{id}", "mechops:alerts:list", h.getAlert)
+	h.r(r, "GET", "/alerts/{id}/label", "mechops:orders:list", h.getAlertLabel)
+	h.r(r, "POST", "/alerts/{id}/label", "mechops:orders:write", h.putAlertLabel)
+	h.r(r, "POST", "/alerts/{id}/ack", "mechops:alerts:ack", h.ackAlert)
+	h.r(r, "POST", "/alerts/{id}/silence", "mechops:alerts:ack", h.silenceAlert)
+	h.r(r, "POST", "/alerts/{id}/escalate", "mechops:alerts:escalate", h.escalateAlert)
+	h.r(r, "POST", "/alerts/{id}/resolve", "mechops:alerts:ack", h.resolveAlert)
+	h.r(r, "GET", "/alert-events", "mechops:alerts:list", h.listAlertEvents)
+	h.r(r, "GET", "/notifications/deliveries", "mechops:alerts:list", h.listDeliveries)
+	// T-18 症状收敛影子报表。**放在 /alerts/{id} 之外的新前缀段**：将来加
+	// /symptoms/{id} 时静态段仍要排在通配段前面（同 /alerts/quality-board 的
+	// 规矩）。权限键复用 mechops:alerts:list —— 读的是同一批 incident 的聚合，
+	// 且本期不开前端入口，新键会变成 /permissions/me 里一个没有页面能加载的
+	// 可见项。
+	// T-23 下钻：GET /symptoms（点一个功能体看它的症状）。
+	// 静态段 /symptoms/shadow 已在下面单独注册，两段不冲突（chi 按整段匹配）。
+	h.r(r, "GET", "/symptoms", "mechops:alerts:list", h.symptomList)
+	h.r(r, "GET", "/symptoms/shadow", "mechops:alerts:list", h.symptomShadow)
+	// T-29 症状转单：把一条症状变成一张待派工单。
+	//
+	// 权限键复用 **mechops:orders:write**（不是 alerts:write）：建单动作属于
+	// orders 域，与 POST /orders 同键；而 F（现场技师）有 orders:write、刻意没有
+	// alerts:write，用 alerts 会让"最该派单的那几条症状"只有调度能转。
+	// 读症状用 alerts:list（T-23 已定），不需要新键。
+	//
+	// 路径段数与 /symptoms/shadow 不同（3 段 vs 2 段），chi 按段匹配，不冲突；
+	// 但 `{id}` 段仍然只吃 GET 之外的这一条 POST，不会抢走 /symptoms/shadow。
+	h.r(r, "POST", "/symptoms/{id}/orders", "mechops:orders:write", h.createSymptomOrder)
+
+	// E. diagnosis & work orders
+	h.r(r, "GET", "/diagnosis/topology", "mechops:diagnosis:list", h.diagnosisTopology)
+	h.r(r, "GET", "/diagnosis/impact", "mechops:diagnosis:list", h.diagnosisImpact)
+	h.r(r, "GET", "/diagnosis/investigation/{incidentId}", "mechops:diagnosis:list", h.investigation)
+	// T-31 根因候选 Top-5。
+	//
+	// 与 /diagnosis/investigation/{incidentId} **并列而不是嵌套**：前者是快照
+	// （AI 报告，可缓存），后者是实时重算（拓扑 + 活跃告警 + 历史，不可缓存）。
+	// 两条路由都是静态段，与既有 {incidentId} 通配段不冲突（chi 按整段匹配）。
+	//
+	// 权限键复用 mechops:diagnosis:list —— 读的是同一批诊断数据；新键会变成
+	// /permissions/me 里一个没有页面能加载的可见项（同 /symptoms 的先例）。
+	h.r(r, "GET", "/diagnosis/root-causes", "mechops:diagnosis:list", h.rootCauses)
+	h.r(r, "GET", "/orders", "mechops:orders:list", h.listOrders)
+	h.r(r, "POST", "/orders", "mechops:orders:write", h.createOrder)
+	// T-30 单均成本。**必须排在 `/orders/{id}` 之前**：`cost-summary` 是静态段，
+	// 排在通配段之后会被 `{id}` 吃掉（与 `/alerts/quality-board` 同一规矩）。
+	h.r(r, "GET", "/orders/cost-summary", "mechops:orders:list", h.orderCostSummary)
+	h.r(r, "GET", "/orders/{id}", "mechops:orders:list", h.getOrder)
+	// T-30 成本补录（工时 / 备件金额 / 外委金额）。复用 orders:write ——
+	// F（现场技师）有这个键，现场能填工时与备件金额是必须的，否则成本永远
+	// 填不上；零新增权限键。
+	h.r(r, "PATCH", "/orders/{id}/cost", "mechops:orders:write", h.updateOrderCost)
+	h.r(r, "POST", "/orders/{id}/events", "mechops:orders:write", h.transitionOrder)
+	h.r(r, "POST", "/orders/{id}/review", "mechops:orders:write", h.reviewOrder)
+	h.r(r, "POST", "/orders/{id}/actions", "mechops:orders:action", h.orderAction)
+	// T-55 备件领用：写在工单下（领用必须关联工单），用 orders:write。
+	// V 没有该键 —— 与"V 不能改工单"的既有语义一致。T-37 的
+	// POST /spare-issues（带库存原子扣减）落地时复用同一个 biz 用例。
+	h.r(r, "POST", "/orders/{id}/part-issues", "mechops:orders:write", h.recordPartIssue)
+
+	// F. audit
+	h.r(r, "GET", "/audit", "mechops:audit:list", h.listAudit)
+	h.r(r, "GET", "/audit/export", "mechops:audit:export", h.exportAudit)
+	h.r(r, "GET", "/audit/resource/{resourceId}", "mechops:audit:list", h.auditByResource)
+
+	// G. permissions
+	h.r(r, "GET", "/permissions/me", "", h.permissionsMe)
+	h.r(r, "GET", "/permissions/domains", "mechops:iam:list", h.permissionsDomains)
+	h.r(r, "POST", "/permissions/check", "mechops:iam:list", h.permissionsCheck)
+
+	// H. screen & views
+	h.r(r, "GET", "/views/templates", "mechops:views:list", h.listViews)
+	h.r(r, "POST", "/views/templates", "mechops:views:write", h.createView)
+	h.r(r, "PATCH", "/views/templates/{id}", "mechops:views:write", h.updateView)
+	h.r(r, "GET", "/views/screen", "mechops:screen:view", h.screen)
+	// T-22 FA 层：三类示意图与下钻的数据源。静态段必须在 /views/screen 之后
+	// 也仍然命中自己，路由库按段匹配，不冲突。
+	h.r(r, "GET", "/views/screen/fas", "mechops:screen:view", h.screenFAs)
+	h.r(r, "GET", "/views/overview", "mechops:views:list", h.viewsOverview)
+	h.r(r, "GET", "/views/panels", "mechops:views:list", h.panels)
+
+	// I. extension points
+	h.r(r, "GET", "/extension-points", "mechops:types:list", h.extensionPoints)
+	h.r(r, "GET", "/extension-points/skills", "mechops:orders:list", h.extensionSkills)
+}
+
+// r registers one method+path with its obj:act guard.
+// RegisterH5 mounts the field (H5) endpoints.
+//
+// 单独一个入口而不是并进 Register：H5 路由组要**额外允许 cookie 鉴权**
+// （企微内嵌浏览器拿不到 Authorization header），而 PC 组必须保持"只认
+// header"。两组用不同的中间件实例，注册入口分开才不会被误并。
+func (h *Handler) RegisterH5(r chi.Router) {
+	// 登录端点不挂 obj:act：它用 OAuth code 换身份，调用者此时还没有任何权限。
+	h.r(r, "POST", "/h5/session", "", h.h5Session)
+	// 设备卡读要 h5:use —— 只有 F 有这个键。
+	h.r(r, "GET", "/h5/devices/{code}", "mechops:h5:use", h.h5Device)
+	// 现场报修（T-26）：同样只授 F。方法内部还会再校验一次 FieldOnly ——
+	// 路由键被误授给别的角色时，那一层是最后一道。
+	h.r(r, "POST", "/h5/reports", "mechops:h5:use", h.h5Report)
+	// 报修页第一屏的预检：同组设备 24h 内有没有在途单（T-26）。
+	// 单独一条 GET 而不是塞进设备卡响应：设备卡会被离线缓存 7 天，
+	// 而"在途单"必须是最新的 —— 缓存里带着一条已关闭的单会误导现场。
+	h.r(r, "GET", "/h5/reports/preview", "mechops:h5:use", h.h5ReportPreview)
+}
+
+func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFunc) {
+	wrapped := h.guard(objAct, fn)
+	switch method {
+	case "GET":
+		r.Get(basePath+path, wrapped)
+	case "POST":
+		r.Post(basePath+path, wrapped)
+	case "PATCH":
+		r.Patch(basePath+path, wrapped)
+	case "DELETE":
+		r.Delete(basePath+path, wrapped)
+	}
+}
+
+// guard authenticates the caller, evaluates obj:act, and records a denied
+// audit event unconditionally when refusing (S-18 / VP-1..VP-8).
+func (h *Handler) guard(objAct string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sc, err := h.svc.Scope(r.Context())
+		if err != nil {
+			writeErr(w, r, err)
+			return
+		}
+		if objAct != "" && !h.svc.Domain().Allowed(r.Context(), sc, objAct) {
+			h.denied(w, r, objAct)
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), objActKey{}, objAct)))
+	}
+}
+
+func (h *Handler) denied(w http.ResponseWriter, r *http.Request, objAct string) {
+	auditmw.SetAuditEvent(r, auditctx.Event{
+		Action: objAct, ResourceType: auditctx.ResourceMechops, Status: auditctx.StatusDenied,
+		ErrorMessage: "mechops.forbidden",
+	})
+	writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden", Code: "mechops.forbidden"})
+}
+
+// auditSuccess records one successful mutation or export (D-4). Read paths
+// deliberately do not call it — audit_logs stays a curated trail of
+// user-meaningful operations, matching the rest of the manager.
+func auditSuccess(r *http.Request, action, resourceID, resourceName string, payload map[string]any) {
+	auditmw.SetAuditEvent(r, auditctx.Event{
+		Action:       action,
+		ResourceType: auditctx.ResourceMechops,
+		ResourceID:   resourceID,
+		ResourceName: resourceName,
+		Status:       auditctx.StatusSuccess,
+		Payload:      payload,
+	})
+}
+
+// --- shared responses ---
+
+// errorBody is the error envelope shared by every mechops endpoint (HLD 6.5).
+//
+// Details 是 T-29 加的**唯一**新字段，且 omitempty：只有带结构化补充信息的
+// 两类 409 会填它（`mechops.order_duplicate` 的既有单、关单门禁的 blockers
+// 全集）。其余端点的响应字节与改动前完全一致 —— 这是"局部修复不改响应结构"
+// 那条规则的做法：只增字段，旧客户端忽略即兼容。
+type errorBody struct {
+	Error   string `json:"error"`
+	Code    string `json:"code"`
+	Details any    `json:"details,omitempty"`
+}
+
+// detailedError 是"这个错误要在 409 body 里带 details"的契约。
+//
+// 只有 order_guards.go 的 OrderConflictError / CloseGateError 实现它。
+// 400、403、404、500 一律不带 —— 前端已按"400 只有 error+code"写了通用提示。
+type detailedError interface{ ErrorDetail() any }
+
+func writeJSON(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	if body == nil {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeItems(w http.ResponseWriter, items any, total int64) {
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
+}
+
+func writeOK(w http.ResponseWriter) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// writeErr maps sentinel errors onto the 12-row error table of HLD 6.5 and
+// records a denied audit row for every 403 it emits (S-18). The request is
+// needed for the audit slot; the guard's own refusal path (h.denied) sets
+// the same slot one level up and returns before reaching here, so a single
+// 403 still produces exactly one audit row.
+func writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	status, code := mapError(err)
+	if status == http.StatusForbidden {
+		code = "mechops.forbidden"
+		action := objActFrom(r.Context())
+		if action == "" {
+			action = forbiddenAction
+		}
+		auditmw.SetAuditEvent(r, auditctx.Event{
+			Action:       action,
+			ResourceType: auditctx.ResourceMechops,
+			Status:       auditctx.StatusDenied,
+			ErrorCode:    code,
+			ErrorMessage: err.Error(),
+		})
+	}
+	writeJSON(w, status, errorBody{Error: err.Error(), Code: code, Details: errorDetails(err)})
+}
+
+// errorDetails 取出 409 的结构化补充信息（没有就返回 nil → 字段被 omitempty
+// 丢掉，响应字节与改动前一致）。
+func errorDetails(err error) any {
+	var detailed detailedError
+	if errors.As(err, &detailed) {
+		return detailed.ErrorDetail()
+	}
+	return nil
+}
+
+func mapError(err error) (int, string) {
+	switch {
+	case err == nil:
+		return http.StatusOK, ""
+	case errors.Is(err, errs.ErrUnauthorized):
+		return http.StatusUnauthorized, "mechops.unauthenticated"
+	case errors.Is(err, errs.ErrForbidden), errors.Is(err, errs.ErrTenantMismatch):
+		return http.StatusForbidden, "mechops.forbidden"
+	case errors.Is(err, errs.ErrNotFound):
+		return http.StatusNotFound, "mechops.not_found"
+	case errors.Is(err, biz.ErrNoContract):
+		// FR-101: a non-icmp collection channel without an active contract.
+		return http.StatusConflict, "mechops.no_contract"
+	case errors.Is(err, biz.ErrContractConflict):
+		// FR-101: (resource_type, vendor, model, version) already exists.
+		return http.StatusConflict, "mechops.contract_conflict"
+	case errors.Is(err, biz.ErrLabelRequired):
+		// T-21 关单门禁。**必须排在 errs.ErrConflict 之前**：labelRequiredError
+		// 同时 wrap 了 errs.ErrConflict，mapError 是顺序 switch，先命中的赢。
+		// 写反了前端永远只看到 mechops.conflict，无法把它与"非法流转""复盘未
+		// 提交"区分开，关单三问的弹窗就没有触发条件。
+		return http.StatusConflict, "mechops.label_required"
+	case errors.Is(err, biz.ErrOrderDuplicate):
+		// T-29 判重（同 FA 同族已有在途单）。它与 mechops.conflict 同为 409，
+		// 但客户端要据此弹"已有单 #345 正在处理（张三），仍然新建？"并提供
+		// 理由输入框 —— 与"非法操作"是两个完全不同的分支。
+		// **同样必须排在 errs.ErrConflict 之前**（OrderConflictError.Is 同时
+		// 命中两个哨兵），这是 T-21 踩过的同一个坑。
+		return http.StatusConflict, "mechops.order_duplicate"
+	case errors.Is(err, biz.ErrResolutionRequired):
+		// T-29 关单门禁的第一道（未填处置措施）。它也是全量条件，排在标注
+		// （label_required）与复盘（conflict）之前；三者由 checkCloseGates
+		// 一次收集，code 只报第一个。
+		return http.StatusConflict, "mechops.resolution_required"
+	case errors.Is(err, biz.ErrCostRateMissing):
+		// T-30 成本费率未配置 / 配错了。**必须排在 errs.ErrConflict 之前**
+		// （costRateError.Is 同时命中两个哨兵，mapError 是顺序 switch）：
+		// 写反了前端只看到 mechops.conflict，就没法把"请先去系统设置配费率"
+		// 这条可操作的提示与"非法操作"区分开。
+		return http.StatusConflict, "mechops.cost_rate_missing"
+	case errors.Is(err, errs.ErrConflict):
+		return http.StatusConflict, "mechops.conflict"
+	case errors.Is(err, errs.ErrInvalid):
+		return http.StatusBadRequest, "mechops.invalid_argument"
+	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):
+		return http.StatusTooManyRequests, "mechops.rate_limited"
+	case errors.Is(err, biz.ErrH5Upstream):
+		// T-24：企微侧不可达（超时 / 5xx / access_token 拿不到）。
+		// 与"code 无效"分开：前者该告警运维、该重试；后者是用户重开页面的事。
+		return http.StatusBadGateway, "mechops.h5_upstream_unavailable"
+	case errors.Is(err, errs.ErrEdgeOffline):
+		// HLD 6.5 / SRS 5.3 name the 503 code `mechops.dependency_unavailable`
+		// (Edge 离线 / Prometheus 不可用 / 采集通道拥塞 share it).
+		return http.StatusServiceUnavailable, "mechops.dependency_unavailable"
+	case errors.Is(err, errs.ErrNotWiredYet):
+		return http.StatusNotImplemented, "mechops.not_wired"
+	default:
+		if errors.Is(err, biz.ErrStaleVersion) {
+			return http.StatusConflict, "mechops.stale_version"
+		}
+		return http.StatusInternalServerError, "mechops.internal"
+	}
+}

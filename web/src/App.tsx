@@ -14,6 +14,7 @@ const EdgesPage = lazy(() => import('@/pages/Edges'));
 const EdgeDetailPage = lazy(() => import('@/pages/EdgeDetail'));
 const DeviceShellPage = lazy(() => import('@/pages/DeviceShell'));
 const DashboardPage = lazy(() => import('@/pages/Dashboard'));
+const BigScreenPage = lazy(() => import('@/pages/BigScreen'));
 const MonitorPage = lazy(() => import('@/pages/Monitor'));
 const LogsPage = lazy(() => import('@/pages/Logs'));
 const ApmCapturePage = lazy(() => import('@/pages/ApmCapture'));
@@ -44,6 +45,25 @@ const FlowEditorPage = lazy(() => import('@/pages/FlowEditor'));
 const KnowledgePage = lazy(() => import('@/pages/Knowledge'));
 const KnowledgeReposPage = lazy(() => import('@/pages/KnowledgeRepos'));
 const TopologyPage = lazy(() => import('@/pages/Topology'));
+// 机电运维（模块代号 mechops）— 14 个侧栏页面 + 功能体详情，大屏脱离 Layout 全屏。
+const MeChOpsScreenPage = lazy(() => import('@/pages/mechops/Screen'));
+const MeChOpsOverviewPage = lazy(() => import('@/pages/mechops/Overview'));
+const MeChOpsSitesPage = lazy(() => import('@/pages/mechops/Sites'));
+const MeChOpsResourcesPage = lazy(() => import('@/pages/mechops/Resources'));
+const MeChOpsTypesPage = lazy(() => import('@/pages/mechops/Types'));
+const MeChOpsCollectPage = lazy(() => import('@/pages/mechops/Collect'));
+const MeChOpsAlertsPage = lazy(() => import('@/pages/mechops/Alerts'));
+const MeChOpsRuleTemplatesPage = lazy(() => import('@/pages/mechops/RuleTemplates'));
+const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
+const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
+const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
+const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
+const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
+const MeChOpsLedgerCheckPage = lazy(() => import('@/pages/mechops/LedgerCheck'));
+const MeChOpsFunctionalAssetsPage = lazy(() => import('@/pages/mechops/FunctionalAssets'));
+const MeChOpsFaDetailPage = lazy(() => import('@/pages/mechops/FaDetail'));
+// 现场端（H5）— T-24。全屏、无 Layout、无 RequireAuth：凭据是 HttpOnly cookie。
+const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -105,6 +125,21 @@ export default function App() {
           </PublicOnly>
         }
       />
+      {/* 机电运维大屏：全屏、无 Layout（与 /bigscreen 同级）。 */}
+      <Route
+        path="/mechops/screen"
+        element={
+          <RequireAuth>
+            <MeChOpsScreenPage />
+          </RequireAuth>
+        }
+      />
+      {/* 现场端（H5，T-24）：全屏、无 Layout、**无 RequireAuth**。
+          身份来自企微 OAuth 换来的 HttpOnly cookie，SPA 的 localStorage 里没有
+          token —— 套 RequireAuth 会直接把它踢到 /login，现场就是打不开。
+          两条路由写在一起是因为 /mechops/h5 不带尾斜杠时不会命中 /* 。 */}
+      <Route path="/mechops/h5" element={<MeChOpsH5Page />} />
+      <Route path="/mechops/h5/*" element={<MeChOpsH5Page />} />
       <Route
         element={
           <RequireAuth>
@@ -117,6 +152,7 @@ export default function App() {
           <Route path="/chat/:sessionId" element={<ChatThreadPage />} />
         </Route>
         <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/bigscreen" element={<BigScreenPage />} />
         {/* /edges is the legacy route, kept as an alias to /devices for
             backward-compatible bookmarks; the canonical name post-split
             is /devices. */}
@@ -165,6 +201,24 @@ export default function App() {
         <Route path="/clusters" element={<ClustersPage />} />
         <Route path="/clusters/:clusterId" element={<ClusterDetailPage />} />
         <Route path="/topology" element={<TopologyPage />} />
+        <Route path="/mechops" element={<Navigate to="/mechops/overview" replace />} />
+        <Route path="/mechops/overview" element={<MeChOpsOverviewPage />} />
+        <Route path="/mechops/sites" element={<MeChOpsSitesPage />} />
+        <Route path="/mechops/resources" element={<MeChOpsResourcesPage />} />
+        <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
+        <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />
+        <Route path="/mechops/alerts" element={<MeChOpsAlertsPage />} />
+        {/* 告警规则紧挨告警中心：前者定义告警从哪来，后者处置已经来的。 */}
+        <Route path="/mechops/rules" element={<MeChOpsRuleTemplatesPage />} />
+        <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
+        <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
+        <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
+        <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
+        <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
+        <Route path="/mechops/ledger-checks" element={<MeChOpsLedgerCheckPage />} />
+        {/* 功能体建模：列表 → 详情（四个建模步骤都在详情页）。 */}
+        <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
+        <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
             unified page; the operator picks the type chip themselves. */}

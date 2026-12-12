@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, notifyRouter *notify.Router, storage *storageModule, settings *settingsModule, devices *devicesModule, alerts *alertsModule, telemetry *telemetryModule, aiops *aiopsModule, runtime *runtimeModule, automation *automationModule, http *httpModule, external *externalMCPModule) error {
+func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, notifyRouter *notify.Router, storage *storageModule, settings *settingsModule, devices *devicesModule, alerts *alertsModule, telemetry *telemetryModule, aiops *aiopsModule, runtime *runtimeModule, automation *automationModule, http *httpModule, external *externalMCPModule, mechops *mechopsModule) error {
 	eg, egCtx := errgroup.WithContext(rootCtx)
 	if external.engine != nil {
 		eg.Go(func() error { return external.engine.Run(egCtx) })
@@ -129,6 +129,57 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			Log:         log.With(slog.String("comp", "alert-retry")),
 		})
 		eg.Go(func() error { return retryWorker.Loop(egCtx) })
+	}
+
+	if mechops != nil && mechops.enabled && mechops.domainSvc != nil {
+		// Read-path workers (scope projection + sample ingestion) run on every
+		// instance: projection is idempotent by incident-id watermark.
+		eg.Go(func() error { return mechops.domainSvc.RunProjectionLoop(egCtx) })
+		if mechops.sampleTap != nil {
+			eg.Go(func() error { return mechops.sampleTap.Run(egCtx) })
+		}
+		// Stateful workers (state machine, summary rebuild, evaluator, cleanup)
+		// run on exactly one instance (S-8), guarded by a session-scoped
+		// advisory lock; other instances idle and take over after a crash.
+		eg.Go(func() error {
+			if !mechops.waitForWorkerLock(egCtx) {
+				return nil
+			}
+			wg, wctx := errgroup.WithContext(egCtx)
+			wg.Go(func() error { return mechops.domainSvc.RunStatusLoop(wctx) })
+			// T-13：功能体状态推导。同样是有状态 worker（要维护抖动抑制的
+			// pending），所以和状态机一组，靠 advisory lock 保证单实例。
+			wg.Go(func() error { return mechops.domainSvc.RunFAStateLoop(wctx, mechops.FAStateLoopDefaults()) })
+			wg.Go(func() error { return mechops.domainSvc.RunSummaryLoop(wctx, 30*time.Second) })
+			wg.Go(func() error { return mechops.domainSvc.RunCleanupLoop(wctx) })
+			wg.Go(func() error { return mechops.domainSvc.RunEvaluatorLoop(wctx) })
+			wg.Go(func() error { return mechops.domainSvc.RunEscalationLoop(wctx) })
+			// T-55：月度备件消耗聚合。必须在这一组里 —— samples_months 是
+			// "读-改-写"，两个实例同时跑会把月数多加一次。
+			wg.Go(func() error { return mechops.domainSvc.RunSpareForecastLoop(wctx) })
+			// T-18：影子统计（存量 fa_id 补写 + 每小时收敛比）。
+			// 补写是**写操作**，必须与上面几个同组：WHERE fa_id IS NULL 让结果
+			// 仍然正确，但多实例同时补同一批会产生无谓的写冲突与锁等待。
+			wg.Go(func() error { return mechops.domainSvc.RunSymptomShadowLoop(wctx) })
+			// T-18 正式版：症状落库与状态收敛（Pass A 绑定 / B 空症状收敛 /
+			// C 证据增量重开，同 30s 循环）。
+			//
+			// 必须在这一组（advisory lock 内）：
+			//   - Pass A 是"先算后写"，多实例同时跑会让同一 (FA, 族) 撞唯一键
+			//     （靠 uniqueViolation 重试能活，但白烧写带宽与日志）；
+			//   - Pass B/C 是 UPDATE 且要写 alert_events（每拍每条一行
+			//     resolved/reopened 事件），并发跑会产生重复事件。
+			//
+			// 与 RunSymptomShadowLoop 的分工：那个是**预测**口径（如果聚合会怎样，
+			// 每小时一次），这个是**事实**口径（真的建了哪些症状，30s 一次）。
+			wg.Go(func() error { return mechops.domainSvc.RunSymptomLoop(wctx) })
+			// T-30：工单 SLA 超时自动升级。必须在这一组（advisory lock 内）：
+			// 升级会写工单行 + 追加 escalated 事件，多实例同时跑会给同一张单
+			// 写两条事件（`sla_escalated_at` 的 write-once 只挡时间戳，不挡
+			// 事件行）。
+			wg.Go(func() error { return mechops.domainSvc.RunOrderSLALoop(wctx) })
+			return wg.Wait()
+		})
 	}
 
 	// Optional crons: wire when ready to enable (leave commented for now).

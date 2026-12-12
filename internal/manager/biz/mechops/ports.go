@@ -1,0 +1,1810 @@
+// Package mechops implements the highway mechanical/electrical operations
+// use cases: resource catalog, asset ledger, collection config, unified
+// status machine, four-level alerting, diagnosis and work orders.
+//
+// Dependency direction is strictly server → service → biz → data → model.
+// Cross-BC capabilities (IAM domains, Prom queries, notification delivery,
+// edge config push, topology, skill actions) are consumer-defined Ports here
+// and implemented by adapters wired in cmd/ongrid/bootstrap_mechops.go.
+package mechops
+
+import (
+	"context"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// Scope is the caller's data-level authorization context. Domains empty +
+// IsSuperuser means "all domains" (superuser short-circuit); an empty
+// non-superuser set means "nothing visible" (fail-closed).
+type Scope struct {
+	UserID      uint64
+	UserName    string
+	Role        string
+	Domains     []string
+	IsSuperuser bool
+}
+
+// AllDomains reports whether the scope bypasses dom filtering.
+func (s Scope) AllDomains() bool { return s.IsSuperuser || len(s.Domains) == 0 && s.Role == "admin" }
+
+// Page is the shared pagination envelope.
+type Page struct {
+	Page     int
+	PageSize int
+}
+
+// Normalize clamps pagination into the supported 1..200 window.
+func (p *Page) Normalize() {
+	if p.Page <= 0 {
+		p.Page = 1
+	}
+	if p.PageSize <= 0 {
+		p.PageSize = 20
+	}
+	if p.PageSize > 200 {
+		p.PageSize = 200
+	}
+}
+
+// Offset is the SQL offset for the current page.
+func (p Page) Offset() int { return (p.Page - 1) * p.PageSize }
+
+// ---------------------------------------------------------------------------
+// Repositories implemented by data/mechops/store
+// ---------------------------------------------------------------------------
+
+// ResourceTypeRepo owns mechops_resource_types and mechops_metric_defs.
+type ResourceTypeRepo interface {
+	CreateType(ctx context.Context, t *mechops.ResourceType) error
+	UpdateType(ctx context.Context, t *mechops.ResourceType) error
+	GetType(ctx context.Context, name string) (*mechops.ResourceType, error)
+	ListTypes(ctx context.Context, p Page, category string, enabled *bool) ([]*mechops.ResourceType, int64, error)
+	CreateMetricDef(ctx context.Context, m *mechops.MetricDef) error
+	ListMetricDefs(ctx context.Context, p Page, resourceType string) ([]*mechops.MetricDef, int64, error)
+	ListAlertLevels(ctx context.Context) ([]*mechops.AlertLevel, error)
+}
+
+// SiteRepo owns mechops_sites.
+type SiteRepo interface {
+	CreateSite(ctx context.Context, s *mechops.Site) error
+	UpdateSite(ctx context.Context, s *mechops.Site) error
+	DeleteSite(ctx context.Context, id uint64) error
+	GetSite(ctx context.Context, id uint64) (*mechops.Site, error)
+	ListSites(ctx context.Context, p Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error)
+	AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error)
+	// SiteParentIndex is the light projection of AllSites: id, parent_id and
+	// site_code only. Subtree resolution needs nothing but the shape of the
+	// tree, and the ledger's list endpoint resolves one on every poll while a
+	// tunnel filter is active (GET /resources + usePoll 30s, per user), so
+	// reading the full row — props_json is text, and the tree pages do not pay
+	// this cost — is not acceptable there. AllSites stays as it is for SiteTree,
+	// which renders every field.
+	SiteParentIndex(ctx context.Context, domains []string) ([]SiteParentRow, error)
+	CountSiteChildren(ctx context.Context, id uint64) (int64, error)
+	// ListScreenSites is the big-screen 路网态势 projection: one row per site
+	// that carries resources, ordered by section + route_seq, with the status
+	// buckets the fallback schematic colours its nodes by (FR-802 / Q-14).
+	// total is the number of matching sites before limit, so the SPA can say
+	// "showing 120 of N" instead of silently dropping nodes.
+	ListScreenSites(ctx context.Context, domains []string, sectionCode string, limit int) ([]ScreenSiteRow, int64, error)
+}
+
+// ScreenSiteRow is one site of the fallback schematic. route_seq / layout_x /
+// layout_y are nullable in the ledger, so the projection keeps them pointers:
+// a site without route_seq sorts last inside its section, and the SPA falls
+// back to even spacing when no site has layout coordinates.
+type ScreenSiteRow struct {
+	SiteID      uint64
+	SiteCode    string
+	NameZh      string
+	NameEn      string
+	SiteType    string
+	SectionCode string
+	RouteSeq    *int
+	LayoutX     *float64
+	LayoutY     *float64
+	Total       int
+	Online      int
+	Degraded    int
+	Offline     int
+	Unknown     int
+	Maintenance int
+}
+
+// SiteParentRow is one row of SiteRepo.SiteParentIndex. Field names follow the
+// column names so the store can scan straight into it without a second struct.
+type SiteParentRow struct {
+	ID       uint64
+	ParentID *uint64
+	SiteCode string
+}
+
+// ResourceRepo owns mechops_resources.
+type ResourceRepo interface {
+	CreateResource(ctx context.Context, r *mechops.Resource) error
+	UpdateResource(ctx context.Context, r *mechops.Resource) error
+	DeleteResource(ctx context.Context, id uint64) error
+	GetResource(ctx context.Context, id uint64) (*mechops.Resource, error)
+	GetResourceByCode(ctx context.Context, code string) (*mechops.Resource, error)
+	ListResources(ctx context.Context, q ResourceQuery) ([]*mechops.Resource, int64, error)
+	CountResourcesBySite(ctx context.Context, siteID uint64) (int64, error)
+	SetResourceRetired(ctx context.Context, id uint64) error
+	UpdateStatusSnapshot(ctx context.Context, resourceID uint64, status, reachability, health, availability string, seenAt *time.Time) error
+	// SetLifecycleState writes mechops_resources.lifecycle_state only (FR-102).
+	// It is a narrow update on purpose: a lifecycle move must never clobber
+	// concurrent edits to the rest of the ledger row.
+	SetLifecycleState(ctx context.Context, id uint64, state string) error
+	// TouchScan 写扫码留痕（T-25）：把 last_scanned_by / last_scanned_at 更新为
+	// 本次扫码。这是 T-56 可见性判定的**唯一写入口** —— field_scope 的
+	// 「我扫过的设备」那一半全靠它，没有它，F 只能靠工单看到设备。
+	//
+	// userID 必须是 biz.FieldUserID(sc) 的十进制字符串，与读侧同一个函数：
+	// 写侧存企微 userid、读侧比对用户 ID 会让 F 永远看不到自己扫的设备，
+	// 而且不报错。
+	TouchScan(ctx context.Context, resourceID uint64, userID string, at time.Time) error
+	// FR-102 asset-change event log (append-only).
+	CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error
+	UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error
+	ListAssetChanges(ctx context.Context, p Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error)
+	// discovery candidates (reuses network_discovery_candidates, read-only here)
+	ListCandidates(ctx context.Context, p Page, status string) ([]*DiscoveryCandidate, int64, error)
+	GetCandidate(ctx context.Context, id uint64) (*DiscoveryCandidate, error)
+	MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error
+}
+
+// ContractRepo owns mechops_data_contracts (FR-101).
+//
+// A contract is addressed three ways: by id (CRUD), by code (operator-facing
+// stable name) and by "which contract applies to this asset" — the third is
+// EffectiveContract and it is what the collection gate uses.
+type ContractRepo interface {
+	CreateContract(ctx context.Context, c *mechops.DataContract) error
+	UpdateContract(ctx context.Context, c *mechops.DataContract) error
+	GetContract(ctx context.Context, id uint64) (*mechops.DataContract, error)
+	GetContractByCode(ctx context.Context, code string) (*mechops.DataContract, error)
+	ListContracts(ctx context.Context, q ContractQuery) ([]*mechops.DataContract, int64, error)
+	// EffectiveContract returns the newest active contract for
+	// (resourceType, vendor, model). A contract with an empty vendor/model is a
+	// generic contract for the whole type and is preferred over nothing but
+	// loses to an exact model match; no match → errs.ErrNotFound.
+	EffectiveContract(ctx context.Context, resourceType, vendor, model string) (*mechops.DataContract, error)
+}
+
+// ContractQuery is the whitelisted filter set of GET /data-contracts.
+type ContractQuery struct {
+	Page
+	ResourceType string
+	Protocol     string
+	Status       string
+	Keyword      string
+}
+
+// FaRepo owns mechops_functional_assets / mechops_fa_members (FR-104).
+// FAStateTransition 是一次状态推导要落库的全部内容。
+type FAStateTransition struct {
+	State       string
+	StateReason string
+	ComputedAt  time.Time
+	// History 为 nil 表示本次没有状态变化：仍然要更新 computed_at（否则
+	// "多久没算过"看不出来，子功能体的 unknown 超时会误判），但不写流水。
+	History *mechops.FaStateHistory
+}
+
+type FaRepo interface {
+	CreateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
+	UpdateFA(ctx context.Context, fa *mechops.FunctionalAsset) error
+	DeleteFA(ctx context.Context, id uint64) error
+	GetFA(ctx context.Context, id uint64) (*mechops.FunctionalAsset, error)
+	GetFAByCode(ctx context.Context, code string) (*mechops.FunctionalAsset, error)
+	ListFAs(ctx context.Context, q FaQuery) ([]*mechops.FunctionalAsset, int64, error)
+	CountChildFAs(ctx context.Context, id uint64) (int64, error)
+
+	AddMember(ctx context.Context, m *mechops.FaMember) error
+	GetMember(ctx context.Context, faID, resourceID uint64) (*mechops.FaMember, error)
+	DeleteMember(ctx context.Context, faID, resourceID uint64) error
+	ListMembers(ctx context.Context, faID uint64) ([]*mechops.FaMember, error)
+	// ListMembersByFAIDs is the batch form used by the screen (T-22). Calling
+	// ListMembers per FA would be N+1 on a page that must answer in one round
+	// trip — a tunnel alone can carry six FAs with dozens of members each.
+	ListMembersByFAIDs(ctx context.Context, faIDs []uint64) ([]*mechops.FaMember, error)
+	CountMembers(ctx context.Context, faID uint64) (int64, error)
+	// FAsOfResource returns the functional assets one resource is a member of.
+	// The 换机 flow uses it to copy the membership onto the replacement device.
+	FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, error)
+
+	// FaIDsOfResources 批量反查「资源 → 归属功能体」（T-18 写入侧回填）。
+	//
+	// 返回的 map 里**缺 key = 该资源不属于任何活跃功能体**，调用方据此写 NULL，
+	// 不许猜。同一资源属于多个 FA 时取 MIN(fa_id)：确定性（与插入顺序、成员数、
+	// 查询计划都无关）、可解释（id 最小 = 最早建模的那个 FA）。
+	//
+	// 过滤条件（f.enabled = 1 AND f.delete_marker = 0 AND m.delete_marker = 0）
+	// 必须与 SymptomRepo.ScanShadow 的兜底派生表**逐字一致**，否则写侧回填数与
+	// 报表归因数会对不上，排查时会先怀疑代码再怀疑数据，浪费两天。
+	//
+	// 为什么不做缓存：evaluator 10s 一拍、每拍最多一次批量查询（500 个
+	// distinct resource 分一块），日上限 ≤8640 次索引 range scan；而 fa_id 是
+	// 「写一次就固化在告警行上」的值，缓存陈旧会写错数据，且最常见的路径恰恰
+	// 是"查不到"（设备还没建模进 FA），空结果缓存最容易被下一次 AddMember 推翻。
+	// 引入缓存的触发条件写在 store/fa.go 的实现注释里。
+	FaIDsOfResources(ctx context.Context, resourceIDs []uint64) (map[uint64]uint64, error)
+
+	// ApplyFAStateTransition 原子地写流水并更新实体的当前状态（T-13）。
+	//
+	// 为什么必须是一个方法、一个事务：状态推导一拍里要做两件事——推进
+	// functional_assets 的 state/state_reason/computed_at，以及（有变化时）追加
+	// 一行流水。分开写会出现"流水说变了、实体没变"（或者反过来），而抖动抑制的
+	// pending 已经在内存里推进，下一拍不会重试，这条功能体的状态就**永远补不回来**。
+	ApplyFAStateTransition(ctx context.Context, faID uint64, t FAStateTransition) error
+}
+
+// LedgerRepo owns mechops_ledger_checks / mechops_ledger_check_items (FR-107).
+//
+// Sampling is computed in the use case (it needs the deterministic seed
+// algorithm in one testable place); the repo only supplies the candidate rows
+// and stores the result.
+type LedgerRepo interface {
+	// SamplingCandidates returns every asset eligible for sampling: not
+	// deleted, not retired, inside the caller's domains. Ordered by id so the
+	// use case's seeded shuffle is the only source of randomness.
+	SamplingCandidates(ctx context.Context, domains []string) ([]SamplingCandidate, error)
+	CreateCheck(ctx context.Context, c *mechops.LedgerCheck, items []*mechops.LedgerCheckItem) error
+	GetCheck(ctx context.Context, id uint64) (*mechops.LedgerCheck, error)
+	GetCheckByCode(ctx context.Context, code string) (*mechops.LedgerCheck, error)
+	ListChecks(ctx context.Context, p Page, period, state string, domains []string) ([]*mechops.LedgerCheck, int64, error)
+	ListItems(ctx context.Context, checkID uint64) ([]*mechops.LedgerCheckItem, error)
+	GetItem(ctx context.Context, checkID, itemID uint64) (*mechops.LedgerCheckItem, error)
+	UpdateItem(ctx context.Context, item *mechops.LedgerCheckItem) error
+	// SubmitCheck is the lock: it refuses to rewrite a row that is already
+	// submitted (the WHERE clause carries state='draft'), so two concurrent
+	// submits cannot both "win".
+	SubmitCheck(ctx context.Context, c *mechops.LedgerCheck) error
+	// CountItemsByResult returns (result → count) for one check; the accuracy
+	// denominator is derived from it (correct + wrong, pending excluded).
+	CountItemsByResult(ctx context.Context, checkID uint64) (map[string]int64, error)
+	// CountItemsInDomains counts a check's items whose resource sits inside the
+	// given domains — one query instead of a per-item lookup.
+	CountItemsInDomains(ctx context.Context, checkID uint64, domains []string) (int64, error)
+}
+
+// SamplingCandidate is the slim projection the sampler needs. It carries the
+// stratum keys (resource_type × section_code) and nothing else heavy.
+type SamplingCandidate struct {
+	ResourceID   uint64
+	ResourceCode string
+	ResourceType string
+	SectionCode  string
+	SiteCode     string
+	Dom          string
+}
+
+// LedgerQuery is the whitelisted filter set of GET /ledger-checks.
+type LedgerQuery struct {
+	Page
+	Domains []string
+	Period  string
+	State   string
+}
+
+// FaQuery is the whitelisted filter set of GET /fa.
+type FaQuery struct {
+	Page
+	Domains []string
+	// SiteIDs is the resolved form of a site_code filter (same subtree rule as
+	// the ledger: a tunnel returns the FAs mounted on its stakes/lanes).
+	SiteIDs     []uint64
+	SiteCode    string
+	SectionCode string
+	FaType      string
+	Pattern     string
+	State       string
+	Keyword     string
+	Level       int
+	ParentFaID  *uint64
+	Enabled     *bool
+}
+
+// DiscoveryCandidate is the read model of network_discovery_candidates used
+// by the "发现候选 → 提升为资源" flow (FR-104).
+type DiscoveryCandidate struct {
+	ID             uint64    `json:"id"`
+	ObservationKey string    `json:"observation_key"`
+	IPAddress      string    `json:"ip_address"`
+	MAC            string    `json:"mac"`
+	InterfaceName  string    `json:"interface_name"`
+	Source         string    `json:"source"`
+	Status         string    `json:"status"`
+	Confidence     uint8     `json:"confidence"`
+	FirstSeenAt    time.Time `json:"first_seen_at"`
+	LastSeenAt     time.Time `json:"last_seen_at"`
+	PromotedTo     *uint64   `json:"promoted_device_id,omitempty"`
+}
+
+// ResourceQuery is the whitelisted filter set of GET /resources.
+type ResourceQuery struct {
+	Page
+	Domains []string
+	// FieldUserID 非空时只返回"我名下工单的设备 ∪ 我扫过的设备"（F 的行级隔离，
+	// 见 field_scope.go）。空串 = 不加谓词，其它角色的行为一个字不变。
+	FieldUserID  string
+	ResourceType string
+	Subtype      string
+	Status       string
+	// SiteCode is the caller-facing filter: a site code from GET /sites/tree.
+	// It means "this site and everything under it" — tunnel devices hang off
+	// the stakes / lanes / cabinets inside the tunnel, not off the tunnel row —
+	// so the use case resolves it into SiteIDs before the query reaches a repo.
+	SiteCode string
+	// SiteIDs is the resolved form of SiteCode: the site itself plus every
+	// descendant. Repos filter `site_id IN (...)`. Leave it empty and set
+	// SiteCode instead when constructing a query by hand; the repo falls back
+	// to an exact site_code match for that case.
+	SiteIDs     []uint64
+	SectionCode string
+	Keyword     string
+	// IDs narrows the query to an explicit set. T-17 uses it to resolve
+	// section/type for the resources a collect target points at, without
+	// paging the whole ledger.
+	IDs    []uint64
+	SortBy string
+	Order  string
+}
+
+// CollectRepo owns mechops_collect_profiles / mechops_collect_targets.
+type CollectRepo interface {
+	CreateProfile(ctx context.Context, p *mechops.CollectProfile) error
+	UpdateProfile(ctx context.Context, p *mechops.CollectProfile) error
+	DeleteProfile(ctx context.Context, id uint64) error
+	GetProfile(ctx context.Context, id uint64) (*mechops.CollectProfile, error)
+	ListProfiles(ctx context.Context, p Page, resourceType, protocol string) ([]*mechops.CollectProfile, int64, error)
+	CreateTarget(ctx context.Context, t *mechops.CollectTarget) error
+	DeleteTarget(ctx context.Context, id uint64) error
+	GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget, error)
+	ListTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error)
+	TargetsByEdge(ctx context.Context, edgeID uint64) ([]*mechops.CollectTarget, error)
+	MarkDispatched(ctx context.Context, edgeID uint64, generation int64) error
+	// UpdateTargetTier writes the derived tier + interval into the target's
+	// spec_override_json (T-15). It is a narrow column update: a tier pass must
+	// not clobber the rest of the target row, and it must never insert rows —
+	// "重复下发 generation+1 不新增行" depends on targets staying put.
+	UpdateTargetTier(ctx context.Context, targetID uint64, tier string, intervalSeconds int) error
+	ApplyTargetHealth(ctx context.Context, edgeID uint64, health []TargetHealth) error
+}
+
+// TargetHealth mirrors plugins.TargetHealth without importing the edge BC.
+type TargetHealth struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name,omitempty"`
+	Kind          string    `json:"kind,omitempty"`
+	State         string    `json:"state"`
+	LastError     string    `json:"last_error,omitempty"`
+	Samples       int       `json:"samples,omitempty"`
+	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+	// FailureReason is the normalized four-value code (T-17) written next to
+	// the raw LastError. Empty means "this round did not fail".
+	FailureReason string `json:"-"`
+}
+
+// QualitySnapshotRow is one (section_code, resource_type) bucket of FR-206.
+//
+// 四值计数器来自 status_current.reason_code，互斥：一个资源只可能处于其中
+// 之一（或四个都为 0）。不在这里做加总，让调用方看得见原始分布。
+type QualitySnapshotRow struct {
+	SectionCode  string
+	ResourceType string
+
+	Resources    int
+	Degraded     int
+	Offline      int
+	UnknownCount int
+
+	ReasonOffline       int
+	ReasonCollectFailed int
+	ReasonTimeout       int
+	ReasonAuthFailed    int
+}
+
+// StatusRepo owns the three status tables.
+type StatusRepo interface {
+	GetCurrent(ctx context.Context, resourceID uint64) (*mechops.StatusCurrent, error)
+	ListCurrent(ctx context.Context, p Page, domains []string, status, sectionCode, resourceType, subtype string) ([]*mechops.StatusCurrent, int64, error)
+	UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error)
+	AppendHistory(ctx context.Context, h *mechops.StatusHistory) error
+	ListHistory(ctx context.Context, p Page, resourceID uint64, from, to *time.Time) ([]*mechops.StatusHistory, int64, error)
+	ReplaceSummary(ctx context.Context, rows []*mechops.StatusSummary) error
+	ListSummary(ctx context.Context, domains []string, sectionCode string) ([]*mechops.StatusSummary, error)
+	SummaryComputedAt(ctx context.Context) (time.Time, error)
+	// PruneHistory deletes at most `limit` rows older than `before` and
+	// returns how many it removed. Implementations MUST honour the cap — the
+	// cleanup loop relies on it for batching (SRS 8.1 #67).
+	PruneHistory(ctx context.Context, before time.Time, limit int) (int64, error)
+	ListStaleCurrent(ctx context.Context, olderThan time.Time, limit int) ([]*mechops.StatusCurrent, error)
+	Availability(ctx context.Context, q AvailabilityQuery) ([]mechops.AvailabilityPoint, error)
+	// QualitySnapshot aggregates the current snapshot by (section_code,
+	// resource_type) for FR-206. Empty filters mean "all".
+	QualitySnapshot(ctx context.Context, sectionCode, resourceType string) ([]QualitySnapshotRow, error)
+}
+
+// AvailabilityQuery is the filter set of GET /availability.
+type AvailabilityQuery struct {
+	Domains     []string
+	From        time.Time
+	To          time.Time
+	Granularity string // day | week | month
+	GroupBy     string // section | type | vendor
+	SectionCode string
+}
+
+// AlertRepo owns rule templates, the alert-scope shadow table and the
+// read/write paths onto the existing alert_* tables.
+type AlertRepo interface {
+	// rule templates
+	CreateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) error
+	UpdateRuleTemplate(ctx context.Context, t *mechops.RuleTemplate) error
+	GetRuleTemplate(ctx context.Context, id uint64) (*mechops.RuleTemplate, error)
+	ListRuleTemplates(ctx context.Context, p Page, resourceType, levelCode string) ([]*mechops.RuleTemplate, int64, error)
+	EnabledRuleTemplates(ctx context.Context) ([]*mechops.RuleTemplate, error)
+	DeleteRuleTemplate(ctx context.Context, id uint64) error
+	// alert_rules mirror (existing table, enabled=false rows)
+	UpsertMirrorRule(ctx context.Context, ruleKey string, c *mechops.CompiledRule) (uint64, error)
+	DisableMirrorRule(ctx context.Context, ruleID uint64) error
+	// alert_incidents / alert_events / alert_silences
+	UpsertIncidents(ctx context.Context, batch []*IncidentUpsert) ([]*IncidentWrite, error)
+	ActiveIncidentsByPrefix(ctx context.Context) ([]*IncidentRow, error)
+	GetIncident(ctx context.Context, id uint64) (*IncidentRow, error)
+	ListIncidents(ctx context.Context, q IncidentQuery) ([]*IncidentRow, int64, error)
+	// ListUnackedIncidents returns mechops incidents that are still open and
+	// were never acknowledged, oldest first. The escalation scan feeds it a
+	// cutoff so the query stays on idx_incident_status instead of scanning
+	// every open incident every tick (FR-405 / HLD 5.1.10.2).
+	ListUnackedIncidents(ctx context.Context, firedBefore time.Time, limit int) ([]*IncidentRow, error)
+	ListEvents(ctx context.Context, p Page, incidentID uint64) ([]*AlertEventRow, int64, error)
+	AppendEvent(ctx context.Context, e *AlertEventRow) error
+	UpdateIncidentState(ctx context.Context, id uint64, fields IncidentStatePatch) error
+	UpdateIncidentLevel(ctx context.Context, id uint64, levelCode, severity, labelsJSON string) error
+	ResolveByDedupeKey(ctx context.Context, dedupeKey string, at time.Time) (*IncidentRow, error)
+	CreateSilence(ctx context.Context, s *SilenceRow) error
+	ListActiveSilences(ctx context.Context) ([]*SilenceRow, error)
+	// shadow table
+	UpsertScope(ctx context.Context, rows []*mechops.AlertScope) error
+	ListUnprojectedIncidents(ctx context.Context, afterID uint64, limit int) ([]*IncidentRow, error)
+	ReconcileScopes(ctx context.Context) ([]*IncidentRow, error)
+	DeleteOrphanScopes(ctx context.Context, limit int) (int64, error)
+	MaxProjectedIncidentID(ctx context.Context) (uint64, error)
+	ListDeliveries(ctx context.Context, p Page, incidentID uint64) ([]*DeliveryRow, int64, error)
+	// NoiseRows is the FR-304 data source: incidents grouped by
+	// (rule, resource_type, section) over a window. domains empty = all.
+	NoiseRows(ctx context.Context, from, to time.Time, domains []string) ([]NoiseRow, error)
+	// NoiseRowsByRule narrows the same aggregation to one rule; the budget
+	// adapter needs the rule's device footprint.
+	NoiseRowsByRule(ctx context.Context, ruleKey string, from, to time.Time) ([]NoiseRow, error)
+	// DailyRuleHits returns per-UTC-day incident counts for one rule, keyed
+	// YYYY-MM-DD. It is what "consecutive days over budget" is counted on.
+	DailyRuleHits(ctx context.Context, ruleKey string, from, to time.Time) (map[string]int, error)
+
+	// ---- T-31 根因候选的两条读路径 ----
+
+	// FaultHistoryByResources 是**同轴历史**：给定一批设备，按 (设备) 聚合窗口
+	// 内的同码 / 同族告警（总次数、已恢复数、当前活跃数、最近一次、最大
+	// event_count）。
+	//
+	// 谓词集合写死在实现里，少一条就会把不该数的东西数进来：
+	//
+	//	scope='mechops' AND deleted_at IS NULL
+	//	AND COALESCE(scope_type,'') <> 'fa'   ← 症状行永远不是设备级证据
+	//	AND first_fired_at >= now-window
+	//	AND (rule = RuleKey 或 COALESCE(fault_family,'') = FaultFamily)
+	//	AND primary_resource_id IN (ResourceIDs)
+	//	AND dom IN (Domains)                  ← Domains 为 nil 才不加谓词
+	//
+	// **不要**在这里做 LIMIT 截断：Top-5 需要的是"每台设备的完整次数"，被
+	// 截断的次数会让 history_volume 因子偏小而没有任何报错。设备数由调用方用
+	// RootCauseMaxDevices 控制。
+	FaultHistoryByResources(ctx context.Context, q FaultHistoryQuery) ([]FaultHistoryRow, error)
+
+	// ActiveIncidentsByResources 是"这些设备上现在响的是哪几条"（status <>
+	// resolved，上限 limit）。
+	//
+	// 一份 SQL、**两个消费者**：影响面的 ImpactView.ActiveIncidents 与根因候选
+	// 的 active_same 因子 / active_incident 出处。做成一个窄方法、两个调用点，
+	// 比让两个用例各自写一遍更安全 —— `scope='mechops'`、
+	// `COALESCE(scope_type,'') <> 'fa'`、`deleted_at IS NULL` 这三条谓词漏一条
+	// 就会把症状行或软删行数进"活跃告警"，而两条路径里只会有一条错。
+	ActiveIncidentsByResources(ctx context.Context, resourceIDs []uint64, domains []string, limit int) ([]ActiveIncidentBrief, error)
+}
+
+// NoiseRow is one (rule, resource_type, section) bucket over a window.
+//
+// 字段名用 Incidents 而不是 Symptoms：T-18 的症状聚合还没上线，这里数的是
+// 去重后的 incident。改名要等数据源真的换掉，否则报表文字会和数字对不上。
+type NoiseRow struct {
+	RuleKey      string
+	RuleName     string
+	ResourceType string
+	SectionCode  string
+	Incidents    int
+	// Devices is the distinct primary_resource_id count in this bucket.
+	Devices int
+	// Budget is filled by the biz layer from the PRD 5.3 table.
+	Budget float64
+}
+
+// SymptomRepo 是 T-18 症状聚合的存储端口。
+//
+// 降级版只有影子期要用的三个方法；正式版在这里加上了症状行的写入、状态收敛、
+// 双向追溯与正式收敛比。症状行仍是 alert_incidents 的**一行**（写
+// scope_type='fa'），不是第 28 张表。
+type SymptomRepo interface {
+	// ScanShadow 按 UTC 半开窗口 [From, To) 取可参与聚合的告警投影。
+	//
+	// 返回 (rows, total, err)：rows 最多 Limit 行（按 first_fired_at, id 升序），
+	// total 是本次扫到的行数上界（实现取 Limit+1 行，取到 Limit+1 即说明被截断；
+	// 调用方必须把 total > len(rows) 透出成 truncated，并如实标注）。
+	// 空表返回 (nil, 0, nil)，**不报错**。
+	ScanShadow(ctx context.Context, q ShadowQuery) ([]ShadowRow, int64, error)
+	// ListFaIDMissing 按 id 游标取 fa_id 仍为 NULL 的 mechops 告警，用于存量补写。
+	// 只返回能定位到 resource_id 的行（拿不到 resource_id 的行补不出来，跳过）。
+	ListFaIDMissing(ctx context.Context, afterID uint64, limit int) ([]ShadowRow, error)
+	// SetIncidentFaIDs 批量补写 fa_id。实现必须只更新 `WHERE fa_id IS NULL` 的行，
+	// 绝不覆盖已有值 —— 否则一轮补写会把写入侧刚算出的新值改回旧值。
+	SetIncidentFaIDs(ctx context.Context, sets []IncidentFaIDSet) (int64, error)
+
+	// ---- T-18 正式版：症状行的写入与收敛 ----
+
+	// ListUnboundEvidence 取"还没被任何症状认领"的设备级证据行（Pass A 的输入）。
+	//
+	// 谓词集合写死在实现里（顺序即索引友好顺序）：
+	//
+	//	scope='mechops' AND deleted_at IS NULL
+	//	AND COALESCE(scope_type,'') <> 'fa'      ← 症状行永远不是证据
+	//	AND parent_id IS NULL                    ← 已归属的证据不重复参与
+	//	AND status <> 'resolved'                 ← 恢复的证据不该再拉出症状
+	//	AND fa_id IS NOT NULL                    ← 没有 FA 就没有"同一设施"的立足点
+	//	AND COALESCE(fault_family,'') <> ''      ← 空串是"未归类"，聚合它就是虚构收敛
+	//
+	// 按 (first_fired_at, id) 升序 + LIMIT，让"哪一拍的哪 2000 条"可复现。
+	ListUnboundEvidence(ctx context.Context, limit int) ([]EvidenceRow, error)
+	// ListSymptomsByKeys 按 dedupe_key 批量取既有症状行（Pass A 用它判定
+	// INSERT 还是 UPDATE，以及"级别只升不降"的基线）。返回的 map 缺 key = 该
+	// key 还没有症状行。
+	ListSymptomsByKeys(ctx context.Context, keys []string) (map[string]SymptomRow, error)
+	// UpsertSymptoms 在一个事务里完成两件事：
+	//
+	//	① 按 dedupe_key 建或更新症状行（**绝不改 status**：用户 ack/silence 过的
+	//	   症状不能被下一拍打回 open；status 只由 ReconcileSymptoms 改）；
+	//	② 把本批证据的 parent_id 指向对应症状，且**只在 parent_id IS NULL 时**写
+	//	   （一条证据一旦归属就不被改写 —— 第二道保险）。
+	//
+	// 并发插入撞唯一键（多实例/重试）时实现必须捕获 uniqueViolation → 重读 →
+	// 走 UPDATE 分支，最终仍是一行。
+	UpsertSymptoms(ctx context.Context, batch []SymptomUpsert) ([]SymptomWrite, error)
+	// ReconcileSymptoms 跑状态收敛的两个 pass（实现在一个事务里按 A 不涉及的
+	// 方向推进）：
+	//
+	//	B 空症状收敛：没有任何"活跃子行"的症状 → status='resolved' + resolved_at
+	//	C 证据增量重开：已 resolved 且存在 first_fired_at > resolved_at 的活跃
+	//	  子行 → status='open'、first_fired_at=MIN(新证据)、resolved_at=NULL
+	//
+	// ⚠️ 两个 pass 都必须"先 SELECT id 再 `WHERE id IN (...)`"：MySQL 不允许
+	// `UPDATE t ... WHERE id IN (SELECT ... FROM t)`（错误 1093），而 SQLite 允许
+	// —— 这条差异在 SQLite 测试里永远跑不出来（设计 §12-7 / R-13）。
+	ReconcileSymptoms(ctx context.Context, limit int) (SymptomReconcile, error)
+	// ListSymptomEvidence 是"症状 → 全部成员"（T-23 的下钻入口）：
+	// `WHERE parent_id = ?`，走 idx_alert_incidents_parent_id。
+	// 按 (first_fired_at, id) 升序 —— 证据链的时间顺序就是排障顺序。
+	ListSymptomEvidence(ctx context.Context, symptomID uint64, limit int) ([]EvidenceRow, error)
+	// GetSymptomOfEvidence 是"成员 → 所属症状"（运营最常见的问法：
+	// "这台设备的这条告警被并到哪去了"）。证据行没有父 → (nil, nil)。
+	//
+	// (nil, nil) 是**正常状态**而不是错误：普通设备告警本来就没有症状。
+	GetSymptomOfEvidence(ctx context.Context, incidentID uint64) (*SymptomRow, error)
+	// ScanSymptomConvergence 是**正式口径**的收敛比原料：窗口内的症状行，
+	// 每个症状带上它绑定的证据条数（按族/路段聚合在实现里做）。
+	//
+	// 与 ScanShadow 的区别必须说清：ScanShadow 是"如果聚合会怎样"（预测），
+	// 本方法是"真的聚合成了什么样"（事实）。两者**互不为输入**。
+	ScanSymptomConvergence(ctx context.Context, q ConvergenceQuery) ([]ConvergenceRow, error)
+	// ListSymptoms 是 T-23「点 FA 出症状列表」的读取入口：按功能体（可再按
+	// 站点 / 状态）分页列出症状行，每条带上**它聚到的证据条数**。
+	//
+	// 为什么不能由设计 §3.5 的 8 个方法代劳：
+	//   - ListSymptomsByKeys 的键是 dedupe_key，调用方得先知道 key 才用得上，
+	//     而 FA 下钻是反过来的（只知道 fa_id）；
+	//   - ListSymptomEvidence 是"症状 → 证据"（父查子），这里要的是"功能体 →
+	//     症状"（跨一层维度），方向与键都不同；
+	//   - ScanSymptomConvergence 切的是时间窗并**按族折叠**，它刻意不保留单条
+	//     症状的身份，拿它做列表会丢掉 id / 标题 / 时间。
+	//
+	// 实现只读 alert_incidents（scope='mechops' + scope_type='fa'），不新建表
+	// 或视图；证据条数必须用**一条聚合查询**批量取（GROUP BY parent_id
+	// WHERE parent_id IN (...)），不是逐条 COUNT —— 20 行就是 20 次 round-trip。
+	//
+	// 返回 (rows, total, err)：rows 是本页，total 是**过滤后**的总数（分页器
+	// 要用它）；空结果返回 ([], 0, nil) 而不是错误 —— 没有症状是正常状态。
+	ListSymptoms(ctx context.Context, q SymptomQuery) ([]SymptomListRow, int64, error)
+	// CountOpenSymptoms 数当前未 resolved 的症状行数，只用于
+	// MechopsSymptomOpenCount 这个无 label 的 gauge。
+	//
+	// 为什么单独一个方法而不是"从本拍的 upsert 结果推"：那一推只覆盖**本拍
+	// 涉及**的症状，gauge 会变成"这 30 秒动过几条"，而它的名字说的是"当前
+	// 有几条未恢复的症状"。一个会误导排障的 gauge 比没有 gauge 更糟。
+	// 实现是一条 COUNT(*)（走 idx_alert_incidents_status + scope_type 过滤）。
+	CountOpenSymptoms(ctx context.Context) (int, error)
+
+	// GetSymptomForOrder 是"症状 → 工单"的一次性读模型（T-29）：症状行本身 +
+	// 锚点设备 + 证据设备集合，一次给全。
+	//
+	// 三条都要，少一条就得在 biz 里再补一次查询，而 biz 不该知道
+	// alert_incidents 与 mechops_alert_scope 怎么 join。
+	//
+	// 判据：scope='mechops' AND scope_type='fa' AND parent_id IS NULL AND
+	// deleted_at IS NULL（与 ListSymptoms 逐字一致）。**不是症状行 →
+	// errs.ErrNotFound**（调用方拿 symptom id 打进来，找不到就该 404，不能当成
+	// "普通告警"继续 —— 拿一条证据行去转单会建出一张指向错对象的单）。
+	GetSymptomForOrder(ctx context.Context, symptomID uint64) (*SymptomOrderSource, error)
+}
+
+// SymptomOrderSource 是症状转单的输入投影（T-29）。字段名即用途，不再二次推导。
+//
+// FaID / FaultFamily 由 T-18 在建行时就保证非空（聚合的立足点就是这两维）；
+// 真的为 0 / 空串时用例层拒转（`ResourceID` 同理）——那是数据缺口，不是
+// "可以不判重"的信号。
+type SymptomOrderSource struct {
+	ID uint64
+	// FaID 是症状行 fa_id（> 0）。
+	FaID uint64
+	// FaCode 仅用于工单标题（为空时用例层兜底成 "fa#<id>"）。
+	FaCode string
+	// FaultFamily 是故障族闭集取值（非空串）。
+	FaultFamily string
+	// Status 是 alert_incidents.status：open / acknowledged / silenced / resolved。
+	Status string
+	// LevelCode 是投影表优先、labels_json 兜底的结果；解析不出时为空串
+	// （用例层落到 P3，**不猜 P1**）。
+	LevelCode string
+	Title     string
+	// FirstFiredAt 是这个故障"从什么时候开始"的唯一已知事实，直接作为工单的
+	// fault_started_at（**不用 time.Now()**：那会让 MTTR 从转单时刻起算，
+	// 一条挂了两天的症状转出来的单永远显示 0 分钟）。
+	FirstFiredAt time.Time
+	// AnchorResourceID 来自 mechops_alert_scope.primary_resource_id，
+	// 0 = 未投影 → 实现已用 labels.resource_id 兜底（与 SymptomResourceIDOf
+	// 同口径）。仍为 0 → 转单失败（定位不到设备就没有主设备、没有 dom，
+	// 工单建不出来）。
+	AnchorResourceID uint64
+	// EvidenceResourceIDs 是证据行的 distinct 资源 id，升序，上限
+	// SymptomOrderMaxEvidence。上限不是性能考虑而是**响应体**考虑：一条症状
+	// 绑 2000 条证据时 resource_ids_json 会有几十 KB，而它每次列表查询都会被
+	// 搬出来。
+	EvidenceResourceIDs []uint64
+	// EvidenceCount 是证据行的**总条数**（不受上面那个上限影响）。
+	EvidenceCount int
+}
+
+// ShadowQuery 是影子扫描的过滤集。
+//
+// Domains 为空表示"不限"（fail-closed 由 biz 层用 domFilter 给出 [""] 表达，
+// 与 NoiseRows 同口径）。
+type ShadowQuery struct {
+	From        time.Time
+	To          time.Time
+	FaID        uint64 // 0 = 不限
+	SectionCode string // "" = 不限
+	Domains     []string
+	// Limit 是**扫描**行数上限（0 → ShadowScanLimit = 50000）。它不是
+	// top_groups 的条数，后者是 PreviewLimit。
+	Limit int
+	// GroupBy 是报表视图选择：window（默认）/ fa / family / all。只影响返回
+	// 哪些数组，不影响分组与收敛比的计算。
+	GroupBy string
+	// PreviewLimit 是 top_groups 的条数（0 → symptomPreviewGroups = 20）。
+	PreviewLimit int
+}
+
+// ShadowRow 是影子扫描的一行投影。字段名即列名，store 直接 Scan 进来。
+//
+// FaID 是**COALESCE 过**的 uint64：0 = 无归属（i.fa_id 为 NULL 且派生表也查不到），
+// 因为报表要拿它当分组键（指针当 map 键既不能比较也不好读）。真正写库的那两列
+// 仍然用指针表达 NULL，两处语义不同，别互相套用。
+type ShadowRow struct {
+	IncidentID   uint64    `json:"incident_id"`
+	FaID         uint64    `json:"fa_id"`
+	FaultFamily  string    `json:"fault_family"`
+	FirstFiredAt time.Time `json:"first_fired_at"`
+	// LevelCode 来自 mechops_alert_scope；空串表示这条 incident 还没被投影到。
+	LevelCode   string `json:"level_code"`
+	LabelsJSON  string `json:"labels_json"`
+	SectionCode string `json:"section_code"`
+	ResourceID  uint64 `json:"resource_id"`
+	FaCode      string `json:"fa_code"`
+}
+
+// IncidentFaIDSet 是存量补写的一行写入意图（incident → fa_id）。
+type IncidentFaIDSet struct {
+	IncidentID uint64
+	FaID       uint64
+}
+
+// ---------------------------------------------------------------------------
+// T-18 正式版：症状行的 DTO
+// ---------------------------------------------------------------------------
+
+// EvidenceRow 是"一条设备级证据行"的投影（Pass A 的输入，也是症状成员列表
+// 的输出）。
+//
+// FaID / FaultFamily 是**目标组的键**（不可能为空：ListUnboundEvidence 已经
+// 把空值过滤掉了）；LabelsJSON 只在投影表没有 level_code 时才带内容（
+// 省一次 TEXT 列的搬运），用来兜底解析 level 与 resource_id。
+type EvidenceRow struct {
+	IncidentID uint64
+	// ResourceID 来自 mechops_alert_scope.primary_resource_id，0 = 未投影；
+	// 调用方应再用 SymptomResourceIDOf(labels) 兜底（投影积压不该让锚点丢失）。
+	ResourceID uint64
+	// ResourceCode 是锚点设备的台账编码，只用于 summary 文案（可为空）。
+	ResourceCode string
+	FaID         uint64
+	FaultFamily  string
+	LevelCode    string
+	LabelsJSON   string
+	SectionCode  string
+	FaCode       string
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	// ParentID 非 0 = 这条证据已经被某个症状认领。
+	ParentID uint64
+}
+
+// SymptomRow 是既有症状行的投影（Pass A 读基线、Pass C 判重开的输入）。
+//
+// LevelCode 由实现从 labels_json 的 mechops_level 解析出来（症状的级别只写在
+// label 里，没有独立的 level 列 —— alert_incidents 的 level 在投影表上）。
+type SymptomRow struct {
+	ID           uint64
+	DedupeKey    string
+	Status       string
+	LevelCode    string
+	Severity     string
+	EventCount   uint64
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	ResolvedAt   *time.Time
+	FaID         uint64
+	FaultFamily  string
+	LabelsJSON   string
+}
+
+// SymptomQuery 是 GET /symptoms（T-23 下钻）的过滤集。
+//
+// 全部字段可选，但 FaID 是这张列表的**唯一真实入口**：大屏点开一个功能体时
+// 带的是它。不带 FaID 时列出的是"调用方可见域内的全部症状"，用于排障核对。
+type SymptomQuery struct {
+	// FaID 0 = 不限。
+	FaID uint64
+	// SiteCode 走投影表 mechops_alert_scope.site_code（症状自身没有站点列）。
+	// "" = 不限。
+	SiteCode string
+	// Status 是两态投影，不是 status 列的字面量：
+	//
+	//	"open"     → status <> 'resolved'（**含 ack / silenced**）
+	//	"resolved" → status = 'resolved'
+	//
+	// 症状可以被用户 ack / silence（status 变成 ack/silenced）却仍然没有恢复；
+	// 把 "open" 当字面量等值会把"我已经确认过、但还没好"的症状从 FA 下钻里
+	// 藏起来 —— 那恰好是最需要看的那几条。
+	Status string
+	Page   Page
+	// Domains 由 biz 层用 domFilter 填：非超级用户且域集合为空时是 [""]，
+	// 表达"什么都看不见"（fail-closed，与 ScanShadow / NoiseRows 同口径）。
+	Domains []string
+}
+
+// SymptomListRow 是 store 层返回的一行：症状行的投影 + 证据条数。
+//
+// LabelsJSON 与 LevelCode 同时带：级别口径是 **投影表优先、labels 兜底**
+// （与 shadowRowLevel / SymptomLevelOf 一致），解析放在 biz 层，store 只搬列。
+type SymptomListRow struct {
+	ID           uint64
+	FaID         uint64
+	FaultFamily  string
+	Status       string
+	LevelCode    string
+	Title        string
+	LabelsJSON   string
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	EventCount   uint64
+	ResolvedAt   *time.Time
+	// EvidenceCount 是 parent_id 指向本行的证据条数（实现用一条 GROUP BY 批量取）。
+	EvidenceCount int
+}
+
+// SymptomUpsert 是一次"建或更新症状行 + 绑定证据"的写入意图。
+//
+// 所有文本字段都必须**确定性**（同一组证据永远产出同一串字节）：非确定性会让
+// "未变化则不写"失效，6 条长挂告警会让症状每拍写一次（R-10）。
+type SymptomUpsert struct {
+	DedupeKey   string
+	FaID        uint64
+	FaultFamily string
+	// LevelCode 是 biz 侧算好的最终级别（已合并"只升不降"），实现不再判断。
+	LevelCode string
+	// Severity 是 SeverityForLevel(LevelCode)。
+	Severity string
+	// AnchorResourceID 是症状的锚点设备（labels 的 resource_id）。
+	// 0 = 整组定位不到 → **调用方不该把它放进 batch**。
+	AnchorResourceID uint64
+	Title            string
+	Summary          string
+	LabelsJSON       string
+	// FirstFiredAt 是本批证据里最早的 first_fired_at。
+	// ⚠️ 直接**拷贝证据行的值**，不重新 time.Now()：否则症状与证据会分属两个桶。
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	// EventCount 是本批**新绑定**的证据条数（不是累计值：累计由实现加上既有
+	// event_count，这样并发重试不会把累计值写小）。
+	EventCount uint64
+	// EvidenceIDs 是本批要绑定的证据 id（实现只在 parent_id IS NULL 时写）。
+	EvidenceIDs []uint64
+}
+
+// SymptomWrite 是一次 upsert 的结果。Created / Reopened 互斥，Bound 是本批
+// **实际**绑定的证据条数（来自 RowsAffected，不是"打算绑定"的条数）。
+type SymptomWrite struct {
+	ID       uint64
+	Created  bool
+	Reopened bool
+	Bound    int
+}
+
+// SymptomReconcile 是 Pass B / Pass C 一轮的结果。计数是实际发生的事
+// （Resolved/Reopened 来自 RowsAffected）。
+type SymptomReconcile struct {
+	Resolved  int
+	Reopened  int
+	Truncated bool
+}
+
+// ConvergenceRow 是正式口径（事实口径）的一行：按族或按路段聚合的症状与证据。
+//
+//	Ratio 由 biz 层算（Evidence / Symptoms），因为"分母为 0"要表达成 null 而
+//	不是 0，那是响应结构的事，不是 SQL 的事。
+type ConvergenceRow struct {
+	FaultFamily  string `json:"fault_family"`
+	SectionCode  string `json:"section_code,omitempty"`
+	Symptoms     int    `json:"symptoms"`
+	Evidence     int    `json:"evidence"`
+	OpenSymptoms int    `json:"open_symptoms"`
+	P1Symptoms   int    `json:"p1_symptoms"`
+}
+
+// ConvergenceQuery 是正式口径的过滤集。窗口语义与 ShadowQuery 一致：半开
+// [From, To)、基准由调用方决定（默认进程本地时区）、切在**症状行的
+// first_fired_at** 上（否则"证据在窗内、症状在窗外"会让分子分母对不上）。
+type ConvergenceQuery struct {
+	From        time.Time
+	To          time.Time
+	FaID        uint64 // 0 = 不限
+	SectionCode string // "" = 不限
+	FaultFamily string // "" = 不限
+	Domains     []string
+	// GroupBy 决定聚合维度："family"（默认）/ "section"。
+	GroupBy string
+	Limit   int
+}
+
+// ---------------------------------------------------------------------------
+// T-21 告警标注闭环（FR-305）
+// ---------------------------------------------------------------------------
+
+// LabelRepo 拥有 mechops_alert_labels（第 27 张表）。
+//
+// 为什么它不挂在 AlertRepo 下：AlertRepo 是"读告警 / 写告警状态"的端口，
+// 而标注是 mechops 域自己的表（alert 域不认识它）。分开也让"alert 域零改动"
+// 这条会签边界在类型系统里可见 —— 任何人想在 alert 域写标注都得先加一个
+// 跨域 import，arch-lint 会拦。
+type LabelRepo interface {
+	// UpsertLabel 幂等写入：同一 incident 第二次调用是 UPDATE，绝不新增行
+	// （uk_al_incident 是硬约束；实现用 ON CONFLICT DO UPDATE 而不是"先查后
+	// 写"，两者并发下结果不同 —— 先查后写会撞唯一键）。
+	//
+	// 实现必须覆写 is_true / root_cause_confirmed / rework / note /
+	// labeled_by / labeled_at / updated_at，且**绝不**改 created_at。
+	// 返回时 l 被回读后的行覆盖（id / created_at 由库填）。
+	UpsertLabel(ctx context.Context, l *AlertLabelRow) error
+
+	// GetLabel 按 incident_id 点查（走 uk_al_incident）。
+	//
+	// **`(nil, nil)` = 这条告警还没有标注，不是错误** —— 关单门禁要靠它区分
+	// "没标注"（→ 409）与"查不了"（→ 500）。把错误吞成 nil 会让数据库故障
+	// 变成"请先去标注"，把 nil 当错误会让正常关单 500。
+	GetLabel(ctx context.Context, incidentID uint64) (*AlertLabelRow, error)
+
+	// ScanLabelRate 按 (scope_type) 分组算标注率与答案分布。
+	//
+	// ⚠️ 窗口切在 i.resolved_at 上，**不是** labeled_at：分子分母必须同一切窗
+	// 维度，否则比率可以 >100%（设计 §1.3 约束 1）。
+	// ⚠️ 域过滤必须用 LEFT JOIN mechops_alert_scope（INNER JOIN 会静默丢掉
+	// 未投影的 incident，分母变小、标注率虚高）。
+	// 空表返回空切片 + nil，不报错（空窗口是正常状态）。
+	ScanLabelRate(ctx context.Context, q LabelRateQuery) ([]LabelRateRow, error)
+
+	// ListLabelsForExport 按 labeled_at 半开窗口 [From, To) 取评测集行。
+	//
+	// 与 ScanLabelRate 的切窗维度**故意不同**（导出问"最近标了什么"，比率问
+	// "最近关闭的那些标了没有"）。返回 (rows, total, err)：rows 最多 Limit 行，
+	// total 是本次实际扫到的行数上界（实现取 Limit+1，取到 Limit+1 即说明被
+	// 截断）。**total > len(rows) 时调用方必须拒绝导出而不是部分导出**
+	// （设计 §1.4：数据集宁可不给，不可给一半）。
+	ListLabelsForExport(ctx context.Context, q LabelExportQuery) ([]LabelExportRow, int64, error)
+
+	// RuleFalsePositive 数一个规则在窗口内的三态分布，供 T-19 的
+	// FalsePositiveRatePort 用。窗口同样按 resolved_at 切（与 ScanLabelRate
+	// 同口径，否则规则准入用的误报率与报表上的误报率会对不上）。
+	RuleFalsePositive(ctx context.Context, ruleKey string, from, to time.Time) (FPCounts, error)
+}
+
+// AlertLabelRow 是一条标注的读写投影。字段名即列名，store 直接映射。
+//
+// 没有删除标记、没有 Dom/SectionCode/fa_id 冗余列：域与切片维度经
+// mechops_alert_scope 得到，冗余会让"资源改域后两边不一致"成为新 bug。
+type AlertLabelRow struct {
+	ID                 uint64    `json:"id"`
+	IncidentID         uint64    `json:"incident_id"`
+	IsTrue             string    `json:"is_true"`
+	RootCauseConfirmed string    `json:"root_cause_confirmed"`
+	Rework             string    `json:"rework"`
+	Note               string    `json:"note"`
+	LabeledBy          uint64    `json:"labeled_by"`
+	LabeledAt          time.Time `json:"labeled_at"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// LabelAnswer 是关单三问的作答。三问都必须有值：**不允许部分作答** ——
+// 一条只答了"是否返修"的标注在评测集里是废数据，而且会让误报率的分母出现
+// "有标注但没答案"的第三种状态。
+type LabelAnswer struct {
+	IsTrue             string `json:"is_true"`              // true | false | unknown
+	RootCauseConfirmed string `json:"root_cause_confirmed"` // confirmed | suspected | unknown
+	Rework             string `json:"rework"`               // yes | no
+	Note               string `json:"note"`
+}
+
+// LabelRateQuery 是标注率的过滤集。Domains 为空 = 不限（fail-closed 由 biz 层
+// 的 domFilter 给出 [""] 表达，与 ScanShadow / NoiseRows 同口径）。
+type LabelRateQuery struct {
+	From        time.Time
+	To          time.Time
+	Domains     []string
+	SectionCode string // "" = 不限
+	ScopeType   string // "" = 全部；resource / fa / unknown
+}
+
+// LabelRateRow 是一个 scope_type 的统计行。
+//
+// 答案用 SUM(CASE WHEN ...) 一次出：分两次查询（分母一次、分布一次）会给出
+// 可以互相矛盾的快照，一条 SQL 不会。
+//
+// 四个"诚实披露"计数与分母同源（同一条 SQL、同一个快照），理由见设计 §1.3：
+//   - Gated / GatedLabeled：门禁真的会拦的那部分（有 closed 工单）
+//   - Unprojected：没有 mechops_alert_scope 行的已关闭 incident（PROJECT 积压）
+//   - DataGap：status='resolved' 但 resolved_at IS NULL（恢复路径漏写时间，
+//     这些行**永远进不了分母**，所以必须单独报；=0 才说明分母可信）
+type LabelRateRow struct {
+	ScopeType     string // COALESCE(NULLIF(i.scope_type,''),'unknown')
+	Resolved      int    // 分母（窗口内已关闭）
+	Labeled       int    // 分子
+	Gated         int    // 其中"有 closed 工单"的
+	GatedLabeled  int    // 其中"有 closed 工单且已标注"的
+	IsTrueTrue    int
+	IsTrueFalse   int
+	IsTrueUnknown int
+	RootConfirmed int
+	RootSuspected int
+	RootUnknown   int
+	ReworkYes     int
+	ReworkNo      int
+	Unprojected   int
+	DataGap       int
+}
+
+// Rate 返回这一行的标注率；resolved == 0 时返回 nil（**不是 0**）。
+func (r LabelRateRow) Rate() *float64 { return labelRatio(r.Labeled, r.Resolved) }
+
+// LabelExportQuery 是评测集导出的过滤集。窗口按 labeled_at。
+type LabelExportQuery struct {
+	From        time.Time
+	To          time.Time
+	Domains     []string
+	SectionCode string
+	FaID        uint64 // 0 = 不限
+	ScopeType   string // "" = 全部
+	Limit       int    // 0 → LabelExportMaxRows
+}
+
+// LabelExportRow 是评测集的一行（一条标注一行，26 列取自它）。
+//
+// ResolvedAt / FaID 用零值表达"没有"：fa_id 的 0 与自增 id 不冲突（0 从不是
+// 合法主键），而导出单元格留空即可 —— 写 "NULL" 字面量会让 pandas 读成字符串、
+// 让 isna() 失效。
+type LabelExportRow struct {
+	LabelID            uint64
+	IncidentID         uint64
+	IsTrue             string
+	RootCauseConfirmed string
+	Rework             string
+	Note               string
+	LabeledBy          uint64
+	LabeledAt          time.Time
+	ScopeType          string
+	RuleKey            string
+	RuleName           string
+	Severity           string
+	LevelCode          string
+	FaID               uint64
+	FaCode             string
+	FaultFamily        string
+	SectionCode        string
+	Dom                string
+	PrimaryResourceID  uint64
+	ResourceCode       string
+	FirstFiredAt       time.Time
+	// ResolvedAt 是指针：**告警可以没恢复就被标注**（标完再去关单是正常流程），
+	// 此时 resolved_at 是 NULL。用 time.Time 接 NULL 会让整份导出报
+	// "converting NULL to time.Time is unsupported"。
+	ResolvedAt *time.Time
+	EventCount uint64
+	Title      string
+	LabelsJSON string
+}
+
+// FPCounts 是一个规则的三态计数。分母 = TrueCount + FalseCount，
+// **UnknownCount 不进分母**（设计 §1.3）：无法判断既不是误报也不是真故障。
+type FPCounts struct {
+	TrueCount    int
+	FalseCount   int
+	UnknownCount int
+}
+
+// labelRatio 是"有空样本 → nil，否则 n/d"的唯一实现。
+//
+// 返回 nil 而不是 0：0 会被读成"一条都没标"，而真相是"没有样本"（同 T-18
+// 对 fa_scoped_ratio 的处理）。
+func labelRatio(n, d int) *float64 {
+	if d <= 0 {
+		return nil
+	}
+	v := float64(n) / float64(d)
+	return &v
+}
+
+// BackfillResult 是一轮存量补写的计数（T-04 验收 ②：补写批次的计数要能看见）。
+type BackfillResult struct {
+	// Scanned 是本轮扫到的 fa_id IS NULL 行数。
+	Scanned int
+	// Attributed 是反查命中、准备写入的行数。
+	Attributed int
+	// Unattributed 是反查没命中的行数（**不写 NULL**：它们本来就是 NULL，
+	// 再写一次是无意义的写放大，且会抹掉将来可能算出的归属）。
+	Unattributed int
+	// Updated 是实际被 UPDATE 命中的行数（WHERE fa_id IS NULL 的行数）。
+	Updated int
+}
+
+// IncidentUpsert is one hit of the evaluator for a single dedupe_key.
+type IncidentUpsert struct {
+	DedupeKey   string
+	RuleKey     string
+	RuleName    string
+	Severity    string
+	LevelCode   string
+	ResourceID  uint64
+	Title       string
+	Summary     string
+	LabelsJSON  string
+	Annotations string
+	RunbookURL  string
+	FiredAt     time.Time
+	// FaScope 是「这条告警归属哪个功能体、哪种故障族」的写入意图（T-18）。
+	FaScope FaAttribution
+}
+
+// FaAttribution 是 fa_id / fault_family 两列的写入意图，三态而不是两个字段。
+//
+// 为什么不用 (*uint64 + string) 两个平铺字段：它们无法区分
+//
+//	① 归属 = NULL（设备不属于任何活跃 FA，要让"移出 FA"能自愈回 NULL）
+//	② 本拍不知道（反查失败，必须**保留旧值**）
+//
+// 把 ① 当 ② 会让"移出 FA"的设备永远留着旧 fa_id；把 ② 当 ① 会把好数据洗成
+// NULL（一次 fa_members 抖动就抹掉一批正确归属）。
+type FaAttribution struct {
+	// Resolved 为 false 表示本拍反查失败：两列都**不写**，保留旧值。
+	// 告警照常写入 —— 一次 fa_members 抖动不该让 50 条真告警消失。
+	Resolved bool
+	// FaID 为 nil（且 Resolved）表示该资源不属于任何活跃功能体 → 写 NULL。
+	FaID *uint64
+	// Family 在 Resolved 时必写；未命中映射写 "other"，**绝不写空串**
+	// （空串的语义是"未归类"，只允许由 DDL 默认值产生）。
+	Family string
+}
+
+// IncidentWrite is the post-upsert state of one dedupe_key, telling the
+// evaluator whether a firing / reopened event must be written.
+type IncidentWrite struct {
+	Row      *IncidentRow
+	Created  bool
+	Reopened bool
+}
+
+// IncidentRow is the read/write projection of alert_incidents that the
+// mechops domain cares about.
+type IncidentRow struct {
+	ID              uint64     `json:"id"`
+	RuleID          *uint64    `json:"rule_id,omitempty"`
+	Title           string     `json:"title"`
+	Rule            string     `json:"rule"`
+	RuleName        string     `json:"rule_name"`
+	Severity        string     `json:"severity"`
+	Status          string     `json:"status"`
+	Summary         string     `json:"summary"`
+	Description     string     `json:"description"`
+	DedupeKey       string     `json:"dedupe_key"`
+	LabelsJSON      string     `json:"labels_json"`
+	AnnotationsJSON string     `json:"annotations_json"`
+	RunbookURL      string     `json:"runbook_url"`
+	EventCount      uint64     `json:"event_count"`
+	FirstFiredAt    time.Time  `json:"first_fired_at"`
+	LastFiredAt     time.Time  `json:"last_fired_at"`
+	LastNotifiedAt  *time.Time `json:"last_notified_at,omitempty"`
+	SilencedUntil   *time.Time `json:"silenced_until,omitempty"`
+	AckAt           *time.Time `json:"acknowledged_at,omitempty"`
+	AckBy           *uint64    `json:"acknowledged_by,omitempty"`
+	ResolvedAt      *time.Time `json:"resolved_at,omitempty"`
+	ResolvedBy      *uint64    `json:"resolved_by,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	// FaID 是 alert_incidents.fa_id 的投影（T-18）。**nil = 无法归属到功能体**，
+	// 与 0 不是一回事：0 是合法自增 id。注意与 ShadowRow.FaID 的区别 —— 后者是
+	// SQL 里 COALESCE 过的 uint64（0 = 无归属），因为报表要拿它当分组键。
+	FaID *uint64 `json:"fa_id,omitempty"`
+	// FaultFamily 是故障族的投影（T-18）。空串 = 未归类（存量行），新代码
+	// 永不写空串；取值集合见 fault_family.go。
+	FaultFamily string `json:"fault_family,omitempty"`
+	// ScopeType 是 alert_incidents.scope_type 的投影（T-18 正式版）。
+	// "fa" = 本行是一条**症状**（功能体级聚合），其余取值（"resource" / ""）
+	// = 设备级告警。它是读侧隔离的唯一判据，所以必须能被调用方看到：任何
+	// 以 scope='mechops' 为前提的统计都要据此排除症状。
+	ScopeType string `json:"scope_type,omitempty"`
+	// ParentID 是 alert_incidents.parent_id 的投影（T-18 正式版的第 3 列）。
+	// 非 nil = 本行是一条**证据行**，指向它被并进的症状；nil = 普通设备告警
+	// 或症状行自己。
+	//
+	// ⚠️ 这个字段进了 `/alerts` 的响应体，是**只增字段**（向后兼容），但要在
+	// PR 描述里点名：前端若按"未知字段报错"解析会挂（现有前端不会）。
+	ParentID *uint64 `json:"parent_id,omitempty"`
+}
+
+// IncidentQuery is the whitelisted filter set of GET /alerts. Domain
+// filtering is an INNER JOIN on mechops_alert_scope (fail-closed).
+type IncidentQuery struct {
+	Page
+	Domains      []string
+	LevelCode    string
+	Status       string
+	SectionCode  string
+	ResourceType string
+	From         *time.Time
+	To           *time.Time
+	// ParentID 是可选的"只看某个症状的证据行"过滤（T-18 正式版）。
+	// 0 = 不加谓词 —— **列表默认行为与改动前完全一致**（决策 D-2：默认隐藏证据
+	// 行会让子告警在 UI 里彻底不可达，因为本期不改前端、没有"展开证据"的入口）。
+	ParentID uint64
+	// ResourceID 是可选的"只看这台设备上的告警"过滤（T-31）。
+	//
+	// 0 = 不加谓词（列表默认行为一字不变）。它走 mechops_alert_scope 的
+	// primary_resource_id（idx_scope_res），**不是** labels_json 里的
+	// resource_id：labels 是 text 列，拿它做谓词等于全表扫 + 每行反序列化。
+	//
+	// 为什么必须加这个字段（而不是让调用方先取全表再过滤）：影响面/根因要问的
+	// "这些设备上现在响的是哪几条"是一个**按 id 集合**的问题，取回全路段再在
+	// Go 里过滤会把一条本该 1 次索引查询的路径变成 N 行搬运。
+	ResourceID uint64
+}
+
+// IncidentStatePatch carries the mutable incident columns for ack / silence /
+// resolve / escalate.
+type IncidentStatePatch struct {
+	Status        *string
+	AckAt         *time.Time
+	AckBy         *uint64
+	ResolvedAt    *time.Time
+	ResolvedBy    *uint64
+	SilencedUntil *time.Time
+	LastNotified  *time.Time
+}
+
+// AlertEventRow projects the alert_events columns used by the mechops UI.
+type AlertEventRow struct {
+	ID          uint64    `json:"id"`
+	IncidentID  uint64    `json:"incident_id"`
+	EventType   string    `json:"event_type"`
+	StatusAfter string    `json:"status_after"`
+	Severity    string    `json:"severity"`
+	Title       string    `json:"title"`
+	Message     string    `json:"message"`
+	ActorType   string    `json:"actor_type"`
+	ActorID     *uint64   `json:"actor_id,omitempty"`
+	Reason      string    `json:"reason"`
+	OccurredAt  time.Time `json:"occurred_at"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// SilenceRow projects alert_silences. DeviceID is always nil for mechops:
+// matching is by rule + matchers_json.resource_id.
+type SilenceRow struct {
+	ID           uint64    `json:"id"`
+	Name         string    `json:"name"`
+	Rule         string    `json:"rule"`
+	Status       string    `json:"status"`
+	MatchersJSON string    `json:"matchers_json"`
+	Reason       string    `json:"reason"`
+	CreatedBy    *uint64   `json:"created_by,omitempty"`
+	StartsAt     time.Time `json:"starts_at"`
+	EndsAt       time.Time `json:"ends_at"`
+}
+
+// DeliveryRow projects notification_deliveries for the alert detail drawer.
+type DeliveryRow struct {
+	ID           uint64     `json:"id"`
+	IncidentID   *uint64    `json:"incident_id,omitempty"`
+	ChannelID    uint64     `json:"channel_id"`
+	Status       string     `json:"status"`
+	AttemptCount uint32     `json:"attempt_count"`
+	ErrorMessage string     `json:"error_message"`
+	SentAt       *time.Time `json:"sent_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+}
+
+// ---------------------------------------------------------------------------
+// T-31 根因候选 Top-5（FR-402）：读模型与知识端口
+// ---------------------------------------------------------------------------
+
+// FaultHistoryQuery 是"同轴历史"的过滤集。
+//
+// RuleKey 与 FaultFamily **互斥**（二选一，由调用方按锚点形态决定）：设备告警
+// 锚点查同码，症状锚点查同族。两个都填只有一种合法语义（"同码且同族"），本域
+// 从不这么用，实现也不必特判。
+type FaultHistoryQuery struct {
+	// ResourceIDs 是参与聚合的设备集合（非空；空集合实现直接返回空）。
+	ResourceIDs []uint64
+	// RuleKey 是 alert_incidents.rule 的**原值**（含 mechops_ 前缀）。
+	RuleKey string
+	// FaultFamily 是 6 值闭集之一（族轴时用）。
+	FaultFamily string
+	// Domains 由 biz 层用 domFilter 填：空集合的非超管是 [""]，表达
+	// "什么都看不见"（fail-closed，与 NoiseRows / ScanShadow 同口径）。
+	// nil 才表示"不限"。
+	Domains []string
+	// Window 是回望时长（now-window 为下界）。**时长**而不是日期：不做日切。
+	Window time.Duration
+}
+
+// FaultHistoryRow 是一台设备的同轴历史聚合（一行一台设备）。
+//
+// Active 与 ActiveIncidentBrief 的关系必须说清：两者都表达"还在响"，但
+// Active 是**窗口内**的计数（用于 active_same 因子与标题文案），Briefs 是
+// **当前列表**（用于出处与 topology_only 判定）。它们是两个不同的问题
+// （"这台设备这段时间响过几次" vs "现在响的是哪几条"），不要互相替代。
+type FaultHistoryRow struct {
+	ResourceID uint64
+	// RuleKey / FaultFamily 是这一组证据的键：码轴下等价于查询的 RuleKey，
+	// 族轴下是该族内出现过的 rule 的字典序最大值（只用于展示，不用于匹配）。
+	RuleKey       string
+	FaultFamily   string
+	Total         int
+	Resolved      int
+	Active        int
+	MaxEventCount uint64
+	// LastFiredAt 是窗口内最近一次触发时间；零值 = 没有记录（Total 必为 0）。
+	LastFiredAt time.Time
+}
+
+// ActiveIncidentBrief 是一条**当前未恢复**的告警简报（上限见调用方）。
+//
+// FaultCode 不在这里填：store 只搬 rule 原文，归一留给 biz 的 FaultCodeOfRule
+// —— 一个方向一个函数，避免两处各自 TrimPrefix 拼出两套 code。
+type ActiveIncidentBrief struct {
+	ID           uint64
+	ResourceID   uint64
+	Rule         string
+	LevelCode    string
+	Status       string
+	FaultFamily  string
+	Title        string
+	FirstFiredAt time.Time
+}
+
+// RootCauseKnowledgePort 是 T-44/T-45 知识库的消费方端口。
+//
+// 本期**恒为 nil**：mechops_knowledge_* 表在 S3（T-44）才落地，此刻建表会
+// 破坏"表数 27 不变"。nil 不是"没做完"，是"实现后置"——契约已经在这里，
+// T-44 落地时只需要在 cmd/ongrid/bootstrap_mechops.go 里把 Options.Knowledge
+// 接到真实实现上（一行），root_cause_uc.go 一个字符不用改。
+//
+// 为什么不像 InvestigatorPort 那样直接复用：Investigator 回答的是"这条告警
+// **已经**被 AI 调查成了什么"（一条既成事实的字符串），本端口回答的是
+// "这类故障**可能**有哪些原因"（一组带相关性的候选）。两者的返回形状、缓存
+// 生命周期与失败语义都不同（前者 ErrNotFound 表示"还没调查"，后者空列表表示
+// "知识库没命中"，都不是错误）。
+type RootCauseKnowledgePort interface {
+	// SuggestRootCauses 返回与本次故障相关的知识候选。空切片 + nil error
+	// 表示"没有命中"，**不是错误**；返回 error 只表示"查不了"（此时用例
+	// 降级到下一级并记 degraded 原因，绝不因此中断整个诊断）。
+	SuggestRootCauses(ctx context.Context, q RootCauseKnowledgeQuery) ([]KnowledgeCandidate, error)
+}
+
+// RootCauseKnowledgeQuery 是检索意图。字段故意全部是"已有的事实"：
+// 知识侧不需要回查任何表就能检索。
+type RootCauseKnowledgeQuery struct {
+	IncidentID uint64
+	// FaultCode 可能为空（症状锚点 / 码解析失败）。
+	FaultCode string
+	// FaultFamily 可能为空（存量行）；非空时由 FaultFamilyOfTemplate 保证是
+	// 6 值之一。
+	FaultFamily  string
+	ResourceType string
+	// Keyword 是 incident.title 的**原文**，不做分词、不做同义扩展
+	// （那些属于 T-45 的实现自由）。传原文而不是空串，是为了让 T-44 落地时
+	// 不必回头改本域的用例（设计与"root_cause_uc.go 一个字符不用改"配套）。
+	Keyword string
+	Limit   int
+}
+
+// KnowledgeCandidate 是知识侧的一条候选。
+//
+// ResourceID 为 0 表示"这条知识不绑定具体设备"（绝大多数条目都是这样），
+// 此时用例层为它单独占一行，Title 里带上适用资源类型。为 0 **不是缺陷**：
+// 知识条目天然是"类型级"的，而 Top-5 允许一行"类型级建议"。
+type KnowledgeCandidate struct {
+	EntryCode    string // mechops_knowledge_entries.entry_code（T-44）
+	Title        string
+	FaultCode    string
+	FaultFamily  string
+	ResourceType string
+	// Score 是检索侧的相关性，**整数 0..100**（不用 float：贡献值必须严格
+	// 可加，浮点累加不可能保证 Σ == score）。
+	Score int
+	// Citation 是可点击引用（T-45 的 entry_code + 段落锚）。
+	Citation string
+	// ResourceID 非 0 时与该设备的既有候选**合并**成一行（见 mergeKnowledge）。
+	ResourceID uint64
+}
+
+// OrderRepo owns mechops_work_orders / mechops_work_order_events.
+type OrderRepo interface {
+	CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
+	GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error)
+	// GetOrderByClientOpID 按现场端幂等键取单（T-27）。找不到返回 not-found，
+	// 调用方据此决定"新建"还是"重放"。
+	GetOrderByClientOpID(ctx context.Context, opID string) (*mechops.WorkOrder, error)
+	// AppendOrderEvent 只追加一条事件，不碰工单行。离线补传命中一张已关闭的
+	// 单时用它留补充记录——用 UpdateOrder 会把整行重写一遍，可能覆盖别人
+	// 在这期间改过的状态。
+	AppendOrderEvent(ctx context.Context, ev *mechops.WorkOrderEvent) error
+	// ListOrders 用结构化查询而不是六个位置参数：F 的 assignee 谓词是**可选**的，
+	// 位置参数里塞一个"0 表示不过滤"的 uint64 比名字更难读（也更容易传错位）。
+	ListOrders(ctx context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error)
+	UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
+	ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error)
+
+	// ---- T-30 四列成本与 SLA 派生 ----
+
+	// UpdateOrderCost 写一次成本补录：三列输入 +（首次写入时）两列费率快照，
+	// 并把留痕事件放在**同一个事务**里。
+	//
+	// ⚠️ 它必须与 UpdateOrder 分开，**绝不能**把成本列塞进 UpdateOrder 的
+	// Select 白名单：状态流转是"读整行 → 改状态 → 写回"，若成本列也在白名单
+	// 里，一次并发的状态流转就会用内存里的旧值覆盖刚写入的成本，而且不报错
+	// （T-18 §2.3 拒绝"把症状关联写进 labels_json"是同一类坑）。
+	UpdateOrderCost(ctx context.Context, w OrderCostWrite, ev *mechops.WorkOrderEvent) error
+
+	// ListOrdersForSLAScan 取"已被承诺过时限、尚未升级、仍在途、且已超时"
+	// 的工单，按 sla_due_at 升序（最老的先处理）。
+	//
+	// 谓词集合写死在实现里，三道闸缺一不可：
+	//
+	//	sla_escalated_at IS NULL                          ← 幂等主闸
+	//	status IN (pending, assigned, processing)          ← 仍在途
+	//	sla_due_at IS NOT NULL AND sla_due_at < now        ← 确已超时
+	//
+	// 第二道闸是"推回 processing 后不二次升级"之外的另一半保证：已经
+	// resolved / closed / cancelled 的单即使超时也不该升级（违规要记，升级
+	// 不必）。第一条谓词走 idx_order_sla。
+	ListOrdersForSLAScan(ctx context.Context, now time.Time, limit int) ([]*SLAHistoryRow, error)
+
+	// CostSummary 按 level_code 分组返回窗口内的聚合原料（计数 + 四列分项之和）。
+	//
+	// 返回的是**可加的原料**而不是已经算好的平均值：合并与除法在 biz 侧做
+	// （mergeCostSummaryRows / costAverage），这样"分母为 0 → null"这条规则
+	// 只有一处实现，且不需要第二次 SQL。
+	//
+	// 乘法（labor_minutes × labor_rate_cent）**必须在 SQL 里做**，乘的是行上的
+	// 快照费率 —— 这正是"成本不能塞 props_json"的第一条理由：JSON 里的值进
+	// 不了 SUM。
+	CostSummary(ctx context.Context, q CostSummaryQuery) ([]CostSummaryAggRow, error)
+}
+
+// OrderCostWrite 是一次成本补录的写入意图。
+//
+// 三个成本字段用指针表达"本次不动这一列"；两列费率快照用**值**表达，因为它们
+// 不是"改不改"，而是"要不要在快照为空时冻结成这个值"（write-once，由
+// `COALESCE(col, ?)` 保证，不用"先读再判断"——那有并发窗口）。
+//
+// 快照为 nil 表示"本次不需要冻结"（行上已有快照，或费率读取失败且调用方已经
+// 决定不写）。
+type OrderCostWrite struct {
+	OrderID              uint64
+	LaborMinutes         *int
+	PartsCostCent        *int64
+	ContractorCostCent   *int64
+	LaborRateCent        *int64
+	DowntimeLossRateCent *int64
+}
+
+// SLAHistoryRow 是 SLA 扫描的一行投影（字段名即用途）。
+//
+// 只带扫描与事件留痕需要的列：worker 拿到 id 之后会**重新读整行**再升级，
+// 因为"扫描到写库之间"状态可能已经变了，用扫描时的快照写回会覆盖别人的改动。
+type SLAHistoryRow struct {
+	ID         uint64     `json:"id"`
+	LevelCode  string     `json:"level_code"`
+	Status     string     `json:"status"`
+	SLAMinutes *int       `json:"sla_minutes"`
+	SLADueAt   *time.Time `json:"sla_due_at"`
+}
+
+// CostSummaryQuery 是 GET /orders/cost-summary 的过滤集。
+//
+// 窗口按 `closed_at` 半开 [From, To)，默认近 30 天。**不做日切**：域内既有
+// 时间比较一律用瞬时时刻，引入第五种时间口径会让"这个 30 天到底是哪 30 天"
+// 变成需要争论的问题。
+type CostSummaryQuery struct {
+	From time.Time
+	To   time.Time
+	// Domains 为 nil 表示不限。**空切片不等于不限**：fail-closed 由 biz 层用
+	// domFilter 给出 `[""]` 表达（与 NoiseRows / ScanShadow 同口径）。
+	Domains []string
+}
+
+// CostSummaryAggRow 是 store 层的一行聚合结果（SQL 已算完 SUM）。
+//
+// 与 biz 的 CostSummaryRow 分开是刻意的：这一层只有"可加的原料"，没有平均值；
+// 平均值是"最后一步才能算"的东西，把它漏到 store 会让"分母为 0 → null"这条
+// 规则出现第二处实现。
+type CostSummaryAggRow struct {
+	LevelCode          string
+	OrdersTotal        int
+	OrdersClosed       int
+	OrdersCostComplete int
+	OrdersCostPending  int
+	OrdersRateMissing  int
+	SumCompleteCent    int64
+	SumKnownCent       int64
+	LaborCent          int64
+	PartsCent          int64
+	ContractorCent     int64
+	DowntimeCent       int64
+}
+
+// SpareRepo owns the four spare-part tables (T-55 reads; T-36/T-37 write the
+// master data and the per-location quantities).
+//
+// 为什么 report 的读模型也定义在消费方（这里）而不是从 model 包 import：
+// 报表行是 (备件 × 中心 × 月份) 的**连接结果**，它同时携带领用汇总和备件
+// 主数据的展示列（part_code / name / unit）。把它建模成 mechops.SpareForecast
+// 会逼着 store 再查一次主数据，或者让 biz 自己拼两次；一个专用的只读结构
+// 是这类"报表投影"的既有做法（见 QualitySnapshotRow / IncidentRow）。
+type SpareRepo interface {
+	// GetPart 校验备件存在（RecordPartIssue）。缺失 → errs.ErrNotFound。
+	GetPart(ctx context.Context, id uint64) (*mechops.SparePart, error)
+	// GetLocation 校验库位存在。缺失 → errs.ErrNotFound。
+	GetLocation(ctx context.Context, id uint64) (*mechops.StockLocation, error)
+	// ListPartIssuedEvents 按 id 游标取一个 UTC 半开区间内的 part_issued 事件。
+	//
+	// section_code 来自 LEFT JOIN mechops_work_orders：领用发生在某张工单上，
+	// 工单已有该列且由派单侧维护，事件 payload 只带 {spare_part_id, qty,
+	// location_id}。**不从 stock_locations.section_code 取** —— 跨库位调拨会让
+	// 同一笔领用出现两个中心口径。**不排除软删工单**：领用是已发生的事实，
+	// 工单事后被删不该让上个月的数字自己变小。
+	ListPartIssuedEvents(ctx context.Context, from, to time.Time, afterID uint64, limit int) ([]PartIssueEvent, error)
+	// ForecastHistory 返回滚动窗口内每个 key 已有的 period_month → samples_months。
+	// period_month 是 CHAR(7)，字符串比较即时间序，不用任何方言日期函数。
+	ForecastHistory(ctx context.Context, partIDs []uint64, windowStart string) (ForecastHistoryMap, error)
+	// UpsertForecasts 按 (spare_part_id, section_code, period_month, delete_marker)
+	// 批量 upsert。**DoUpdates 白名单刻意不含 forecast_qty / method / confidence**：
+	// 本期它们恒 NULL，但二期 FR-606 回填之后，月度聚合重跑若把那三列一起写进
+	// ON DUPLICATE KEY UPDATE，会把已经算好的预测值抹回 NULL，而且不报错。
+	UpsertForecasts(ctx context.Context, rows []*mechops.SpareForecast) error
+	// ListForecasts 返回基线报表行 + 命中总数（总数用来算 truncated，
+	// 不静默丢数据，做法同 ListScreenSites 的 "showing N of M"）。
+	ListForecasts(ctx context.Context, q ForecastQuery) ([]SpareForecastRow, int64, error)
+	// CountForecastMonths 是「第 N/12 月」里的 N：COUNT(DISTINCT period_month)。
+	// 空表返回 0 且 err == nil（这是验收要求）。
+	CountForecastMonths(ctx context.Context, sectionCode string) (int, error)
+}
+
+// PartIssueEvent is the projection of one part_issued work-order event.
+//
+// 只搬消费方真正要的五个字段：payload_json 保持原样（解析在 Go 侧做，
+// 见 spare_uc.go 的说明），section_code 是工单的（不是 payload 里的）。
+type PartIssueEvent struct {
+	EventID     uint64    `gorm:"column:event_id" json:"event_id"`
+	OrderID     uint64    `gorm:"column:order_id" json:"order_id"`
+	SectionCode string    `gorm:"column:section_code" json:"section_code"`
+	PayloadJSON string    `gorm:"column:payload_json" json:"payload_json"`
+	CreatedAt   time.Time `gorm:"column:created_at" json:"created_at"`
+}
+
+// ForecastKey is the business key of one consumption series: (备件, 中心).
+// 两个基础字段，天然可比较，可以直接当 map 键。
+//
+// SectionCode 为空串是**一个事实**（这批领用无法归属到中心），不是"synthetic
+// 全域行"。全域数字由读侧对事实行求和得到，表里任何一行都是事实行，
+// 因此任何 SUM 都不可能重复计数。
+type ForecastKey struct {
+	SparePartID uint64
+	SectionCode string
+}
+
+// ForecastHistoryMap is ForecastKey → (period_month → samples_months)。
+type ForecastHistoryMap map[ForecastKey]map[string]int
+
+// SpareForecastRow is one report row: 备件 × 中心 × 月份 + 备件展示列。
+type SpareForecastRow struct {
+	SparePartID   uint64    `json:"spare_part_id"`
+	PartCode      string    `json:"part_code"`
+	PartName      string    `json:"part_name"`
+	Unit          string    `json:"unit"`
+	SectionCode   string    `json:"section_code"`
+	PeriodMonth   string    `json:"period_month"`
+	ActualQty     int       `json:"actual_qty"`
+	ForecastQty   *int      `json:"forecast_qty"`
+	Method        string    `json:"method"`
+	Confidence    *float64  `json:"confidence"`
+	SamplesMonths uint8     `json:"samples_months"`
+	ComputedAt    time.Time `json:"computed_at"`
+}
+
+// ForecastQuery is the whitelisted filter set of GET /spare-forecasts.
+//
+// SectionCode 空 = 全域（所有中心行 + 未归属行一起返回）；它不是"取那条空串
+// 行"，读侧没有任何派生行可取。
+type ForecastQuery struct {
+	SectionCode string
+	PartID      uint64
+	FromPeriod  string // YYYY-MM，含；空 = 不限
+	ToPeriod    string // YYYY-MM，含；空 = 不限
+	Limit       int    // 0 → 2000
+}
+
+// ViewRepo owns mechops_view_templates.
+type ViewRepo interface {
+	CreateView(ctx context.Context, v *mechops.ViewTemplate) error
+	UpdateView(ctx context.Context, v *mechops.ViewTemplate) error
+	GetView(ctx context.Context, id uint64) (*mechops.ViewTemplate, error)
+	GetViewByCode(ctx context.Context, code string) (*mechops.ViewTemplate, error)
+	ListViews(ctx context.Context, scope, resourceType string) ([]*mechops.ViewTemplate, int64, error)
+}
+
+// AuditRow is the read model of mechops-related audit entries.
+type AuditRow struct {
+	ID           uint64    `json:"id"`
+	OccurredAt   time.Time `json:"occurred_at"`
+	UserEmail    string    `json:"user_email"`
+	Action       string    `json:"action"`
+	ResourceType string    `json:"resource_type"`
+	ResourceID   string    `json:"resource_id"`
+	Status       string    `json:"status"`
+	Dom          string    `json:"dom"`
+	Trace        string    `json:"trace"`
+}
+
+// AuditQuery is the filter set of GET /audit.
+type AuditQuery struct {
+	Page
+	Domains []string
+	ActorID *uint64
+	Obj     string
+	From    *time.Time
+	To      *time.Time
+}
+
+// AuditPort is a mechops-owned read-only query over audit_logs. The existing
+// audit module is not modified (HLD 11.2).
+type AuditPort interface {
+	ListInDomain(ctx context.Context, q AuditQuery) ([]*AuditRow, int64, error)
+	ListByResource(ctx context.Context, resourceID uint64, domains []string, from, to *time.Time) ([]*AuditRow, int64, error)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-BC ports (adapters in cmd/ongrid/bootstrap_mechops.go)
+// ---------------------------------------------------------------------------
+
+// IAMDomainPort resolves the casbin dom set visible to a subject.
+type IAMDomainPort interface {
+	DomainsOf(ctx context.Context, userID uint64) ([]string, error)
+	Allow(ctx context.Context, userID uint64, dom, obj, act string) (bool, error)
+	Domains() ([]string, error)
+}
+
+// EdgeDevicePort answers whether an edge is a host-bound agent (S-9). A
+// collection spec may only be dispatched to a host-bound edge: gateway / tunnel
+// edges have no collector runtime, so a dispatch there silently never collects.
+// Implemented by the devices module in cmd/ongrid/bootstrap_mechops.go.
+type EdgeDevicePort interface {
+	IsHostBound(ctx context.Context, edgeID uint64) (bool, error)
+}
+
+// CredentialPort resolves one credential_ref into the sealed payload that is
+// shipped to the Edge (D-4 凭据链路). The implementation seals with the
+// manager's at-rest key, so what crosses the tunnel — and what the Edge writes
+// under /var/lib/ongrid-edge/secrets/mechops — is never plaintext.
+//
+// The domain only ever passes the returned string through; it never logs or
+// echoes it (凭据不明文).
+type CredentialPort interface {
+	Seal(ctx context.Context, ref string) (payload string, err error)
+}
+
+// InvestigatorPort exposes the alert domain's AI investigation report for one
+// incident (D-14). Implemented by data/alert/store.InvestigationRepo in cmd.
+//
+// The three-key investigation payload of GET /diagnosis/investigation/{id} is
+// defined here rather than imported from biz/alert so the two domains stay
+// decoupled (consumer-defined interface).
+type InvestigatorPort interface {
+	Report(ctx context.Context, incidentID uint64) (*InvestigationReport, error)
+}
+
+// InvestigationReport is the subset of the alert investigation report the
+// mechops diagnosis view needs. Missing report → (nil, errs.ErrNotFound).
+type InvestigationReport struct {
+	Status       string
+	RootCause    string
+	EvidenceJSON string
+	FindingsMD   string
+	Confidence   float64
+}
+
+// EdgeHealthPort reads the last-reported runtime health of one edge's plugins
+// (S-14). Implemented by biz/edge.Usecase in cmd/ongrid/bootstrap_mechops.go.
+type EdgeHealthPort interface {
+	// BufferHealth returns the mechops plugin's ring-buffer depth and whether
+	// it has ever evicted samples. ok=false means "edge has not reported yet".
+	BufferHealth(ctx context.Context, edgeID uint64) (depth int, overflow bool, ok bool, err error)
+}
+
+// SettingsPort 是 system_settings 的消费方端口（T-30 成本费率）。
+//
+// 形状刻意与 biz/setting.Service.Get 一致：`found=false` 表示"没有这一行"，
+// 而 `err != nil` 表示"查不了"。**两者必须分开**：前者该让运维去配置
+// （409 mechops.cost_rate_missing），后者必须原样上抛成 500 —— 把数据库故障
+// 伪装成"未配置"会让运维改一遍配置而问题仍在（与 T-31「查不了 ≠ 没命中」
+// 同一条纪律）。
+//
+// 为什么成本用例只经由这个端口读配置，而不是直接读整张 system_settings：
+// 本域只需要两个标量，两个标量不值得一个通用 KV 依赖。
+type SettingsPort interface {
+	Get(ctx context.Context, category, key string) (value string, found bool, err error)
+}
+
+// MetricWriterPort is the metric-writing seam (D-1). Today the only writer is
+// the self-observability counter for collection-round overruns; it exists as a
+// port rather than a direct prometheus import so tests (#36 / #62) can assert
+// what production would publish without a real registry.
+type MetricWriterPort interface {
+	IncCollectRoundOverrun(protocol string)
+	// D-4 credential chain counters (all bounded: no per-target labels).
+	IncCredentialWriteCall(phase string) // phase = configure|apply
+	IncCredentialTargets(n int)          // targets carrying a credential slot
+	IncCredentialApplied(n int)          // slots the Edge accepted
+	IncCredentialFailed()                // resolve / staging failures
+	// IncHistoryPruned records status-history rows removed by one retention
+	// batch (#67). Exactly one cleanup metric — batch duration is derivable
+	// from the log line, a second counter would be redundant.
+	IncHistoryPruned(n int64)
+}
+
+// ScopePort resolves the caller's authorization scope. Production wires the
+// service layer's tenantctx-based resolver; tests inject a scripted one (#62).
+type ScopePort interface {
+	Scope(ctx context.Context) (Scope, error)
+}
+
+// MetricPort issues PromQL range / instant queries against the cloud Prom.
+type MetricPort interface {
+	QueryRange(ctx context.Context, expr string, from, to time.Time, step time.Duration) ([]MetricSeries, error)
+	Query(ctx context.Context, expr string) ([]MetricSeries, error)
+}
+
+// MetricSeries is a minimal PromQL series projection.
+type MetricSeries struct {
+	Labels map[string]string
+	Values []MetricPoint
+}
+
+// MetricPoint is one timestamp/value pair.
+type MetricPoint struct {
+	Ts    time.Time
+	Value float64
+}
+
+// NotifyPort delivers one incident through the existing notification stack.
+// The adapter composes biz/alert's Inhibitor / Resolver / delivery symbols.
+type NotifyPort interface {
+	Notify(ctx context.Context, n NotifyRequest) (NotifyResult, error)
+}
+
+// NotifyRequest is the rendered message plus routing hints.
+type NotifyRequest struct {
+	IncidentID   uint64
+	RuleKey      string
+	RuleName     string
+	Severity     string
+	LevelCode    string
+	ResourceID   uint64
+	ResourceName string
+	Summary      string
+	Body         string
+	ChannelIDs   []uint64
+	Labels       map[string]string
+}
+
+// NotifyResult reports how many channels accepted the message.
+type NotifyResult struct {
+	Sent          int
+	Failed        int
+	Inhibited     bool
+	InhibitReason string
+}
+
+// EdgeConfigPort pushes collection config / credentials down to one edge.
+type EdgeConfigPort interface {
+	Dispatch(ctx context.Context, edgeID uint64, generation int64, specJSON string) error
+	StageCredentials(ctx context.Context, edgeID uint64, generation int64, secrets map[string]string) error
+}
+
+// TopologyPort walks the existing nodes/relations graph for impact analysis.
+type TopologyPort interface {
+	Impact(ctx context.Context, nodeID uint64, maxDepth int) ([]ImpactNode, error)
+}
+
+// ImpactNode is one affected topology node.
+type ImpactNode struct {
+	NodeID      uint64 `json:"node_id"`
+	NodeType    string `json:"node_type"`
+	Name        string `json:"name"`
+	ResourceID  uint64 `json:"resource_id,omitempty"`
+	SectionCode string `json:"section_code,omitempty"`
+	StakeNumber string `json:"stake_number,omitempty"`
+	Distance    int    `json:"distance"`
+}
+
+// SkillPort executes an EP-6 action skill by key.
+type SkillPort interface {
+	Run(ctx context.Context, skillKey string, params map[string]any, actorID uint64) (map[string]any, error)
+	List(ctx context.Context) ([]SkillInfo, error)
+}
+
+// SkillInfo is one registered action skill.
+type SkillInfo struct {
+	Key         string `json:"key"`
+	Title       string `json:"title"`
+	DangerLevel string `json:"danger_level"`
+	Description string `json:"description"`
+}

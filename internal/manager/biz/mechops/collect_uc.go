@@ -1,0 +1,641 @@
+package mechops
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+// adapterCatalog mirrors the Edge-side Registry (EP-2). Listing it from the
+// manager keeps GET /collect/adapters truthful: one adapter may implement
+// several protocols.
+func adapterCatalog() []mechops.CollectAdapterInfo {
+	return []mechops.CollectAdapterInfo{
+		{Key: "snmp", Protocols: []string{mechops.ProtocolSNMP}},
+		{Key: "icmp", Protocols: []string{mechops.ProtocolICMP}},
+		{Key: "http_probe", Protocols: []string{mechops.ProtocolHTTPProbe}},
+		{Key: "agent_prom", Protocols: []string{mechops.ProtocolAgentProm}},
+		{Key: "modbus_tcp", Protocols: []string{mechops.ProtocolModbusTCP}},
+		{Key: "onvif", Protocols: []string{mechops.ProtocolONVIF}},
+		{Key: "gb28181", Protocols: []string{mechops.ProtocolGB28181}},
+		{Key: "serial_drycontact", Protocols: []string{mechops.ProtocolSerialDryContact}},
+	}
+}
+
+// ListAdapters returns the adapter registry.
+func (s *Service) ListAdapters(_ context.Context) []mechops.CollectAdapterInfo {
+	return adapterCatalog()
+}
+
+// ListCollectProfiles returns the profile page.
+func (s *Service) ListCollectProfiles(ctx context.Context, p Page, resourceType, protocol string) ([]*mechops.CollectProfile, int64, error) {
+	p.Normalize()
+	if protocol != "" && !mechops.IsValidProtocol(protocol) {
+		return nil, 0, invalid("invalid protocol")
+	}
+	return s.dep.Collect.ListProfiles(ctx, p, resourceType, protocol)
+}
+
+// SaveCollectProfile validates and persists a profile template. Short-cycle
+// templates must use timeout_ms <= 3000 and retry_max <= 1 (D-1/FR-201).
+func (s *Service) SaveCollectProfile(ctx context.Context, in *mechops.CollectProfile) (*mechops.CollectProfile, error) {
+	if in.ProfileCode == "" || in.ResourceType == "" || in.Protocol == "" {
+		return nil, invalid("profile_code, resource_type and protocol are required")
+	}
+	if !mechops.IsValidProtocol(in.Protocol) {
+		return nil, invalid("protocol must be one of the 8 benchmark protocols")
+	}
+	if !mechops.ProtocolAllowed(in.ResourceType, in.Protocol) {
+		return nil, invalid("protocol %q is not allowed for type %q", in.Protocol, in.ResourceType)
+	}
+	if in.IntervalSeconds <= 0 {
+		in.IntervalSeconds = s.cfg.DefaultIntervalSeconds
+	}
+	if in.IntervalSeconds < s.cfg.MinIntervalSeconds {
+		return nil, invalid("interval_seconds must be >= %d", s.cfg.MinIntervalSeconds)
+	}
+	if in.TimeoutMS <= 0 {
+		in.TimeoutMS = 3000
+	}
+	if in.RetryMax < 0 {
+		return nil, invalid("retry_max must be >= 0")
+	}
+	if in.IntervalSeconds < 60 && (in.TimeoutMS > 3000 || in.RetryMax > 1) {
+		return nil, invalid("interval_seconds < 60 requires timeout_ms <= 3000 and retry_max <= 1")
+	}
+	in.Enabled = true // D-8: bool zero value == "omitted"; create enables.
+	if in.AdapterKey == "" {
+		in.AdapterKey = in.Protocol
+	}
+	in.SpecJSON = jsonOrEmpty(in.SpecJSON)
+	in.Enabled = true
+	if in.Version <= 0 {
+		in.Version = 1
+	}
+	in.ID = 0
+	if err := s.dep.Collect.CreateProfile(ctx, in); err != nil {
+		return nil, err
+	}
+	return in, nil
+}
+
+// GetCollectProfile returns one collection profile (D-24 before-state read).
+func (s *Service) GetCollectProfile(ctx context.Context, id uint64) (*mechops.CollectProfile, error) {
+	return s.dep.Collect.GetProfile(ctx, id)
+}
+
+// UpdateCollectProfile patches a template and bumps its version so edges can
+// detect the change by generation.
+func (s *Service) UpdateCollectProfile(ctx context.Context, id uint64, patch *mechops.CollectProfile) (*mechops.CollectProfile, error) {
+	cur, err := s.dep.Collect.GetProfile(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if patch.IntervalSeconds > 0 {
+		cur.IntervalSeconds = patch.IntervalSeconds
+	}
+	if patch.TimeoutMS > 0 {
+		cur.TimeoutMS = patch.TimeoutMS
+	}
+	if patch.RetryMax > 0 {
+		cur.RetryMax = patch.RetryMax
+	}
+	if patch.SpecJSON != "" {
+		cur.SpecJSON = patch.SpecJSON
+	}
+	if patch.CredentialRef != "" {
+		cur.CredentialRef = patch.CredentialRef
+	}
+	if patch.Name != "" {
+		cur.Name = patch.Name
+	}
+	if cur.IntervalSeconds < s.cfg.MinIntervalSeconds {
+		return nil, invalid("interval_seconds must be >= %d", s.cfg.MinIntervalSeconds)
+	}
+	if cur.IntervalSeconds < 60 && (cur.TimeoutMS > 3000 || cur.RetryMax > 1) {
+		return nil, invalid("interval_seconds < 60 requires timeout_ms <= 3000 and retry_max <= 1")
+	}
+	cur.Version++
+	if patch.Version > 0 {
+		cur.Version = patch.Version
+	}
+	if err := s.dep.Collect.UpdateProfile(ctx, cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+// DeleteCollectProfile removes an unused template.
+func (s *Service) DeleteCollectProfile(ctx context.Context, id uint64) error {
+	if _, err := s.dep.Collect.GetProfile(ctx, id); err != nil {
+		return err
+	}
+	return s.dep.Collect.DeleteProfile(ctx, id)
+}
+
+// ListCollectTargets returns the target page.
+func (s *Service) ListCollectTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error) {
+	p.Normalize()
+	return s.dep.Collect.ListTargets(ctx, p, edgeID, state, profileID)
+}
+
+// CreateCollectTarget binds a resource to a profile on one edge. A resource
+// may only be bound to one profile (SRS 3.2 边界情况) and one edge may not
+// exceed ONGRID_MECHOPS_MAX_COLLECT_TARGETS_PER_EDGE.
+func (s *Service) CreateCollectTarget(ctx context.Context, sc Scope, in *mechops.CollectTarget) (*mechops.CollectTarget, error) {
+	if in.ProfileID == 0 || in.EdgeID == 0 || in.ResourceID == nil {
+		return nil, invalid("profile_id, edge_id and resource_id are required")
+	}
+	profile, err := s.dep.Collect.GetProfile(ctx, in.ProfileID)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.dep.Resources.GetResource(ctx, *in.ResourceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, err
+	}
+	if profile.ResourceType != res.ResourceType {
+		return nil, invalid("profile type %q does not match resource type %q", profile.ResourceType, res.ResourceType)
+	}
+	if profile.IntervalSeconds < 60 && (profile.TimeoutMS > 3000 || profile.RetryMax > 1) {
+		return nil, invalid("profile violates the short-cycle constraint")
+	}
+	// FR-101: 无契约不得启用非 icmp 采集. A non-icmp channel must be backed by an
+	// active data contract, otherwise the point table / state mapping the Edge
+	// would apply are guesses. icmp is exempt by design: reachability probing
+	// needs no per-model definition.
+	if profile.Protocol != mechops.ProtocolICMP {
+		if _, err := s.RequireActiveContract(ctx, res); err != nil {
+			return nil, err
+		}
+	}
+	existing, err := s.dep.Collect.TargetsByEdge(ctx, in.EdgeID)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range existing {
+		if t.ResourceID != nil && *t.ResourceID == res.ID {
+			return nil, conflict("resource %d is already bound to profile %d", res.ID, t.ProfileID)
+		}
+	}
+	if len(existing) >= s.cfg.MaxTargetsPerEdge {
+		return nil, invalid("edge %d already holds %d targets (max %d)", in.EdgeID, len(existing), s.cfg.MaxTargetsPerEdge)
+	}
+	if in.TargetKey == "" {
+		in.TargetKey = fmt.Sprintf("mechops-%d-%d", in.EdgeID, res.ID)
+	}
+	if in.Endpoint == "" {
+		in.Endpoint = res.IP
+	}
+	in.SpecOverrideJSON = jsonOrEmpty(in.SpecOverrideJSON)
+	in.State = "stopped"
+	in.Enabled = true
+	in.ID = 0
+	if err := s.dep.Collect.CreateTarget(ctx, in); err != nil {
+		return nil, err
+	}
+	res.CollectTargetID = &in.ID
+	res.EdgeID = &in.EdgeID
+	if err := s.dep.Resources.UpdateResource(ctx, res); err != nil {
+		s.log.Warn("mechops: target created but resource backfill failed", "resource", res.ID, "err", err)
+	}
+	return in, nil
+}
+
+// DeleteCollectTarget unbinds one target and clears the resource pointer.
+func (s *Service) DeleteCollectTarget(ctx context.Context, sc Scope, id uint64) error {
+	t, err := s.dep.Collect.GetTarget(ctx, id)
+	if err != nil {
+		return err
+	}
+	if t.ResourceID != nil {
+		if res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID); err == nil {
+			if err := requireDomain(sc, res.Dom); err != nil {
+				return err
+			}
+			res.CollectTargetID = nil
+			_ = s.dep.Resources.UpdateResource(ctx, res)
+		}
+	}
+	return s.dep.Collect.DeleteTarget(ctx, id)
+}
+
+// DispatchResult reports one generation push.
+type DispatchResult struct {
+	Dispatched int   `json:"dispatched"`
+	Generation int64 `json:"generation"`
+	// Applied is how many credential slots were staged on the Edge in this
+	// dispatch; FailedTargets lists the resource codes whose credential could
+	// not be resolved (the spec itself still went out — a missing secret must
+	// not block collection config).
+	Applied       int      `json:"applied"`
+	FailedTargets []string `json:"failed_targets"`
+}
+
+// credentialBatch is the per-call ceiling for credential staging. The tunnel
+// RPC is called ONCE (frozen: one method, one call) with all slots of the
+// dispatch; the batch size bounds the work done per loop iteration while
+// assembling them.
+const credentialBatch = 50
+
+// Dispatch compiles the full target set of one edge into PluginConfig.Spec
+// and pushes it through the EdgeConfigPort. Credentials travel separately via
+// write_mechops_secrets (stage-then-swap).
+func (s *Service) Dispatch(ctx context.Context, edgeID uint64, generation int64) (*DispatchResult, error) {
+	if edgeID == 0 {
+		return nil, invalid("edge_id is required")
+	}
+	// S-9: only a host-bound edge owns a collector runtime. Dispatching to a
+	// gateway edge would look successful and then never collect, so refuse it
+	// up front with 409 mechops.conflict (routes.go maps ErrConflict).
+	if s.dep.Edges != nil {
+		bound, err := s.dep.Edges.IsHostBound(ctx, edgeID)
+		if err != nil {
+			return nil, err
+		}
+		if !bound {
+			return nil, conflict("edge %d is not host-bound; a collection spec can only run on a host agent", edgeID)
+		}
+	}
+	targets, err := s.dep.Collect.TargetsByEdge(ctx, edgeID)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, invalid("edge %d has no collection targets", edgeID)
+	}
+	if len(targets) > s.cfg.MaxTargetsPerEdge {
+		return nil, invalid("edge %d exceeds the %d target ceiling", edgeID, s.cfg.MaxTargetsPerEdge)
+	}
+	if generation <= 0 {
+		for _, t := range targets {
+			if t.Generation > generation {
+				generation = t.Generation
+			}
+		}
+		generation++
+	}
+	spec := s.buildEdgeSpec(ctx, edgeID, generation, targets)
+	if err := s.dep.EdgeConfig.Dispatch(ctx, edgeID, generation, spec); err != nil {
+		return nil, err
+	}
+	applied, failed := s.stageCredentials(ctx, edgeID, generation, targets)
+	if err := s.dep.Collect.MarkDispatched(ctx, edgeID, generation); err != nil {
+		return nil, err
+	}
+	return &DispatchResult{
+		Dispatched: len(targets), Generation: generation,
+		Applied: applied, FailedTargets: failed,
+	}, nil
+}
+
+// stageCredentials assembles the credential slots of one edge and hands them to
+// the Edge in a single write_mechops_secrets call (D-4).
+//
+// Only the sealed payload leaves the manager: the map value is what
+// CredentialPort.Seal returned, and nothing here logs it. A resource without a
+// credential_ref simply contributes no slot; a ref that fails to resolve is
+// reported back in failed_targets (and counted) without failing the dispatch.
+func (s *Service) stageCredentials(ctx context.Context, edgeID uint64, generation int64, targets []*mechops.CollectTarget) (int, []string) {
+	failed := []string{}
+	if s.dep.Credential == nil || len(targets) == 0 {
+		return 0, failed
+	}
+	secrets := make(map[string]string, len(targets))
+	withCredential := 0
+	for start := 0; start < len(targets); start += credentialBatch {
+		end := start + credentialBatch
+		if end > len(targets) {
+			end = len(targets)
+		}
+		for _, t := range targets[start:end] {
+			if t == nil || t.ResourceID == nil {
+				continue
+			}
+			res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID)
+			if err != nil || res == nil || res.CredentialRef == "" {
+				continue
+			}
+			withCredential++
+			payload, err := s.dep.Credential.Seal(ctx, res.CredentialRef)
+			if err != nil {
+				failed = append(failed, res.ResourceCode)
+				if s.dep.MetricWriter != nil {
+					s.dep.MetricWriter.IncCredentialFailed()
+				}
+				s.log.Warn("mechops: credential resolve failed",
+					"resource", res.ResourceCode, "ref", res.CredentialRef, "err", err)
+				continue
+			}
+			// Key = "<resource_code>/<slot>"; the adapter splits it back into the
+			// WriteMechopsSecretRequest pair.
+			secrets[res.ResourceCode+"/"+credentialSlotOf(res)] = payload
+		}
+	}
+	if withCredential == 0 {
+		return 0, failed
+	}
+	if s.dep.MetricWriter != nil {
+		s.dep.MetricWriter.IncCredentialTargets(withCredential)
+		s.dep.MetricWriter.IncCredentialWriteCall("configure")
+	}
+	if err := s.dep.EdgeConfig.StageCredentials(ctx, edgeID, generation, secrets); err != nil {
+		if s.dep.MetricWriter != nil {
+			s.dep.MetricWriter.IncCredentialFailed()
+		}
+		s.log.Warn("mechops: credential staging failed", "edge", edgeID, "err", err)
+		return 0, failed
+	}
+	if s.dep.MetricWriter != nil {
+		s.dep.MetricWriter.IncCredentialApplied(len(secrets))
+	}
+	return len(secrets), failed
+}
+
+// credentialSlotOf derives the credential slot from the resource type, so the
+// Edge writes one file per (resource, slot) instead of an ambiguous blob.
+func credentialSlotOf(res *mechops.Resource) string {
+	switch {
+	case res == nil:
+		return "default"
+	case res.Protocol == mechops.ProtocolSNMP:
+		return "snmp_community"
+	case res.Protocol == mechops.ProtocolModbusTCP:
+		return "modbus_account"
+	case res.Protocol == mechops.ProtocolONVIF:
+		return "onvif_account"
+	case res.Protocol == "":
+		return "default"
+	default:
+		return res.Protocol
+	}
+}
+
+// buildEdgeSpec renders the JSON handed to PluginConfig.Spec. It contains no
+// secrets: credentials are referenced by slot name only.
+func (s *Service) buildEdgeSpec(ctx context.Context, edgeID uint64, generation int64, targets []*mechops.CollectTarget) string {
+	type targetSpec struct {
+		ID              string         `json:"id"`
+		ResourceID      uint64         `json:"resource_id"`
+		ResourceType    string         `json:"resource_type"`
+		SiteCode        string         `json:"site_code"`
+		SectionCode     string         `json:"section_code"`
+		ProfileID       uint64         `json:"profile_id"`
+		Protocol        string         `json:"protocol"`
+		AdapterKey      string         `json:"adapter_key"`
+		Endpoint        string         `json:"endpoint"`
+		IntervalSeconds int            `json:"interval_seconds"`
+		TimeoutMS       int            `json:"timeout_ms"`
+		RetryMax        int            `json:"retry_max"`
+		Spec            map[string]any `json:"spec"`
+		CredentialRef   string         `json:"credential_ref,omitempty"`
+		// SuppressOverdue 把「这个 target 在深采」这件事传给 Edge（T-16）。
+		//
+		// 为什么传这个而不传 tier：tier 是 manager 的运营分类，Edge 不该理解；
+		// 但「别拿 2×interval 判采集过期」是采集语义，Edge 必须理解。两者刻意
+		// 分开，见 adapter.go 里 Target.SuppressOverdue 的注释。
+		SuppressOverdue bool `json:"suppress_overdue,omitempty"`
+	}
+	out := make([]targetSpec, 0, len(targets))
+	for _, t := range targets {
+		profile, err := s.dep.Collect.GetProfile(ctx, t.ProfileID)
+		if err != nil {
+			continue
+		}
+		override := parseJSONObject(t.SpecOverrideJSON)
+		merged := parseJSONObject(profile.SpecJSON)
+		for k, v := range override {
+			// tier / interval_seconds 是 manager 侧的档位概念（T-15），不进
+			// Edge 的适配器参数对象 —— 它们只影响下面的 IntervalSeconds。
+			if k == TierOverrideKey || k == TierIntervalOverrideKey {
+				continue
+			}
+			merged[k] = v
+		}
+		// 三档配置生效点：target 上带的档位周期覆盖 profile 的默认周期。
+		// 队列里没有档位（老目标 / 从未分档）时保持 profile 的行为不变。
+		interval := profile.IntervalSeconds
+		if n := jsonPositiveInt(override[TierIntervalOverrideKey]); n > 0 {
+			interval = n
+		}
+		// T-16：深采档随 spec 下发一条「抑制采集过期判定」的指令。
+		// tier 本身仍然不透传（见上面 merge 循环里的注释）。
+		tierNow, _ := override[TierOverrideKey].(string)
+		item := targetSpec{
+			ID: t.TargetKey, ProfileID: t.ProfileID, Protocol: profile.Protocol,
+			AdapterKey: profile.AdapterKey, Endpoint: t.Endpoint,
+			IntervalSeconds: interval, TimeoutMS: profile.TimeoutMS,
+			RetryMax: profile.RetryMax, Spec: merged, CredentialRef: profile.CredentialRef,
+			SuppressOverdue: tierNow == TierT2,
+		}
+		if t.ResourceID != nil {
+			item.ResourceID = *t.ResourceID
+			if res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID); err == nil {
+				item.ResourceType = res.ResourceType
+				item.SiteCode = res.SiteCode
+				item.SectionCode = res.SectionCode
+				if item.Endpoint == "" {
+					item.Endpoint = res.IP
+				}
+				if item.CredentialRef == "" {
+					item.CredentialRef = res.CredentialRef
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	return marshalJSON(map[string]any{
+		"generation": generation,
+		"edge_id":    edgeID,
+		"targets":    out,
+	})
+}
+
+// IngestTargetHealth applies one edge's piggybacked plugin target health
+// (D-21). The manager keeps target state in memory only, so a restart forgets
+// it; feeding the next heartbeat back through here restores last_collect_at /
+// state without waiting for a fresh collection round.
+func (s *Service) IngestTargetHealth(ctx context.Context, edgeID uint64, health []TargetHealth) error {
+	if edgeID == 0 || len(health) == 0 || s.dep.Collect == nil {
+		return nil
+	}
+	// T-17：原始错误串保留在 LastError，同时归一成四值落 last_failure_reason。
+	// 在 biz 层归一而不是 store 层：分类规则属于业务语义，换一套词表不该
+	// 牵动存储实现；Edge 也只负责上报它看到的错误文本。
+	for i := range health {
+		health[i].FailureReason = FailureReasonForHealth(health[i].State, health[i].LastError)
+	}
+	return s.dep.Collect.ApplyTargetHealth(ctx, edgeID, health)
+}
+
+// CollectHealthItem is one row of GET /collect/health.
+type CollectHealthItem struct {
+	TargetID          uint64     `json:"target_id"`
+	TargetKey         string     `json:"target_key"`
+	EdgeID            uint64     `json:"edge_id"`
+	State             string     `json:"state"`
+	LastError         string     `json:"last_error"`
+	LastCollectAt     *time.Time `json:"last_collect_at,omitempty"`
+	CollectLagSeconds int        `json:"collect_lag_seconds"`
+	// BufferDepth / BufferOverflow come from the Edge plugin heartbeat (S-14):
+	// depth > 0 means the edge is holding samples because the tunnel is down,
+	// overflow means it already had to evict the oldest ones.
+	BufferDepth    int  `json:"buffer_depth"`
+	BufferOverflow bool `json:"buffer_overflow"`
+	// GapSince / GapUntil would delimit a data gap. The tunnel does not carry
+	// gap boundaries today, so they stay nil rather than being guessed (see
+	// the report note); BufferDepth/Overflow already tell the operator that a
+	// gap exists.
+	GapSince *time.Time `json:"gap_since,omitempty"`
+	GapUntil *time.Time `json:"gap_until,omitempty"`
+	// Accepted0Streak is how many consecutive collection rounds produced zero
+	// accepted samples (S-9). "Accepted" is the manager's own admission of the
+	// round — a failed round never lands samples, so the streak is exactly the
+	// resource's consecutive_failures; exposing it on /collect/health makes an
+	// edge that is up but yields nothing (wrong credentials, empty register
+	// map) visible instead of only "running".
+	Accepted0Streak int `json:"accepted_0_streak"`
+}
+
+// CollectHealth returns per-edge target health plus the collection lag.
+func (s *Service) CollectHealth(ctx context.Context, edgeID *uint64) ([]*CollectHealthItem, int64, error) {
+	var targets []*mechops.CollectTarget
+	var err error
+	if edgeID != nil {
+		targets, err = s.dep.Collect.TargetsByEdge(ctx, *edgeID)
+	} else {
+		targets, _, err = s.dep.Collect.ListTargets(ctx, Page{Page: 1, PageSize: 200}, nil, "", nil)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	now := time.Now()
+	out := make([]*CollectHealthItem, 0, len(targets))
+	for _, t := range targets {
+		item := &CollectHealthItem{TargetID: t.ID, TargetKey: t.TargetKey, EdgeID: t.EdgeID, State: t.State, LastError: t.LastError, LastCollectAt: t.LastCollectAt}
+		if t.LastCollectAt != nil {
+			lag := int(now.Sub(*t.LastCollectAt).Seconds())
+			if lag > 0 {
+				item.CollectLagSeconds = lag
+			}
+		}
+		// S-14: buffer state is per edge, so read it once per item (the port is
+		// in-memory on the manager side).
+		if s.dep.EdgeHealth != nil {
+			depth, overflow, ok, err := s.dep.EdgeHealth.BufferHealth(ctx, t.EdgeID)
+			if err == nil && ok {
+				item.BufferDepth = depth
+				item.BufferOverflow = overflow
+			}
+		}
+		// S-9: the streak lives on the resource's status row; one extra read per
+		// target (bounded by the 200-row page) keeps the target table schema
+		// frozen.
+		if t.ResourceID != nil && s.dep.Status != nil {
+			if cur, err := s.dep.Status.GetCurrent(ctx, *t.ResourceID); err == nil && cur != nil {
+				item.Accepted0Streak = cur.ConsecutiveFailures
+			}
+		}
+		out = append(out, item)
+	}
+	return out, int64(len(out)), nil
+}
+
+// TestTarget performs a synchronous reachability probe from the manager
+// side. It intentionally probes only the endpoint (not the device protocol):
+// a positive result means "the network path exists", which is what an
+// operator needs before dispatching to an edge.
+func (s *Service) TestTarget(ctx context.Context, id uint64) (map[string]any, error) {
+	t, err := s.dep.Collect.GetTarget(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := t.Endpoint
+	if endpoint == "" && t.ResourceID != nil {
+		if res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID); err == nil {
+			endpoint = res.IP
+		}
+	}
+	if endpoint == "" {
+		return map[string]any{"reachable": false, "latency_ms": 0, "error": "endpoint is empty"}, nil
+	}
+	profile, _ := s.dep.Collect.GetProfile(ctx, t.ProfileID)
+	start := time.Now()
+	err = probeEndpoint(ctx, profile, endpoint, 3*time.Second)
+	latency := time.Since(start).Milliseconds()
+	out := map[string]any{"reachable": err == nil, "latency_ms": latency}
+	if err != nil {
+		out["error"] = err.Error()
+	}
+	return out, nil
+}
+
+func probeEndpoint(ctx context.Context, profile *mechops.CollectProfile, endpoint string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if profile != nil && profile.Protocol == mechops.ProtocolHTTPProbe {
+		url := endpoint
+		if !strings.HasPrefix(url, "http") {
+			url = "http://" + url
+		}
+		path := "/health"
+		if p, ok := parseJSONObject(profile.SpecJSON)["path"].(string); ok && p != "" {
+			path = p
+		}
+		if !strings.HasSuffix(url, path) {
+			url = strings.TrimSuffix(url, "/") + path
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			return fmt.Errorf("http status %d", resp.StatusCode)
+		}
+		return nil
+	}
+	addr := endpoint
+	if !strings.Contains(addr, ":") {
+		addr += ":161"
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+// jsonPositiveInt reads a positive int out of a decoded JSON value.
+//
+// JSON 解出来是 float64（encoding/json 的默认），但 spec_override_json 也可能
+// 被别的写者塞成字符串；两种都接受，非正数一律当"没有覆盖"。
+func jsonPositiveInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 {
+			return int(n)
+		}
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	}
+	return 0
+}
