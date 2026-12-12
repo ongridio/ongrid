@@ -577,6 +577,24 @@ type SymptomRepo interface {
 	// 与 ScanShadow 的区别必须说清：ScanShadow 是"如果聚合会怎样"（预测），
 	// 本方法是"真的聚合成了什么样"（事实）。两者**互不为输入**。
 	ScanSymptomConvergence(ctx context.Context, q ConvergenceQuery) ([]ConvergenceRow, error)
+	// ListSymptoms 是 T-23「点 FA 出症状列表」的读取入口：按功能体（可再按
+	// 站点 / 状态）分页列出症状行，每条带上**它聚到的证据条数**。
+	//
+	// 为什么不能由设计 §3.5 的 8 个方法代劳：
+	//   - ListSymptomsByKeys 的键是 dedupe_key，调用方得先知道 key 才用得上，
+	//     而 FA 下钻是反过来的（只知道 fa_id）；
+	//   - ListSymptomEvidence 是"症状 → 证据"（父查子），这里要的是"功能体 →
+	//     症状"（跨一层维度），方向与键都不同；
+	//   - ScanSymptomConvergence 切的是时间窗并**按族折叠**，它刻意不保留单条
+	//     症状的身份，拿它做列表会丢掉 id / 标题 / 时间。
+	//
+	// 实现只读 alert_incidents（scope='mechops' + scope_type='fa'），不新建表
+	// 或视图；证据条数必须用**一条聚合查询**批量取（GROUP BY parent_id
+	// WHERE parent_id IN (...)），不是逐条 COUNT —— 20 行就是 20 次 round-trip。
+	//
+	// 返回 (rows, total, err)：rows 是本页，total 是**过滤后**的总数（分页器
+	// 要用它）；空结果返回 ([], 0, nil) 而不是错误 —— 没有症状是正常状态。
+	ListSymptoms(ctx context.Context, q SymptomQuery) ([]SymptomListRow, int64, error)
 	// CountOpenSymptoms 数当前未 resolved 的症状行数，只用于
 	// MechopsSymptomOpenCount 这个无 label 的 gauge。
 	//
@@ -677,6 +695,51 @@ type SymptomRow struct {
 	FaID         uint64
 	FaultFamily  string
 	LabelsJSON   string
+}
+
+// SymptomQuery 是 GET /symptoms（T-23 下钻）的过滤集。
+//
+// 全部字段可选，但 FaID 是这张列表的**唯一真实入口**：大屏点开一个功能体时
+// 带的是它。不带 FaID 时列出的是"调用方可见域内的全部症状"，用于排障核对。
+type SymptomQuery struct {
+	// FaID 0 = 不限。
+	FaID uint64
+	// SiteCode 走投影表 mechops_alert_scope.site_code（症状自身没有站点列）。
+	// "" = 不限。
+	SiteCode string
+	// Status 是两态投影，不是 status 列的字面量：
+	//
+	//	"open"     → status <> 'resolved'（**含 ack / silenced**）
+	//	"resolved" → status = 'resolved'
+	//
+	// 症状可以被用户 ack / silence（status 变成 ack/silenced）却仍然没有恢复；
+	// 把 "open" 当字面量等值会把"我已经确认过、但还没好"的症状从 FA 下钻里
+	// 藏起来 —— 那恰好是最需要看的那几条。
+	Status string
+	Page   Page
+	// Domains 由 biz 层用 domFilter 填：非超级用户且域集合为空时是 [""]，
+	// 表达"什么都看不见"（fail-closed，与 ScanShadow / NoiseRows 同口径）。
+	Domains []string
+}
+
+// SymptomListRow 是 store 层返回的一行：症状行的投影 + 证据条数。
+//
+// LabelsJSON 与 LevelCode 同时带：级别口径是 **投影表优先、labels 兜底**
+// （与 shadowRowLevel / SymptomLevelOf 一致），解析放在 biz 层，store 只搬列。
+type SymptomListRow struct {
+	ID           uint64
+	FaID         uint64
+	FaultFamily  string
+	Status       string
+	LevelCode    string
+	Title        string
+	LabelsJSON   string
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	EventCount   uint64
+	ResolvedAt   *time.Time
+	// EvidenceCount 是 parent_id 指向本行的证据条数（实现用一条 GROUP BY 批量取）。
+	EvidenceCount int
 }
 
 // SymptomUpsert 是一次"建或更新症状行 + 绑定证据"的写入意图。

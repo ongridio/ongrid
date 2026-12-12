@@ -1203,6 +1203,76 @@ export const FA_REDUNDANCY_LABELS: Record<string, [string, string]> = {
   group: ['分组冗余', 'Grouped redundancy'],
 };
 
+// ---------------------------------------------------------------------------
+// T-23 下钻：功能体 → 它聚合出的症状（GET /symptoms）
+// ---------------------------------------------------------------------------
+
+/**
+ * FAULT_FAMILY_LABELS mirrors the 6-value closed set in
+ * internal/manager/biz/mechops/fault_family.go (a backend test asserts the
+ * closure, so adding a family there without adding it here turns the row into
+ * its raw code rather than lying about it — see faultFamilyLabel below).
+ *
+ * 为什么标签在前端而不是让后端带 name_zh：
+ *   - 这张表要**中英两套**文案，而 tr() 的入参是 [中文, English] 一对。后端
+ *     只能给中文（它没有 locale 概念），带 name_zh 等于把双语工作量挪回前端
+ *     再写一遍英文表 —— 两边各维护一半，反而更容易漂。
+ *   - 域内所有封闭集合都在这里维护（FA_STATE_LABELS / LEVEL_LABELS /
+ *     RESOURCE_TYPE_LABELS / ORDER_STATUS_LABELS），下钻不该是唯一的例外。
+ */
+export const FAULT_FAMILY_LABELS: Record<string, [string, string]> = {
+  unreachable: ['失联', 'Unreachable'],
+  service_down: ['服务不可用', 'Service down'],
+  performance: ['性能劣化', 'Performance'],
+  alarm_input: ['报警输入', 'Alarm input'],
+  collect_health: ['采集异常', 'Collection health'],
+  other: ['其他故障', 'Other'],
+};
+
+/**
+ * faultFamilyLabel never invents a family: an unknown code is shown verbatim so
+ * a backend that grows a value first degrades to "shows the raw code" instead
+ * of "shows nothing". The empty string should not occur on a symptom (the
+ * aggregator refuses to group unclassified rows), so it is mapped to the same
+ * copy as `other` purely as a display safety net.
+ */
+export function faultFamilyLabel(family: string): [string, string] {
+  const hit = FAULT_FAMILY_LABELS[family];
+  if (hit) return hit;
+  if (!family) return FAULT_FAMILY_LABELS.other;
+  return [family, family];
+}
+
+/**
+ * SymptomListItem is one symptom row aggregated from several evidences.
+ *
+ * `evidence_count` is the number worth reading in a drill-down: "1 symptom ←
+ * 6 alarms". `level` is already resolved server-side (projection → labels →
+ * P3), so the UI never derives it again.
+ */
+export type SymptomListItem = {
+  id: number;
+  fa_id: number;
+  fault_family: string;
+  level: string;
+  title: string;
+  status: string;
+  first_fired_at: string;
+  last_fired_at: string;
+  event_count: number;
+  evidence_count: number;
+  resolved_at: string | null;
+};
+
+/**
+ * listSymptoms reads the symptoms of one functional asset.
+ *
+ * fa_id 是可选的（不传就是"可见域内的全部症状"），但它是大屏下钻的唯一入口。
+ * status 是两态投影：不传按 open（未恢复，含 ack/silenced）。
+ */
+export const listSymptoms = (p: { fa_id?: number; site_code?: string; status?: string; page?: number; page_size?: number } = {}) =>
+  request<Page<SymptomListItem>>('GET', `${base}/symptoms${qs(p)}`);
+
 export const listFAs = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<FunctionalAsset>>('GET', `${base}/fa${qs(p)}`);
 export const getFA = (id: number) => request<FaDetail>('GET', `${base}/fa/${id}`);

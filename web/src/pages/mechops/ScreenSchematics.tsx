@@ -1,9 +1,11 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, X } from 'lucide-react';
 import { useI18n } from '@/i18n/locale';
 import { FaStateBadge, faTone } from '@/components/mechops/FaStateBadge';
-import type { ScreenFA, ScreenFAPayload, ScreenFASite } from '@/api/mechops';
+import { faultFamilyLabel, listSymptoms } from '@/api/mechops';
+import type { ScreenFA, ScreenFAPayload, ScreenFASite, SymptomListItem } from '@/api/mechops';
+import { relativeTime, isForbidden } from './_shared';
 
 // 一屏统管的三类示意图（T-22）。
 //
@@ -223,6 +225,141 @@ const ROLE_LABEL: Record<string, [string, string]> = {
   optional: ['可选', 'Optional'],
 };
 
+// ---------------------------------------------------------------------------
+// 症状区块（T-23 下钻的另一半：功能体 → 它聚合出的症状）
+// ---------------------------------------------------------------------------
+
+/** SYMPTOM_PAGE_SIZE 是面板里一次取多少条症状（面板 380px 宽，20 条足够）。 */
+const SYMPTOM_PAGE_SIZE = 20;
+
+/**
+ * SymptomBlockState 是三态 + 数据的判别联合。
+ *
+ * 不用 `{loading, error, items}` 三个平行字段：那样 "加载中且上次的数据还在"
+ * 和 "加载失败但没有数据" 都得靠组合推导，而这块面板必须能明确说出三种状态的
+ * 文案（加载中 / 还没有聚合出症状 / 症状加载失败）。
+ */
+type SymptomBlockState =
+  | { kind: 'loading' }
+  | { kind: 'error' }
+  | { kind: 'forbidden' }
+  | { kind: 'ready'; items: SymptomListItem[]; total: number };
+
+/** LEVEL_TONE 是级别徽标的语义色（P1 最重）。 */
+const LEVEL_TONE: Record<string, string> = {
+  P1: 'border-rose-500/40 bg-rose-500/10 text-rose-200',
+  P2: 'border-amber-500/40 bg-amber-500/10 text-amber-200',
+  P3: 'border-zinc-700 bg-zinc-800/60 text-zinc-300',
+  P4: 'border-zinc-800 bg-zinc-900/60 text-zinc-400',
+};
+
+/**
+ * SymptomSection 懒加载一个功能体的症状列表。
+ *
+ * 三条约束写在这里（都不是性能洁癖，是这一块必须这样）：
+ *
+ *  1. **懒加载，跟随面板**：请求只在面板挂载（= 用户点开某个功能体）时发一次，
+ *     不挂进大屏的 30s 轮询。症状是分钟级数据（30s 一拍聚合），跟着 30s 刷新
+ *     再拉一次纯属浪费；而大屏每 30s 会用新的 payload 重渲染，`fa` 对象每次都
+ *     是新的，所以 effect 依赖的是 **fa.id** 而不是 fa —— 依赖对象会让这块
+ *     跟着大屏轮询重拉。
+ *  2. **30s 后不重拉**：这是详情面，不是监控区。用户停在面板上时列表保持不变，
+ *     重新打开面板（重新挂载）才刷新。
+ *  3. **三种状态各有自己的话**：加载中 / 空 / 失败。失败给重试按钮，空态明确
+ *     说"还没有聚合出症状"（不是"无数据"三个字）—— 空是正常状态，失败是故障，
+ *     混成一句话会让人以为聚合挂了。
+ */
+function SymptomSection({ faId }: { faId: number }) {
+  const { tr } = useI18n();
+  const [state, setState] = useState<SymptomBlockState>({ kind: 'loading' });
+  // reloadToken 让"重试"能重新触发 effect（依赖数组里放一个自增 token，
+  // 比在 effect 里递归调用自己更容易看清生命周期）。
+  const [reloadToken, setReloadToken] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ kind: 'loading' });
+    listSymptoms({ fa_id: faId, page_size: SYMPTOM_PAGE_SIZE })
+      .then((page) => {
+        if (cancelled) return;
+        setState({ kind: 'ready', items: page.items ?? [], total: page.total ?? 0 });
+      })
+      .catch((err: unknown) => {
+        // 失败就是失败：不保留上一次的行（面板换了功能体时，上一次的行属于
+        // 另一个 FA，留在屏幕上就是错的数据）。
+        if (cancelled) return;
+        // 403 与"加载失败"分开说：这个端点复用 mechops:alerts:list，只有
+        // screen:view 的角色（大屏值班岗）看不到症状。给一个永远会再失败的
+        // 重试按钮，比不给更糟。
+        setState(isForbidden(err) ? { kind: 'forbidden' } : { kind: 'error' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [faId, reloadToken]);
+
+  const count = state.kind === 'ready' ? state.total : null;
+
+  return (
+    <div>
+      <div className="mb-1.5 text-zinc-500">
+        {tr('该功能体的症状', 'Symptoms of this FA')}
+        {count === null ? '' : ` · ${count}`}
+      </div>
+
+      {state.kind === 'loading' ? (
+        <div className="rounded border border-dashed border-zinc-800 px-3 py-4 text-center text-[11px] text-zinc-500">
+          {tr('正在加载症状…', 'Loading symptoms…')}
+        </div>
+      ) : state.kind === 'error' ? (
+        <div className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-[11px] text-amber-200">
+          <div>{tr('症状加载失败', 'Failed to load symptoms')}</div>
+          <button
+            type="button"
+            onClick={() => setReloadToken((n) => n + 1)}
+            className="mt-2 rounded border border-amber-500/40 px-2 py-1 text-[11px] text-amber-100 hover:bg-amber-500/20"
+          >
+            {tr('重试', 'Retry')}
+          </button>
+        </div>
+      ) : state.kind === 'forbidden' ? (
+        <div className="rounded border border-dashed border-zinc-800 px-3 py-4 text-center text-[11px] text-zinc-500">
+          {tr('没有查看症状的权限', 'You do not have permission to view symptoms')}
+        </div>
+      ) : state.items.length === 0 ? (
+        <div className="rounded border border-dashed border-zinc-800 px-3 py-4 text-center text-[11px] text-zinc-500">
+          {tr('这个功能体还没有聚合出症状', 'No symptom has been aggregated for this FA yet')}
+        </div>
+      ) : (
+        <ul className="divide-y divide-zinc-800/70 rounded border border-zinc-800">
+          {state.items.map((s) => {
+            const family = faultFamilyLabel(s.fault_family);
+            return (
+              <li key={s.id} className="px-2.5 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-zinc-200" title={s.title}>
+                    {tr(family[0], family[1])}
+                  </span>
+                  <span
+                    className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${LEVEL_TONE[s.level] ?? LEVEL_TONE.P3}`}
+                  >
+                    {s.level}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-zinc-500">
+                  {tr(`收敛 ${s.evidence_count} 条`, `${s.evidence_count} evidence`)}
+                  {' · '}
+                  {relativeTime(s.last_fired_at, tr)}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function FaDetailPanel({ fa, onClose }: { fa: ScreenFA; onClose: () => void }) {
   const { tr } = useI18n();
   return (
@@ -292,6 +429,8 @@ export function FaDetailPanel({ fa, onClose }: { fa: ScreenFA; onClose: () => vo
             </ul>
           )}
         </div>
+
+        <SymptomSection faId={fa.id} />
 
         <Link
           to={`/mechops/fa?id=${fa.id}`}

@@ -1,6 +1,7 @@
 package mechops
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,6 +42,86 @@ func (h *Handler) symptomShadow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+// T-23 下钻：GET /v1/mechops/symptoms?fa_id=&site_code=&status=&page=&page_size=
+//
+// "点一个功能体，看它聚合出了哪些症状"的**只读**列表端点，服务大屏的 FA 下钻。
+//
+// 响应是**列表信封** `{items,total}`（用 writeItems，对齐域内全部列表端点），
+// 与 /symptoms/shadow 的报表结构刻意不同：那个端点回的是整段报表（convergence /
+// p1 / formal 缺一段就读不出来），这个是列表。
+//
+// 权限键复用 mechops:alerts:list，不新增：读的是同一批 incident 的聚合结果，
+// 与 /alerts、/symptoms/shadow 同源同敏感级。新增一个键会在 /permissions/me
+// 里多出一个语义重复的可见项（permissions_uc.go 的注释点明要避免这个形状）。
+//
+// 空结果 **200 + `items: []` + `total: 0`**，不是 404：没有症状是正常状态
+// （新功能体、或者还没坏过），404 会把前端的"还没有症状"文案逼成"加载失败"。
+func (h *Handler) symptomList(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q, err := parseSymptomListQuery(r)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	items, total, err := h.svc.Domain().ListSymptoms(r.Context(), sc, q)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, total)
+}
+
+// parseSymptomListQuery 把请求参数变成 SymptomQuery。
+//
+// 校验（400 早于任何查询）：
+//   - fa_id / page / page_size 必须是整数，page_size ∈ 1..100；
+//   - status ∈ open|resolved（空串按 open，见 biz.SymptomQuery.Status 的两态说明）。
+//
+// 全部参数可选：不带 fa_id 时列出可见域内的全部症状（排障核对时会这么用），
+// 但 fa_id 是大屏下钻的唯一入口。
+func parseSymptomListQuery(r *http.Request) (biz.SymptomQuery, error) {
+	raw := r.URL.Query()
+	q := biz.SymptomQuery{
+		SiteCode: strings.TrimSpace(raw.Get("site_code")),
+		Status:   strings.ToLower(strings.TrimSpace(raw.Get("status"))),
+		Page: biz.Page{
+			Page:     1,
+			PageSize: biz.SymptomListDefaultPageSize,
+		},
+	}
+	if v := strings.TrimSpace(raw.Get("fa_id")); v != "" {
+		parsed, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return q, invalidErr("fa_id must be a non-negative integer")
+		}
+		q.FaID = parsed
+	}
+	if q.Status != "" && !containsValue([]string{biz.SymptomStatusOpen, biz.SymptomStatusResolved}, q.Status) {
+		return q, invalidErr("status must be one of open|resolved")
+	}
+	if v := strings.TrimSpace(raw.Get("page")); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return q, invalidErr("page must be a positive integer")
+		}
+		if parsed < 1 {
+			return q, invalidErr("page must be a positive integer")
+		}
+		q.Page.Page = parsed
+	}
+	if v := strings.TrimSpace(raw.Get("page_size")); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return q, invalidErr("page_size must be an integer")
+		}
+		if parsed < 1 || parsed > biz.SymptomListMaxPageSize {
+			return q, invalidErr(fmt.Sprintf("page_size must be within 1..%d", biz.SymptomListMaxPageSize))
+		}
+		q.Page.PageSize = parsed
+	}
+	return q, nil
 }
 
 // shadowGroupByValues 是 group_by 的闭集。空串按 all 处理（见下）。

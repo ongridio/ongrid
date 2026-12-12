@@ -188,6 +188,9 @@ func (h *Handler) Register(r chi.Router) {
 	// 规矩）。权限键复用 mechops:alerts:list —— 读的是同一批 incident 的聚合，
 	// 且本期不开前端入口，新键会变成 /permissions/me 里一个没有页面能加载的
 	// 可见项。
+	// T-23 下钻：GET /symptoms（点一个功能体看它的症状）。
+	// 静态段 /symptoms/shadow 已在下面单独注册，两段不冲突（chi 按整段匹配）。
+	h.r(r, "GET", "/symptoms", "mechops:alerts:list", h.symptomList)
 	h.r(r, "GET", "/symptoms/shadow", "mechops:alerts:list", h.symptomShadow)
 
 	// E. diagnosis & work orders

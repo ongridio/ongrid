@@ -1,12 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
+import { server } from '@/test/msw-server';
 import { FaDetailPanel, parseStake, ScreenFASection } from './ScreenSchematics';
-import type { ScreenFA, ScreenFAPayload } from '@/api/mechops';
+import type { ScreenFA, ScreenFAPayload, SymptomListItem } from '@/api/mechops';
 
 // T-22 的三类示意与 T-23 的下钻。断言一律落在渲染出来的文字与可访问名称上，
 // 不用 className —— 大屏的视觉一致性由真实浏览器截图验收，测试只钉行为。
+//
+// T-23 补的一份：FaDetailPanel 里的「该功能体的症状」区块。它钉的是四条会真出错
+// 的行为：
+//
+//	① 懒加载：面板挂载才发一次请求，带 fa_id，且**不随大屏重渲染重拉**
+//	② 空态：「这个功能体还没有聚合出症状」（不是「无数据」三个字）
+//	③ 失败态：「症状加载失败」+ 可重试（重试成功要真的把行渲染出来）；
+//	   403 单独一句「没有查看症状的权限」，不给永远会再失败的重试按钮
+//	④ 成功态：fault_family 中文名 · 级别 · 「收敛 N 条」· 相对时间
 
 function fa(over: Partial<ScreenFA>): ScreenFA {
   return {
@@ -119,36 +130,158 @@ describe('ScreenFASection', () => {
 });
 
 describe('FaDetailPanel', () => {
-  it('lists members with role, stake and state, and links to the FA page', () => {
-    render(
+  // 面板一挂载就会请求症状（T-23 的懒加载）。每条用例都要有 handler：msw 设成
+  // onUnhandledRequest:'error'，漏一个 handler 会红在别的断言上，很难查。
+  const SYMPTOMS_URL = '/api/v1/mechops/symptoms';
+
+  function symptom(over: Partial<SymptomListItem> = {}): SymptomListItem {
+    return {
+      id: 9001,
+      fa_id: 1,
+      fault_family: 'unreachable',
+      level: 'P1',
+      title: '功能体症状 · unreachable',
+      status: 'open',
+      first_fired_at: '2026-12-12T08:00:00+08:00',
+      // 3 分钟前 → relativeTime 渲染成「3 分钟前」（钉相对时间，不钉绝对时间）。
+      last_fired_at: new Date(Date.now() - 3 * 60_000).toISOString(),
+      event_count: 3,
+      evidence_count: 3,
+      resolved_at: null,
+      ...over,
+    };
+  }
+
+  /** mockSymptoms 注册一个症状列表 handler，并把每次请求的 URL 记下来。 */
+  function mockSymptoms(items: SymptomListItem[], total = items.length) {
+    const seen: string[] = [];
+    server.use(
+      http.get(SYMPTOMS_URL, ({ request }) => {
+        seen.push(request.url);
+        return HttpResponse.json({ items, total });
+      }),
+    );
+    return seen;
+  }
+
+  function mockSymptomsFailure() {
+    server.use(http.get(SYMPTOMS_URL, () => HttpResponse.json({ code: 'mechops.internal' }, { status: 500 })));
+  }
+
+  function renderPanel(faOver: Partial<ScreenFA> = {}, onClose = vi.fn()) {
+    const utils = render(
       <MemoryRouter>
-        <FaDetailPanel fa={fa({ state: 'degraded', state_reason: '必需成员离线 1/2' })} onClose={vi.fn()} />
+        <FaDetailPanel fa={fa(faOver)} onClose={onClose} />
       </MemoryRouter>,
     );
+    return { ...utils, onClose };
+  }
+
+  it('lists members with role, stake and state, and links to the FA page', async () => {
+    mockSymptoms([]);
+    renderPanel({ state: 'degraded', state_reason: '必需成员离线 1/2' });
     expect(screen.getByRole('dialog', { name: '功能体详情' })).toBeInTheDocument();
     expect(screen.getByText('必需成员离线 1/2')).toBeInTheDocument();
     expect(screen.getByText('照明回路 1')).toBeInTheDocument();
     expect(screen.getByText('必需 · K12+300')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /功能体建模/ })).toHaveAttribute('href', '/mechops/fa?id=1');
+    // 等症状区块落定，避免用例结束后还有 setState 在跑。
+    await screen.findByText('这个功能体还没有聚合出症状');
   });
 
-  it('shows an explicit empty state when the FA has no member', () => {
-    render(
-      <MemoryRouter>
-        <FaDetailPanel fa={fa({ members: [] })} onClose={vi.fn()} />
-      </MemoryRouter>,
-    );
+  it('shows an explicit empty state when the FA has no member', async () => {
+    mockSymptoms([]);
+    renderPanel({ members: [] });
     expect(screen.getByText('该功能体还没有成员设备。')).toBeInTheDocument();
+    await screen.findByText('这个功能体还没有聚合出症状');
   });
 
   it('closes on the X button', async () => {
-    const onClose = vi.fn();
-    render(
-      <MemoryRouter>
-        <FaDetailPanel fa={fa({})} onClose={onClose} />
-      </MemoryRouter>,
-    );
+    mockSymptoms([]);
+    const { onClose } = renderPanel();
+    await screen.findByText('这个功能体还没有聚合出症状');
     await userEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  // --- 症状区块（T-23） ---------------------------------------------------
+
+  it('fetches the symptoms once when the panel opens, filtered by fa_id', async () => {
+    const seen = mockSymptoms([symptom()]);
+    renderPanel({ id: 42 });
+    expect(screen.getByText('正在加载症状…')).toBeInTheDocument();
+    await screen.findByText('失联');
+    expect(seen).toHaveLength(1);
+    const url = new URL(seen[0]);
+    expect(url.pathname).toBe(SYMPTOMS_URL);
+    expect(url.searchParams.get('fa_id')).toBe('42');
+    expect(url.searchParams.get('page_size')).toBe('20');
+  });
+
+  it('does not refetch when the screen re-renders the same FA (the 30s poll)', async () => {
+    const seen = mockSymptoms([symptom()]);
+    const { rerender } = renderPanel({ id: 42 });
+    await screen.findByText('失联');
+
+    // 大屏每 30s 会用新的 payload 重渲染：fa 是**新的对象**，但 id 没变。
+    // 依赖 fa.id 而不是 fa 就是为了这一刻 —— 详情面板不该跟着轮询重拉。
+    rerender(
+      <MemoryRouter>
+        <FaDetailPanel fa={fa({ id: 42, state: 'down' })} onClose={vi.fn()} />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByText('失联')).toBeInTheDocument());
+    expect(seen).toHaveLength(1);
+  });
+
+  it('renders family, level, evidence count and relative time for each symptom', async () => {
+    mockSymptoms([symptom({ evidence_count: 3, level: 'P1', fault_family: 'unreachable' })]);
+    renderPanel();
+    expect(await screen.findByText(/收敛 3 条/)).toBeInTheDocument();
+    expect(screen.getByText('失联')).toBeInTheDocument();
+    expect(screen.getByText('P1')).toBeInTheDocument();
+    expect(screen.getByText(/3 分钟前/)).toBeInTheDocument();
+    // 标题带条数：1 条症状
+    expect(screen.getByText('该功能体的症状 · 1')).toBeInTheDocument();
+  });
+
+  it('falls back to 其他故障 for a family the frontend does not know', async () => {
+    // 后端将来新增族而前端表还没跟上时，不能渲染空白：宁可显示"其他故障"。
+    mockSymptoms([symptom({ fault_family: '', level: 'P3' })]);
+    renderPanel();
+    await screen.findByText(/收敛 3 条/);
+    expect(screen.getByText('其他故障')).toBeInTheDocument();
+  });
+
+  it('says the FA has no symptom yet instead of "无数据"', async () => {
+    mockSymptoms([], 0);
+    renderPanel();
+    expect(await screen.findByText('这个功能体还没有聚合出症状')).toBeInTheDocument();
+    expect(screen.queryByText('无数据')).not.toBeInTheDocument();
+  });
+
+  it('reports a failed symptom load and retries successfully', async () => {
+    mockSymptomsFailure();
+    renderPanel();
+    expect(await screen.findByText('症状加载失败')).toBeInTheDocument();
+    // 失败态不能伪装成空态（那会让人以为聚合没产出）。
+    expect(screen.queryByText('这个功能体还没有聚合出症状')).not.toBeInTheDocument();
+
+    // 重试：换上成功的 handler，点一下按钮就该把行渲染出来。
+    mockSymptoms([symptom({ evidence_count: 6 })]);
+    await userEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText(/收敛 6 条/)).toBeInTheDocument();
+    expect(screen.queryByText('症状加载失败')).not.toBeInTheDocument();
+  });
+
+  it('says it lacks permission on 403 instead of offering a useless retry', async () => {
+    // 大屏值班岗只有 screen:view；症状端点复用 alerts:list，403 是预期状态。
+    server.use(
+      http.get(SYMPTOMS_URL, () => HttpResponse.json({ code: 'mechops.forbidden' }, { status: 403 })),
+    );
+    renderPanel();
+    expect(await screen.findByText('没有查看症状的权限')).toBeInTheDocument();
+    expect(screen.queryByText('症状加载失败')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
   });
 });
