@@ -337,6 +337,9 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	if q.SectionCode != "" {
 		db = db.Where("section_code = ?", q.SectionCode)
 	}
+	if len(q.IDs) > 0 {
+		db = db.Where("id IN ?", q.IDs)
+	}
 	if q.Keyword != "" {
 		like := "%" + q.Keyword + "%"
 		db = db.Where("name LIKE ? OR resource_code LIKE ?", like, like)

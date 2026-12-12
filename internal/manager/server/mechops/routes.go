@@ -128,6 +128,8 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/collect/adapters", "mechops:collect:list", h.listAdapters)
 
 	h.r(r, "GET", "/collect/health", "mechops:collect:list", h.collectHealth)
+	// T-17 时序质量：四值原因分布 + 归一完整度（FR-206）。
+	h.r(r, "GET", "/collect/quality", "mechops:status:list", h.collectQuality)
 
 	// C. status
 	h.r(r, "GET", "/status/current", "mechops:status:list", h.listStatusCurrent)

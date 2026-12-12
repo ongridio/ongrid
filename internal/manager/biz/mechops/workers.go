@@ -24,6 +24,8 @@ func (s *Service) RunStatusLoop(ctx context.Context) error {
 			if err := s.ScanCollectOverruns(ctx); err != nil {
 				s.log.Warn("mechops: overrun scan failed", "err", err)
 			}
+			// T-17：毛刺过滤器的过期条目在状态循环里清，不放进样本热路径。
+			s.sweepQualityMeters(time.Now())
 		}
 	}
 }

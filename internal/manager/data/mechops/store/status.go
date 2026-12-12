@@ -245,6 +245,39 @@ func (r *Repo) ListStaleCurrent(ctx context.Context, olderThan time.Time, limit 
 	return out, nil
 }
 
+// QualitySnapshot aggregates the current snapshot per (section, type).
+//
+// 用 SQL 的 CASE 汇总，而不是把行捞进 Go 里数：status_current 与资源表在
+// 六千公里路网下是万级行，一次 GROUP BY 比全量扫描 + map 计数省一个数量级
+// 的内存。报表是低频路径，但没必要为它留一条全表兜底。
+func (r *Repo) QualitySnapshot(ctx context.Context, sectionCode, resourceType string) ([]biz.QualitySnapshotRow, error) {
+	q := r.ctx(ctx).Table("mechops_status_current sc").
+		Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0").
+		Select(`r.section_code AS section_code,
+			r.resource_type AS resource_type,
+			COUNT(*) AS resources,
+			SUM(CASE WHEN sc.status = 'degraded' THEN 1 ELSE 0 END) AS degraded,
+			SUM(CASE WHEN sc.status = 'offline' THEN 1 ELSE 0 END) AS offline,
+			SUM(CASE WHEN sc.status = 'unknown' THEN 1 ELSE 0 END) AS unknown_count,
+			SUM(CASE WHEN sc.reason_code = 'offline' THEN 1 ELSE 0 END) AS reason_offline,
+			SUM(CASE WHEN sc.reason_code = 'collect_failed' THEN 1 ELSE 0 END) AS reason_collect_failed,
+			SUM(CASE WHEN sc.reason_code = 'timeout' THEN 1 ELSE 0 END) AS reason_timeout,
+			SUM(CASE WHEN sc.reason_code = 'auth_failed' THEN 1 ELSE 0 END) AS reason_auth_failed`)
+	if sectionCode != "" {
+		q = q.Where("r.section_code = ?", sectionCode)
+	}
+	if resourceType != "" {
+		q = q.Where("r.resource_type = ?", resourceType)
+	}
+	var out []biz.QualitySnapshotRow
+	if err := q.Group("r.section_code, r.resource_type").
+		Order("r.section_code asc, r.resource_type asc").
+		Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // Availability aggregates transitions in the window. Rates are computed from
 // state-transition counts (a transition-weighted approximation of dwell time)
 // because mechops_status_history is append-only and stores edges, not

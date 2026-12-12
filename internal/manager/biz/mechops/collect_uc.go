@@ -467,6 +467,12 @@ func (s *Service) IngestTargetHealth(ctx context.Context, edgeID uint64, health 
 	if edgeID == 0 || len(health) == 0 || s.dep.Collect == nil {
 		return nil
 	}
+	// T-17：原始错误串保留在 LastError，同时归一成四值落 last_failure_reason。
+	// 在 biz 层归一而不是 store 层：分类规则属于业务语义，换一套词表不该
+	// 牵动存储实现；Edge 也只负责上报它看到的错误文本。
+	for i := range health {
+		health[i].FailureReason = FailureReasonForHealth(health[i].State, health[i].LastError)
+	}
 	return s.dep.Collect.ApplyTargetHealth(ctx, edgeID, health)
 }
 

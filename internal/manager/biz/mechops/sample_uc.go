@@ -29,26 +29,61 @@ func (s *Service) MetricLabelAllowlist() []string {
 // IngestSamples is the non-blocking sample entry used by the decorator. It
 // groups samples by resource, derives health, and applies the state machine
 // immediately (sample_driven, so ≤5s visibility holds).
+//
+// T-17 在这条热路径上加了两件事，都刻意保持 O(1)：
+//
+//  1. **毛刺丢弃**：只有"数值型越界"会被质疑，0/1 信号量的跳变是真实状态。
+//     被丢掉的那一条不进健康度、不产告警，只加一个计数。
+//  2. **时钟偏差**：以资源为单位取本轮最大偏差，一轮记一次——按样本条数记
+//     会让一台设备带 10 个指标就变成 10 次偏差。
 func (s *Service) IngestSamples(ctx context.Context, samples []SampleEvent) {
 	if len(samples) == 0 {
 		return
 	}
+	now := time.Now()
 	byResource := map[uint64]*sampleAggregate{}
+	maxSkew := map[uint64]time.Duration{}
 	for _, sm := range samples {
 		rid := parseUint(sm.Labels["resource_id"])
 		if rid == 0 {
 			continue
+		}
+		if !sm.Ts.IsZero() {
+			d := now.Sub(sm.Ts)
+			if d < 0 {
+				d = -d
+			}
+			if d > maxSkew[rid] {
+				maxSkew[rid] = d
+			}
 		}
 		agg := byResource[rid]
 		if agg == nil {
 			agg = &sampleAggregate{health: mechops.HealthHealthy, availability: mechops.AvailabilityAvailable}
 			byResource[rid] = agg
 		}
+		short := metricShortName(sm.Name, sm.Labels["resource_type"])
+		if threshold, ok := metricThreshold(short); ok && sm.Value > threshold {
+			if s.quality.spike.drop(rid, short, sm.Value, threshold, now) {
+				s.quality.countSpike(rid, now)
+				continue
+			}
+		}
 		agg.observe(sm)
 	}
 	for rid, agg := range byResource {
 		if err := s.ApplySample(ctx, rid, agg.health, agg.availability, agg.reason()); err != nil {
 			s.log.Debug("mechops: apply sample failed", "resource", rid, "err", err)
+			continue
+		}
+		s.quality.round(rid, now)
+	}
+	for rid, skew := range maxSkew {
+		if skew <= clockSkewThreshold {
+			continue
+		}
+		if s.quality.skew(rid, now) {
+			s.raiseClockSkewAlert(ctx, rid, skew, now)
 		}
 	}
 }
@@ -166,23 +201,33 @@ func metricShortName(full, resourceType string) string {
 // isOverThreshold is the default warning floor per metric (SRS 3.10.2). It
 // only drives health=degraded; alert thresholds live in rule templates.
 func isOverThreshold(short string, v float64) bool {
+	t, ok := metricThreshold(short)
+	return ok && v > t
+}
+
+// metricThreshold is the single source of the per-metric warning floors.
+//
+// T-17 的毛刺过滤必须和判级用同一份阈值：倘若过滤按 85、判级按 80，
+// 80~85 之间跳一次就会被过滤掉，而判级本来就认为它是正常的——两套常量
+// 迟早会分叉。
+func metricThreshold(short string) (float64, bool) {
 	switch short {
 	case "cpu_usage_pct", "mem_usage_pct":
-		return v > 85
+		return 85, true
 	case "disk_used_pct":
-		return v > 90
+		return 90, true
 	case "temperature_c":
-		return v > 30
+		return 30, true
 	case "co_ppm":
-		return v > 150
+		return 150, true
 	case "queue_depth":
-		return v > 1000
+		return 1000, true
 	case "error_rate", "http_error_rate":
-		return v > 5
+		return 5, true
 	case "replication_lag_seconds":
-		return v > 30
+		return 30, true
 	}
-	return false
+	return 0, false
 }
 
 // ApplySample evaluates and persists one resource state transition.

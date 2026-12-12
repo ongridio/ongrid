@@ -137,6 +137,7 @@ func (r *Repo) ApplyTargetHealth(ctx context.Context, edgeID uint64, health []bi
 		}
 		t.State = h.State
 		t.LastError = h.LastError
+		t.LastFailureReason = h.FailureReason
 		if !h.LastSuccessAt.IsZero() {
 			ts := h.LastSuccessAt
 			t.LastCollectAt = &ts
@@ -148,7 +149,7 @@ func (r *Repo) ApplyTargetHealth(ctx context.Context, edgeID uint64, health []bi
 	}
 	return r.ctx(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"state", "last_error", "last_collect_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"state", "last_error", "last_failure_reason", "last_collect_at"}),
 	}).Create(&rows).Error
 }
 

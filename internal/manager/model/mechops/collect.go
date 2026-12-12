@@ -52,6 +52,13 @@ type CollectTarget struct {
 	LastCollectAt    *time.Time            `gorm:"column:last_collect_at;index:idx_target_last" json:"last_collect_at,omitempty"`
 	AppliedAt        *time.Time            `gorm:"column:applied_at" json:"applied_at,omitempty"`
 	LastError        string                `gorm:"column:last_error;size:512;not null;default:''" json:"last_error"`
+	// LastFailureReason is the normalized four-value code of LastError (T-17):
+	// offline / collect_failed / timeout / auth_failed. Empty = last round did
+	// not fail. Stored next to the raw string on purpose — the raw text is what
+	// an engineer reads, the code is what the quality report counts, and
+	// re-classifying history at read time would make the counts drift whenever
+	// the classifier changes.
+	LastFailureReason string                `gorm:"column:last_failure_reason;size:32;not null;default:''" json:"last_failure_reason"`
 	CreatedAt        time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
 	UpdatedAt        time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
 	DeletedAt        *time.Time            `gorm:"column:deleted_at" json:"-"`

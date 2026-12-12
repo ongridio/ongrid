@@ -323,8 +323,12 @@ type ResourceQuery struct {
 	SiteIDs     []uint64
 	SectionCode string
 	Keyword     string
-	SortBy      string
-	Order       string
+	// IDs narrows the query to an explicit set. T-17 uses it to resolve
+	// section/type for the resources a collect target points at, without
+	// paging the whole ledger.
+	IDs    []uint64
+	SortBy string
+	Order  string
 }
 
 // CollectRepo owns mechops_collect_profiles / mechops_collect_targets.
@@ -358,6 +362,28 @@ type TargetHealth struct {
 	Samples       int       `json:"samples,omitempty"`
 	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
 	UpdatedAt     time.Time `json:"updated_at,omitempty"`
+	// FailureReason is the normalized four-value code (T-17) written next to
+	// the raw LastError. Empty means "this round did not fail".
+	FailureReason string `json:"-"`
+}
+
+// QualitySnapshotRow is one (section_code, resource_type) bucket of FR-206.
+//
+// 四值计数器来自 status_current.reason_code，互斥：一个资源只可能处于其中
+// 之一（或四个都为 0）。不在这里做加总，让调用方看得见原始分布。
+type QualitySnapshotRow struct {
+	SectionCode  string
+	ResourceType string
+
+	Resources    int
+	Degraded     int
+	Offline      int
+	UnknownCount int
+
+	ReasonOffline       int
+	ReasonCollectFailed int
+	ReasonTimeout       int
+	ReasonAuthFailed    int
 }
 
 // StatusRepo owns the three status tables.
@@ -376,6 +402,9 @@ type StatusRepo interface {
 	PruneHistory(ctx context.Context, before time.Time, limit int) (int64, error)
 	ListStaleCurrent(ctx context.Context, olderThan time.Time, limit int) ([]*mechops.StatusCurrent, error)
 	Availability(ctx context.Context, q AvailabilityQuery) ([]mechops.AvailabilityPoint, error)
+	// QualitySnapshot aggregates the current snapshot by (section_code,
+	// resource_type) for FR-206. Empty filters mean "all".
+	QualitySnapshot(ctx context.Context, sectionCode, resourceType string) ([]QualitySnapshotRow, error)
 }
 
 // AvailabilityQuery is the filter set of GET /availability.

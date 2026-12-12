@@ -146,6 +146,9 @@ type Service struct {
 	// t2 holds the on-demand deep-dive sessions (T-15). Process-local by design:
 	// S1 runs one manager, and a restart is allowed to drop deep-dive sessions.
 	t2 *T2SessionStore
+	// quality is the FR-206 rolling meter (T-17): per-resource rounds, clock
+	// skew and dropped spikes. Process-local; the report states that.
+	quality *qualityMeter
 }
 
 // SetH5Ports wires the field (H5) identity chain after construction.
@@ -274,7 +277,7 @@ func newService(opts Options) *Service {
 	if escalationTick <= 0 {
 		escalationTick = time.Minute
 	}
-	return &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, eval: newEvaluatorState()}
+	return &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, eval: newEvaluatorState(), quality: newQualityMeter()}
 }
 
 // Config exposes the resolved startup config (read-only).

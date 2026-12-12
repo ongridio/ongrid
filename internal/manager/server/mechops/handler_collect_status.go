@@ -187,6 +187,23 @@ func (h *Handler) collectHealth(w http.ResponseWriter, r *http.Request) {
 	writeItems(w, items, total)
 }
 
+// collectQuality  GET /collect/quality?section_code=&resource_type=
+//
+// FR-206 时序质量：四值失败原因分布（offline / collect_failed / timeout /
+// auth_failed）+ 采集完整度 + 时钟偏差与毛刺计数，按 路段×类型 汇总。
+//
+// 权限用 mechops:status:list 而不是 collect:list：这张报表回答的是"设备状态
+// 数据可不可信"，读数的人是看状态的人，不是配采集的人。
+func (h *Handler) collectQuality(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	report, err := h.svc.Domain().CollectQuality(r.Context(), q.Get("section_code"), q.Get("resource_type"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
 // ---------------------------------------------------------------------------
 // C. status
 // ---------------------------------------------------------------------------
