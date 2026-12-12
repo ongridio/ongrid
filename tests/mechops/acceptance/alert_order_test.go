@@ -365,8 +365,14 @@ func TestSRS81_25_OrderStateMachine(t *testing.T) {
 	path := []string{"assigned", "processing", "resolved", "closed"}
 	var statuses []string
 	for _, to := range path {
+		// T-29：`resolved→closed` 的第一道门禁是"处置措施未填"，补偿动作是
+		// 在同一个流转请求里带 `resolution`（handler 先写这一列、再走状态机）。
+		body := map[string]any{"to_status": to, "note": "fixture " + to}
+		if to == "closed" {
+			body["resolution"] = "已更换电源模块并复测"
+		}
 		got := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
-			map[string]any{"to_status": to, "note": "fixture " + to}, super)
+			body, super)
 		if got.Status != http.StatusOK {
 			t.Fatalf("transition → %s: status = %d (body %.300s)", to, got.Status, got.Body)
 		}

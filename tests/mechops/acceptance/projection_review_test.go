@@ -159,8 +159,14 @@ func TestSRS81_27_P1ReviewGuard(t *testing.T) {
 	// 之前（标注是全量条件、复盘是分级条件），不先标注的话这里拿到的是
 	// mechops.label_required 而不是本用例要验的 mechops.conflict。
 	h.putAlertLabel(inc.ID, super)
+	// T-29：第一个 blocker 是"处置措施未填"，所以本次请求带上 resolution
+	// （handler 先写这一列再走状态机）—— 这样 409 才会落到"复盘缺失"上，
+	// 也就是本用例真正要验的那道分级门禁。
 	closeAttempt := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
-		map[string]any{"to_status": "closed", "note": "skip review"}, super)
+		map[string]any{
+			"to_status": "closed", "note": "skip review",
+			"resolution": "已更换交换机并复测",
+		}, super)
 	if closeAttempt.Status != http.StatusConflict {
 		t.Fatalf("未复盘 close: status = %d, want 409 (body %.300s)", closeAttempt.Status, closeAttempt.Body)
 	}
@@ -207,9 +213,13 @@ func TestSRS81_27_P1ReviewGuard(t *testing.T) {
 		t.Fatalf("跨路段复盘的 denied 行 = %d, want 1", got)
 	}
 
-	// 复盘后重试 close → 200、status=closed
+	// 复盘后重试 close → 200、status=closed。
+	// T-29：处置措施随流转一起写入（被拒的那次不落库），所以重试时要一并带上。
 	closed := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
-		map[string]any{"to_status": "closed", "note": "复盘完成"}, super)
+		map[string]any{
+			"to_status": "closed", "note": "复盘完成",
+			"resolution": "已更换交换机并复测",
+		}, super)
 	if closed.Status != http.StatusOK {
 		t.Fatalf("复盘后 close: status = %d (body %.300s)", closed.Status, closed.Body)
 	}
