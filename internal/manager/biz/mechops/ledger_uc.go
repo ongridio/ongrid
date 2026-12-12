@@ -406,6 +406,10 @@ func (s *Service) createRemediationOrder(ctx context.Context, sc Scope, check *m
 		PropsJSON:         marshalJSON(map[string]any{"source": "ledger_check", "check_code": check.CheckCode}),
 		ReviewJSON:        "{}",
 	}
+	// SLA 冻结（T-30）。台账整改单**不写** fault_started_at（没有"故障发了多久"
+	// 这个概念），所以这是 no-op、sla_* 留 NULL → unknown/source_missing。
+	// 与另外三条建单路径保持同一个形状：一个函数、一个 early-return。
+	s.stampSLAOnCreate(ctx, order)
 	ev := &mechops.WorkOrderEvent{
 		EventType:   mechops.WOEventCreated,
 		ToStatus:    mechops.OrderPending,

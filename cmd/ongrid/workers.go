@@ -173,6 +173,11 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// 与 RunSymptomShadowLoop 的分工：那个是**预测**口径（如果聚合会怎样，
 			// 每小时一次），这个是**事实**口径（真的建了哪些症状，30s 一次）。
 			wg.Go(func() error { return mechops.domainSvc.RunSymptomLoop(wctx) })
+			// T-30：工单 SLA 超时自动升级。必须在这一组（advisory lock 内）：
+			// 升级会写工单行 + 追加 escalated 事件，多实例同时跑会给同一张单
+			// 写两条事件（`sla_escalated_at` 的 write-once 只挡时间戳，不挡
+			// 事件行）。
+			wg.Go(func() error { return mechops.domainSvc.RunOrderSLALoop(wctx) })
 			return wg.Wait()
 		})
 	}

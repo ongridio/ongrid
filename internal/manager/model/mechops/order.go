@@ -45,19 +45,61 @@ type WorkOrder struct {
 	// （model/alert/model.go:249）。按 32 建列后 MySQL 严格模式会在 INSERT 时
 	// 报 1406（Data too long），SQLite 则静默截断 —— 两种方言两种表现，是最难
 	// 查的一类不一致。T-29 设计 §2.3① 已登记这条更正。
-	FaultFamily     string                `gorm:"column:fault_family;size:64;not null;default:'';index:idx_order_fa,priority:2" json:"fault_family"`
-	LevelCode       string                `gorm:"column:level_code;size:8;not null;default:P3;index:idx_order_status,priority:2" json:"level_code"`
-	Status          string                `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1;index:idx_order_assignee,priority:2" json:"status"`
-	AssigneeID      *uint64               `gorm:"column:assignee_id;index:idx_order_assignee,priority:1" json:"assignee_id,omitempty"`
-	AssigneeTeam    string                `gorm:"column:assignee_team;size:64;not null;default:''" json:"assignee_team"`
-	SectionCode     string                `gorm:"column:section_code;size:64;not null;default:'';index:idx_order_dom,priority:2" json:"section_code"`
-	SiteCode        string                `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
-	Dom             string                `gorm:"column:dom;size:64;not null;default:'';index:idx_order_dom,priority:1" json:"dom"`
-	FaultStartedAt  *time.Time            `gorm:"column:fault_started_at;index:idx_order_fault" json:"fault_started_at,omitempty"`
-	AcknowledgedAt  *time.Time            `gorm:"column:acknowledged_at" json:"acknowledged_at,omitempty"`
-	ResolvedAt      *time.Time            `gorm:"column:resolved_at" json:"resolved_at,omitempty"`
-	ClosedAt        *time.Time            `gorm:"column:closed_at" json:"closed_at,omitempty"`
-	DowntimeMinutes *int                  `gorm:"column:downtime_minutes" json:"downtime_minutes,omitempty"`
+	FaultFamily     string     `gorm:"column:fault_family;size:64;not null;default:'';index:idx_order_fa,priority:2" json:"fault_family"`
+	LevelCode       string     `gorm:"column:level_code;size:8;not null;default:P3;index:idx_order_status,priority:2" json:"level_code"`
+	Status          string     `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1;index:idx_order_assignee,priority:2" json:"status"`
+	AssigneeID      *uint64    `gorm:"column:assignee_id;index:idx_order_assignee,priority:1" json:"assignee_id,omitempty"`
+	AssigneeTeam    string     `gorm:"column:assignee_team;size:64;not null;default:''" json:"assignee_team"`
+	SectionCode     string     `gorm:"column:section_code;size:64;not null;default:'';index:idx_order_dom,priority:2" json:"section_code"`
+	SiteCode        string     `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
+	Dom             string     `gorm:"column:dom;size:64;not null;default:'';index:idx_order_dom,priority:1" json:"dom"`
+	FaultStartedAt  *time.Time `gorm:"column:fault_started_at;index:idx_order_fault" json:"fault_started_at,omitempty"`
+	AcknowledgedAt  *time.Time `gorm:"column:acknowledged_at" json:"acknowledged_at,omitempty"`
+	ResolvedAt      *time.Time `gorm:"column:resolved_at" json:"resolved_at,omitempty"`
+	ClosedAt        *time.Time `gorm:"column:closed_at" json:"closed_at,omitempty"`
+	DowntimeMinutes *int       `gorm:"column:downtime_minutes" json:"downtime_minutes,omitempty"`
+	// ---- 四列成本（T-30 / FR-406）----
+	//
+	// 四列里只有两列是"存金额"（备件、外委），另两列是"存输入 + 存费率快照"
+	// （人工、停机）。这不是偷懒，是"可复算"的前提：
+	//   - 只存算出来的金额 → 半年后没人能解释这张单为什么是 120 元；
+	//   - 只存输入、读时按当前费率算 → 改一次费率去年 12 个月的成本全变。
+	// 快照两列 write-once（store.UpdateOrderCost 用 COALESCE 落库），所以
+	// "历史不变"与"当场可算"同时成立，且不需要费率版本表（表数保持 27）。
+	//
+	// **未填一律 NULL，0 只表示"确实为零"**。"还不知道"与"没花钱"在报表里
+	// 是不同的东西：混用会让单均成本系统性偏低，而且没有任何报错。
+	//
+	// 为什么是 labor_minutes 而不是 labor_hours：与 downtime_minutes 同单位，
+	// 同一张单上两个工时数字用两种单位是"差 60 倍"事故的来源；分钟是整数，
+	// 避开 DECIMAL / float 的方言差异（0.5h = 30）。
+	LaborMinutes       *int   `gorm:"column:labor_minutes" json:"labor_minutes,omitempty"`
+	LaborRateCent      *int64 `gorm:"column:labor_rate_cent" json:"labor_rate_cent,omitempty"`
+	PartsCostCent      *int64 `gorm:"column:parts_cost_cent" json:"parts_cost_cent,omitempty"`
+	ContractorCostCent *int64 `gorm:"column:contractor_cost_cent" json:"contractor_cost_cent,omitempty"`
+	// DowntimeLossRateCent 是停机损失费率快照（分/分钟）。与人工费率分开两个
+	// 列：一个是人力的钱，一个是"设施停着不挣钱"的钱；混成一个会在"外委维修
+	// 期间人工为 0 但停机损失很大"时算错。
+	DowntimeLossRateCent *int64 `gorm:"column:downtime_loss_rate_cent" json:"downtime_loss_rate_cent,omitempty"`
+	// ---- SLA 派生（T-30）----
+	//
+	// 时限与到期时刻**冻结在行上**，理由与费率快照同构：派生输入里唯一会变的
+	// 是 mechops_alert_levels.default_sla_minutes。不冻结的话，运维把 P2 从
+	// 30 分钟改成 45 分钟，去年所有 P2 单的达成率会一起变 —— 而"当时承诺的
+	// 时限"才是绩效该用的口径。
+	//
+	// 时限的**权威来源是数据库行**（mechops_alert_levels.default_sla_minutes），
+	// 不是 Go 常量：业务要改 SLA 只需 UPDATE，不必发版。
+	SLAMinutes *int `gorm:"column:sla_minutes" json:"sla_minutes,omitempty"`
+	// SLADueAt 必须落库而不是读时算：SLA 扫描要 `WHERE sla_due_at < now`，
+	// 派生值进不了索引。
+	SLADueAt *time.Time `gorm:"column:sla_due_at;index:idx_order_sla,priority:2" json:"sla_due_at,omitempty"`
+	// SLAEscalatedAt 是"这张单因超时被自动升级过"的**唯一幂等键**（write-once）。
+	//
+	// 它必须留在行上、且**永不清理**：人把单从 escalated 推回 processing 之后
+	// 单子仍然超时，如果幂等只靠状态判断就会二次升级。同时它是 T-49 绩效的
+	// 输入（"曾经超时"是一个要长期保留的事实）。
+	SLAEscalatedAt  *time.Time            `gorm:"column:sla_escalated_at;index:idx_order_sla,priority:1" json:"sla_escalated_at,omitempty"`
 	RootCause       string                `gorm:"column:root_cause;size:512;not null;default:''" json:"root_cause"`
 	Resolution      string                `gorm:"column:resolution;size:1024;not null;default:''" json:"resolution"`
 	ImpactScopeJSON string                `gorm:"column:impact_scope_json;type:text;not null" json:"impact_scope_json"`

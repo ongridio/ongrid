@@ -108,14 +108,37 @@ func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mecho
 
 // UpdateOrder writes the order row and appends its transition event in one
 // transaction so the event chain can never diverge from the status column.
+//
+// ⚠️ **成本列不在这个白名单里，永远不要加**（T-30）。成本走独立的
+// UpdateOrderCost：状态流转是"读整行 → 改状态 → 写回"，把成本列放进白名单
+// 会让一次并发的流转用内存里的旧值覆盖刚补录的成本，而且不报错。这与 T-18
+// §2.3 拒绝"把症状关联写进 labels_json"是同一个理由。
+//
+// SLA 三列在这里的处理**故意不同**：
+//   - sla_minutes / sla_due_at 进白名单：它们建单后不可变，写回的是同一个值；
+//   - sla_escalated_at **不进**白名单，走下面那条 `WHERE sla_escalated_at IS NULL`
+//     的单独语句：它是 write-once 的幂等主闸。若把它放进 Select，一次"在升级
+//     之前读出来的旧行"的流转（内存里是 nil）会把已经落库的升级时间清成 NULL，
+//     于是同一张单会被自动升级第二次。语句是两条，事务是一个。
 func (r *Repo) UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error {
 	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&mechops.WorkOrder{}).Where("id = ? AND delete_marker = 0", o.ID).
 			Select("status", "assignee_id", "assignee_team", "acknowledged_at", "resolved_at",
 				"closed_at", "downtime_minutes", "root_cause", "resolution", "review_json",
-				"impact_scope_json", "attachments_json", "props_json", "updated_at").
+				"impact_scope_json", "attachments_json", "props_json",
+				"sla_minutes", "sla_due_at", "updated_at").
 			Updates(o).Error; err != nil {
 			return err
+		}
+		// write-once 的升级时间戳：只在还没写过时落库。COALESCE 语义用
+		// `WHERE ... IS NULL` 表达（与 UpdateOrderCost 的 COALESCE 同一手法，
+		// 都是把"是不是第一个写入者"交给数据库，而不是先读再判断）。
+		if o.SLAEscalatedAt != nil {
+			if err := tx.Model(&mechops.WorkOrder{}).
+				Where("id = ? AND sla_escalated_at IS NULL", o.ID).
+				UpdateColumn("sla_escalated_at", *o.SLAEscalatedAt).Error; err != nil {
+				return err
+			}
 		}
 		ev.OrderID = o.ID
 		ev.CreatedAt = time.Now()

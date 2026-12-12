@@ -424,6 +424,9 @@ func (f *fakeSiteRepo) GetSite(_ context.Context, id uint64) (*mechops.Site, err
 type fakeTypeRepo struct {
 	ResourceTypeRepo
 	types map[string]*mechops.ResourceType
+	// levels 是 mechops_alert_levels 的替身（T-30 的 SLA 派生要读
+	// default_sla_minutes）。为空 = 目录里没有这一级 → sla_* 留 NULL。
+	levels []*mechops.AlertLevel
 }
 
 func (f *fakeTypeRepo) GetType(_ context.Context, name string) (*mechops.ResourceType, error) {
@@ -431,6 +434,51 @@ func (f *fakeTypeRepo) GetType(_ context.Context, name string) (*mechops.Resourc
 		return t, nil
 	}
 	return nil, fmt.Errorf("%w: resource type %s", errs.ErrNotFound, name)
+}
+
+// ListAlertLevels 返回预置的级别目录（T-30）。
+func (f *fakeTypeRepo) ListAlertLevels(_ context.Context) ([]*mechops.AlertLevel, error) {
+	out := make([]*mechops.AlertLevel, len(f.levels))
+	copy(out, f.levels)
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// T-30 成本费率端口替身
+// ---------------------------------------------------------------------------
+
+// fakeSettings 是 SettingsPort 的替身，刻意把"未配置"与"查不了"做成两个旋钮：
+//
+//	values 里没有这个 key → found=false（运维该去配置 → 409）
+//	err != nil            → 查不了（→ 500，不许伪装成未配置）
+//
+// 两个旋钮合成一个（"查不到就当没配"）正是 T-30 要防的那个 bug。
+type fakeSettings struct {
+	values map[string]string
+	err    error
+	calls  int
+	// lastKeys 记下被读过的 key（"第二次补录不再读 settings"靠它断言）。
+	lastKeys []string
+}
+
+func newFakeSettings() *fakeSettings {
+	return &fakeSettings{values: map[string]string{}}
+}
+
+// setCostRates 配好两个费率（单位：分/小时、分/分钟）。
+func (f *fakeSettings) setCostRates(laborCentPerHour, downtimeCentPerMinute int64) {
+	f.values["mechops_cost|labor_rate_cent_per_hour"] = fmt.Sprintf("%d", laborCentPerHour)
+	f.values["mechops_cost|downtime_loss_cent_per_minute"] = fmt.Sprintf("%d", downtimeCentPerMinute)
+}
+
+func (f *fakeSettings) Get(_ context.Context, category, key string) (string, bool, error) {
+	f.calls++
+	f.lastKeys = append(f.lastKeys, category+"|"+key)
+	if f.err != nil {
+		return "", false, f.err
+	}
+	v, ok := f.values[category+"|"+key]
+	return v, ok, nil
 }
 
 // --- T-21 alert labels -----------------------------------------------------

@@ -63,6 +63,13 @@ type TuningConfig struct {
 	// incidents per mechops_alert_levels.escalation_policy_json. 0 → 60s,
 	// i.e. the finest granularity the policies themselves express.
 	EscalationTick time.Duration
+	// OrderSLATick is how often RunOrderSLALoop scans overdue work orders
+	// (T-30). 0 → 60s.
+	//
+	// 用 TuningConfig 而不是加一个 ONGRID_MECHOPS_* 环境变量：这是测试与基准
+	// 部署的"时间压缩"旋钮，不是运维参数（沿用 S-12 对 ProjectionTick /
+	// EscalationTick 的做法）。
+	OrderSLATick time.Duration
 }
 
 // Options are all collaborators of the domain service.
@@ -153,6 +160,12 @@ type Options struct {
 	// MetricWriter publishes the domain's own counters (D-1). nil = counters
 	// are dropped; production wires the prometheus-backed adapter.
 	MetricWriter MetricWriterPort
+	// Settings 是 system_settings 的只读端口（T-30 成本费率）。
+	//
+	// nil = 成本用例报 not-wired（→ 501）：费率读不到就写不了成本，而"写一个
+	// 0 元人工"比写不进去糟得多（R-2）。GET 详情**不依赖它** —— 派生只用行上
+	// 的快照（"可复算 = 不读 settings"），所以端口漏装配不会让详情页 500。
+	Settings SettingsPort
 	// Scopes is the injectable scope resolver (#62). nil = handlers keep
 	// resolving through service/mechops (production behaviour).
 	Scopes ScopePort
@@ -178,6 +191,8 @@ type Service struct {
 	projectionTick time.Duration
 	// escalationTick is the same kind of knob for the FR-405 timeout scan.
 	escalationTick time.Duration
+	// orderSLATick is the same kind of knob for the T-30 work-order SLA scan.
+	orderSLATick time.Duration
 	// t2 holds the on-demand deep-dive sessions (T-15). Process-local by design:
 	// S1 runs one manager, and a restart is allowed to drop deep-dive sessions.
 	t2 *T2SessionStore
@@ -319,7 +334,11 @@ func newService(opts Options) *Service {
 	if escalationTick <= 0 {
 		escalationTick = time.Minute
 	}
-	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, eval: newEvaluatorState(), quality: newQualityMeter()}
+	orderSLATick := opts.Tuning.OrderSLATick
+	if orderSLATick <= 0 {
+		orderSLATick = time.Minute
+	}
+	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, eval: newEvaluatorState(), quality: newQualityMeter()}
 	// T-20：没有外部注入时把噪声预算接到自身实现上。T-19 的「连续 7 天超
 	// 预算自动降级」依赖这个端口，不接的话那条规则永远不会触发。
 	if s.dep.NoiseBudget == nil && s.dep.Alerts != nil {
@@ -343,6 +362,9 @@ func (s *Service) ProjectionTick() time.Duration { return s.projectionTick }
 
 // EscalationTick returns the FR-405 timeout scan period.
 func (s *Service) EscalationTick() time.Duration { return s.escalationTick }
+
+// OrderSLATick returns the T-30 work-order SLA scan period.
+func (s *Service) OrderSLATick() time.Duration { return s.orderSLATick }
 
 // ---------------------------------------------------------------------------
 // helpers

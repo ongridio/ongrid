@@ -27,10 +27,21 @@ func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, f OrderListF
 	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, f))
 }
 
-// OrderDetail bundles the order with its event chain.
+// OrderDetail bundles the order with its event chain plus the two derived
+// views of T-30 (cost / SLA).
+//
+// `Cost` 与 `SLA` **永远是派生值**，不是列：它们由工单行上的输入与快照算出来。
+// 指针 + omitempty 只是为了让"端口没装配的测试替身"也能构造出一个合法的
+// OrderDetail；生产路径上 GetOrder 一定填满两者（缺它们等于详情页少半个屏幕）。
 type OrderDetail struct {
 	Order  *mechops.WorkOrder        `json:"order"`
 	Events []*mechops.WorkOrderEvent `json:"events"`
+	// Cost 是四列成本的派生视图（T-30）。总成本不落库，所以它与分项不可能
+	// 对不上；`cost_known_cent` 与 `cost_total_cent` 给出的是两个不同的信息。
+	Cost *CostView `json:"cost,omitempty"`
+	// SLA 是按级别派生的达成状态（T-30）。`sla_due_at` 与派生状态都来自行上
+	// 的快照，所以工单关闭后它不再变化。
+	SLA *SLAView `json:"sla,omitempty"`
 }
 
 // GetOrder loads one order with a domain check.
@@ -46,7 +57,25 @@ func (s *Service) GetOrder(ctx context.Context, sc Scope, id uint64) (*OrderDeta
 	if err != nil {
 		return nil, err
 	}
-	return &OrderDetail{Order: o, Events: events}, nil
+	return s.buildOrderDetail(o, events), nil
+}
+
+// buildOrderDetail 是 OrderDetail 的唯一构造点。
+//
+// 派生两段视图**不需要任何额外 IO**：成本来自行上的列与事件链里有没有
+// `part_issued`，SLA 来自行上的快照。这一点是刻意的 —— 它就是"可复算"的
+// 定义（不读 system_settings、不读其它表），把 settings 端口换成永远返回
+// error 的实现，这里的输出一个字节都不变。
+func (s *Service) buildOrderDetail(o *mechops.WorkOrder, events []*mechops.WorkOrderEvent) *OrderDetail {
+	d := &OrderDetail{Order: o, Events: events}
+	if o == nil {
+		return d
+	}
+	cost := decorateCost(o, events)
+	sla := decorateSLA(o, time.Now())
+	d.Cost = &cost
+	d.SLA = &sla
+	return d
 }
 
 // CreateOrder creates a work order by hand. It MUST reference an incident
@@ -140,6 +169,10 @@ func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrd
 	in.PropsJSON = withPropsDefaults(in.PropsJSON, props)
 	in.ReviewJSON = "{}"
 	in.ID = 0
+	// SLA 时限与到期时刻在**建单时冻结**（T-30）。四条建单路径都调同一个函数，
+	// 哪怕其中三条的 props 里没有 fault_started_source 于是必然是 no-op：
+	// 只有一条答案能回答"这张单为什么没有 sla_minutes"（见 order_sla_uc.go）。
+	s.stampSLAOnCreate(ctx, in)
 	payload := map[string]any{"incident_id": *in.IncidentID}
 	if in.FaID != nil {
 		payload["fa_id"] = *in.FaID
@@ -177,10 +210,24 @@ func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrd
 	return in, nil
 }
 
-// orderTransitions is the closed edge set of HLD 7.4.
+// orderTransitions 原为 closed edge set of HLD 7.4；T-30 增补两条边
+// （pending→escalated、assigned→escalated），理由见交付文档
+// deliverables/T-30-增量设计-v1.0.md §7.1。
+//
+// 为什么必须补：`escalated` 的唯一入边原本只有 `processing→escalated`，而
+// `processing` 意味着"有人接了并且正在干"。超时最该报警的恰恰是**没人接单**
+// —— P1 告警 22:00 建单、无人接、次日 06:00 仍 pending，SLA 早就 breach，
+// 却永远不会升级：验收字面通过，语义完全落空。
+//
+// 代价（必须一起量出来）：手工 `POST /orders/{id}/events` 的合法边集合也变宽
+// 了，调度可以把一张 pending 单直接升级。这是**想要的**语义（与自动升级一致）。
+// 事件类型沿用 `WOEventEscalated`，所以"人升的"与"系统升的"靠 source
+// （api / system）区分，不靠事件类型。
+//
+// ⚠️ 不要顺手改别的边：这张表是 HLD 7.4 的冻结规格，每加一条都要单独登记。
 var orderTransitions = map[string]map[string]string{
-	mechops.OrderPending:    {mechops.OrderAssigned: mechops.WOEventAssigned, mechops.OrderCancelled: mechops.WOEventCancelled},
-	mechops.OrderAssigned:   {mechops.OrderProcessing: mechops.WOEventAcknowledged, mechops.OrderCancelled: mechops.WOEventCancelled},
+	mechops.OrderPending:    {mechops.OrderAssigned: mechops.WOEventAssigned, mechops.OrderCancelled: mechops.WOEventCancelled, mechops.OrderEscalated: mechops.WOEventEscalated},
+	mechops.OrderAssigned:   {mechops.OrderProcessing: mechops.WOEventAcknowledged, mechops.OrderCancelled: mechops.WOEventCancelled, mechops.OrderEscalated: mechops.WOEventEscalated},
 	mechops.OrderProcessing: {mechops.OrderResolved: mechops.WOEventResolved, mechops.OrderEscalated: mechops.WOEventEscalated},
 	mechops.OrderEscalated:  {mechops.OrderProcessing: mechops.WOEventAcknowledged, mechops.OrderResolved: mechops.WOEventResolved},
 	mechops.OrderResolved:   {mechops.OrderClosed: mechops.WOEventClosed, mechops.OrderProcessing: mechops.WOEventReopened},

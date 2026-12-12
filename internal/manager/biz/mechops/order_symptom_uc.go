@@ -136,6 +136,9 @@ func (s *Service) CreateOrderFromSymptom(ctx context.Context, sc Scope, symptomI
 	}
 
 	order := s.buildOrderFromSymptom(sc, src, res, level, in.Note, bypass, duplicateID)
+	// SLA 冻结（T-30）：症状单的 props 里已有 fault_started_source=symptom，
+	// 起点就是 symptom.first_fired_at，与 downtime_minutes 同源。
+	s.stampSLAOnCreate(ctx, order.Order)
 	if err := s.dep.Orders.CreateOrder(ctx, order.Order, order.Event); err != nil {
 		return nil, err
 	}

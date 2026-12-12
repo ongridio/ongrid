@@ -636,7 +636,92 @@ func (h *Handler) getOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// updateOrderCost 是 PATCH /v1/mechops/orders/{id}/cost（T-30 成本补录）。
+//
+// 请求体是**三个可选的列**，缺键 = 不动那一列：
+//
+//	{"labor_minutes":90, "parts_cost_cent":12000, "contractor_cost_cent":0}
+//
+// 三种拒绝，前端要能分开处理（不要按状态码统一提示）：
+//
+//	400 `mechops.invalid_argument`   —— 一个成本列都没带，或数值越界
+//	409 `mechops.cost_rate_missing`  —— 首次写成本但费率未配置/配错了。
+//	     `details` 带 {category, key, endpoint, reason, value?}，"去哪儿配"不用
+//	     去翻代码；reason 区分"未配置"（去新增）与"配错了"（去改）。
+//	501 `mechops.not_wired`          —— settings 端口没装配（装配缺陷）
+//
+// **不加"仅 closed 单"限制**：补录本来就发生在关单之后（"待补录"就是这个
+// 意思），禁止补录等于让 parts_cost_cent 永远是 NULL。
+func (h *Handler) updateOrderCost(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in biz.CostPatch
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().UpdateOrderCost(r.Context(), sc, id, in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	// 留痕有两条：biz 追加的 note 事件（永久、在事件链里）与这条审计行
+	// （跨模块可查）。成本是钱，两条都要。
+	auditSuccess(r, auditmodel.ActionMechopsOrderTransition, strconv.FormatUint(id, 10), orderNo(out),
+		map[string]any{"cost_patch": in.ChangedColumns()})
+	writeJSON(w, http.StatusOK, out)
+}
+
+// orderCostSummary 是 GET /v1/mechops/orders/cost-summary（T-30 单均成本）。
+//
+// 窗口按 `closed_at` 半开 [from, to)，两端都可选：都不给 → 近 30 天；
+// 只给 from → 到当前时刻。上限 366 天（一年以上的"单均成本"把价格口径变迁、
+// 费率调整揉成一个数，没有解释力）。
+//
+// 响应里两个平均值**各有名字**，客户端不要混用：
+//
+//	avg_cost_cent             分母 = 四列可算的单（主口径，可信）
+//	avg_cost_lower_bound_cent 分母 = 窗口内全部 closed 单（未知按 0，下界）
+//
+// 分母为 0 时两者都是 `null` 而不是 0：0 会被读成"每单不花钱"。
+// `orders_cost_pending > 0` 时前端应显示"有 N 张单成本待补录"（T-40）。
+func (h *Handler) orderCostSummary(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q := r.URL.Query()
+	from, err := svc.Time(q.Get("from"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	to, err := svc.Time(q.Get("to"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().CostSummary(r.Context(), sc, biz.CostSummaryInput{From: from, To: to})
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // transitionOrder 是 POST /v1/mechops/orders/{id}/events。
+//
+// ⚠️ **T-30 起合法边集变宽了**（对 HLD 7.4 的登记偏离）：`pending→escalated`
+// 与 `assigned→escalated` 两条边被加入 `orderTransitions`，所以**手工流转也
+// 能走这两条** —— 调度现在可以把一张还没人接的单直接升级。
+//
+// 这是刻意的，副作用要一起量出来：
+//   - "人升的"与"系统升的"靠事件的 `source` 区分（`api` / `system`），不靠
+//     事件类型（都是 `WOEventEscalated`），所以详情页能一眼看出是不是谁按的；
+//   - 手工升级**不写** `sla_escalated_at`（那是自动升级的幂等主闸）。人工把单
+//     升级之后再被超时扫描扫到，仍会自动升级一次并留下时间戳 —— 语义上是
+//     "人工注意到 → 系统确认已超时"，两条事件都在，不矛盾。
 //
 // T-29 起 body 多收一个可选字段 `resolution`（处置措施）。它是关单第一道门禁
 // 的**补偿动作**：`resolution` 列此前没有任何写入路径（只有 store.UpdateOrder

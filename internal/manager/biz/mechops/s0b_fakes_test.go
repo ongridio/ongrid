@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -180,6 +181,13 @@ type fakeOrderRepo struct {
 	nextID uint64
 	// updates 记下每一次 UpdateOrder（T-21 的"已标注 → 放行且真的关单了"靠它）。
 	updates []*mechops.WorkOrder
+	// events 是 T-30 追加出来的事件（成本留痕 / 超时升级）。ListOrderEvents
+	// 返回它，于是"详情里的 cost.blockers 会不会因为一条 part_issued 而变"
+	// 这类断言不需要真库。
+	events []*mechops.WorkOrderEvent
+	// costWrites 记下每一次 UpdateOrderCost 的入参（"快照只冻结一次"靠它断言：
+	// 第二次补录时快照字段必须是 nil，也就是**没有重新读 settings**）。
+	costWrites []OrderCostWrite
 }
 
 func newFakeOrderRepo() *fakeOrderRepo {
@@ -195,19 +203,158 @@ func (f *fakeOrderRepo) GetOrder(_ context.Context, id uint64) (*mechops.WorkOrd
 
 // UpdateOrder 落状态并记一次调用。不实现它的话，任何走通关单路径的用例都会
 // 在嵌入的 nil 接口上 panic（而不是得到一条可读的断言失败）。
-func (f *fakeOrderRepo) UpdateOrder(_ context.Context, o *mechops.WorkOrder, _ *mechops.WorkOrderEvent) error {
+//
+// 事件也一并追加（T-30）：超时升级的断言是"只写了一条 escalated 事件"，
+// 替身吞掉事件会让幂等性看起来永远成立。
+func (f *fakeOrderRepo) UpdateOrder(_ context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error {
 	if _, ok := f.orders[o.ID]; !ok {
 		return fmt.Errorf("%w: order", errs.ErrNotFound)
 	}
 	f.orders[o.ID] = o
 	f.updates = append(f.updates, o)
+	if ev != nil {
+		f.events = append(f.events, ev)
+	}
 	return nil
 }
 
-// ListOrderEvents 返回空事件链：关单后 GetOrder 会读它，不可用之字形同一个
-// panic 问题。
+// ListOrderEvents 返回本替身累积的事件链（T-30 之前它恒为空：没有用例追加过）。
 func (f *fakeOrderRepo) ListOrderEvents(_ context.Context, _ uint64) ([]*mechops.WorkOrderEvent, error) {
-	return []*mechops.WorkOrderEvent{}, nil
+	if f.events == nil {
+		return []*mechops.WorkOrderEvent{}, nil
+	}
+	out := make([]*mechops.WorkOrderEvent, len(f.events))
+	copy(out, f.events)
+	return out, nil
+}
+
+// addEvent 预置一条事件（测试用：模拟 T-55 的 part_issued 已存在）。
+func (f *fakeOrderRepo) addEvent(ev *mechops.WorkOrderEvent) {
+	f.events = append(f.events, ev)
+}
+
+// UpdateOrderCost 复刻 store 的语义，**包括 COALESCE 快照**。
+//
+// 复刻而不是留空：快照 write-once 是 T-30 最核心的语义（"改费率后老单不变"），
+// 替身若用"直接覆盖"实现，那条断言会在假绿上通过。真实 SQL 由
+// store/order_cost_test.go 单独验证，两层各测自己那一半。
+func (f *fakeOrderRepo) UpdateOrderCost(_ context.Context, w OrderCostWrite, ev *mechops.WorkOrderEvent) error {
+	o, ok := f.orders[w.OrderID]
+	if !ok {
+		return fmt.Errorf("%w: order", errs.ErrNotFound)
+	}
+	f.costWrites = append(f.costWrites, w)
+	if w.LaborMinutes != nil {
+		o.LaborMinutes = w.LaborMinutes
+	}
+	if w.PartsCostCent != nil {
+		o.PartsCostCent = w.PartsCostCent
+	}
+	if w.ContractorCostCent != nil {
+		o.ContractorCostCent = w.ContractorCostCent
+	}
+	// COALESCE(col, ?)：只在行上为 NULL 时写入。
+	if w.LaborRateCent != nil && o.LaborRateCent == nil {
+		o.LaborRateCent = w.LaborRateCent
+	}
+	if w.DowntimeLossRateCent != nil && o.DowntimeLossRateCent == nil {
+		o.DowntimeLossRateCent = w.DowntimeLossRateCent
+	}
+	if ev != nil {
+		f.events = append(f.events, ev)
+	}
+	return nil
+}
+
+// ListOrdersForSLAScan 复刻 store 的三道闸（顺序无关，结果必须一致）。
+func (f *fakeOrderRepo) ListOrdersForSLAScan(_ context.Context, now time.Time, limit int) ([]*SLAHistoryRow, error) {
+	out := make([]*SLAHistoryRow, 0, len(f.orders))
+	for _, o := range f.orders {
+		if o.SLAEscalatedAt != nil {
+			continue
+		}
+		if !containsString(orderSLAInFlightStatuses, o.Status) {
+			continue
+		}
+		if o.SLADueAt == nil || !o.SLADueAt.Before(now) {
+			continue
+		}
+		out = append(out, &SLAHistoryRow{
+			ID: o.ID, LevelCode: o.LevelCode, Status: o.Status,
+			SLAMinutes: o.SLAMinutes, SLADueAt: o.SLADueAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].SLADueAt.Equal(*out[j].SLADueAt) {
+			return out[i].SLADueAt.Before(*out[j].SLADueAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// CostSummary 复刻 store 的分组聚合（窗口按 closed_at、cancelled 不进分母）。
+//
+// 用 DeriveOrderCost 逐单算，而不是再写一遍乘法：替身与生产实现共用同一个
+// 派生函数，就不会出现"报表的算式"和"详情的算式"两套。
+func (f *fakeOrderRepo) CostSummary(_ context.Context, q CostSummaryQuery) ([]CostSummaryAggRow, error) {
+	byLevel := make(map[string]*CostSummaryAggRow, 4)
+	for _, o := range f.orders {
+		if o.Status == mechops.OrderCancelled {
+			continue
+		}
+		if o.ClosedAt == nil || o.ClosedAt.Before(q.From) || !o.ClosedAt.Before(q.To) {
+			continue
+		}
+		if len(q.Domains) > 0 && !containsString(q.Domains, o.Dom) {
+			continue
+		}
+		row, ok := byLevel[o.LevelCode]
+		if !ok {
+			row = &CostSummaryAggRow{LevelCode: o.LevelCode}
+			byLevel[o.LevelCode] = row
+		}
+		view := DeriveOrderCost(o, false)
+		row.OrdersTotal++
+		if o.Status == mechops.OrderClosed {
+			row.OrdersClosed++
+		}
+		if view.CostComplete {
+			row.OrdersCostComplete++
+			row.SumCompleteCent += *view.CostTotalCent
+		} else {
+			row.OrdersCostPending++
+		}
+		if view.RateMissing {
+			row.OrdersRateMissing++
+		}
+		row.SumKnownCent += view.CostKnownCent
+		if view.LaborCostCent != nil {
+			row.LaborCent += *view.LaborCostCent
+		}
+		if view.PartsCostCent != nil {
+			row.PartsCent += *view.PartsCostCent
+		}
+		if view.ContractorCostCent != nil {
+			row.ContractorCent += *view.ContractorCostCent
+		}
+		if view.DowntimeLossCent != nil {
+			row.DowntimeCent += *view.DowntimeLossCent
+		}
+	}
+	keys := make([]string, 0, len(byLevel))
+	for k := range byLevel {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]CostSummaryAggRow, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, *byLevel[k])
+	}
+	return out, nil
 }
 
 func (f *fakeOrderRepo) CreateOrder(_ context.Context, o *mechops.WorkOrder, _ *mechops.WorkOrderEvent) error {

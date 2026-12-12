@@ -218,7 +218,14 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/diagnosis/root-causes", "mechops:diagnosis:list", h.rootCauses)
 	h.r(r, "GET", "/orders", "mechops:orders:list", h.listOrders)
 	h.r(r, "POST", "/orders", "mechops:orders:write", h.createOrder)
+	// T-30 单均成本。**必须排在 `/orders/{id}` 之前**：`cost-summary` 是静态段，
+	// 排在通配段之后会被 `{id}` 吃掉（与 `/alerts/quality-board` 同一规矩）。
+	h.r(r, "GET", "/orders/cost-summary", "mechops:orders:list", h.orderCostSummary)
 	h.r(r, "GET", "/orders/{id}", "mechops:orders:list", h.getOrder)
+	// T-30 成本补录（工时 / 备件金额 / 外委金额）。复用 orders:write ——
+	// F（现场技师）有这个键，现场能填工时与备件金额是必须的，否则成本永远
+	// 填不上；零新增权限键。
+	h.r(r, "PATCH", "/orders/{id}/cost", "mechops:orders:write", h.updateOrderCost)
 	h.r(r, "POST", "/orders/{id}/events", "mechops:orders:write", h.transitionOrder)
 	h.r(r, "POST", "/orders/{id}/review", "mechops:orders:write", h.reviewOrder)
 	h.r(r, "POST", "/orders/{id}/actions", "mechops:orders:action", h.orderAction)
@@ -431,6 +438,12 @@ func mapError(err error) (int, string) {
 		// （label_required）与复盘（conflict）之前；三者由 checkCloseGates
 		// 一次收集，code 只报第一个。
 		return http.StatusConflict, "mechops.resolution_required"
+	case errors.Is(err, biz.ErrCostRateMissing):
+		// T-30 成本费率未配置 / 配错了。**必须排在 errs.ErrConflict 之前**
+		// （costRateError.Is 同时命中两个哨兵，mapError 是顺序 switch）：
+		// 写反了前端只看到 mechops.conflict，就没法把"请先去系统设置配费率"
+		// 这条可操作的提示与"非法操作"区分开。
+		return http.StatusConflict, "mechops.cost_rate_missing"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, errs.ErrInvalid):

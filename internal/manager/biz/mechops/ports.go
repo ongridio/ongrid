@@ -1401,6 +1401,104 @@ type OrderRepo interface {
 	ListOrders(ctx context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error)
 	UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
 	ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error)
+
+	// ---- T-30 四列成本与 SLA 派生 ----
+
+	// UpdateOrderCost 写一次成本补录：三列输入 +（首次写入时）两列费率快照，
+	// 并把留痕事件放在**同一个事务**里。
+	//
+	// ⚠️ 它必须与 UpdateOrder 分开，**绝不能**把成本列塞进 UpdateOrder 的
+	// Select 白名单：状态流转是"读整行 → 改状态 → 写回"，若成本列也在白名单
+	// 里，一次并发的状态流转就会用内存里的旧值覆盖刚写入的成本，而且不报错
+	// （T-18 §2.3 拒绝"把症状关联写进 labels_json"是同一类坑）。
+	UpdateOrderCost(ctx context.Context, w OrderCostWrite, ev *mechops.WorkOrderEvent) error
+
+	// ListOrdersForSLAScan 取"已被承诺过时限、尚未升级、仍在途、且已超时"
+	// 的工单，按 sla_due_at 升序（最老的先处理）。
+	//
+	// 谓词集合写死在实现里，三道闸缺一不可：
+	//
+	//	sla_escalated_at IS NULL                          ← 幂等主闸
+	//	status IN (pending, assigned, processing)          ← 仍在途
+	//	sla_due_at IS NOT NULL AND sla_due_at < now        ← 确已超时
+	//
+	// 第二道闸是"推回 processing 后不二次升级"之外的另一半保证：已经
+	// resolved / closed / cancelled 的单即使超时也不该升级（违规要记，升级
+	// 不必）。第一条谓词走 idx_order_sla。
+	ListOrdersForSLAScan(ctx context.Context, now time.Time, limit int) ([]*SLAHistoryRow, error)
+
+	// CostSummary 按 level_code 分组返回窗口内的聚合原料（计数 + 四列分项之和）。
+	//
+	// 返回的是**可加的原料**而不是已经算好的平均值：合并与除法在 biz 侧做
+	// （mergeCostSummaryRows / costAverage），这样"分母为 0 → null"这条规则
+	// 只有一处实现，且不需要第二次 SQL。
+	//
+	// 乘法（labor_minutes × labor_rate_cent）**必须在 SQL 里做**，乘的是行上的
+	// 快照费率 —— 这正是"成本不能塞 props_json"的第一条理由：JSON 里的值进
+	// 不了 SUM。
+	CostSummary(ctx context.Context, q CostSummaryQuery) ([]CostSummaryAggRow, error)
+}
+
+// OrderCostWrite 是一次成本补录的写入意图。
+//
+// 三个成本字段用指针表达"本次不动这一列"；两列费率快照用**值**表达，因为它们
+// 不是"改不改"，而是"要不要在快照为空时冻结成这个值"（write-once，由
+// `COALESCE(col, ?)` 保证，不用"先读再判断"——那有并发窗口）。
+//
+// 快照为 nil 表示"本次不需要冻结"（行上已有快照，或费率读取失败且调用方已经
+// 决定不写）。
+type OrderCostWrite struct {
+	OrderID              uint64
+	LaborMinutes         *int
+	PartsCostCent        *int64
+	ContractorCostCent   *int64
+	LaborRateCent        *int64
+	DowntimeLossRateCent *int64
+}
+
+// SLAHistoryRow 是 SLA 扫描的一行投影（字段名即用途）。
+//
+// 只带扫描与事件留痕需要的列：worker 拿到 id 之后会**重新读整行**再升级，
+// 因为"扫描到写库之间"状态可能已经变了，用扫描时的快照写回会覆盖别人的改动。
+type SLAHistoryRow struct {
+	ID         uint64     `json:"id"`
+	LevelCode  string     `json:"level_code"`
+	Status     string     `json:"status"`
+	SLAMinutes *int       `json:"sla_minutes"`
+	SLADueAt   *time.Time `json:"sla_due_at"`
+}
+
+// CostSummaryQuery 是 GET /orders/cost-summary 的过滤集。
+//
+// 窗口按 `closed_at` 半开 [From, To)，默认近 30 天。**不做日切**：域内既有
+// 时间比较一律用瞬时时刻，引入第五种时间口径会让"这个 30 天到底是哪 30 天"
+// 变成需要争论的问题。
+type CostSummaryQuery struct {
+	From time.Time
+	To   time.Time
+	// Domains 为 nil 表示不限。**空切片不等于不限**：fail-closed 由 biz 层用
+	// domFilter 给出 `[""]` 表达（与 NoiseRows / ScanShadow 同口径）。
+	Domains []string
+}
+
+// CostSummaryAggRow 是 store 层的一行聚合结果（SQL 已算完 SUM）。
+//
+// 与 biz 的 CostSummaryRow 分开是刻意的：这一层只有"可加的原料"，没有平均值；
+// 平均值是"最后一步才能算"的东西，把它漏到 store 会让"分母为 0 → null"这条
+// 规则出现第二处实现。
+type CostSummaryAggRow struct {
+	LevelCode          string
+	OrdersTotal        int
+	OrdersClosed       int
+	OrdersCostComplete int
+	OrdersCostPending  int
+	OrdersRateMissing  int
+	SumCompleteCent    int64
+	SumKnownCent       int64
+	LaborCent          int64
+	PartsCent          int64
+	ContractorCent     int64
+	DowntimeCent       int64
 }
 
 // SpareRepo owns the four spare-part tables (T-55 reads; T-36/T-37 write the
@@ -1589,6 +1687,20 @@ type EdgeHealthPort interface {
 	// BufferHealth returns the mechops plugin's ring-buffer depth and whether
 	// it has ever evicted samples. ok=false means "edge has not reported yet".
 	BufferHealth(ctx context.Context, edgeID uint64) (depth int, overflow bool, ok bool, err error)
+}
+
+// SettingsPort 是 system_settings 的消费方端口（T-30 成本费率）。
+//
+// 形状刻意与 biz/setting.Service.Get 一致：`found=false` 表示"没有这一行"，
+// 而 `err != nil` 表示"查不了"。**两者必须分开**：前者该让运维去配置
+// （409 mechops.cost_rate_missing），后者必须原样上抛成 500 —— 把数据库故障
+// 伪装成"未配置"会让运维改一遍配置而问题仍在（与 T-31「查不了 ≠ 没命中」
+// 同一条纪律）。
+//
+// 为什么成本用例只经由这个端口读配置，而不是直接读整张 system_settings：
+// 本域只需要两个标量，两个标量不值得一个通用 KV 依赖。
+type SettingsPort interface {
+	Get(ctx context.Context, category, key string) (value string, found bool, err error)
 }
 
 // MetricWriterPort is the metric-writing seam (D-1). Today the only writer is

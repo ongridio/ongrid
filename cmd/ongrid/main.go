@@ -91,7 +91,7 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	mechops, err := bootstrapMechOps(rootCtx, cfg, log, reg, storage, iam, alerts, telemetry, devices, notifyRouter)
+	mechops, err := bootstrapMechOps(rootCtx, cfg, log, reg, storage, iam, alerts, telemetry, devices, notifyRouter, settings)
 	if err != nil {
 		return err
 	}

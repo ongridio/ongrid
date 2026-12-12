@@ -393,4 +393,10 @@ const (
 	EventSourceUI    = "ui"
 	EventSourceAPI   = "api"
 	EventSourceSkill = "skill"
+	// EventSourceSystem 是"没有人在场"的写入方（T-30）：超时自动升级。
+	//
+	// 为什么必须是一个新取值而不是复用 api：升级事件要在详情页/审计里能被一眼
+	// 认出"这不是谁按的按钮"。配套约定：这类事件的 actor_id 为 NULL（不是 0，
+	// 0 不是合法用户 id），actor_name 写 "system"。
+	EventSourceSystem = "system"
 )

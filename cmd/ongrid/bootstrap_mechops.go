@@ -17,6 +17,7 @@ import (
 	managerbizedge "github.com/ongridio/ongrid/internal/manager/biz/edge"
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	managerbizsecret "github.com/ongridio/ongrid/internal/manager/biz/secret"
+	managerbizsetting "github.com/ongridio/ongrid/internal/manager/biz/setting"
 	managersvcskill "github.com/ongridio/ongrid/internal/manager/biz/skill"
 	biztopology "github.com/ongridio/ongrid/internal/manager/biz/topology"
 	alertstore "github.com/ongridio/ongrid/internal/manager/data/alert/store"
@@ -96,6 +97,7 @@ func bootstrapMechOps(
 	telemetry *telemetryModule,
 	devices *devicesModule,
 	notifyRouter *notify.Router,
+	settings *settingsModule,
 ) (*mechopsModule, error) {
 	mod := &mechopsModule{}
 	if !cfg.MechOps.Enabled {
@@ -163,7 +165,14 @@ func bootstrapMechOps(
 		EdgeHealth:   newEdgeHealthAdapter(devices),
 		Investigator: newInvestigatorAdapter(alertstore.NewInvestigationRepo(storage.db)),
 		Credential:   newCredentialAdapter(storage),
-		Log:          log,
+		// T-30：成本费率（mechops_cost/labor_rate_cent_per_hour 与
+		// mechops_cost/downtime_loss_cent_per_minute）。配置入口是既有的
+		// PUT /v1/system-settings/{category}/{key}，本任务零新增端点。
+		//
+		// nil 只会在 settings 模块缺失时出现（正常装配不会）：那会让成本补录
+		// 报 501，而**不会**让详情页失败 —— 派生只看行上的快照。
+		Settings: newSettingsAdapter(settings),
+		Log:      log,
 	})
 	svc := mechopssvc.New(domain, iamAdapter)
 	// T-24 现场端：企微 OAuth 适配器 + 复用平台签发器。
@@ -877,4 +886,38 @@ func (s *mechopsTargetHealthSink) IngestTargetHealth(ctx context.Context, edgeID
 		})
 	}
 	return s.mod.domainSvc.IngestTargetHealth(ctx, edgeID, health)
+}
+
+// ---------------------------------------------------------------------------
+// T-30 成本费率：system_settings 适配器
+// ---------------------------------------------------------------------------
+
+// newSettingsAdapter 把 biz/setting.Service 适配成 mechops 的 SettingsPort。
+//
+// 为什么值得一个显式的适配器（而不是把 biz/setting.Service 直接当端口传进去）：
+// 端口是**消费方定义**的（ports.go 的 SettingsPort），形状只有
+// `Get(category,key) → (value, found, err)` 一个方法。让 mechops 依赖整个
+// setting Service 会把"以后给 setting 加方法"变成"mechops 的编译依赖变了"。
+//
+// 返回值可能是 nil（settings 模块缺失时）：那会让成本补录如实报 501，而不是
+// 用 0 费率静默记一笔 0 元人工。
+func newSettingsAdapter(settings *settingsModule) bizmechops.SettingsPort {
+	if settings == nil || settings.settingSvc == nil {
+		return nil
+	}
+	return &settingsAdapter{svc: settings.settingSvc}
+}
+
+type settingsAdapter struct {
+	svc *managerbizsetting.Service
+}
+
+// Get 直接转调 biz/setting：`found=false` 与 `err != nil` 的区分由那一层
+// 已经保证（ErrNotFound 被折成 found=false，其它错误原样上抛）。mechops 侧
+// 正是靠这个区分决定 409 还是 500。
+func (a *settingsAdapter) Get(ctx context.Context, category, key string) (string, bool, error) {
+	if a == nil || a.svc == nil {
+		return "", false, nil
+	}
+	return a.svc.Get(ctx, category, key)
 }

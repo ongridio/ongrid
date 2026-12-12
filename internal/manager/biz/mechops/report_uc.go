@@ -187,6 +187,11 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 	if opID != "" {
 		order.ClientOpID = &opID
 	}
+	// SLA 冻结（T-30）。现场报修**不写** props.fault_started_source（fault_started_at
+	// 用的是 time.Now().UTC()，与告警单的 first_fired_at 差一个时区偏移，
+	// ISSUE-17），所以这里是 no-op、sla_* 留 NULL → 读侧 unknown/source_missing。
+	// 保留这个调用是为了四条建单路径形状一致：少一条，下一个人就得去猜。
+	s.stampSLAOnCreate(ctx, order)
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
