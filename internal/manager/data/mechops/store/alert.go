@@ -589,3 +589,76 @@ func (r *Repo) MaxProjectedIncidentID(ctx context.Context) (uint64, error) {
 	}
 	return *max, nil
 }
+
+// ---------------------------------------------------------------------------
+// T-20 噪声统计（FR-304）
+// ---------------------------------------------------------------------------
+
+// NoiseRows aggregates mechops incidents per (rule, resource_type, section).
+//
+// 三个口径写死在这里，改之前先看报表说明：
+//   - 只数 scope='mechops'：alert 域自己的规则不参与机电的噪声治理；
+//   - 时间轴用 first_fired_at：一条告警只归属它**首次**发生的那个窗口，
+//     否则一条长挂的告警会在每个窗口里重复计入；
+//   - 设备数用 COUNT(DISTINCT primary_resource_id)：没被投影到的行
+//     COALESCE 成 0，算一台「未挂台账」的设备——不这么做，一条只命中
+//     未投影资源的规则会得到 0 台设备、除零。
+func (r *Repo) NoiseRows(ctx context.Context, from, to time.Time, domains []string) ([]biz.NoiseRow, error) {
+	return r.noiseRows(ctx, "", from, to, domains)
+}
+
+// NoiseRowsByRule is the same aggregation narrowed to one rule.
+func (r *Repo) NoiseRowsByRule(ctx context.Context, ruleKey string, from, to time.Time) ([]biz.NoiseRow, error) {
+	return r.noiseRows(ctx, ruleKey, from, to, nil)
+}
+
+func (r *Repo) noiseRows(ctx context.Context, ruleKey string, from, to time.Time, domains []string) ([]biz.NoiseRow, error) {
+	q := r.ctx(ctx).Table("alert_incidents i").
+		Joins("LEFT JOIN mechops_alert_scope s ON s.incident_id = i.id").
+		Select(`i.rule AS rule_key,
+			COALESCE(MAX(i.rule_name), '') AS rule_name,
+			COALESCE(s.resource_type, '') AS resource_type,
+			COALESCE(s.section_code, '') AS section_code,
+			COUNT(*) AS incidents,
+			COUNT(DISTINCT COALESCE(s.primary_resource_id, 0)) AS devices`).
+		Where("i.scope = ? AND i.deleted_at IS NULL", "mechops").
+		Where("i.first_fired_at >= ? AND i.first_fired_at < ?", from, to)
+	if ruleKey != "" {
+		q = q.Where("i.rule = ?", ruleKey)
+	}
+	if len(domains) > 0 {
+		q = q.Where("s.dom IN ?", domains)
+	}
+	var out []biz.NoiseRow
+	if err := q.Group("i.rule, s.resource_type, s.section_code").
+		Order("incidents desc").
+		Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DailyRuleHits counts incidents per UTC day for one rule.
+//
+// 用 UTC 日界线而不是本地时区：incident 的 first_fired_at 存的是 UTC，
+// 按本地日切会让同一份数据在不同部署时区算出不同的「连续超预算天数」。
+func (r *Repo) DailyRuleHits(ctx context.Context, ruleKey string, from, to time.Time) (map[string]int, error) {
+	type dayRow struct {
+		Day  string
+		Hits int
+	}
+	var rows []dayRow
+	if err := r.ctx(ctx).Table("alert_incidents").
+		Select("DATE(first_fired_at) AS day, COUNT(*) AS hits").
+		Where("scope = ? AND rule = ? AND deleted_at IS NULL", "mechops", ruleKey).
+		Where("first_fired_at >= ? AND first_fired_at < ?", from, to).
+		Group("DATE(first_fired_at)").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]int, len(rows))
+	for _, row := range rows {
+		out[row.Day] = row.Hits
+	}
+	return out, nil
+}

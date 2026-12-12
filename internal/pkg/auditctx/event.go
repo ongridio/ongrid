@@ -109,6 +109,9 @@ const (
 	ActionMechopsAlertSilence    = "mechops_alert_silence"
 	ActionMechopsAlertEscalate   = "mechops_alert_escalate"
 	ActionMechopsAlertResolve    = "mechops_alert_resolve"
+	// ActionMechopsAlertExport 是红黑榜导出（T-20）。导出属于"用户可见的
+	// 一次性取数"，与其它 export 同待遇。
+	ActionMechopsAlertExport     = "mechops_alert_export"
 	ActionMechopsStatusManual    = "mechops_status_manual"
 	ActionMechopsCollectDispatch = "mechops_collect_dispatch"
 	ActionMechopsOrderCreate     = "mechops_order_create"

@@ -454,6 +454,31 @@ type AlertRepo interface {
 	DeleteOrphanScopes(ctx context.Context, limit int) (int64, error)
 	MaxProjectedIncidentID(ctx context.Context) (uint64, error)
 	ListDeliveries(ctx context.Context, p Page, incidentID uint64) ([]*DeliveryRow, int64, error)
+	// NoiseRows is the FR-304 data source: incidents grouped by
+	// (rule, resource_type, section) over a window. domains empty = all.
+	NoiseRows(ctx context.Context, from, to time.Time, domains []string) ([]NoiseRow, error)
+	// NoiseRowsByRule narrows the same aggregation to one rule; the budget
+	// adapter needs the rule's device footprint.
+	NoiseRowsByRule(ctx context.Context, ruleKey string, from, to time.Time) ([]NoiseRow, error)
+	// DailyRuleHits returns per-UTC-day incident counts for one rule, keyed
+	// YYYY-MM-DD. It is what "consecutive days over budget" is counted on.
+	DailyRuleHits(ctx context.Context, ruleKey string, from, to time.Time) (map[string]int, error)
+}
+
+// NoiseRow is one (rule, resource_type, section) bucket over a window.
+//
+// 字段名用 Incidents 而不是 Symptoms：T-18 的症状聚合还没上线，这里数的是
+// 去重后的 incident。改名要等数据源真的换掉，否则报表文字会和数字对不上。
+type NoiseRow struct {
+	RuleKey      string
+	RuleName     string
+	ResourceType string
+	SectionCode  string
+	Incidents    int
+	// Devices is the distinct primary_resource_id count in this bucket.
+	Devices int
+	// Budget is filled by the biz layer from the PRD 5.3 table.
+	Budget float64
 }
 
 // IncidentUpsert is one hit of the evaluator for a single dedupe_key.

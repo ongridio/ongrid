@@ -277,7 +277,13 @@ func newService(opts Options) *Service {
 	if escalationTick <= 0 {
 		escalationTick = time.Minute
 	}
-	return &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, eval: newEvaluatorState(), quality: newQualityMeter()}
+	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, eval: newEvaluatorState(), quality: newQualityMeter()}
+	// T-20：没有外部注入时把噪声预算接到自身实现上。T-19 的「连续 7 天超
+	// 预算自动降级」依赖这个端口，不接的话那条规则永远不会触发。
+	if s.dep.NoiseBudget == nil && s.dep.Alerts != nil {
+		s.dep.NoiseBudget = budgetExceededAdapter{svc: s}
+	}
+	return s
 }
 
 // Config exposes the resolved startup config (read-only).
