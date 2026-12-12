@@ -397,6 +397,12 @@ func (s *Service) buildEdgeSpec(ctx context.Context, edgeID uint64, generation i
 		RetryMax        int            `json:"retry_max"`
 		Spec            map[string]any `json:"spec"`
 		CredentialRef   string         `json:"credential_ref,omitempty"`
+		// SuppressOverdue 把「这个 target 在深采」这件事传给 Edge（T-16）。
+		//
+		// 为什么传这个而不传 tier：tier 是 manager 的运营分类，Edge 不该理解；
+		// 但「别拿 2×interval 判采集过期」是采集语义，Edge 必须理解。两者刻意
+		// 分开，见 adapter.go 里 Target.SuppressOverdue 的注释。
+		SuppressOverdue bool `json:"suppress_overdue,omitempty"`
 	}
 	out := make([]targetSpec, 0, len(targets))
 	for _, t := range targets {
@@ -420,11 +426,15 @@ func (s *Service) buildEdgeSpec(ctx context.Context, edgeID uint64, generation i
 		if n := jsonPositiveInt(override[TierIntervalOverrideKey]); n > 0 {
 			interval = n
 		}
+		// T-16：深采档随 spec 下发一条「抑制采集过期判定」的指令。
+		// tier 本身仍然不透传（见上面 merge 循环里的注释）。
+		tierNow, _ := override[TierOverrideKey].(string)
 		item := targetSpec{
 			ID: t.TargetKey, ProfileID: t.ProfileID, Protocol: profile.Protocol,
 			AdapterKey: profile.AdapterKey, Endpoint: t.Endpoint,
 			IntervalSeconds: interval, TimeoutMS: profile.TimeoutMS,
 			RetryMax: profile.RetryMax, Spec: merged, CredentialRef: profile.CredentialRef,
+			SuppressOverdue: tierNow == TierT2,
 		}
 		if t.ResourceID != nil {
 			item.ResourceID = *t.ResourceID

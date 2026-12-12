@@ -48,6 +48,13 @@ type Target struct {
 	RetryMax     int    `json:"retry_max"`
 	Spec         map[string]any `json:"spec"`
 	CredentialRef string `json:"credential_ref,omitempty"`
+	// SuppressOverdue 表示这个 target 当前处在按需深采（T-16 / PRD FR-201）。
+	//
+	// Edge 不知道"档位"这个概念（tier 是 manager 侧的分类），但它必须知道
+	// 「这台设备现在被人在盯着，别拿 2×interval 骂它采集过期」—— 这是采集
+	// 语义，不是运营分类，所以用这个显式字段传下来，而不是让 Edge 去猜
+	// interval<=5 是不是深采（那样运营把 T1 配成 5s 就会误抑制）。
+	SuppressOverdue bool `json:"suppress_overdue,omitempty"`
 }
 
 // Sample is one metric point emitted by an adapter. Metric is the full name

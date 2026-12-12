@@ -379,7 +379,16 @@ func (p *Plugin) sendSamples(ctx context.Context, out []tunnel.PromSample) error
 // overdueFlag reports 1 when this target has not produced an accepted round
 // within twice its collection interval (0 otherwise, and 0 before the first
 // success so a fresh edge does not page immediately).
+//
+// 深采（suppress_overdue）期间恒为 0：深采把周期压到 5 秒，2×interval 只有
+// 10 秒；一次稍慢的 SNMP 往返、或者 Edge 正在给别的 target 让路，就会报
+// 「采集过期」。排障的人开深采是为了看数据，结果先看到一条采集失败告警 ——
+// 这正是 T-16 要修的东西，不是调大阈值能解决的（阈值一调，正常档位的过期
+// 判定也跟着钝掉）。
 func (p *Plugin) overdueFlag(t Target) float64 {
+	if t.SuppressOverdue {
+		return 0
+	}
 	interval := time.Duration(t.Interval) * time.Second
 	if interval <= 0 {
 		interval = 60 * time.Second
@@ -480,6 +489,7 @@ func parseSpec(spec map[string]any) ([]Target, error) {
 		t.Interval = intOf(m["interval_seconds"], 60)
 		t.TimeoutMS = intOf(m["timeout_ms"], 3000)
 		t.RetryMax = intOf(m["retry_max"], 1)
+		t.SuppressOverdue = m["suppress_overdue"] == true
 		if s, ok := m["spec"].(map[string]any); ok {
 			t.Spec = s
 		} else {
