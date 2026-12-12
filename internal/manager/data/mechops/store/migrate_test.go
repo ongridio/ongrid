@@ -22,7 +22,7 @@ func testDB(t *testing.T) *gorm.DB {
 }
 
 // TestMigrateCreatesAllTablesAndSeedsCatalogs covers the both-dialect
-// AutoMigrate path: 21 tables, 13 resource types (PRD 3.1), >=3 metrics per
+// AutoMigrate path: 26 tables, 13 resource types (PRD 3.1), >=3 metrics per
 // type, 4 alert levels, >=2 view templates and >=9 collect profiles.
 func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 	db := testDB(t)
@@ -41,6 +41,9 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 		"mechops_asset_changes", "mechops_ledger_checks", "mechops_ledger_check_items",
 		// 1 S1 table (T-13 FA 状态流水). M1-A 的门条件之一就是这第 22 张表。
 		"mechops_fa_state_history",
+		// 4 T-55 tables (备件主数据 / 库位 / 分地点库存 / 消耗基线).
+		"mechops_spare_parts", "mechops_stock_locations",
+		"mechops_spare_stock_levels", "mechops_spare_forecasts",
 	} {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("missing table %s", table)
@@ -48,9 +51,9 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 	}
 	// 数量断言单独一条：只列名字的话，新增一张表却忘了登记到上面这个列表里
 	// 不会有任何提示（T-13 就是这样漏掉的 —— 补这条之前，列表里没有
-	// fa_state_history，测试照样全绿）。22 = 15 pre-S0 + 6 S0 + 1 T-13。
-	if n := len(allModels()); n != 22 {
-		t.Errorf("allModels() = %d, want 22（15 pre-S0 + 6 S0 + fa_state_history）", n)
+	// fa_state_history，测试照样全绿）。26 = 15 pre-S0 + 6 S0 + 1 T-13 + 4 T-55。
+	if n := len(allModels()); n != 26 {
+		t.Errorf("allModels() = %d, want 26（15 pre-S0 + 6 S0 + fa_state_history + 4 T-55）", n)
 	}
 
 	var types int64

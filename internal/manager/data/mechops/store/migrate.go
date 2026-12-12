@@ -15,8 +15,8 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// 21 tables = the 15 that shipped before the S0 slice plus the 6 the S0 slice
-// introduces:
+// 26 tables = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// introduced, fa_state_history (T-13) and the 4 spare-part tables of T-55:
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -25,9 +25,16 @@ import (
 //	ledger_checks         FR-107 抽检单
 //	ledger_check_items    FR-107 抽检明细
 //
-// fa_state_history is NOT here on purpose: the FA status pipeline (T-12/T-13)
-// owns that table, and adding a column-less table nobody writes would only make
-// the S0 schema look more finished than it is.
+// T-55 的 4 张表（备件域）：
+//
+//	spare_parts           备件主数据（T-36 维护）
+//	stock_locations       库位（T-36 维护）
+//	spare_stock_levels    分地点库存（T-37 维护）
+//	spare_forecasts       消耗基线事实行（T-55 唯一写入方）
+//
+// fa_state_history is deliberately kept here (T-13 owns the writes): the FA
+// status pipeline cannot run without it, so it is part of the schema the
+// manager creates at boot.
 func allModels() []any {
 	return []any{
 		&mechops.ResourceType{},
@@ -52,10 +59,15 @@ func allModels() []any {
 		&mechops.WorkOrder{},
 		&mechops.WorkOrderEvent{},
 		&mechops.ViewTemplate{},
+		// T-55 备件域 4 张表（22 → 26）。
+		&mechops.SparePart{},
+		&mechops.StockLocation{},
+		&mechops.SpareStockLevel{},
+		&mechops.SpareForecast{},
 	}
 }
 
-// Migrate creates / patches the 21 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 26 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

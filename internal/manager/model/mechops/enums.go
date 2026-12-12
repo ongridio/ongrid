@@ -336,7 +336,7 @@ func IsValidOrderStatus(s string) bool {
 	return false
 }
 
-// 工单事件类型（与 HLD 7.4 一致，共 10 项）。
+// 工单事件类型（与 HLD 7.4 一致，共 11 项）。
 const (
 	WOEventCreated      = "created"
 	WOEventAssigned     = "assigned"
@@ -348,14 +348,21 @@ const (
 	WOEventClosed       = "closed"
 	WOEventReopened     = "reopened"
 	WOEventCancelled    = "cancelled"
+	// WOEventPartIssued 是第 11 类工单事件（T-55）：一次备件领用出库。
+	//
+	// 它不是状态流转，from_status == to_status（沿用 note / action 的形状），
+	// 事实全在 payload_json：{spare_part_id, qty, location_id}。挂在工单上而不是
+	// 新开一张"领用流水表"，是因为领用必须关联工单（T-37 验收原文），
+	// 而 mechops_work_order_events 已经是 append-only 的事实日志。
+	WOEventPartIssued = "part_issued"
 )
 
-// IsValidWOEventType reports whether t is one of the 10 work-order events.
+// IsValidWOEventType reports whether t is one of the 11 work-order events.
 func IsValidWOEventType(t string) bool {
 	switch t {
 	case WOEventCreated, WOEventAssigned, WOEventAcknowledged, WOEventEscalated,
 		WOEventNote, WOEventAction, WOEventResolved, WOEventClosed,
-		WOEventReopened, WOEventCancelled:
+		WOEventReopened, WOEventCancelled, WOEventPartIssued:
 		return true
 	}
 	return false

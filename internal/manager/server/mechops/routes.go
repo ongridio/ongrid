@@ -45,7 +45,7 @@ func New(s *svc.Service) *Handler { return &Handler{svc: s} }
 
 const basePath = "/v1/mechops"
 
-// Register attaches all 78 mechops endpoints to the protected router. Every
+// Register attaches all 115 mechops endpoints to the protected router. Every
 // route is wrapped with its own obj:act guard; there is no catch-all.
 func (h *Handler) Register(r chi.Router) {
 	// A. resource catalog & ledger
@@ -117,6 +117,12 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "PATCH", "/ledger-checks/{id}/items/{itemId}", "mechops:ledger:write", h.updateLedgerItem)
 	h.r(r, "POST", "/ledger-checks/{id}/submit", "mechops:ledger:write", h.submitLedgerCheck)
 
+	// A5. 备件消耗基线（T-55 / FR-606 数据侧）。读用 resources:list：
+	// 这是台账物资数据的读延伸，四角色都持该键；mechops:spare:list 的引入点
+	// 属 T-36/T-37（那时才有没有页面能加载之外的端点）。响应是报表结构，
+	// 不是 {items,total}（见 handler_spare.go）。
+	h.r(r, "GET", "/spare-forecasts", "mechops:resources:list", h.spareForecasts)
+
 	// B. collection
 	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
 	h.r(r, "POST", "/collect/profiles", "mechops:collect:write", h.createProfile)
@@ -178,6 +184,10 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/orders/{id}/events", "mechops:orders:write", h.transitionOrder)
 	h.r(r, "POST", "/orders/{id}/review", "mechops:orders:write", h.reviewOrder)
 	h.r(r, "POST", "/orders/{id}/actions", "mechops:orders:action", h.orderAction)
+	// T-55 备件领用：写在工单下（领用必须关联工单），用 orders:write。
+	// V 没有该键 —— 与"V 不能改工单"的既有语义一致。T-37 的
+	// POST /spare-issues（带库存原子扣减）落地时复用同一个 biz 用例。
+	h.r(r, "POST", "/orders/{id}/part-issues", "mechops:orders:write", h.recordPartIssue)
 
 	// F. audit
 	h.r(r, "GET", "/audit", "mechops:audit:list", h.listAudit)

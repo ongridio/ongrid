@@ -95,14 +95,18 @@ type Options struct {
 	FalsePositive FalsePositiveRatePort
 	// NoiseBudget comes from T-20; nil = 0 exceeded days.
 	NoiseBudget NoiseBudgetPort
-	Ledger      LedgerRepo
-	Audit       AuditPort
-	IAM         IAMDomainPort
-	Metrics     MetricPort
-	Notify      NotifyPort
-	EdgeConfig  EdgeConfigPort
-	Topology    TopologyPort
-	Skills      SkillPort
+	// Spares owns the four spare-part tables (T-55). nil = the spare use cases
+	// (report / monthly compute / part issue) report not-wired instead of
+	// returning an empty report that looks like "nothing was ever consumed".
+	Spares     SpareRepo
+	Ledger     LedgerRepo
+	Audit      AuditPort
+	IAM        IAMDomainPort
+	Metrics    MetricPort
+	Notify     NotifyPort
+	EdgeConfig EdgeConfigPort
+	Topology   TopologyPort
+	Skills     SkillPort
 	// Edges gates collection dispatch on host-bound edges (S-9). nil = the
 	// gate is skipped (unit tests / binaries without the devices module).
 	Edges EdgeDevicePort
@@ -149,6 +153,13 @@ type Service struct {
 	// quality is the FR-206 rolling meter (T-17): per-resource rounds, clock
 	// skew and dropped spikes. Process-local; the report states that.
 	quality *qualityMeter
+
+	// spareMu guards lastSparePeriod (T-55). The monthly consumption worker is
+	// single-instance via the advisory lock, but the field is read from the
+	// log/metrics path too, so it gets the same treatment as the evaluator
+	// bookkeeping above.
+	spareMu         sync.Mutex
+	lastSparePeriod string
 }
 
 // SetH5Ports wires the field (H5) identity chain after construction.

@@ -154,6 +154,9 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			wg.Go(func() error { return mechops.domainSvc.RunCleanupLoop(wctx) })
 			wg.Go(func() error { return mechops.domainSvc.RunEvaluatorLoop(wctx) })
 			wg.Go(func() error { return mechops.domainSvc.RunEscalationLoop(wctx) })
+			// T-55：月度备件消耗聚合。必须在这一组里 —— samples_months 是
+			// "读-改-写"，两个实例同时跑会把月数多加一次。
+			wg.Go(func() error { return mechops.domainSvc.RunSpareForecastLoop(wctx) })
 			return wg.Wait()
 		})
 	}

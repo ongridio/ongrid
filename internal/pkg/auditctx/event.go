@@ -111,7 +111,7 @@ const (
 	ActionMechopsAlertResolve    = "mechops_alert_resolve"
 	// ActionMechopsAlertExport 是红黑榜导出（T-20）。导出属于"用户可见的
 	// 一次性取数"，与其它 export 同待遇。
-	ActionMechopsAlertExport     = "mechops_alert_export"
+	ActionMechopsAlertExport = "mechops_alert_export"
 	// ActionMechopsResourceQrPrint 记一次二维码打印（T-28）。打印一次留一条，
 	// 用于回答"这张标签是谁什么时候贴上去的"。
 	ActionMechopsResourceQrPrint = "mechops_resource_qr_print"
@@ -167,6 +167,11 @@ const (
 	ActionMechopsLedgerCheckCreate = "mechops_ledger_check_create"
 	ActionMechopsLedgerCheckItem   = "mechops_ledger_check_item_update"
 	ActionMechopsLedgerCheckSubmit = "mechops_ledger_check_submit"
+
+	// T-55：登记一次备件领用（POST /orders/{id}/part-issues）。写的是工单事件
+	// 而不是备件主数据，所以用 part_issue 这个名词；"谁在哪张单上领了什么、
+	// 几个"由 payload 承载，不拆成多个动作名。
+	ActionMechopsPartIssue = "mechops_part_issue"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

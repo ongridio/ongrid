@@ -2,9 +2,11 @@ package mechops
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // RunStatusLoop is the timeout fallback scan: it only handles "the samples
@@ -111,6 +113,69 @@ func (s *Service) RunEscalationLoop(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// RunSpareForecastLoop 每月跑一次上月领用汇总（T-55）。
+//
+// 每 spareForecastTick（1h）看一次挂钟：上一个 UTC 自然月若还没跑过就跑一次，
+// 跑成功才记下 lastSparePeriod。失败不记 —— 下个小时会重试，一个月里最多
+// 重试 700 次，代价只是一条日志。
+//
+// 启动时先立刻跑一遍：进程重启发生在月初时，等待一小时才出上月数据是不可
+// 接受的；而重跑是幂等的（actual_qty 由当月事件重新累加，samples_months
+// 沿用已记录值），所以"每次重启多跑一次"不会改数字，只会刷新 computed_at。
+//
+// ⚠️ 必须与 RunStatusLoop 一起挂在 cmd/ongrid 的 advisory-lock 组里：
+// samples_months 是"读-改-写"，两个 manager 同时跑会让两条语句交叉、
+// 把月数多加一次。单实例约束在代码里看不出来，只能靠挂载位置保证。
+func (s *Service) RunSpareForecastLoop(ctx context.Context) error {
+	if s.dep.Spares == nil {
+		// 端口没接上时直接报 not-wired，而不是挂个空转的循环 —— 后者会让
+		// "备件报表一直是空的"看起来像"没人领用过备件"。
+		return fmt.Errorf("%w: mechops.spare_not_wired", errs.ErrNotWiredYet)
+	}
+	tick := time.NewTicker(spareForecastTick)
+	defer tick.Stop()
+	for {
+		s.runSpareForecastOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+	}
+}
+
+// runSpareForecastOnce runs at most one monthly aggregation.
+func (s *Service) runSpareForecastOnce(ctx context.Context) {
+	period, _, _ := previousUTCMonth(time.Now())
+
+	s.spareMu.Lock()
+	done := s.lastSparePeriod
+	s.spareMu.Unlock()
+	if done == period {
+		return // 本月已经跑过这个月了
+	}
+
+	res, err := s.ComputeMonthlyConsumption(ctx, period)
+	if err != nil {
+		s.log.Warn("mechops: spare consumption compute failed", "period", period, "err", err)
+		return
+	}
+	s.spareMu.Lock()
+	s.lastSparePeriod = period
+	s.spareMu.Unlock()
+	s.log.Info("mechops: spare consumption computed",
+		"period", res.PeriodMonth, "scanned", res.EventsScanned, "skipped", res.EventsSkipped,
+		"keys", res.Keys, "rows", res.RowsUpserted, "elapsed_ms", res.Elapsed.Milliseconds())
+}
+
+// LastSparePeriod reports the last month the worker completed (process-local).
+// Exported for the worker wiring log and for tests.
+func (s *Service) LastSparePeriod() string {
+	s.spareMu.Lock()
+	defer s.spareMu.Unlock()
+	return s.lastSparePeriod
 }
 
 // RunSummaryLoop recomputes mechops_status_summary on a fixed cadence. It is

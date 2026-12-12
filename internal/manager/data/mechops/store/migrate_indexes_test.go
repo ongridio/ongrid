@@ -17,8 +17,9 @@ type indexSpec struct {
 	Columns []string
 }
 
-// documentedIndexes is the 10 composite indexes of HLD 5.1.2 / 5.1.3 / 5.1.7 /
-// 5.1.9 / 5.1.12 (the ones the design doc spells out as multi-column).
+// documentedIndexes is the 13 composite indexes of HLD 5.1.2 / 5.1.3 / 5.1.6 /
+// 5.1.7 / 5.1.9 / 5.1.12 plus the 3 of the T-55 spare tables (the ones the
+// design doc spells out as multi-column).
 var documentedIndexes = []indexSpec{
 	// mechops_sites (5.1.2)
 	{"mechops_sites", "idx_sites_stake", []string{"section_code", "stake_number"}},
@@ -41,6 +42,20 @@ var documentedIndexes = []indexSpec{
 	// mechops_work_orders (5.1.12)
 	{"mechops_work_orders", "idx_order_dom", []string{"dom", "section_code"}},
 	{"mechops_work_orders", "idx_order_assignee", []string{"assignee_id", "status"}},
+	// T-55 备件域（§4.2 / §4.4.1）。
+	//
+	// uk_forecast 的四列顺序是全项目最关键的一条断言：业务键
+	// (spare_part_id, section_code, period_month) 后面必须跟 delete_marker。
+	// 少了 priority:4，GORM 会静默退化成"同名四份单列索引"——索引还在，
+	// 唯一性没了，软删后同键重建也不再被挡住，而 upsert 的
+	// `ON CONFLICT(spare_part_id,section_code,period_month,delete_marker)`
+	// 在 SQLite 上会直接报错（SQLite 校验冲突目标必须是真实唯一索引）。
+	{"mechops_spare_forecasts", "uk_forecast", []string{"spare_part_id", "section_code", "period_month", "delete_marker"}},
+	// uk_ssl 同理：§4.2 原文只有 (part_id, location_id)，按项目铁律补 delete_marker。
+	{"mechops_spare_stock_levels", "uk_ssl", []string{"part_id", "location_id", "delete_marker"}},
+	// idx_sl_section 用 (section_code, location_type)：库位树/领用下拉的
+	// 真实谓词是 `section_code=? AND location_type IN (...)`。
+	{"mechops_stock_locations", "idx_sl_section", []string{"section_code", "location_type"}},
 }
 
 // TestMigrateCreatesDocumentedCompositeIndexes is the guard for HLD 5.1: every

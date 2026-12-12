@@ -125,6 +125,9 @@ func bootstrapMechOps(
 		Contracts: repo,
 		FA:        repo,
 		Ledger:    repo,
+		// T-55：备件四表（主数据 / 库位 / 分地点库存 / 消耗基线）。
+		// 同一个 *store.Repo 实现，一次交付即可。
+		Spares: repo,
 		// T-13：状态循环的实时取数与流水。同一个 store.Repo 实现两个端口。
 		FAState:        repo,
 		FAStateHistory: repo,

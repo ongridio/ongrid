@@ -624,6 +624,97 @@ type OrderRepo interface {
 	ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error)
 }
 
+// SpareRepo owns the four spare-part tables (T-55 reads; T-36/T-37 write the
+// master data and the per-location quantities).
+//
+// 为什么 report 的读模型也定义在消费方（这里）而不是从 model 包 import：
+// 报表行是 (备件 × 中心 × 月份) 的**连接结果**，它同时携带领用汇总和备件
+// 主数据的展示列（part_code / name / unit）。把它建模成 mechops.SpareForecast
+// 会逼着 store 再查一次主数据，或者让 biz 自己拼两次；一个专用的只读结构
+// 是这类"报表投影"的既有做法（见 QualitySnapshotRow / IncidentRow）。
+type SpareRepo interface {
+	// GetPart 校验备件存在（RecordPartIssue）。缺失 → errs.ErrNotFound。
+	GetPart(ctx context.Context, id uint64) (*mechops.SparePart, error)
+	// GetLocation 校验库位存在。缺失 → errs.ErrNotFound。
+	GetLocation(ctx context.Context, id uint64) (*mechops.StockLocation, error)
+	// ListPartIssuedEvents 按 id 游标取一个 UTC 半开区间内的 part_issued 事件。
+	//
+	// section_code 来自 LEFT JOIN mechops_work_orders：领用发生在某张工单上，
+	// 工单已有该列且由派单侧维护，事件 payload 只带 {spare_part_id, qty,
+	// location_id}。**不从 stock_locations.section_code 取** —— 跨库位调拨会让
+	// 同一笔领用出现两个中心口径。**不排除软删工单**：领用是已发生的事实，
+	// 工单事后被删不该让上个月的数字自己变小。
+	ListPartIssuedEvents(ctx context.Context, from, to time.Time, afterID uint64, limit int) ([]PartIssueEvent, error)
+	// ForecastHistory 返回滚动窗口内每个 key 已有的 period_month → samples_months。
+	// period_month 是 CHAR(7)，字符串比较即时间序，不用任何方言日期函数。
+	ForecastHistory(ctx context.Context, partIDs []uint64, windowStart string) (ForecastHistoryMap, error)
+	// UpsertForecasts 按 (spare_part_id, section_code, period_month, delete_marker)
+	// 批量 upsert。**DoUpdates 白名单刻意不含 forecast_qty / method / confidence**：
+	// 本期它们恒 NULL，但二期 FR-606 回填之后，月度聚合重跑若把那三列一起写进
+	// ON DUPLICATE KEY UPDATE，会把已经算好的预测值抹回 NULL，而且不报错。
+	UpsertForecasts(ctx context.Context, rows []*mechops.SpareForecast) error
+	// ListForecasts 返回基线报表行 + 命中总数（总数用来算 truncated，
+	// 不静默丢数据，做法同 ListScreenSites 的 "showing N of M"）。
+	ListForecasts(ctx context.Context, q ForecastQuery) ([]SpareForecastRow, int64, error)
+	// CountForecastMonths 是「第 N/12 月」里的 N：COUNT(DISTINCT period_month)。
+	// 空表返回 0 且 err == nil（这是验收要求）。
+	CountForecastMonths(ctx context.Context, sectionCode string) (int, error)
+}
+
+// PartIssueEvent is the projection of one part_issued work-order event.
+//
+// 只搬消费方真正要的五个字段：payload_json 保持原样（解析在 Go 侧做，
+// 见 spare_uc.go 的说明），section_code 是工单的（不是 payload 里的）。
+type PartIssueEvent struct {
+	EventID     uint64    `gorm:"column:event_id" json:"event_id"`
+	OrderID     uint64    `gorm:"column:order_id" json:"order_id"`
+	SectionCode string    `gorm:"column:section_code" json:"section_code"`
+	PayloadJSON string    `gorm:"column:payload_json" json:"payload_json"`
+	CreatedAt   time.Time `gorm:"column:created_at" json:"created_at"`
+}
+
+// ForecastKey is the business key of one consumption series: (备件, 中心).
+// 两个基础字段，天然可比较，可以直接当 map 键。
+//
+// SectionCode 为空串是**一个事实**（这批领用无法归属到中心），不是"synthetic
+// 全域行"。全域数字由读侧对事实行求和得到，表里任何一行都是事实行，
+// 因此任何 SUM 都不可能重复计数。
+type ForecastKey struct {
+	SparePartID uint64
+	SectionCode string
+}
+
+// ForecastHistoryMap is ForecastKey → (period_month → samples_months)。
+type ForecastHistoryMap map[ForecastKey]map[string]int
+
+// SpareForecastRow is one report row: 备件 × 中心 × 月份 + 备件展示列。
+type SpareForecastRow struct {
+	SparePartID   uint64    `json:"spare_part_id"`
+	PartCode      string    `json:"part_code"`
+	PartName      string    `json:"part_name"`
+	Unit          string    `json:"unit"`
+	SectionCode   string    `json:"section_code"`
+	PeriodMonth   string    `json:"period_month"`
+	ActualQty     int       `json:"actual_qty"`
+	ForecastQty   *int      `json:"forecast_qty"`
+	Method        string    `json:"method"`
+	Confidence    *float64  `json:"confidence"`
+	SamplesMonths uint8     `json:"samples_months"`
+	ComputedAt    time.Time `json:"computed_at"`
+}
+
+// ForecastQuery is the whitelisted filter set of GET /spare-forecasts.
+//
+// SectionCode 空 = 全域（所有中心行 + 未归属行一起返回）；它不是"取那条空串
+// 行"，读侧没有任何派生行可取。
+type ForecastQuery struct {
+	SectionCode string
+	PartID      uint64
+	FromPeriod  string // YYYY-MM，含；空 = 不限
+	ToPeriod    string // YYYY-MM，含；空 = 不限
+	Limit       int    // 0 → 2000
+}
+
 // ViewRepo owns mechops_view_templates.
 type ViewRepo interface {
 	CreateView(ctx context.Context, v *mechops.ViewTemplate) error
