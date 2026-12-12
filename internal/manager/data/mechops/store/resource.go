@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -406,6 +407,36 @@ func (r *Repo) SetLifecycleState(ctx context.Context, id uint64, state string) e
 
 func (r *Repo) CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error {
 	return r.ctx(ctx).Create(c).Error
+}
+
+// TouchScan 写扫码留痕（T-25 / FR-106）。
+//
+// 只更新两列，不读-改-写整行：现场端是高频扫码，而 `UpdateResource` 会把调用方
+// 手上那份旧快照整行覆盖回去 —— 一个技师扫码的瞬间，另一个人正在改的
+// owner_team 就被抹掉了。这类"看不见的覆盖"在联调时不会复现。
+//
+// 写 `last_scanned_by` 用调用方给的字符串（biz.FieldUserID 的十进制串），
+// 这里不做任何格式化：写侧与读侧一旦各自格式化一次，就会出现"扫了却看不见、
+// 也不报错"的情况。
+func (r *Repo) TouchScan(ctx context.Context, resourceID uint64, userID string, at time.Time) error {
+	if resourceID == 0 {
+		return fmt.Errorf("%w: resource_id is required", errs.ErrInvalid)
+	}
+	if strings.TrimSpace(userID) == "" {
+		// 空标识等于"扫了但不知道是谁"，写进去会让 last_scanned_by='' 与
+		// "从没扫过" 无法区分，可见性判定也就失去意义。
+		return fmt.Errorf("%w: scan user id is required", errs.ErrInvalid)
+	}
+	res := r.ctx(ctx).Model(&mechops.Resource{}).
+		Where("id = ? AND delete_marker = 0", resourceID).
+		Updates(map[string]any{"last_scanned_by": userID, "last_scanned_at": at.UTC()})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return notFoundOr(gorm.ErrRecordNotFound, "resource")
+	}
+	return nil
 }
 
 // UpdateAssetChange rewrites only the verification outcome of one event. The

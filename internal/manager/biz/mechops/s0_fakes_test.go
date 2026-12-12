@@ -3,6 +3,7 @@ package mechops
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -286,6 +287,22 @@ func (f *fakeResourceRepo) SetLifecycleState(_ context.Context, id uint64, state
 	}
 	f.lifecycle[id] = state
 	f.byID[id].LifecycleState = state
+	return nil
+}
+
+// TouchScan 按真实语义写入两列（T-25）。**故意不做成空实现**：H5 的可见性
+// 判定依赖它，空实现会让"扫过就能看见"这条测试假绿。
+func (f *fakeResourceRepo) TouchScan(_ context.Context, resourceID uint64, userID string, at time.Time) error {
+	r, ok := f.byID[resourceID]
+	if !ok {
+		return fmt.Errorf("%w: resource", errs.ErrNotFound)
+	}
+	if userID == "" {
+		return fmt.Errorf("%w: scan user id is required", errs.ErrInvalid)
+	}
+	r.LastScannedBy = userID
+	ts := at
+	r.LastScannedAt = &ts
 	return nil
 }
 

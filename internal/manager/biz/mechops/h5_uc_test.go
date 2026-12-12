@@ -114,3 +114,47 @@ func TestFieldScopeForIsAlwaysFieldRole(t *testing.T) {
 		t.Fatalf("scope = %+v, want F role + FieldOnly", sc)
 	}
 }
+
+// T-25 的写侧：设备卡打开成功之后必须把扫码人与时间写回去。
+//
+// 在此之前 last_scanned_by 只有读谓词（T-56 的 field_scope）而没有任何写入口 ——
+// 读的那一半永远匹配不到，F 只能靠工单看到设备。这类"只做了一半的链路"测试
+// 全绿也说明不了任何事，所以这里直接断言列被写出来了。
+func TestBindH5DeviceWritesScanTrace(t *testing.T) {
+	ctx := context.Background()
+	res := newFakeResourceRepo()
+	mine := res.add(&mechops.Resource{ResourceCode: "CAM-MINE", ResourceType: "camera", Dom: "dom-a"}, mechops.LifecycleInService)
+	svc := New(Options{Resources: res, FA: newFakeFaRepo(), Collect: &tierFakeCollect{profiles: map[uint64]*mechops.CollectProfile{}}})
+	sc := Scope{UserID: 42, Role: RoleField}
+
+	// 此前扫过（所以可见），但时间戳还是空的 —— 用来证明这次扫码真的写了。
+	res.byID[mine.ID].LastScannedBy = FieldUserID(sc)
+
+	if _, err := svc.BindH5Device(ctx, sc, "CAM-MINE"); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	got := res.byID[mine.ID]
+	if got.LastScannedBy != FieldUserID(sc) {
+		t.Fatalf("last_scanned_by = %q, want %q", got.LastScannedBy, FieldUserID(sc))
+	}
+	if got.LastScannedAt == nil || got.LastScannedAt.IsZero() {
+		t.Fatalf("扫码通过后 last_scanned_at 仍为空：写侧没接上")
+	}
+}
+
+// 被拒的扫码不能留痕：留痕本身就是可见性来源，403 还写等于把拒绝变成了授权。
+func TestBindH5DeviceDoesNotTouchOnRejection(t *testing.T) {
+	ctx := context.Background()
+	res := newFakeResourceRepo()
+	foreign := res.add(&mechops.Resource{ResourceCode: "CAM-OTHER", ResourceType: "camera", Dom: "dom-a"}, mechops.LifecycleInService)
+	svc := New(Options{Resources: res, FA: newFakeFaRepo(), Collect: &tierFakeCollect{profiles: map[uint64]*mechops.CollectProfile{}}})
+	sc := Scope{UserID: 42, Role: RoleField}
+
+	if _, err := svc.BindH5Device(ctx, sc, "CAM-OTHER"); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("err = %v, want conflict", err)
+	}
+	got := res.byID[foreign.ID]
+	if got.LastScannedBy != "" || got.LastScannedAt != nil {
+		t.Fatalf("被拒的扫码写入了留痕：by=%q at=%v", got.LastScannedBy, got.LastScannedAt)
+	}
+}

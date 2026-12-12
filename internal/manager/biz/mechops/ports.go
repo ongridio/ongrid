@@ -136,6 +136,14 @@ type ResourceRepo interface {
 	// It is a narrow update on purpose: a lifecycle move must never clobber
 	// concurrent edits to the rest of the ledger row.
 	SetLifecycleState(ctx context.Context, id uint64, state string) error
+	// TouchScan 写扫码留痕（T-25）：把 last_scanned_by / last_scanned_at 更新为
+	// 本次扫码。这是 T-56 可见性判定的**唯一写入口** —— field_scope 的
+	// 「我扫过的设备」那一半全靠它，没有它，F 只能靠工单看到设备。
+	//
+	// userID 必须是 biz.FieldUserID(sc) 的十进制字符串，与读侧同一个函数：
+	// 写侧存企微 userid、读侧比对用户 ID 会让 F 永远看不到自己扫的设备，
+	// 而且不报错。
+	TouchScan(ctx context.Context, resourceID uint64, userID string, at time.Time) error
 	// FR-102 asset-change event log (append-only).
 	CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error
 	UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error

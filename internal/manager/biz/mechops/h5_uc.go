@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -82,6 +83,10 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 		return nil, err
 	}
 	// 可见范围：与列表同一套谓词（我名下工单的设备 ∪ 我扫过的设备）。
+	//
+	// 抽成 bool 而不是中途 return，是为了让"判定通过之后才留痕"这件事只有
+	// 一个出口 —— 两个 return 点各写一次 TouchScan，迟早会漏一个。
+	visible := false
 	rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
 		Page: Page{Page: 1, PageSize: 1}, ResourceType: res.ResourceType, Subtype: res.Subtype,
 	}))
@@ -90,22 +95,44 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 	}
 	for _, row := range rows {
 		if row.ID == res.ID {
-			return res, nil
+			visible = true
+			break
 		}
 	}
-	// 列表被类型过滤收窄了，再用精确查询确认一次（避免"类型填错导致误拒"）。
-	visible, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
-		Page: Page{Page: 1, PageSize: 200},
-	}))
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range visible {
-		if row.ID == res.ID {
-			return res, nil
+	if !visible {
+		// 列表被类型过滤收窄了，再用精确查询确认一次（避免"类型填错导致误拒"）。
+		all, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
+			Page: Page{Page: 1, PageSize: 200},
+		}))
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range all {
+			if row.ID == res.ID {
+				visible = true
+				break
+			}
 		}
 	}
-	return nil, conflict("device_unbound: %s is not among your work orders or scans", resourceCode)
+	if !visible {
+		return nil, conflict("device_unbound: %s is not among your work orders or scans", resourceCode)
+	}
+
+	// 判定通过之后再写扫码留痕（T-25 的写侧；T-56 的读侧靠这一列）。
+	//
+	// ⚠️ **为什么不是先留痕再判定** —— 那样"第一次扫就能看"，体验更好，但
+	// 可见范围本身就包含「我扫过的设备」：先写等于自己给自己发通行证，行级隔离
+	// 会退化成"扫谁看谁"（F 拿到任意设备编码就能打开它的设备卡）。
+	//
+	// 代价是：**现场第一次扫，必须先有工单**（或此前扫过）。这是产品口径，
+	// 不是实现遗漏 —— 要放开的话，正确做法是在这里加一条显式的"扫到即授权"
+	// 规则并同步改隔离用例，而不是偷偷把两行代码换个位置。
+	if uid := FieldUserID(sc); uid != "" {
+		if err := s.dep.Resources.TouchScan(ctx, res.ID, uid, time.Now().UTC()); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }
 
 // ErrH5Upstream 表示"企微侧不可用"（超时、5xx、access_token 拿不到）。
