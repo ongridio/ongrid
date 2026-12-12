@@ -181,6 +181,20 @@ func (s *inspStack) scan(now time.Time) biz.InspectionScanResult {
 
 const verifyItemManual = `[{"code":"cam_online","title":"摄像机在线","type":"manual","required":true}]`
 
+// verifySchedulerNow 是**调度类用例的固定时钟**：某小时 :30:00 整。
+//
+// 为什么不能直接用 time.Now()（这一条是工程师复核时替我抓到的真缺陷，我采纳并推广）：
+// `*/30 * * * *` 的下一跳是整点/半点。若 now 落在半点前 30 秒内（例如 23:59:45），
+// 那"第二拍"（now+30s）已经跨过 00:00:00 —— 那一拍**真的到点了**，再建一条 run 是
+// 正确行为，而用例断言"不该建"。于是它每小时最后 30 秒会假红（约 1/60 概率踩中 CI）。
+//
+// 钉在 :30:00：离前后两个边界各 30 分钟，而每拍只走 30 秒 —— 两三拍之内跨不过任何
+// 边界。用例要继续证明的是"补跑只补一次 / 坏计划不拖死循环"，不该同时赌"此刻离
+// 下一个半点还有多远"。
+func verifySchedulerNow() time.Time {
+	return time.Date(2026, 3, 1, 10, 30, 0, 0, time.Local)
+}
+
 // verifyScope 是一份合法的 scope（fixtures 的 section_code 是 G3）。
 func verifyScope() map[string]any { return map[string]any{"section_code": fixtures.SectionA} }
 
@@ -360,7 +374,7 @@ func TestVerifyInspectionNeverFiringCronDirtyRowNeverFires(t *testing.T) {
 	s := newInspStack(t)
 	planID := s.insertRawPlan("DIRTY-NEVER", "0 0 31 2 *", "", "", true)
 
-	now := time.Now()
+	now := verifySchedulerNow()
 	for tick := 1; tick <= 2; tick++ {
 		res := s.scan(now.Add(time.Duration(tick-1) * 30 * time.Second))
 		if res.Created != 0 {
@@ -401,7 +415,7 @@ func TestVerifyInspectionCatchUpAtMostOnce(t *testing.T) {
 	//
 	// 取 :30:00 的理由：离前后两个半点各 30 分钟，而每拍只前进 30 秒 ——
 	// 两三拍之内跨不过任何边界。:00:00 不行（那一拍就该触发了）。
-	now := time.Date(2026, 3, 1, 10, 30, 0, 0, time.Local)
+	now := verifySchedulerNow()
 	missedFrom := now.Add(-2 * time.Hour)
 	s.advance(view.ID, missedFrom)
 
@@ -682,7 +696,7 @@ func TestVerifyInspectionStaleRunningReapedIdempotently(t *testing.T) {
 	s := newInspStack(t)
 	view := s.createPlan("PLAN-REAP", "0 9 * * *", verifyScope(), nil)
 	ctx := context.Background()
-	now := time.Now()
+	now := verifySchedulerNow()
 
 	mk := func(code string, state string, started time.Time) *mechops.InspectionRun {
 		run := &mechops.InspectionRun{
@@ -747,7 +761,7 @@ func TestVerifyInspectionBadRowsDoNotStallLoop(t *testing.T) {
 	never := s.insertRawPlan("DIRTY-NEVER", "0 0 31 2 *", "", "", true)
 
 	healthy := s.createPlan("PLAN-HEALTHY", "*/1 * * * *", verifyScope(), nil)
-	now := time.Now()
+	now := verifySchedulerNow()
 	s.advance(healthy.ID, now.Add(-2*time.Minute))
 
 	res := s.scan(now)
@@ -927,9 +941,20 @@ func TestVerifyInspectionDisabledPlanNotScheduled(t *testing.T) {
 	if got := s.enabledRaw(off.ID); got != 0 {
 		t.Fatalf("库里 enabled = %d，want 0（GORM 省略零值 + DDL 默认 true 会让它静默变启用）", got)
 	}
+	// 视图的另外两个字段（钉住当前口径，防止悄悄漂移）：
+	//   - runnable 表达的是"**配置**合法"（cron/scope/check_items 都能用），与 enabled
+	//     这个开关正交 —— 所以停用的计划 runnable 仍为 true；
+	//   - next_fire_at 必须为 nil：它不会跑，就没有"下次触发时刻"。
+	// ⚠️ 前端注意：不要用 runnable 单独判断"会跑"，那是 enabled 的事。
+	if !off.Runnable {
+		t.Fatalf("停用计划的 runnable = false，want true（runnable 是配置合法性，与 enabled 正交）")
+	}
+	if off.NextFireAt != nil {
+		t.Fatalf("停用的计划不该有 next_fire_at，got %v", off.NextFireAt)
+	}
 
 	on := s.createPlan("PLAN-ON", "*/5 * * * *", verifyScope(), nil)
-	now := time.Now()
+	now := verifySchedulerNow()
 	s.advance(off.ID, now.Add(-2*time.Hour))
 	s.advance(on.ID, now.Add(-2*time.Hour))
 
