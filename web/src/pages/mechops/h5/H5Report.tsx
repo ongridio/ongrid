@@ -6,7 +6,7 @@
 // 第一屏先做预检：同组设备 24h 内已有在途单就顶在最上面。重复报修是现场最
 // 常见的浪费 —— 两个人各报一次，调度要花时间合并，而他们本来都在设备旁边。
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, CheckCircle2 } from 'lucide-react';
 import {
@@ -18,8 +18,9 @@ import {
 } from '@/api/h5';
 import type { H5FaultType, H5OrderBrief } from '@/api/h5';
 import { tr } from '@/i18n/locale';
+import { enqueueReport, flushReports, loadQueue, newClientOpId } from '@/lib/offlineQueue';
 
-type Phase = 'loading' | 'form' | 'submitting' | 'done' | 'error';
+type Phase = 'loading' | 'form' | 'submitting' | 'done' | 'queued' | 'error';
 
 const STATUS_LABELS: Record<string, [string, string]> = {
   pending: ['待派', 'Pending'],
@@ -41,6 +42,36 @@ export default function H5Report() {
   const [description, setDescription] = useState('');
   const [orderNo, setOrderNo] = useState('');
   const [message, setMessage] = useState('');
+  // 同一张报修的重试必须复用同一个幂等键：换一个键重试，后端就会当成
+  // 第二张单。
+  const opIdRef = useRef<string>(newClientOpId());
+  const [pendingCount, setPendingCount] = useState(0);
+
+  // 补传：进页面先试一次，之后每次恢复联网再试。失败不弹错——现场看的是
+  // "还有几条在队列里"，不是错误码。
+  useEffect(() => {
+    let alive = true;
+    const flush = () => {
+      void flushReports(
+        (item) => submitH5Report({
+          resource_code: item.resource_code,
+          fault_type: item.fault_type as H5FaultType,
+          description: item.description,
+          client_op_id: item.client_op_id,
+        }).then(() => undefined),
+        (err) => err instanceof H5ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429,
+      ).then((out) => {
+        if (alive) setPendingCount(out.remaining);
+      });
+    };
+    setPendingCount(loadQueue().length);
+    flush();
+    window.addEventListener('online', flush);
+    return () => {
+      alive = false;
+      window.removeEventListener('online', flush);
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -78,11 +109,26 @@ export default function H5Report() {
         // 只填了描述没选类型时落 other —— 后端也接受，别拦一条真实报修。
         fault_type: (faultType || 'other') as H5FaultType,
         description: description.trim(),
+        client_op_id: opIdRef.current,
       });
       setOrderNo(out.order.order_no);
       setExisting(out.existing_orders ?? []);
       setPhase('done');
     } catch (err: unknown) {
+      // 网络层失败（status 0）= 现场没信号：先落队列，别让人在隧道里干等。
+      if (err instanceof H5ApiError && err.status === 0) {
+        const res = enqueueReport({
+          client_op_id: opIdRef.current,
+          resource_code: code,
+          fault_type: (faultType || 'other') as H5FaultType,
+          description: description.trim(),
+        });
+        if (res.accepted) {
+          setPendingCount(loadQueue().length);
+          setPhase('queued');
+          return;
+        }
+      }
       setPhase('form');
       setMessage(err instanceof Error ? err.message : String(err));
     }
@@ -102,6 +148,29 @@ export default function H5Report() {
         <p className="rounded border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-200" role="alert">
           {message}
         </p>
+      </div>
+    );
+  }
+
+  if (phase === 'queued') {
+    return (
+      <div className="space-y-4">
+        <div className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-500/10 p-4" role="status">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden />
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-amber-100">{tr('已离线保存，联网后自动提交', 'Saved offline — it will be sent when you are back online')}</p>
+            <p className="text-xs text-amber-200/80">
+              {tr(`本机还有 ${pendingCount} 条待补传。不要重复提交，同一张单不会建两次。`,
+                `${pendingCount} report(s) waiting on this device. Do not resubmit — the same report never creates two orders.`)}
+            </p>
+          </div>
+        </div>
+        <Link
+          to={`/mechops/h5/devices/${encodeURIComponent(code)}`}
+          className="block w-full rounded border border-zinc-700 px-4 py-3 text-center text-sm text-zinc-200"
+        >
+          {tr('返回设备卡', 'Back to device')}
+        </Link>
       </div>
     );
   }

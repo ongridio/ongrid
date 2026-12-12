@@ -67,6 +67,10 @@ type FieldReportInput struct {
 	// LevelCode 可选：现场优先用默认 P3（设备坏了但服务还在跑）。真正的
 	// 定级由调度在 PC 端按影响面调整，现场不该背这个判断。
 	LevelCode string `json:"level_code,omitempty"`
+	// ClientOpID 是现场端生成的幂等键（T-27）。断网时先入队、联网后补传；
+	// 同一个键重复提交只建一张单。没有它，一次"提交成功但响应丢了"的重试
+	// 就会变成两张单，而现场看到的第一张可能已经派人出发了。
+	ClientOpID string `json:"client_op_id,omitempty"`
 }
 
 // FieldReportResult carries the created order plus the in-flight orders that
@@ -119,6 +123,20 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		return nil, conflict("device_unbound: %s is not among your work orders or scans", code)
 	}
 
+	// 幂等重放：同一 client_op_id 之前已建过单（补传/超时重试）。
+	// 先查再建覆盖绝大多数情况；建单时的唯一索引冲突是并发兜底（见下）。
+	opID := strings.TrimSpace(in.ClientOpID)
+	if opID != "" {
+		if existing, gerr := s.dep.Orders.GetOrderByClientOpID(ctx, opID); gerr == nil && existing != nil {
+			if open, oerr := s.existingOpenOrdersFor(ctx, res); oerr == nil {
+				s.appendReplayNote(ctx, existing, sc, desc)
+				return &FieldReportResult{Order: existing, ExistingOrders: open}, nil
+			}
+			s.appendReplayNote(ctx, existing, sc, desc)
+			return &FieldReportResult{Order: existing}, nil
+		}
+	}
+
 	open, err := s.existingOpenOrdersFor(ctx, res)
 	if err != nil {
 		return nil, err
@@ -160,6 +178,9 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		}),
 		ReviewJSON: "{}",
 	}
+	if opID != "" {
+		order.ClientOpID = &opID
+	}
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
@@ -167,9 +188,49 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		Note:        "现场报修",
 	}
 	if err := s.dep.Orders.CreateOrder(ctx, order, ev); err != nil {
+		// 并发兜底：两个补传同时到达时，先查后建会双双漏过检查，唯一索引
+		// 挡住第二个。挡住之后按"重放"返回，而不是把约束错误抛给现场——
+		// 现场需要的是"这张单已经在了"。
+		if opID != "" {
+			if existing, gerr := s.dep.Orders.GetOrderByClientOpID(ctx, opID); gerr == nil && existing != nil {
+				return &FieldReportResult{Order: existing, ExistingOrders: open}, nil
+			}
+		}
 		return nil, err
 	}
 	return &FieldReportResult{Order: order, ExistingOrders: open}, nil
+}
+
+// appendReplayNote 在幂等重放命中一张已关闭的工单时，把这次补传的内容记成
+// 一条补充记录。
+//
+// 为什么不让补传"复活"工单：单子已经结了，说明故障被处理过；把状态改回
+// 打开等于否定现场已经完成的工作，MTTR 也会被算成两段。但也不能静默丢弃——
+// 现场确实又报了一次，调度需要看见。折中就是"状态不动，内容入事件"。
+func (s *Service) appendReplayNote(ctx context.Context, order *mechops.WorkOrder, sc Scope, desc string) {
+	switch order.Status {
+	case mechops.OrderResolved, mechops.OrderClosed, mechops.OrderCancelled:
+	default:
+		return // 还在处理中：补传就是重试，不需要留痕
+	}
+	note := "离线补传：工单已" + order.Status + "，现场再次提交（无补充说明）"
+	if strings.TrimSpace(desc) != "" {
+		note = "离线补传：工单已" + order.Status + "，本次补充：" + strings.TrimSpace(desc)
+	}
+	ev := &mechops.WorkOrderEvent{
+		OrderID:     order.ID,
+		EventType:   mechops.WOEventNote,
+		FromStatus:  order.Status,
+		ToStatus:    order.Status,
+		ActorID:     &sc.UserID,
+		ActorName:   sc.UserName,
+		Source:      mechops.EventSourceAPI,
+		PayloadJSON: marshalJSON(map[string]any{"source": "offline_replay"}),
+		Note:        note,
+	}
+	if err := s.dep.Orders.AppendOrderEvent(ctx, ev); err != nil {
+		s.log.Warn("mechops: offline replay note failed", "order", order.ID, "err", err)
+	}
 }
 
 // existingOpenOrdersFor 查同组设备 24h 内仍未关闭的工单。

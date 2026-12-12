@@ -21,6 +21,21 @@ func (r *Repo) CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechop
 	})
 }
 
+// GetOrderByClientOpID resolves the field-side idempotency key (T-27).
+func (r *Repo) GetOrderByClientOpID(ctx context.Context, opID string) (*mechops.WorkOrder, error) {
+	var out mechops.WorkOrder
+	if err := r.ctx(ctx).Where("client_op_id = ? AND delete_marker = 0", opID).First(&out).Error; err != nil {
+		return nil, notFoundOr(err, "order")
+	}
+	return &out, nil
+}
+
+// AppendOrderEvent appends one event without touching the order row (T-27).
+func (r *Repo) AppendOrderEvent(ctx context.Context, ev *mechops.WorkOrderEvent) error {
+	ev.CreatedAt = time.Now()
+	return r.ctx(ctx).Create(ev).Error
+}
+
 func (r *Repo) GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error) {
 	var out mechops.WorkOrder
 	if err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error; err != nil {

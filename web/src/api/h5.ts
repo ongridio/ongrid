@@ -144,6 +144,11 @@ export type H5ReportInput = {
   resource_code: string;
   fault_type: H5FaultType;
   description: string;
+  /**
+   * client_op_id 是幂等键（T-27）：断网时这条报修先落在本地队列，联网补传
+   * 时用同一个键重放。后端按它去重，重放不会变成第二张单。
+   */
+  client_op_id?: string;
 };
 
 export type H5ReportResult = {

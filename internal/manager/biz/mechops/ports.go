@@ -610,6 +610,13 @@ type DeliveryRow struct {
 type OrderRepo interface {
 	CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
 	GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error)
+	// GetOrderByClientOpID 按现场端幂等键取单（T-27）。找不到返回 not-found，
+	// 调用方据此决定"新建"还是"重放"。
+	GetOrderByClientOpID(ctx context.Context, opID string) (*mechops.WorkOrder, error)
+	// AppendOrderEvent 只追加一条事件，不碰工单行。离线补传命中一张已关闭的
+	// 单时用它留补充记录——用 UpdateOrder 会把整行重写一遍，可能覆盖别人
+	// 在这期间改过的状态。
+	AppendOrderEvent(ctx context.Context, ev *mechops.WorkOrderEvent) error
 	// ListOrders 用结构化查询而不是六个位置参数：F 的 assignee 谓词是**可选**的，
 	// 位置参数里塞一个"0 表示不过滤"的 uint64 比名字更难读（也更容易传错位）。
 	ListOrders(ctx context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error)

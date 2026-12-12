@@ -2,12 +2,14 @@ package mechops
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // ---------------------------------------------------------------------------
@@ -50,6 +52,15 @@ func (f *qualityCollectFake) ListTargets(_ context.Context, p Page, _ *uint64, _
 type qualityResourceFake struct {
 	ResourceRepo
 	rows []*mechops.Resource
+}
+
+func (f *qualityResourceFake) GetResourceByCode(_ context.Context, code string) (*mechops.Resource, error) {
+	for _, r := range f.rows {
+		if r.ResourceCode == code {
+			return r, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: resource", errs.ErrNotFound)
 }
 
 func (f *qualityResourceFake) GetResource(_ context.Context, id uint64) (*mechops.Resource, error) {

@@ -12,6 +12,13 @@ import (
 type WorkOrder struct {
 	ID                uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	OrderNo           string                `gorm:"column:order_no;size:64;not null;uniqueIndex:uk_order_no,priority:1" json:"order_no"`
+	// ClientOpID 是现场端提交时生成的幂等键（T-27）。用指针 + 唯一索引：
+	// 管理端建的工单没有这个值（NULL），而 MySQL/SQLite 的唯一索引都允许多个
+	// NULL；若用空串，全库只能有一张"没有幂等键"的工单。
+	//
+	// 为什么放在工单而不是在 H5 端点做内存去重：补传可能在断网几小时后、
+	// 甚至换一台手机后重放，进程内去重挡不住。唯一索引是唯一挡得住的一层。
+	ClientOpID        *string               `gorm:"column:client_op_id;size:64;uniqueIndex:uk_order_client_op" json:"client_op_id,omitempty"`
 	Title             string                `gorm:"column:title;size:255;not null" json:"title"`
 	PrimaryResourceID uint64                `gorm:"column:primary_resource_id;not null;index:idx_order_res" json:"primary_resource_id"`
 	ResourceIDsJSON   string                `gorm:"column:resource_ids_json;type:text;not null" json:"resource_ids_json"`

@@ -313,3 +313,39 @@ describe('H5DeviceCard offline cache', () => {
     expect(screen.queryByTestId('h5-offline-banner')).toBeNull();
   });
 });
+
+// T-27：断网时先落本地队列，不能让人在隧道里干等。
+describe('H5Report offline queue', () => {
+  const PREVIEW_URL = '/api/v1/mechops/h5/reports/preview';
+  const REPORT_URL = '/api/v1/mechops/h5/reports';
+
+  it('saves the report locally when the network is down and says it will not duplicate', async () => {
+    localStorage.removeItem('ongrid.h5.reportQueue');
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
+      ),
+      http.post(REPORT_URL, () => HttpResponse.error())
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5/devices/HF-RSU-001/report']}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code/report" element={<H5Report />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    await userEvent.click(await screen.findByRole('button', { name: /视频/ }));
+    await userEvent.click(screen.getByRole('button', { name: /提交报修|Submit/ }));
+
+    expect(await screen.findByText(/已离线保存/)).toBeInTheDocument();
+    const queued = JSON.parse(localStorage.getItem('ongrid.h5.reportQueue') ?? '[]');
+    expect(queued).toHaveLength(1);
+    expect(queued[0].resource_code).toBe('HF-RSU-001');
+    expect(queued[0].fault_type).toBe('camera');
+    // 幂等键必须随队列入库：补传时后端靠它去重。
+    expect(queued[0].client_op_id).toBeTruthy();
+  });
+});
