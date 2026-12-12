@@ -484,6 +484,36 @@ type AlertRepo interface {
 	// DailyRuleHits returns per-UTC-day incident counts for one rule, keyed
 	// YYYY-MM-DD. It is what "consecutive days over budget" is counted on.
 	DailyRuleHits(ctx context.Context, ruleKey string, from, to time.Time) (map[string]int, error)
+
+	// ---- T-31 根因候选的两条读路径 ----
+
+	// FaultHistoryByResources 是**同轴历史**：给定一批设备，按 (设备) 聚合窗口
+	// 内的同码 / 同族告警（总次数、已恢复数、当前活跃数、最近一次、最大
+	// event_count）。
+	//
+	// 谓词集合写死在实现里，少一条就会把不该数的东西数进来：
+	//
+	//	scope='mechops' AND deleted_at IS NULL
+	//	AND COALESCE(scope_type,'') <> 'fa'   ← 症状行永远不是设备级证据
+	//	AND first_fired_at >= now-window
+	//	AND (rule = RuleKey 或 COALESCE(fault_family,'') = FaultFamily)
+	//	AND primary_resource_id IN (ResourceIDs)
+	//	AND dom IN (Domains)                  ← Domains 为 nil 才不加谓词
+	//
+	// **不要**在这里做 LIMIT 截断：Top-5 需要的是"每台设备的完整次数"，被
+	// 截断的次数会让 history_volume 因子偏小而没有任何报错。设备数由调用方用
+	// RootCauseMaxDevices 控制。
+	FaultHistoryByResources(ctx context.Context, q FaultHistoryQuery) ([]FaultHistoryRow, error)
+
+	// ActiveIncidentsByResources 是"这些设备上现在响的是哪几条"（status <>
+	// resolved，上限 limit）。
+	//
+	// 一份 SQL、**两个消费者**：影响面的 ImpactView.ActiveIncidents 与根因候选
+	// 的 active_same 因子 / active_incident 出处。做成一个窄方法、两个调用点，
+	// 比让两个用例各自写一遍更安全 —— `scope='mechops'`、
+	// `COALESCE(scope_type,'') <> 'fa'`、`deleted_at IS NULL` 这三条谓词漏一条
+	// 就会把症状行或软删行数进"活跃告警"，而两条路径里只会有一条错。
+	ActiveIncidentsByResources(ctx context.Context, resourceIDs []uint64, domains []string, limit int) ([]ActiveIncidentBrief, error)
 }
 
 // NoiseRow is one (rule, resource_type, section) bucket over a window.
@@ -1173,6 +1203,16 @@ type IncidentQuery struct {
 	// 0 = 不加谓词 —— **列表默认行为与改动前完全一致**（决策 D-2：默认隐藏证据
 	// 行会让子告警在 UI 里彻底不可达，因为本期不改前端、没有"展开证据"的入口）。
 	ParentID uint64
+	// ResourceID 是可选的"只看这台设备上的告警"过滤（T-31）。
+	//
+	// 0 = 不加谓词（列表默认行为一字不变）。它走 mechops_alert_scope 的
+	// primary_resource_id（idx_scope_res），**不是** labels_json 里的
+	// resource_id：labels 是 text 列，拿它做谓词等于全表扫 + 每行反序列化。
+	//
+	// 为什么必须加这个字段（而不是让调用方先取全表再过滤）：影响面/根因要问的
+	// "这些设备上现在响的是哪几条"是一个**按 id 集合**的问题，取回全路段再在
+	// Go 里过滤会把一条本该 1 次索引查询的路径变成 N 行搬运。
+	ResourceID uint64
 }
 
 // IncidentStatePatch carries the mutable incident columns for ack / silence /
@@ -1228,6 +1268,121 @@ type DeliveryRow struct {
 	SentAt       *time.Time `json:"sent_at,omitempty"`
 	FinishedAt   *time.Time `json:"finished_at,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
+}
+
+// ---------------------------------------------------------------------------
+// T-31 根因候选 Top-5（FR-402）：读模型与知识端口
+// ---------------------------------------------------------------------------
+
+// FaultHistoryQuery 是"同轴历史"的过滤集。
+//
+// RuleKey 与 FaultFamily **互斥**（二选一，由调用方按锚点形态决定）：设备告警
+// 锚点查同码，症状锚点查同族。两个都填只有一种合法语义（"同码且同族"），本域
+// 从不这么用，实现也不必特判。
+type FaultHistoryQuery struct {
+	// ResourceIDs 是参与聚合的设备集合（非空；空集合实现直接返回空）。
+	ResourceIDs []uint64
+	// RuleKey 是 alert_incidents.rule 的**原值**（含 mechops_ 前缀）。
+	RuleKey string
+	// FaultFamily 是 6 值闭集之一（族轴时用）。
+	FaultFamily string
+	// Domains 由 biz 层用 domFilter 填：空集合的非超管是 [""]，表达
+	// "什么都看不见"（fail-closed，与 NoiseRows / ScanShadow 同口径）。
+	// nil 才表示"不限"。
+	Domains []string
+	// Window 是回望时长（now-window 为下界）。**时长**而不是日期：不做日切。
+	Window time.Duration
+}
+
+// FaultHistoryRow 是一台设备的同轴历史聚合（一行一台设备）。
+//
+// Active 与 ActiveIncidentBrief 的关系必须说清：两者都表达"还在响"，但
+// Active 是**窗口内**的计数（用于 active_same 因子与标题文案），Briefs 是
+// **当前列表**（用于出处与 topology_only 判定）。它们是两个不同的问题
+// （"这台设备这段时间响过几次" vs "现在响的是哪几条"），不要互相替代。
+type FaultHistoryRow struct {
+	ResourceID uint64
+	// RuleKey / FaultFamily 是这一组证据的键：码轴下等价于查询的 RuleKey，
+	// 族轴下是该族内出现过的 rule 的字典序最大值（只用于展示，不用于匹配）。
+	RuleKey       string
+	FaultFamily   string
+	Total         int
+	Resolved      int
+	Active        int
+	MaxEventCount uint64
+	// LastFiredAt 是窗口内最近一次触发时间；零值 = 没有记录（Total 必为 0）。
+	LastFiredAt time.Time
+}
+
+// ActiveIncidentBrief 是一条**当前未恢复**的告警简报（上限见调用方）。
+//
+// FaultCode 不在这里填：store 只搬 rule 原文，归一留给 biz 的 FaultCodeOfRule
+// —— 一个方向一个函数，避免两处各自 TrimPrefix 拼出两套 code。
+type ActiveIncidentBrief struct {
+	ID           uint64
+	ResourceID   uint64
+	Rule         string
+	LevelCode    string
+	Status       string
+	FaultFamily  string
+	Title        string
+	FirstFiredAt time.Time
+}
+
+// RootCauseKnowledgePort 是 T-44/T-45 知识库的消费方端口。
+//
+// 本期**恒为 nil**：mechops_knowledge_* 表在 S3（T-44）才落地，此刻建表会
+// 破坏"表数 27 不变"。nil 不是"没做完"，是"实现后置"——契约已经在这里，
+// T-44 落地时只需要在 cmd/ongrid/bootstrap_mechops.go 里把 Options.Knowledge
+// 接到真实实现上（一行），root_cause_uc.go 一个字符不用改。
+//
+// 为什么不像 InvestigatorPort 那样直接复用：Investigator 回答的是"这条告警
+// **已经**被 AI 调查成了什么"（一条既成事实的字符串），本端口回答的是
+// "这类故障**可能**有哪些原因"（一组带相关性的候选）。两者的返回形状、缓存
+// 生命周期与失败语义都不同（前者 ErrNotFound 表示"还没调查"，后者空列表表示
+// "知识库没命中"，都不是错误）。
+type RootCauseKnowledgePort interface {
+	// SuggestRootCauses 返回与本次故障相关的知识候选。空切片 + nil error
+	// 表示"没有命中"，**不是错误**；返回 error 只表示"查不了"（此时用例
+	// 降级到下一级并记 degraded 原因，绝不因此中断整个诊断）。
+	SuggestRootCauses(ctx context.Context, q RootCauseKnowledgeQuery) ([]KnowledgeCandidate, error)
+}
+
+// RootCauseKnowledgeQuery 是检索意图。字段故意全部是"已有的事实"：
+// 知识侧不需要回查任何表就能检索。
+type RootCauseKnowledgeQuery struct {
+	IncidentID uint64
+	// FaultCode 可能为空（症状锚点 / 码解析失败）。
+	FaultCode string
+	// FaultFamily 可能为空（存量行）；非空时由 FaultFamilyOfTemplate 保证是
+	// 6 值之一。
+	FaultFamily  string
+	ResourceType string
+	// Keyword 是 incident.title 的**原文**，不做分词、不做同义扩展
+	// （那些属于 T-45 的实现自由）。传原文而不是空串，是为了让 T-44 落地时
+	// 不必回头改本域的用例（设计与"root_cause_uc.go 一个字符不用改"配套）。
+	Keyword string
+	Limit   int
+}
+
+// KnowledgeCandidate 是知识侧的一条候选。
+//
+// ResourceID 为 0 表示"这条知识不绑定具体设备"（绝大多数条目都是这样），
+// 此时用例层为它单独占一行，Title 里带上适用资源类型。为 0 **不是缺陷**：
+// 知识条目天然是"类型级"的，而 Top-5 允许一行"类型级建议"。
+type KnowledgeCandidate struct {
+	EntryCode    string // mechops_knowledge_entries.entry_code（T-44）
+	Title        string
+	FaultCode    string
+	FaultFamily  string
+	ResourceType string
+	// Score 是检索侧的相关性，**整数 0..100**（不用 float：贡献值必须严格
+	// 可加，浮点累加不可能保证 Σ == score）。
+	Score int
+	// Citation 是可点击引用（T-45 的 entry_code + 段落锚）。
+	Citation string
+	// ResourceID 非 0 时与该设备的既有候选**合并**成一行（见 mergeKnowledge）。
+	ResourceID uint64
 }
 
 // OrderRepo owns mechops_work_orders / mechops_work_order_events.

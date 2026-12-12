@@ -379,6 +379,11 @@ func (r *Repo) ListIncidents(ctx context.Context, q biz.IncidentQuery) ([]*biz.I
 	if q.ParentID > 0 {
 		db = db.Where("i.parent_id = ?", q.ParentID)
 	}
+	// T-31：按资源过滤（0 = 不加谓词）。走投影表 idx_scope_res，不碰
+	// labels_json —— 那是 text 列，拿它做谓词等于全表扫 + 每行反序列化。
+	if q.ResourceID > 0 {
+		db = db.Where("s.primary_resource_id = ?", q.ResourceID)
+	}
 	db = db.Where("i.deleted_at IS NULL")
 	var total int64
 	if err := db.Count(&total).Error; err != nil {

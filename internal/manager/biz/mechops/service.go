@@ -140,6 +140,13 @@ type Options struct {
 	// Investigator exposes the alert AI investigation report (D-14). nil =
 	// /diagnosis/investigation falls back to the timeline messages only.
 	Investigator InvestigatorPort
+	// Knowledge 是 T-44/T-45 知识库的消费方端口（T-31 定义契约）。
+	//
+	// **本期恒为 nil**：mechops_knowledge_* 表在 S3 才落地，此刻建表会破坏
+	// "表数 27 不变"。nil 的语义是"未装配"，**不是故障** —— 因此 nil 时
+	// retrieval_mode 走下一级，且 degraded **不记** knowledge_unavailable；
+	// 只有"装配了但返回 error"才记（查不了 ≠ 没命中，两者必须可区分）。
+	Knowledge RootCauseKnowledgePort
 	// Credential seals one credential_ref for delivery to the Edge (D-4). nil =
 	// dispatch ships the spec without credentials (development / test).
 	Credential CredentialPort

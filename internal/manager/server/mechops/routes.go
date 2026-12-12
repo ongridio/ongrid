@@ -207,6 +207,15 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/diagnosis/topology", "mechops:diagnosis:list", h.diagnosisTopology)
 	h.r(r, "GET", "/diagnosis/impact", "mechops:diagnosis:list", h.diagnosisImpact)
 	h.r(r, "GET", "/diagnosis/investigation/{incidentId}", "mechops:diagnosis:list", h.investigation)
+	// T-31 根因候选 Top-5。
+	//
+	// 与 /diagnosis/investigation/{incidentId} **并列而不是嵌套**：前者是快照
+	// （AI 报告，可缓存），后者是实时重算（拓扑 + 活跃告警 + 历史，不可缓存）。
+	// 两条路由都是静态段，与既有 {incidentId} 通配段不冲突（chi 按整段匹配）。
+	//
+	// 权限键复用 mechops:diagnosis:list —— 读的是同一批诊断数据；新键会变成
+	// /permissions/me 里一个没有页面能加载的可见项（同 /symptoms 的先例）。
+	h.r(r, "GET", "/diagnosis/root-causes", "mechops:diagnosis:list", h.rootCauses)
 	h.r(r, "GET", "/orders", "mechops:orders:list", h.listOrders)
 	h.r(r, "POST", "/orders", "mechops:orders:write", h.createOrder)
 	h.r(r, "GET", "/orders/{id}", "mechops:orders:list", h.getOrder)

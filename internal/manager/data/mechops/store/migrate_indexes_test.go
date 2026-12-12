@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"gorm.io/gorm"
+
+	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
 )
 
 // indexSpec is one composite index declared by HLD 5.1 (表定义「索引」列) and
@@ -73,6 +75,20 @@ var documentedIndexes = []indexSpec{
 	// idx_sl_section 用 (section_code, location_type)：库位树/领用下拉的
 	// 真实谓词是 `section_code=? AND location_type IN (...)`。
 	{"mechops_stock_locations", "idx_sl_section", []string{"section_code", "location_type"}},
+	// ---- T-31 依赖的两条**既有**索引（不新增、不加列，只把"依赖"变成断言）----
+	//
+	// 为什么要把它们登记进来：根因候选的两条读路径（FaultHistoryByResources /
+	// ActiveIncidentsByResources）和生产环境的每一拍都靠它们，而它们是 alert 域
+	// 与 T-18 早先建的。没有任何断言的话，"改一个 gorm tag 让索引搬家"不会让
+	// 任何测试变红，只会在千万行表上表现为一次慢查询。
+	//
+	//	idx_alert_incidents_rule  同码历史的 `rule = ?`（单列，alert 域建的）
+	//	idx_scope_res             设备集合的 `primary_resource_id IN (...)`（单列，T-18 建的）
+	//
+	// alert_incidents 属于 alert 域，由 alert 模块自己的 migrator 建；本测试因此
+	// 在下面 AutoMigrate 一次 alert schema（与 alert_test.go 的既有做法一致）。
+	{"alert_incidents", "idx_alert_incidents_rule", []string{"rule"}},
+	{"mechops_alert_scope", "idx_scope_res", []string{"primary_resource_id"}},
 }
 
 // TestMigrateCreatesDocumentedCompositeIndexes is the guard for HLD 5.1: every
@@ -85,7 +101,17 @@ var documentedIndexes = []indexSpec{
 // 无 priority 的索引列序就会跟着漂移，而 `ON CONFLICT(...)` 的列清单是写死的，
 // 漂移后两边的列不再一一对应。所以断言读的是真实列序，不是索引名是否存在。
 func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
-	db := testDB(t)
+	// 用**隔离**库而不是 testDB(t)：本用例现在要 AutoMigrate alert 表，而
+	// testDB(t) 是包级共享的 `file::memory:?cache=shared`，把 alert_incidents
+	// 建进共享库会让同包其它用例看见一张它们没打算建的表（在并行跑多个包时
+	// 表现为一次未复现的偶发红）。索引断言本身与被谁共享无关。
+	db := newIsolatedDB(t)
+	// alert_incidents 由 alert 模块自己的 migrator 建（本域不拥有它），
+	// 但 T-31 的两条读路径依赖它的 idx_alert_incidents_rule —— 所以这里先把
+	// alert schema 建出来，再断言索引。
+	if err := db.AutoMigrate(&alertmodel.Incident{}); err != nil {
+		t.Fatalf("alert schema: %v", err)
+	}
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}

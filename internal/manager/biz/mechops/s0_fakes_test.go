@@ -542,15 +542,31 @@ func (f *fakeLabelRepo) RuleFalsePositive(_ context.Context, ruleKey string, fro
 	return f.fp[ruleKey], nil
 }
 
-// fakeAlertRepo 只实现 GetIncident：T-21 的域校验（alertWithDomain）要它。
+// fakeAlertRepo 实现 T-21 的域校验（alertWithDomain → GetIncident）、T-20 的
+// 噪声三方法，以及 T-31 根因候选的两条读路径 + 模板目录。
+//
+// 为什么 T-31 的两条读路径必须在 fake 上**真的实现**（而不是留 nil 让调用处
+// panic）：可达性矩阵要求"七个 retrieval_mode 每一个都由 repo 层的真实数据组合
+// 触发"。如果 fake 只会返回固定值，矩阵就成了自证自话 —— 测试能过，但它证明的
+// 是"我传了参数"，不是"这条分支活着"。
 type fakeAlertRepo struct {
 	AlertRepo
 	byID map[uint64]*IncidentRow
 	err  error
+
+	// T-31
+	faultHistory []FaultHistoryRow
+	activeBriefs []ActiveIncidentBrief
+	templates    *fakeRuleTemplateRepo
+	lastFaultQ   FaultHistoryQuery
+	lastActive   []uint64
+	// historyErr / activeErr 用来钉住"存储故障必须往上抛"这条边界。
+	historyErr error
+	activeErr  error
 }
 
 func newFakeAlertRepo() *fakeAlertRepo {
-	return &fakeAlertRepo{byID: map[uint64]*IncidentRow{}}
+	return &fakeAlertRepo{byID: map[uint64]*IncidentRow{}, templates: newFakeRuleTemplateRepo()}
 }
 
 func (f *fakeAlertRepo) add(id, resourceID uint64) *IncidentRow {
@@ -573,6 +589,68 @@ func (f *fakeAlertRepo) GetIncident(_ context.Context, id uint64) (*IncidentRow,
 	return nil, fmt.Errorf("%w: incident", errs.ErrNotFound)
 }
 
+// EnabledRuleTemplates 是 templateByRuleKey 的唯一数据源（T-31）。**只返回
+// enabled=true 且未软删的行** —— 这正是 family_only 那一档的触发条件
+// （PATCH enabled=false / DELETE 之后，历史告警立刻走族级兜底）。
+func (f *fakeAlertRepo) EnabledRuleTemplates(_ context.Context) ([]*mechops.RuleTemplate, error) {
+	if f.templates == nil {
+		return nil, nil
+	}
+	return f.templates.enabled(), nil
+}
+
+// FaultHistoryByResources 按 resource 集合 + 轴键过滤假数据。
+func (f *fakeAlertRepo) FaultHistoryByResources(_ context.Context, q FaultHistoryQuery) ([]FaultHistoryRow, error) {
+	f.lastFaultQ = q
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
+	wanted := make(map[uint64]struct{}, len(q.ResourceIDs))
+	for _, id := range q.ResourceIDs {
+		wanted[id] = struct{}{}
+	}
+	out := make([]FaultHistoryRow, 0, len(f.faultHistory))
+	for _, row := range f.faultHistory {
+		if _, ok := wanted[row.ResourceID]; !ok {
+			continue
+		}
+		if q.RuleKey != "" && row.RuleKey != q.RuleKey {
+			continue
+		}
+		if q.FaultFamily != "" && row.FaultFamily != q.FaultFamily {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// ActiveIncidentsByResources 按 resource 集合与 limit 过滤假数据。
+func (f *fakeAlertRepo) ActiveIncidentsByResources(_ context.Context, resourceIDs []uint64, _ []string, limit int) ([]ActiveIncidentBrief, error) {
+	f.lastActive = append([]uint64{}, resourceIDs...)
+	if f.activeErr != nil {
+		return nil, f.activeErr
+	}
+	if limit <= 0 {
+		limit = RootCauseActiveIncidentLimit
+	}
+	wanted := make(map[uint64]struct{}, len(resourceIDs))
+	for _, id := range resourceIDs {
+		wanted[id] = struct{}{}
+	}
+	out := make([]ActiveIncidentBrief, 0, len(f.activeBriefs))
+	for _, brief := range f.activeBriefs {
+		if _, ok := wanted[brief.ResourceID]; !ok {
+			continue
+		}
+		out = append(out, brief)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // 噪声三方法：newService 在 dep.Alerts != nil 时会自愈接上 budgetExceededAdapter
 // （T-20），而 stageStats 会调它。返回"零条超预算"：本文件只测标注链路，
 // 噪声预算不该成为它的干扰项（嵌入的 nil 接口在这里会 panic）。
@@ -586,4 +664,75 @@ func (f *fakeAlertRepo) NoiseRowsByRule(_ context.Context, _ string, _, _ time.T
 
 func (f *fakeAlertRepo) DailyRuleHits(_ context.Context, _ string, _, _ time.Time) (map[string]int, error) {
 	return map[string]int{}, nil
+}
+
+// fakeRuleTemplateRepo 是规则模板目录的内存替身（T-31）。
+//
+// 它存在的唯一理由是**要能造出 enabled=false 的行**：模板停用 / 软删是
+// `family_only` 与 `unclassified` 两档的真实触发路径（T-19 治理会持续下线噪声
+// 规则，所以这不是边角，是上线一个季度后的常态）。用 EnabledRuleTemplates 的
+// 真实过滤语义（enabled && !deleted）而不是"把所有行都返回"，否则那两档在测试
+// 里永远不可达，可达性矩阵就退化成一句口号。
+type fakeRuleTemplateRepo struct {
+	rows   []*mechops.RuleTemplate
+	nextID uint64
+}
+
+func newFakeRuleTemplateRepo() *fakeRuleTemplateRepo {
+	return &fakeRuleTemplateRepo{nextID: 1}
+}
+
+// seedBuiltin 按 faultFamilyByTemplate 的 13 条 code 造出可用模板。
+func (f *fakeRuleTemplateRepo) seedBuiltin(level string) *fakeRuleTemplateRepo {
+	for code := range faultFamilyByTemplate {
+		f.add(code, level, true)
+	}
+	// map 遍历顺序不稳定 → 按 id 排一次，让"模板目录的顺序"可复现。
+	for i := 1; i < len(f.rows); i++ {
+		for j := i; j > 0 && f.rows[j].TemplateCode < f.rows[j-1].TemplateCode; j-- {
+			f.rows[j], f.rows[j-1] = f.rows[j-1], f.rows[j]
+		}
+	}
+	return f
+}
+
+func (f *fakeRuleTemplateRepo) add(code, level string, enabled bool) *mechops.RuleTemplate {
+	row := &mechops.RuleTemplate{
+		ID: f.nextID, TemplateCode: code, NameZh: code, NameEn: code,
+		ResourceType: "server", LevelCode: level, Enabled: enabled, Version: 1,
+	}
+	f.nextID++
+	f.rows = append(f.rows, row)
+	return row
+}
+
+// disable 模拟 PATCH /rule-templates/{id} 的 enabled=false（证据①）。
+func (f *fakeRuleTemplateRepo) disable(code string) {
+	for _, row := range f.rows {
+		if row.TemplateCode == code {
+			row.Enabled = false
+			return
+		}
+	}
+}
+
+// remove 模拟 DELETE /rule-templates/{id} 的软删（证据②）。
+func (f *fakeRuleTemplateRepo) remove(code string) {
+	kept := make([]*mechops.RuleTemplate, 0, len(f.rows))
+	for _, row := range f.rows {
+		if row.TemplateCode != code {
+			kept = append(kept, row)
+		}
+	}
+	f.rows = kept
+}
+
+func (f *fakeRuleTemplateRepo) enabled() []*mechops.RuleTemplate {
+	out := make([]*mechops.RuleTemplate, 0, len(f.rows))
+	for _, row := range f.rows {
+		if row.Enabled && row.DeleteMarker == 0 {
+			out = append(out, row)
+		}
+	}
+	return out
 }

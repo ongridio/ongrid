@@ -220,11 +220,18 @@ func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	// T-31：按资源过滤（"这台设备上现在响的是哪几条"）。缺省不加谓词，
+	// 列表默认行集合与改动前完全一致。
+	resourceID, err := optionalUint(q.Get("resource_id"), "resource_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
 	items, total, err := h.svc.Domain().ListAlerts(r.Context(), sc, biz.IncidentQuery{
 		Page:      svc.Page(q.Get("page"), q.Get("page_size")),
 		LevelCode: q.Get("level_code"), Status: q.Get("status"),
 		SectionCode: q.Get("section_code"), ResourceType: q.Get("resource_type"),
-		From: from, To: to, ParentID: parentID,
+		From: from, To: to, ParentID: parentID, ResourceID: resourceID,
 	})
 	if err != nil {
 		writeErr(w, r, err)
@@ -395,6 +402,20 @@ func (h *Handler) diagnosisTopology(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// diagnosisImpact 是 GET /v1/mechops/diagnosis/impact。
+//
+// T-31 起响应多了五个键（total / truncated / affected_fa_ids /
+// active_incidents / active_truncated），既有四个键的语义与顺序一字未改。
+//
+// **给前端的消费规则（T-40/T-31 共同约定，别在页面里重新发挥）**：
+//
+//	total == null   → 只能显示"至少 N 台（已截断）"，N = len(affected_resources)。
+//	                  **不得**回退成 len(affected_resources) 当总数展示 —— 那正是
+//	                  这次修掉的静默低报（250 台只报 200 台）。
+//	truncated=true  → summary / affected_fa_ids / active_incidents **全部是下界**
+//	                  （都由那 200 行派生），不得当成精确值参与统计。
+//	total != null   → 它才是总数；它可能比 len(affected_resources) 大（锚点被
+//	                  排除）也只在"无拓扑过滤"时发生，那个差值是 1 台锚点。
 func (h *Handler) diagnosisImpact(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	resourceID, err := svc.UintPtr(r.URL.Query().Get("resource_id"))
@@ -419,6 +440,39 @@ func (h *Handler) investigation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := h.svc.Domain().Investigation(r.Context(), sc, id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// rootCauses 是 GET /v1/mechops/diagnosis/root-causes（T-31 根因候选 Top-5）。
+//
+// 参数：
+//
+//	incident_id  必填。定位不到设备 → 403（与 investigation 同一口径）
+//	limit        1..5，默认 5。**>5 直接 400**，不静默截到 5
+//	depth        1..5，0/越界 → 配置值 ImpactMaxDepth
+//
+// 响应是七段结构（candidates / factors / evidence / score / max_score /
+// retrieval_mode / degraded），`score` 与 `max_score` **同时**出现：百分比 =
+// score / max_score，后端不给百分比，也不保证 max_score 永远是 100。
+//
+// 为什么是 GET + incident_id，不是 POST + resource_id：根因候选必须锚在一个
+// **发生过的故障**上（要有 rule / fault_family / level_code 才能匹配"同码"）。
+// 只给 resource_id 时"这次是什么故障"没有答案，评分会全部退化成拓扑先验。
+func (h *Handler) rootCauses(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q := r.URL.Query()
+	incidentID, err := svc.UintPtr(q.Get("incident_id"))
+	if err != nil || incidentID == nil || *incidentID == 0 {
+		writeErr(w, r, invalidErr("incident_id is required"))
+		return
+	}
+	limit := svc.AtoiDefault(q.Get("limit"), biz.RootCauseMaxN)
+	depth := svc.AtoiDefault(q.Get("depth"), 0)
+	out, err := h.svc.Domain().RootCauses(r.Context(), sc, *incidentID, limit, depth)
 	if err != nil {
 		writeErr(w, r, err)
 		return

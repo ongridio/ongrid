@@ -60,11 +60,80 @@ func (s *Service) DiagnosisTopology(ctx context.Context, sc Scope, resourceID ui
 }
 
 // ImpactView is the GET /diagnosis/impact payload.
+//
+// 既有四个字段的语义与顺序**不变**（T-31 只增字段）。新增五处全部是"下钻一跳"
+// 需要的东西，聚合口径（拓扑 BFS、域过滤、按 section/stake 收敛）零改动。
 type ImpactView struct {
 	AffectedResources []*mechops.Resource `json:"affected_resources"`
 	AffectedSites     []string            `json:"affected_sites"`
 	Summary           map[string]int      `json:"summary"`
+
+	// ---- T-31 追加（只增字段，既有调用方行为不变）----
+
+	// Total 是受影响资源的**总数**（去重后）。**不可知时为 null**。
+	//
+	// 为什么是可空而不是 int：这个字段曾经写成 `Total = len(AffectedResources)`，
+	// 于是"250 台同工区设备"会回 `affected_resources=200 / truncated=true /
+	// total=200` —— **既然截断了，总数不可能正好等于页大小**，两个字段互相打脸，
+	// 而前端渲染"影响 200 台"就是一次静默低报。一个字段有两个含义时，读的人分
+	// 不出来；所以它只有"数"和"不知道"两态，绝不拿"本页条数"冒充总数。
+	//
+	// 三种情况（判据在 enrichImpact，别在别处另算一遍）：
+	//
+	//	无拓扑过滤              = ListResources 的 total（含锚点，见下）
+	//	有拓扑过滤、未撞上限    = len(AffectedResources)（全量都看过，过滤后即总数）
+	//	有拓扑过滤、撞了上限    = **nil**（到底多少台能通过过滤，不可知）
+	//
+	// ⚠️ 无拓扑过滤时这个数**包含被排除的锚点**（锚点是原因，不是受害面）：它是
+	// "该 section 上被扫到的资源台数"，不是"受影响台数"。两者相差 1 台，且
+	// 这一点由 Truncated 的判据（`total > len(rows)`）保证不会被误读成截断。
+	//
+	// ⚠️ 与根因视图的 `score` 是两回事 —— **Total 是数量，score 是诊断证据量**，
+	// 字段名不撞、语义无关，不要互相换算。
+	Total *int `json:"total"`
+	// Truncated 为 true 表示本次只扫到 PageSize（200）行，**真实集合可能更大**。
+	//
+	// 消费方硬规则：为 true 时 `summary` / `affected_fa_ids` / `active_incidents`
+	// **全部是下界**（它们都由那 200 行派生），不得当成精确值展示或参与统计。
+	Truncated bool `json:"truncated"`
+	// AffectedFAIDs 是受影响资源涉及的活跃功能体（升序去重）。
+	//
+	// 它让"影响面 → 症状列表"成为一跳：`GET /symptoms?fa_id=<其一>`。
+	// 来源是 FaIDsOfResources **一次批量**查询（不是 N 次）。缺失 key = 该设备
+	// 不在任何活跃功能体里 —— **不猜**。FaRepo 未装配时给空数组、不报错。
+	AffectedFAIDs []uint64 `json:"affected_fa_ids"`
+	// ActiveIncidents 是受影响资源上**当前未恢复**的告警简报（上限 50）。
+	//
+	// 为什么必须有：影响面回答"坏了多大一片"，但排障的下一句一定是"现在还在响
+	// 的是哪几条"。没有它，前端只能拿 `/alerts?resource_type=` 去猜，而那个键是
+	// 按类型过滤的，会把整个路段同类型设备全捞回来。
+	ActiveIncidents []ImpactIncidentBrief `json:"active_incidents"`
+	// ActiveTruncated 独立于 Truncated：200 台设备上可能有 500 条活跃告警。
+	ActiveTruncated bool `json:"active_truncated"`
 }
+
+// ImpactIncidentBrief 是影响面里的一条活跃告警简报。
+//
+// 刻意不复用 biz.IncidentRow：那一份有 20+ 列（labels / annotations / runbook /
+// 各类时间戳），而这里要的是"一眼看清现在还在响什么"。FaultCode 是归一后的
+// 规则码（FaultCodeOfRule），解析不出就是空串 —— **不猜**。
+type ImpactIncidentBrief struct {
+	ID          uint64 `json:"id"`
+	ResourceID  uint64 `json:"resource_id"`
+	LevelCode   string `json:"level_code"`
+	Status      string `json:"status"`
+	FaultCode   string `json:"fault_code"`
+	FaultFamily string `json:"fault_family"`
+	Title       string `json:"title"`
+	// FirstFiredAt 是 RFC3339 带本地偏移（与 formatSymptomTime 同款）。
+	FirstFiredAt string `json:"first_fired_at"`
+}
+
+// ImpactActiveIncidentLimit 是影响面里活跃告警简报的条数上限。
+//
+// 与根因视图的 RootCauseActiveIncidentLimit 同值但**不同用途**：这里限的是
+// 响应体大小（R-5：200 资源 + 50 告警 ≈ 100KB 量级），那里限的是出处条数。
+const ImpactActiveIncidentLimit = 50
 
 // DiagnosisImpact aggregates the impact surface by section / stake, starting
 // from one resource or one section.
@@ -88,7 +157,7 @@ func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, st
 			stakeNumber = res.StakeNumber
 		}
 	}
-	rows, _, err := s.dep.Resources.ListResources(ctx, q)
+	rows, total, err := s.dep.Resources.ListResources(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +171,14 @@ func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, st
 		seenSite[r.SiteCode] = struct{}{}
 		out.Summary[r.ResourceType]++
 	}
+	// 分页被截断 = 这次只扫到 200 行，真实受影响集合可能更大。这个事实必须
+	// 透出（Truncated），不能静默 —— 否则"12 台"与"1200 台里的 12 台"长得一样。
+	//
+	// 判据用 `sourceTotal > len(rows)`（**拉取**被截断），不是
+	// `sourceTotal > len(affected)`：后者会把"锚点被排除"也算成截断（有锚点时
+	// affected 恒比 sourceTotal 少一台），于是每次带锚点的查询都会误报 truncated。
+	sourceTotal := total
+	capped := sourceTotal > int64(len(rows))
 
 	// #57: when the anchor resource is mapped onto a topology node and the
 	// Topology port is wired, the impact set is the *downstream* set of that
@@ -135,6 +212,7 @@ func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, st
 			for site := range seenSite {
 				out.AffectedSites = append(out.AffectedSites, site)
 			}
+			s.enrichImpact(ctx, sc, out, impactTotals{sourceTotal: sourceTotal, fetched: len(rows), topologyFiltered: true, capped: capped})
 			return out, nil
 		}
 	}
@@ -153,7 +231,107 @@ func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, st
 		}
 		appendResource(r)
 	}
+	// ⚠️ 降级路径**刻意不 flush** seenSite：既有行为就是"只有走拓扑过滤时才回填
+	// affected_sites"。T-31 只加字段，不顺手改既有语义（改了就不是"聚合口径零
+	// 改动"，而是把它混进一次没人审过的行为变更里）。
+	s.enrichImpact(ctx, sc, out, impactTotals{sourceTotal: sourceTotal, fetched: len(rows), capped: capped})
 	return out, nil
+}
+
+// impactTotals 是 enrichImpact 判断"总数可不可知"的输入。
+//
+// 单独一个结构体而不是多传几个参数：这三件事必须一起看（只看 len(affected)
+// 就会得到"截断时总数等于页大小"那个自相矛盾的结果）。
+type impactTotals struct {
+	// sourceTotal 是 ListResources 返回的总行数（**过滤前**，含锚点）。
+	sourceTotal int64
+	// fetched 是本次真正拉回来的行数（上限 = 查询的 PageSize）。
+	fetched int
+	// topologyFiltered 表示这一页是"按拓扑过滤过"的集合。过滤是**在拉回来的
+	// 200 行上做的**，所以过滤后的总数只有在"没被截断"时才可信。
+	topologyFiltered bool
+	// capped 表示拉取撞了 PageSize 上限（sourceTotal > fetched）。
+	capped bool
+}
+
+// enrichImpact 填 T-31 新增的那几处（数量 / 截断 / fa_id / 活跃告警）。
+//
+// 放在聚合之后一次算完，而不是散在两个分支里：聚合口径（拓扑 BFS、域过滤、
+// 按 section 收敛）一行都没动，新增字段只在"结果已经确定"之后补 —— 这样
+// #55/#57 的既有行为不可能被这次改动影响。
+func (s *Service) enrichImpact(ctx context.Context, sc Scope, out *ImpactView, t impactTotals) {
+	switch {
+	case t.topologyFiltered && t.capped:
+		// 过滤在"不完整的 200 行"上做的 → 过滤后的总数不可知。**给 nil，不给
+		// len(affected)**：那个数恰好等于页大小，看起来像一个精确的总数。
+		out.Total = nil
+		out.Truncated = true
+	case t.topologyFiltered:
+		// 拉取未撞上限 = 该 section 的全部行都看过了，过滤后就是真总数。
+		total := len(out.AffectedResources)
+		out.Total = &total
+		out.Truncated = false
+	default:
+		total := int(t.sourceTotal)
+		out.Total = &total
+		out.Truncated = t.capped
+	}
+	out.AffectedFAIDs = []uint64{}
+	out.ActiveIncidents = []ImpactIncidentBrief{}
+
+	resourceIDs := make([]uint64, 0, len(out.AffectedResources))
+	for _, r := range out.AffectedResources {
+		if r != nil {
+			resourceIDs = append(resourceIDs, r.ID)
+		}
+	}
+	if len(resourceIDs) == 0 {
+		return
+	}
+
+	// 影响面 → 症状列表的一跳：一次批量反查，不是 N 次。
+	if s.dep.FA != nil {
+		byResource, err := s.dep.FA.FaIDsOfResources(ctx, resourceIDs)
+		if err != nil {
+			// 不中断：fa_id 是"多一条下钻路径"，缺它不影响影响面本身。
+			// 但要留痕（不得静默丢弃错误）。
+			s.log.Warn("mechops: impact fa lookup failed", "resources", len(resourceIDs), "err", err)
+		} else {
+			seen := make(map[uint64]struct{}, len(byResource))
+			for _, faID := range byResource {
+				if _, ok := seen[faID]; ok {
+					continue
+				}
+				seen[faID] = struct{}{}
+				out.AffectedFAIDs = append(out.AffectedFAIDs, faID)
+			}
+			sortUint64s(out.AffectedFAIDs)
+		}
+	}
+
+	if s.dep.Alerts == nil {
+		return
+	}
+	domains, _ := domFilter(sc)
+	// 多取一条用来判断"是否被截断"（ActiveTruncated 必须是真截断，不能靠
+	// len == limit 猜 —— 恰好 50 条时那个推断会误报）。
+	briefs, err := s.dep.Alerts.ActiveIncidentsByResources(ctx, resourceIDs, domains, ImpactActiveIncidentLimit+1)
+	if err != nil {
+		s.log.Warn("mechops: impact active incidents failed", "resources", len(resourceIDs), "err", err)
+		return
+	}
+	if len(briefs) > ImpactActiveIncidentLimit {
+		briefs = briefs[:ImpactActiveIncidentLimit]
+		out.ActiveTruncated = true
+	}
+	for _, b := range briefs {
+		code, _ := FaultCodeOfRule(b.Rule)
+		out.ActiveIncidents = append(out.ActiveIncidents, ImpactIncidentBrief{
+			ID: b.ID, ResourceID: b.ResourceID, LevelCode: b.LevelCode, Status: b.Status,
+			FaultCode: code, FaultFamily: b.FaultFamily, Title: b.Title,
+			FirstFiredAt: formatSymptomTime(b.FirstFiredAt),
+		})
+	}
 }
 
 // InvestigationView is the three-key payload of
