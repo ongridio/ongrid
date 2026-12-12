@@ -464,7 +464,7 @@ func (s *Service) SymptomShadowReport(ctx context.Context, sc Scope, q ShadowQue
 		report.ByWindow, report.ByFA = []WindowBucketRow{}, []FaGroupRow{}
 	}
 	report.TopGroups = buildTopGroups(groups, q.PreviewLimit)
-	report.GoLive = goLiveReadiness(report.Convergence, truncated, faNullIncidents, incidents)
+	report.GoLive = goLiveReadiness(report.Convergence, truncated, faNullIncidents, incidents, q.Limit)
 	report.Notes = shadowNotes(q.FaID > 0)
 	// 正式口径（事实）。**与上面全部数字互不为输入**：它扫的是症状行，上面的
 	// 都是设备级行。放在最后算是因为它多一次查询，前面的分支不该被它拖慢。
@@ -692,11 +692,17 @@ func buildTopGroups(groups []*shadowGroup, limit int) []GroupPreview {
 }
 
 // goLiveReadiness 把"能不能进正式版"写成一句话。
-func goLiveReadiness(c Convergence, truncated bool, faNull, incidents int) GoLiveReadiness {
+//
+// limit 是**本次真正生效**的扫描上限（调用方传进来的 q.Limit，已在
+// SymptomShadowReport 里被钳到 (0, ShadowScanLimit]，见本文件上方）。
+// 不要在这里改回读 ShadowScanLimit 常量：调用方可以显式传更小的 Limit
+// （它是上限而不是定值），那时消息里的数字必须是生效值 —— 一条在排查时
+// 撒谎的消息比没有消息更贵，因为读的人会相信它。
+func goLiveReadiness(c Convergence, truncated bool, faNull, incidents, limit int) GoLiveReadiness {
 	switch {
 	case truncated:
 		return GoLiveReadiness{Ready: false, Reason: fmt.Sprintf(
-			"本次扫描被截断（上限 %d 行），比率有偏；先缩窗口再评估", ShadowScanLimit)}
+			"本次扫描被截断（上限 %d 行），比率有偏；先缩窗口再评估", limit)}
 	case incidents == 0:
 		return GoLiveReadiness{Ready: false, Reason: "窗口内没有 mechops 告警，没有可评估的样本"}
 	case c.FaScopedRatio == nil:

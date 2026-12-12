@@ -21,7 +21,8 @@ package store
 //	边界 3  多归属取 MIN(fa_id)（写侧与读侧兜底两条路径都要是 5）
 //	边界 4  10 分钟窗的半开区间：+599s 与 +600s 分属两组
 //	边界 5  坏数据 fault_family='' 不与 'other' 混组
-//	边界 6  LIMIT 50001 截断标记：读到 50001 条必须自报 truncated
+//	边界 6  截断标记：读到 limit+1 条必须自报 truncated（判据与 limit 绝对值无关，
+//	        故用小 limit 而非 50000；"默认 limit = 50000" 由 biz 层 fake repo 覆盖）
 // ---------------------------------------------------------------------------
 
 import (
@@ -703,20 +704,32 @@ func TestVerifyEmptyFamilyDoesNotMergeWithOther(t *testing.T) {
 }
 
 // ===========================================================================
-// 边界 6：LIMIT 50001 的截断标记（真造 50001 行）
+// 边界 6：取到 limit+1 行时的截断标记（小样本即可，不必真造 5 万行）
 // ===========================================================================
 
 func TestVerifyScanTruncatesAtHardLimit(t *testing.T) {
-	if testing.Short() {
-		t.Skip("造 50001 行较慢，-short 下跳过（截断逻辑另有 Limit=2 的小样本用例）")
-	}
+	// 用 100 而不是 ShadowScanLimit（50000）：截断判据只看"是否取到第 limit+1 行"，
+	// 与 limit 的绝对值无关。此前真的插 5 万行，一条用例占掉整包 96% 的时间
+	// （131s 里的 127s），而且它对编译形态异常敏感（加一行 t.Logf 就从 127s 变 13s），
+	// 属于把钱花在测量工具本身而不是被测逻辑上。
+	// "默认 limit = ShadowScanLimit" 由 symptom_uc_test.go 用 fake repo 断言，不在这里重复。
+	const (
+		// limit 是本用例显式传给 biz 的扫描上限。biz 只把 ShadowScanLimit 当**上限**
+		// （symptom_uc.go：Limit <= 0 或 > ShadowScanLimit 时才回落到 50000），
+		// 更小的显式值原样透传到 store，所以能从外部把"截断点"搬到任意位置。
+		limit = 100
+		// rows 比 limit 多一行：store 侧 `LIMIT limit+1` 靠"多出来的第 limit+1 行"
+		// 判断是否被截断，所以必须真的多插一行，否则测的是"刚好填满"。
+		rows = limit + 1
+		// batchSize 让批量写与尾批两条路径都被走到（50 → 50 + 1）。
+		batchSize = 50
+	)
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
 
-	const rows = biz.ShadowScanLimit + 1
-	batch := make([]*alertmodel.Incident, 0, 500)
+	batch := make([]*alertmodel.Incident, 0, batchSize)
 	written := 0
 	for i := 0; i < rows; i++ {
 		batch = append(batch, &alertmodel.Incident{
@@ -727,8 +740,8 @@ func TestVerifyScanTruncatesAtHardLimit(t *testing.T) {
 			FirstFiredAt: base, LastFiredAt: base,
 			FaID: ptrU64(12), FaultFamily: biz.FaultFamilyUnreachable,
 		})
-		if len(batch) == 500 {
-			if err := db.CreateInBatches(batch, 500).Error; err != nil {
+		if len(batch) == batchSize {
+			if err := db.CreateInBatches(batch, batchSize).Error; err != nil {
 				t.Fatalf("bulk insert: %v", err)
 			}
 			written += len(batch)
@@ -736,7 +749,7 @@ func TestVerifyScanTruncatesAtHardLimit(t *testing.T) {
 		}
 	}
 	if len(batch) > 0 {
-		if err := db.CreateInBatches(batch, 500).Error; err != nil {
+		if err := db.CreateInBatches(batch, batchSize).Error; err != nil {
 			t.Fatalf("bulk insert tail: %v", err)
 		}
 		written += len(batch)
@@ -746,22 +759,24 @@ func TestVerifyScanTruncatesAtHardLimit(t *testing.T) {
 	}
 
 	svc := biz.New(biz.Options{Symptoms: repo})
-	report, err := svc.SymptomShadowReport(ctx, biz.Scope{IsSuperuser: true}, biz.ShadowQuery{
-		From: base.Add(-time.Minute), To: base.Add(time.Hour),
-	})
+	// 同一个 query 用两次（biz 收的是值拷贝，不会被上一次调用改脏）。
+	query := biz.ShadowQuery{
+		From: base.Add(-time.Minute), To: base.Add(time.Hour), Limit: limit,
+	}
+	report, err := svc.SymptomShadowReport(ctx, biz.Scope{IsSuperuser: true}, query)
 	if err != nil {
 		t.Fatalf("SymptomShadowReport: %v", err)
 	}
 	if !report.Truncated || !report.Window.Truncated {
 		t.Fatalf("扫到 %d 行（上限 %d）却自报 truncated=false：截断后的比率有偏，必须如实透出",
-			rows, biz.ShadowScanLimit)
+			rows, limit)
 	}
-	if report.Window.ScannedIncidents != biz.ShadowScanLimit {
-		t.Fatalf("scanned_incidents = %d, want %d（截断后只算前 5 万行）",
-			report.Window.ScannedIncidents, biz.ShadowScanLimit)
+	if report.Window.ScannedIncidents != limit {
+		t.Fatalf("scanned_incidents = %d, want %d（截断后只算前 limit 行）",
+			report.Window.ScannedIncidents, limit)
 	}
-	if report.Window.Limit != biz.ShadowScanLimit {
-		t.Fatalf("window.limit = %d, want %d", report.Window.Limit, biz.ShadowScanLimit)
+	if report.Window.Limit != limit {
+		t.Fatalf("window.limit = %d, want %d", report.Window.Limit, limit)
 	}
 	if report.GoLive.Ready {
 		t.Fatal("被截断时不该 go_live ready")
@@ -770,18 +785,18 @@ func TestVerifyScanTruncatesAtHardLimit(t *testing.T) {
 		t.Fatal("截断时必须给出可读理由")
 	}
 
-	// 刚好 5 万行（未截断）不能误报：这是 limit+1 写法最容易写错的一格。
-	if err := db.Table("alert_incidents").Where("dedupe_key = ?", "mechops:bulk:50000").
+	// 刚好 limit 行（未截断）不能误报：这是 limit+1 写法最容易写错的一格。
+	// 删最后一行（id 最大、排序最末），剩下的正好填满 limit。
+	lastKey := "mechops:bulk:" + verifyUitoa(uint64(rows-1))
+	if err := db.Table("alert_incidents").Where("dedupe_key = ?", lastKey).
 		Delete(nil).Error; err != nil {
 		t.Fatalf("delete one row: %v", err)
 	}
-	report, err = svc.SymptomShadowReport(ctx, biz.Scope{IsSuperuser: true}, biz.ShadowQuery{
-		From: base.Add(-time.Minute), To: base.Add(time.Hour),
-	})
+	report, err = svc.SymptomShadowReport(ctx, biz.Scope{IsSuperuser: true}, query)
 	if err != nil {
 		t.Fatalf("SymptomShadowReport (=limit): %v", err)
 	}
 	if report.Truncated {
-		t.Fatal("刚好 5 万行不该被判为截断")
+		t.Fatal("刚好 limit 行不该被判为截断")
 	}
 }

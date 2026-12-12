@@ -517,6 +517,46 @@ func TestShadowReportPassesThroughTruncated(t *testing.T) {
 	}
 }
 
+// TestShadowReportTruncatedReasonUsesEffectiveLimit 钉住"消息里的数字必须是
+// 真正生效的那个 limit"：调用方可以显式传比 ShadowScanLimit 更小的 Limit
+// （它只是**上限**，不是定值），这时截断理由必须写 100，不能写死成常量 50000。
+//
+// 这条断言很小，但它守的是排查体验：一条写着"上限 50000 行"的消息会让人去翻
+// ShadowScanLimit、去算窗口和数据量，而真实上限是 100 —— 更糟的是他会相信这句
+// 话，因为错误消息通常是可信的。
+func TestShadowReportTruncatedReasonUsesEffectiveLimit(t *testing.T) {
+	const limit = 100
+	repo := &fakeSymptomRepo{
+		rows: []ShadowRow{shadowRow(1, 12, FaultFamilyUnreachable, shadowBase.Add(time.Minute), "P2")},
+		// 比 rows 多一条 → 截断。这是 store 侧 `LIMIT limit+1` 在 fake 里的等价物。
+		total: limit + 1,
+	}
+	q := shadowQuery()
+	q.Limit = limit
+	report, err := newShadowService(repo).SymptomShadowReport(context.Background(), Scope{IsSuperuser: true}, q)
+	if err != nil {
+		t.Fatalf("SymptomShadowReport: %v", err)
+	}
+	if !report.Truncated {
+		t.Fatal("total > len(rows) 必须判截断")
+	}
+	// 钳制不能把显式的小 limit 顶回 ShadowScanLimit（它只是上限）。
+	if repo.lastQuery.Limit != limit {
+		t.Fatalf("下发给 store 的扫描上限 = %d, want %d（ShadowScanLimit 只是上限，更小的显式值要原样透传）",
+			repo.lastQuery.Limit, limit)
+	}
+	if report.Window.Limit != limit {
+		t.Fatalf("window.limit = %d, want %d", report.Window.Limit, limit)
+	}
+	if !strings.Contains(report.GoLive.Reason, uitoa64(limit)) {
+		t.Fatalf("截断理由没报出生效上限 %d：%q", limit, report.GoLive.Reason)
+	}
+	if strings.Contains(report.GoLive.Reason, uitoa64(ShadowScanLimit)) {
+		t.Fatalf("截断理由里出现了常量 %d（生效上限是 %d，写常量会让人按错误的上限去查数据）：%q",
+			ShadowScanLimit, limit, report.GoLive.Reason)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // not-wired / 扫描错误 / 报告条数上限
 // ---------------------------------------------------------------------------
