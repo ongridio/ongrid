@@ -7,10 +7,10 @@ import (
 )
 
 // indexSpec is one composite index declared by HLD 5.1 (表定义「索引」列) and
-// the exact left-to-right column order the document states. A degraded
-// single-column index (missing priority:N on the trailing columns) or a
-// column-swapped index still "exists", so the assertion below reads the real
-// column order back from SQLite instead of just asking whether the name exists.
+// the exact left-to-right column order the document states. A column-swapped
+// index (priority:N missing or in the wrong order) still "exists" under the
+// right name, so the assertion below reads the real column order back from
+// SQLite instead of just asking whether the name exists.
 type indexSpec struct {
 	Table   string
 	Index   string
@@ -45,11 +45,21 @@ var documentedIndexes = []indexSpec{
 	// T-55 备件域（§4.2 / §4.4.1）。
 	//
 	// uk_forecast 的四列顺序是全项目最关键的一条断言：业务键
-	// (spare_part_id, section_code, period_month) 后面必须跟 delete_marker。
-	// 少了 priority:4，GORM 会静默退化成"同名四份单列索引"——索引还在，
-	// 唯一性没了，软删后同键重建也不再被挡住，而 upsert 的
+	// (spare_part_id, section_code, period_month) 后面必须跟 delete_marker，
+	// 因为 upsert 的
 	// `ON CONFLICT(spare_part_id,section_code,period_month,delete_marker)`
-	// 在 SQLite 上会直接报错（SQLite 校验冲突目标必须是真实唯一索引）。
+	// 在 SQLite 上会与真实唯一索引逐列比对，少一列直接报错。
+	//
+	// ⚠️ 更正（QA 变异验证结论）：曾有一条注释说"漏掉 priority:4 会让 GORM
+	// 静默降级成同名四份单列索引，唯一性丢失"。**这是错的**。实测删掉
+	// delete_marker 的 priority:4 后，PRAGMA index_info(uk_forecast) 仍是四列
+	// 且顺序正确 —— GORM 收集同名索引列的顺序来自字段注册顺序，再按 priority
+	// 升序排序，priority 缺省只是让该列落在"未显式声明"的默认位置。
+	//
+	// 那为什么还要显式写 priority:N：它**锁住列序**。字段声明顺序一旦调整
+	// （比如把 delete_marker 挪到结构体中间），没有 priority 的索引列序会跟着
+	// 漂移，而 upsert 的 ON CONFLICT 目标写死四列，漂移后冲突目标与唯一索引
+	// 不再一一对应。本测试断言的是**列序**，不是"有没有降级"。
 	{"mechops_spare_forecasts", "uk_forecast", []string{"spare_part_id", "section_code", "period_month", "delete_marker"}},
 	// uk_ssl 同理：§4.2 原文只有 (part_id, location_id)，按项目铁律补 delete_marker。
 	{"mechops_spare_stock_levels", "uk_ssl", []string{"part_id", "location_id", "delete_marker"}},
@@ -60,10 +70,13 @@ var documentedIndexes = []indexSpec{
 
 // TestMigrateCreatesDocumentedCompositeIndexes is the guard for HLD 5.1: every
 // multi-column index must exist after AutoMigrate AND carry the documented
-// column order. Without the priority:N settings GORM silently emits one
-// single-column index per column under the same name, which is exactly the
-// regression this test catches (SQLite would then report a one-entry
-// index_info for the last declared column).
+// column order.
+//
+// What this test protects: **列序**. priority:N 缺省时 GORM 既不会拆成单列索引，
+// 也不会丢掉该列（本版本实测：删掉 priority:4 后 PRAGMA index_info 仍返回四列
+// 且顺序正确）；缺的是"这个列序是被显式锁住的"这条保证。字段声明顺序一变，
+// 无 priority 的索引列序就会跟着漂移，而 `ON CONFLICT(...)` 的列清单是写死的，
+// 漂移后两边的列不再一一对应。所以断言读的是真实列序，不是索引名是否存在。
 func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
 	db := testDB(t)
 	if err := Migrate(db, false); err != nil {

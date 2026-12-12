@@ -184,9 +184,11 @@ func (SpareStockLevel) TableName() string { return "mechops_spare_stock_levels" 
 // forecast_qty / method / confidence 恒 NULL / 'none'，由二期 FR-606 回填。
 //
 // uk_forecast 是四列 (spare_part_id, section_code, period_month, delete_marker)：
-// 前三列是业务键，末列是软删标记。delete_marker 必须带 priority:4 ——
-// 漏掉 priority 时 GORM 会把同名索引静默降级成"每列一个单列索引"，
-// 表面上索引还在，实际唯一性没了（migrate_indexes_test.go 有列序断言盯着）。
+// 前三列是业务键，末列是软删标记。delete_marker 要显式写 priority:4 是为了
+// **锁住列序**：priority 缺省时 GORM 按字段注册顺序把该列并入同名索引
+// （本版本实测不会拆成单列索引，列序也正确），但列序就变成"随字段声明顺序
+// 漂移"的隐式结果；而 upsert 的 ON CONFLICT 目标写死这四列，漂移后两边就不再
+// 一一对应（migrate_indexes_test.go 有列序断言盯着）。
 type SpareForecast struct {
 	ID          uint64 `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	SparePartID uint64 `gorm:"column:spare_part_id;not null;uniqueIndex:uk_forecast,priority:1" json:"spare_part_id"`
