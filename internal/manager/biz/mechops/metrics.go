@@ -58,6 +58,18 @@ var (
 	// 表示 null），需要趋势时查日志。
 	MechopsSymptomShadowRatio   prometheus.Gauge
 	MechopsSymptomFaIDNullRatio prometheus.Gauge
+
+	// T-18 正式版：症状行的三个读数。
+	//
+	// 全部 label 都是**闭集**：
+	//   - priority_class ∈ {p1, other}（2 值）—— 它就是验收 ③"P1 不延迟"的分母；
+	//   - reason ∈ {no_anchor, truncated}（2 值）—— 症状没建出来的两种正当原因。
+	// fa_id / fault_family / section_code 一律不进 label：它们是随建模增长的
+	// 无界基数，直接触 AGENTS.md 的高基数红线。要看切片数字走
+	// GET /v1/mechops/symptoms/shadow（带 scope 的实时报表）。
+	MechopsSymptomCreatedTotal *prometheus.CounterVec // {priority_class}
+	MechopsSymptomOpenCount    prometheus.Gauge       // 无 label：当前 open 的症状数
+	MechopsSymptomSkippedTotal *prometheus.CounterVec // {reason}
 )
 
 // PromMetricWriter is the production MetricWriterPort: it forwards to the
@@ -133,6 +145,25 @@ func RegisterMetrics(reg *prometheus.Registry, log *slog.Logger) {
 		Name: "mechops_symptom_fa_id_null_ratio",
 		Help: "Share of mechops alerts whose fa_id is NULL (not attributable to a functional asset). Low attribution makes the overall convergence ratio look better than the aggregation really is.",
 	}), log)
+	// T-18 正式版：症状行的三个读数（口径与 label 闭集理由见变量声明处）。
+	MechopsSymptomCreatedTotal = registerCounterVec(registerer, prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mechops_symptom_created_total",
+			Help: "Symptom rows created, labelled by priority_class (p1|other). P1 groups must appear within one 30s tick (no window wait); the rest wait for the 10-minute bucket to close.",
+		},
+		[]string{"priority_class"},
+	), log)
+	MechopsSymptomOpenCount = registerGauge(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "mechops_symptom_open_count",
+		Help: "Symptom rows currently not resolved (open|acknowledged|silenced). Recomputed on every aggregation tick.",
+	}), log)
+	MechopsSymptomSkippedTotal = registerCounterVec(registerer, prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mechops_symptom_skipped_total",
+			Help: "Groups that could not become a symptom row, labelled by reason (no_anchor|truncated).",
+		},
+		[]string{"reason"},
+	), log)
 }
 
 // registerCounter registers a scalar counter, reusing a live collector of the
@@ -197,6 +228,36 @@ func SetSymptomFaIDNullRatio(ratio float64) {
 	if MechopsSymptomFaIDNullRatio != nil {
 		MechopsSymptomFaIDNullRatio.Set(ratio)
 	}
+}
+
+// IncSymptomCreated records one created symptom row by priority class.
+//
+// 只有 **created**（不是每次 upsert）计数：这个 counter 的分母是验收 ③
+// "P1 组 T+0 建行"的样本，把 UPDATE 也算进来会让 P1 占比虚高。
+func IncSymptomCreated(priorityClass string) {
+	if MechopsSymptomCreatedTotal == nil {
+		return
+	}
+	MechopsSymptomCreatedTotal.WithLabelValues(priorityClass).Inc()
+}
+
+// SetSymptomOpenCount publishes the number of unresolved symptom rows.
+func SetSymptomOpenCount(n int) {
+	if MechopsSymptomOpenCount == nil {
+		return
+	}
+	if n < 0 {
+		n = 0
+	}
+	MechopsSymptomOpenCount.Set(float64(n))
+}
+
+// IncSymptomSkipped records one group that could not become a symptom row.
+func IncSymptomSkipped(reason string) {
+	if MechopsSymptomSkippedTotal == nil {
+		return
+	}
+	MechopsSymptomSkippedTotal.WithLabelValues(reason).Inc()
 }
 
 // IncStormSuppressed records one storm-suppressed dedupe key.

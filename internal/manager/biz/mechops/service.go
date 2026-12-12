@@ -35,6 +35,14 @@ type Config struct {
 	MetricLabelAllowlist   []string
 	SeedCatalogs           bool
 	FeatureFlags           []string
+	// SymptomWrite gates T-18 正式版的 Pass A（建/更新症状行 + 绑定证据）。
+	//
+	// env: ONGRID_MECHOPS_SYMPTOM_WRITE；默认 **false**（发布顺序第 3 步：
+	// 新代码先完全惰性上线，第 4 步才打开开关）。
+	//
+	// ⚠️ **开关只 gate Pass A，不 gate Pass B/C**（设计 §12-9）。停掉 B/C 之后
+	// 残留的 open 症状永远不收敛 —— 那会让"回滚"这件事本身制造一批挂死的行。
+	SymptomWrite bool
 }
 
 // TuningConfig carries the time-compression knobs SRS 8.3 allows a test or a
@@ -117,8 +125,10 @@ type Options struct {
 	EdgeConfig EdgeConfigPort
 	Topology   TopologyPort
 	Skills     SkillPort
-	// Symptoms 是 T-18 症状聚合的存储端口（本期只有影子扫描与存量补写）。
-	// nil = 三个用例报 not-wired（→ 501 mechops.not_wired），**不返回空报表**：
+	// Symptoms 是 T-18 症状聚合的存储端口（影子扫描 / 存量补写 / 症状行写入与
+	// 状态收敛 / 正式收敛比）。
+	//
+	// nil = 用例报 not-wired（→ 501 mechops.not_wired），**不返回空报表**：
 	// 空报表长得像"一切安静"，会让影子期两周的结论变成"没有收敛问题"。
 	Symptoms SymptomRepo
 	// Edges gates collection dispatch on host-bound edges (S-9). nil = the
@@ -365,6 +375,19 @@ func requireDomain(sc Scope, dom string) error {
 
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errs.ErrInvalid, fmt.Sprintf(format, args...))
+}
+
+// requireSymptomWrite 是 T-18 正式版 worker 的装配断言。
+//
+// 端口没接上时报 not-wired 而不是挂一个空转的循环：后者会让"症状数一直是 0"
+// 看起来像"没有需要聚合的告警"。注意它**不**看 Config.SymptomWrite ——
+// 开关关掉时 loop 仍然要跑（Pass B/C 必须继续收敛既有症状），只是 Pass A
+// 不写库（见 symptom_loop.go）。
+func (s *Service) requireSymptomWrite() error {
+	if s.dep.Symptoms == nil {
+		return fmt.Errorf("%w: mechops.symptom_not_wired", errs.ErrNotWiredYet)
+	}
+	return nil
 }
 
 func conflict(format string, args ...any) error {

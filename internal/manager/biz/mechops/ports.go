@@ -502,9 +502,11 @@ type NoiseRow struct {
 	Budget float64
 }
 
-// SymptomRepo 是 T-18 症状聚合的存储端口。本期（降级版）只有影子期要用的
-// 三个方法；正式版在这里加 UpsertSymptoms —— 症状行仍然是 alert_incidents 的
-// 一行（写 scope_type='fa'），不是第 27 张表。
+// SymptomRepo 是 T-18 症状聚合的存储端口。
+//
+// 降级版只有影子期要用的三个方法；正式版在这里加上了症状行的写入、状态收敛、
+// 双向追溯与正式收敛比。症状行仍是 alert_incidents 的**一行**（写
+// scope_type='fa'），不是第 28 张表。
 type SymptomRepo interface {
 	// ScanShadow 按 UTC 半开窗口 [From, To) 取可参与聚合的告警投影。
 	//
@@ -517,8 +519,72 @@ type SymptomRepo interface {
 	// 只返回能定位到 resource_id 的行（拿不到 resource_id 的行补不出来，跳过）。
 	ListFaIDMissing(ctx context.Context, afterID uint64, limit int) ([]ShadowRow, error)
 	// SetIncidentFaIDs 批量补写 fa_id。实现必须只更新 `WHERE fa_id IS NULL` 的行，
-	// 绝不覆盖已有值 —— 否则一轮补写会把写入侧刚算出的新归属改回旧值。
+	// 绝不覆盖已有值 —— 否则一轮补写会把写入侧刚算出的新值改回旧值。
 	SetIncidentFaIDs(ctx context.Context, sets []IncidentFaIDSet) (int64, error)
+
+	// ---- T-18 正式版：症状行的写入与收敛 ----
+
+	// ListUnboundEvidence 取"还没被任何症状认领"的设备级证据行（Pass A 的输入）。
+	//
+	// 谓词集合写死在实现里（顺序即索引友好顺序）：
+	//
+	//	scope='mechops' AND deleted_at IS NULL
+	//	AND COALESCE(scope_type,'') <> 'fa'      ← 症状行永远不是证据
+	//	AND parent_id IS NULL                    ← 已归属的证据不重复参与
+	//	AND status <> 'resolved'                 ← 恢复的证据不该再拉出症状
+	//	AND fa_id IS NOT NULL                    ← 没有 FA 就没有"同一设施"的立足点
+	//	AND COALESCE(fault_family,'') <> ''      ← 空串是"未归类"，聚合它就是虚构收敛
+	//
+	// 按 (first_fired_at, id) 升序 + LIMIT，让"哪一拍的哪 2000 条"可复现。
+	ListUnboundEvidence(ctx context.Context, limit int) ([]EvidenceRow, error)
+	// ListSymptomsByKeys 按 dedupe_key 批量取既有症状行（Pass A 用它判定
+	// INSERT 还是 UPDATE，以及"级别只升不降"的基线）。返回的 map 缺 key = 该
+	// key 还没有症状行。
+	ListSymptomsByKeys(ctx context.Context, keys []string) (map[string]SymptomRow, error)
+	// UpsertSymptoms 在一个事务里完成两件事：
+	//
+	//	① 按 dedupe_key 建或更新症状行（**绝不改 status**：用户 ack/silence 过的
+	//	   症状不能被下一拍打回 open；status 只由 ReconcileSymptoms 改）；
+	//	② 把本批证据的 parent_id 指向对应症状，且**只在 parent_id IS NULL 时**写
+	//	   （一条证据一旦归属就不被改写 —— 第二道保险）。
+	//
+	// 并发插入撞唯一键（多实例/重试）时实现必须捕获 uniqueViolation → 重读 →
+	// 走 UPDATE 分支，最终仍是一行。
+	UpsertSymptoms(ctx context.Context, batch []SymptomUpsert) ([]SymptomWrite, error)
+	// ReconcileSymptoms 跑状态收敛的两个 pass（实现在一个事务里按 A 不涉及的
+	// 方向推进）：
+	//
+	//	B 空症状收敛：没有任何"活跃子行"的症状 → status='resolved' + resolved_at
+	//	C 证据增量重开：已 resolved 且存在 first_fired_at > resolved_at 的活跃
+	//	  子行 → status='open'、first_fired_at=MIN(新证据)、resolved_at=NULL
+	//
+	// ⚠️ 两个 pass 都必须"先 SELECT id 再 `WHERE id IN (...)`"：MySQL 不允许
+	// `UPDATE t ... WHERE id IN (SELECT ... FROM t)`（错误 1093），而 SQLite 允许
+	// —— 这条差异在 SQLite 测试里永远跑不出来（设计 §12-7 / R-13）。
+	ReconcileSymptoms(ctx context.Context, limit int) (SymptomReconcile, error)
+	// ListSymptomEvidence 是"症状 → 全部成员"（T-23 的下钻入口）：
+	// `WHERE parent_id = ?`，走 idx_alert_incidents_parent_id。
+	// 按 (first_fired_at, id) 升序 —— 证据链的时间顺序就是排障顺序。
+	ListSymptomEvidence(ctx context.Context, symptomID uint64, limit int) ([]EvidenceRow, error)
+	// GetSymptomOfEvidence 是"成员 → 所属症状"（运营最常见的问法：
+	// "这台设备的这条告警被并到哪去了"）。证据行没有父 → (nil, nil)。
+	//
+	// (nil, nil) 是**正常状态**而不是错误：普通设备告警本来就没有症状。
+	GetSymptomOfEvidence(ctx context.Context, incidentID uint64) (*SymptomRow, error)
+	// ScanSymptomConvergence 是**正式口径**的收敛比原料：窗口内的症状行，
+	// 每个症状带上它绑定的证据条数（按族/路段聚合在实现里做）。
+	//
+	// 与 ScanShadow 的区别必须说清：ScanShadow 是"如果聚合会怎样"（预测），
+	// 本方法是"真的聚合成了什么样"（事实）。两者**互不为输入**。
+	ScanSymptomConvergence(ctx context.Context, q ConvergenceQuery) ([]ConvergenceRow, error)
+	// CountOpenSymptoms 数当前未 resolved 的症状行数，只用于
+	// MechopsSymptomOpenCount 这个无 label 的 gauge。
+	//
+	// 为什么单独一个方法而不是"从本拍的 upsert 结果推"：那一推只覆盖**本拍
+	// 涉及**的症状，gauge 会变成"这 30 秒动过几条"，而它的名字说的是"当前
+	// 有几条未恢复的症状"。一个会误导排障的 gauge 比没有 gauge 更糟。
+	// 实现是一条 COUNT(*)（走 idx_alert_incidents_status + scope_type 过滤）。
+	CountOpenSymptoms(ctx context.Context) (int, error)
 }
 
 // ShadowQuery 是影子扫描的过滤集。
@@ -563,6 +629,128 @@ type ShadowRow struct {
 type IncidentFaIDSet struct {
 	IncidentID uint64
 	FaID       uint64
+}
+
+// ---------------------------------------------------------------------------
+// T-18 正式版：症状行的 DTO
+// ---------------------------------------------------------------------------
+
+// EvidenceRow 是"一条设备级证据行"的投影（Pass A 的输入，也是症状成员列表
+// 的输出）。
+//
+// FaID / FaultFamily 是**目标组的键**（不可能为空：ListUnboundEvidence 已经
+// 把空值过滤掉了）；LabelsJSON 只在投影表没有 level_code 时才带内容（
+// 省一次 TEXT 列的搬运），用来兜底解析 level 与 resource_id。
+type EvidenceRow struct {
+	IncidentID uint64
+	// ResourceID 来自 mechops_alert_scope.primary_resource_id，0 = 未投影；
+	// 调用方应再用 SymptomResourceIDOf(labels) 兜底（投影积压不该让锚点丢失）。
+	ResourceID uint64
+	// ResourceCode 是锚点设备的台账编码，只用于 summary 文案（可为空）。
+	ResourceCode string
+	FaID         uint64
+	FaultFamily  string
+	LevelCode    string
+	LabelsJSON   string
+	SectionCode  string
+	FaCode       string
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	// ParentID 非 0 = 这条证据已经被某个症状认领。
+	ParentID uint64
+}
+
+// SymptomRow 是既有症状行的投影（Pass A 读基线、Pass C 判重开的输入）。
+//
+// LevelCode 由实现从 labels_json 的 mechops_level 解析出来（症状的级别只写在
+// label 里，没有独立的 level 列 —— alert_incidents 的 level 在投影表上）。
+type SymptomRow struct {
+	ID           uint64
+	DedupeKey    string
+	Status       string
+	LevelCode    string
+	Severity     string
+	EventCount   uint64
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	ResolvedAt   *time.Time
+	FaID         uint64
+	FaultFamily  string
+	LabelsJSON   string
+}
+
+// SymptomUpsert 是一次"建或更新症状行 + 绑定证据"的写入意图。
+//
+// 所有文本字段都必须**确定性**（同一组证据永远产出同一串字节）：非确定性会让
+// "未变化则不写"失效，6 条长挂告警会让症状每拍写一次（R-10）。
+type SymptomUpsert struct {
+	DedupeKey   string
+	FaID        uint64
+	FaultFamily string
+	// LevelCode 是 biz 侧算好的最终级别（已合并"只升不降"），实现不再判断。
+	LevelCode string
+	// Severity 是 SeverityForLevel(LevelCode)。
+	Severity string
+	// AnchorResourceID 是症状的锚点设备（labels 的 resource_id）。
+	// 0 = 整组定位不到 → **调用方不该把它放进 batch**。
+	AnchorResourceID uint64
+	Title            string
+	Summary          string
+	LabelsJSON       string
+	// FirstFiredAt 是本批证据里最早的 first_fired_at。
+	// ⚠️ 直接**拷贝证据行的值**，不重新 time.Now()：否则症状与证据会分属两个桶。
+	FirstFiredAt time.Time
+	LastFiredAt  time.Time
+	// EventCount 是本批**新绑定**的证据条数（不是累计值：累计由实现加上既有
+	// event_count，这样并发重试不会把累计值写小）。
+	EventCount uint64
+	// EvidenceIDs 是本批要绑定的证据 id（实现只在 parent_id IS NULL 时写）。
+	EvidenceIDs []uint64
+}
+
+// SymptomWrite 是一次 upsert 的结果。Created / Reopened 互斥，Bound 是本批
+// **实际**绑定的证据条数（来自 RowsAffected，不是"打算绑定"的条数）。
+type SymptomWrite struct {
+	ID       uint64
+	Created  bool
+	Reopened bool
+	Bound    int
+}
+
+// SymptomReconcile 是 Pass B / Pass C 一轮的结果。计数是实际发生的事
+// （Resolved/Reopened 来自 RowsAffected）。
+type SymptomReconcile struct {
+	Resolved  int
+	Reopened  int
+	Truncated bool
+}
+
+// ConvergenceRow 是正式口径（事实口径）的一行：按族或按路段聚合的症状与证据。
+//
+//	Ratio 由 biz 层算（Evidence / Symptoms），因为"分母为 0"要表达成 null 而
+//	不是 0，那是响应结构的事，不是 SQL 的事。
+type ConvergenceRow struct {
+	FaultFamily  string `json:"fault_family"`
+	SectionCode  string `json:"section_code,omitempty"`
+	Symptoms     int    `json:"symptoms"`
+	Evidence     int    `json:"evidence"`
+	OpenSymptoms int    `json:"open_symptoms"`
+	P1Symptoms   int    `json:"p1_symptoms"`
+}
+
+// ConvergenceQuery 是正式口径的过滤集。窗口语义与 ShadowQuery 一致：半开
+// [From, To)、基准由调用方决定（默认进程本地时区）、切在**症状行的
+// first_fired_at** 上（否则"证据在窗内、症状在窗外"会让分子分母对不上）。
+type ConvergenceQuery struct {
+	From        time.Time
+	To          time.Time
+	FaID        uint64 // 0 = 不限
+	SectionCode string // "" = 不限
+	FaultFamily string // "" = 不限
+	Domains     []string
+	// GroupBy 决定聚合维度："family"（默认）/ "section"。
+	GroupBy string
+	Limit   int
 }
 
 // ---------------------------------------------------------------------------
@@ -844,6 +1032,18 @@ type IncidentRow struct {
 	// FaultFamily 是故障族的投影（T-18）。空串 = 未归类（存量行），新代码
 	// 永不写空串；取值集合见 fault_family.go。
 	FaultFamily string `json:"fault_family,omitempty"`
+	// ScopeType 是 alert_incidents.scope_type 的投影（T-18 正式版）。
+	// "fa" = 本行是一条**症状**（功能体级聚合），其余取值（"resource" / ""）
+	// = 设备级告警。它是读侧隔离的唯一判据，所以必须能被调用方看到：任何
+	// 以 scope='mechops' 为前提的统计都要据此排除症状。
+	ScopeType string `json:"scope_type,omitempty"`
+	// ParentID 是 alert_incidents.parent_id 的投影（T-18 正式版的第 3 列）。
+	// 非 nil = 本行是一条**证据行**，指向它被并进的症状；nil = 普通设备告警
+	// 或症状行自己。
+	//
+	// ⚠️ 这个字段进了 `/alerts` 的响应体，是**只增字段**（向后兼容），但要在
+	// PR 描述里点名：前端若按"未知字段报错"解析会挂（现有前端不会）。
+	ParentID *uint64 `json:"parent_id,omitempty"`
 }
 
 // IncidentQuery is the whitelisted filter set of GET /alerts. Domain
@@ -857,6 +1057,10 @@ type IncidentQuery struct {
 	ResourceType string
 	From         *time.Time
 	To           *time.Time
+	// ParentID 是可选的"只看某个症状的证据行"过滤（T-18 正式版）。
+	// 0 = 不加谓词 —— **列表默认行为与改动前完全一致**（决策 D-2：默认隐藏证据
+	// 行会让子告警在 UI 里彻底不可达，因为本期不改前端、没有"展开证据"的入口）。
+	ParentID uint64
 }
 
 // IncidentStatePatch carries the mutable incident columns for ack / silence /

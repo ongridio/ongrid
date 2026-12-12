@@ -335,6 +335,9 @@ func (s *Service) ListAlerts(ctx context.Context, sc Scope, q IncidentQuery) ([]
 	default:
 		return nil, 0, invalid("invalid status")
 	}
+	// ParentID 原样透传（>0 才加谓词，0 = 不过滤）。校验只有一条：它是
+	// alert_incidents 的 id，0 不是合法 id，所以 0 等价于"不过滤"。
+	// 负值不可能出现（uint64），非法字符串在 handler 层就 400 了。
 	return s.dep.Alerts.ListIncidents(ctx, q)
 }
 

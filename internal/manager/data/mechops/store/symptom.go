@@ -23,6 +23,10 @@ import (
 //  3. **单次扫描硬上限**：LIMIT 50000+1，用"是否取到 50001 行"区分"刚好 5 万"
 //     与"被截断"。报表必须把 truncated 如实透出：按 first_fired_at 升序截断
 //     意味着晚段的样本丢失，比率有偏。
+//  4. **症状行（scope_type='fa'）不是影子的输入，是它的产出**（T-18 正式版）。
+//     不排除的话分子分母同时 +1：24h 窗口内 incidents=1800、groups=187+300，
+//     overall_ratio 从 ~6.4 掉到 ~3.7、meets_target=false —— **上线当天验收
+//     指标自己判自己不达标**，而真相是把产出数进了输入。
 //
 // 需要重新评估"要不要物化"的触发条件（写进代码，不留口头约定）：
 //   - ① 7 天窗口频繁 truncated；
@@ -83,6 +87,9 @@ func (r *Repo) ScanShadow(ctx context.Context, q biz.ShadowQuery) ([]biz.ShadowR
 		Joins("LEFT JOIN "+shadowFaMembershipSubquery+" ON fm.resource_id = s.primary_resource_id").
 		Joins("LEFT JOIN mechops_functional_assets fa ON fa.id = COALESCE(i.fa_id, fm.fa_id)").
 		Where("i.scope = ? AND i.deleted_at IS NULL", "mechops").
+		// T-18 正式版读侧隔离 M4：症状行是影子的**产出**，不是输入。
+		// 分子分母同时 +1 会让收敛比从 6.4 掉到 3.7（见本文件头第 4 条）。
+		Where("COALESCE(i.scope_type, '') <> ?", biz.SymptomScopeTypeFA).
 		Where("i.first_fired_at >= ? AND i.first_fired_at < ?", q.From, q.To)
 	// 可选谓词在 Go 里拼（与 noiseRows 同一做法）：不要用 `(? = 0 OR ...)`
 	// 的占位符技巧，它会让绑定参数个数依赖分支，容易错位。

@@ -110,7 +110,7 @@ func TestVerifyTableCountMatchesModels(t *testing.T) {
 		}
 	}
 
-	// ③ alert_incidents 的列增量恰好是两列。
+	// ③ alert_incidents 的列集合 == 显式白名单（34 列：存量 31 + T-18 的 3 列）。
 	if err := alertstore.Migrate(db); err != nil {
 		t.Fatalf("alert store Migrate: %v", err)
 	}
@@ -126,27 +126,69 @@ func TestVerifyTableCountMatchesModels(t *testing.T) {
 		colNames = append(colNames, c.Name)
 	}
 	sort.Strings(colNames)
-	wantNew := map[string]bool{"fa_id": false, "fault_family": false}
-	for _, c := range colNames {
-		if _, ok := wantNew[c]; ok {
-			wantNew[c] = true
+	// ---- T-18 正式版：**显式白名单**（集合双向比对）----
+	//
+	// ⚠️ 这里原来是一个**两模式黑名单**：
+	//
+	//	if strings.Contains(c, "symptom") || strings.HasPrefix(c, "fa_") && c != "fa_id" { 失败 }
+	//
+	// 它守不住第 3 列：`parent_id` 既不含 `symptom` 也不以 `fa_` 开头，于是
+	// T-18 正式版新增的这一列**本来永远不会让本用例变红** —— 而一条永远不红的
+	// 守卫测试比没有更糟（它让人以为这一列有人守着）。改成白名单之后，"白名单
+	// 之外的任何列"都算失败，新增列必须先被写进 wantColumns 才算数。
+	//
+	// 顺带说明：原意里的"防止误加 symptom* 表"仍由上面 ② 的表名断言守着；
+	// "防止误加 fa_* 前缀列"现在由这张白名单统一覆盖，不再需要单独的字符串前缀判断。
+	wantColumns := []string{
+		// 存量 31 列（本期之前就有）
+		"id", "rule_id", "device_id", "title", "scope", "scope_type", "rule",
+		"rule_name", "severity", "status", "summary", "description", "dedupe_key",
+		"value", "threshold", "labels_json", "annotations_json", "runbook_url",
+		"event_count", "first_fired_at", "last_fired_at", "last_notified_at",
+		"silenced_until", "acknowledged_at", "acknowledged_by", "resolved_at",
+		"resolved_by", "source_type", "created_at", "updated_at", "deleted_at",
+		// T-18 降级版：fa_id + fault_family（两列）
+		"fa_id", "fault_family",
+		// T-18 正式版：parent_id（第 3 列，证据行 → 症状行）
+		"parent_id",
+	}
+	want := make(map[string]struct{}, len(wantColumns))
+	for _, c := range wantColumns {
+		if _, dup := want[c]; dup {
+			t.Fatalf("白名单自己写重复了：%q（重复项会让「缺列」检查看起来齐）", c)
+		}
+		want[c] = struct{}{}
+	}
+
+	// 方向 1：白名单里的每一列都必须真实存在（**少一列 → 红**）。
+	for _, c := range wantColumns {
+		found := false
+		for _, got := range colNames {
+			if got == c {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("alert_incidents 缺列 %q（现有列：%v）", c, colNames)
 		}
 	}
-	for name, seen := range wantNew {
-		if !seen {
-			t.Fatalf("alert_incidents 缺列 %q（现有列：%v）", name, colNames)
+	// 方向 2：表里不许出现白名单之外的列（**多一列 → 红**）。
+	var extra []string
+	for _, c := range colNames {
+		if _, ok := want[c]; !ok {
+			extra = append(extra, c)
 		}
 	}
-	// 告警表的列数钉成"两列增量"：先把当前列数记下来，再确认没有第三个
-	// 症状相关列（scope_type 是既有列，不是本期新增）。
-	for _, c := range colNames {
-		switch c {
-		case "fa_id", "fault_family", "scope_type":
-			continue
-		}
-		if strings.Contains(c, "symptom") || strings.HasPrefix(c, "fa_") && c != "fa_id" {
-			t.Fatalf("alert_incidents 出现越界列 %q：本期 DDL 增量只有 fa_id + fault_family", c)
-		}
+	if len(extra) > 0 {
+		t.Fatalf("alert_incidents 出现白名单外的列 %v（白名单共 %d 列）：新增列必须先写进 "+
+			"wantColumns 才算数 —— 这正是原黑名单模式漏掉 parent_id 的地方",
+			extra, len(wantColumns))
+	}
+	// 方向 3：条数也要对上（方向 1/2 之外的最后一道：防止 PRAGMA 返回重复行等异常）。
+	if len(colNames) != len(wantColumns) {
+		t.Fatalf("alert_incidents 列数 = %d, 白名单 = %d（列：%v）",
+			len(colNames), len(wantColumns), colNames)
 	}
 
 	// ④ 幂等：连跑两次 Migrate(true)，schema 一字不差。

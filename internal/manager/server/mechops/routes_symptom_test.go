@@ -37,7 +37,9 @@ type routeSymptomRepo struct {
 	biz.SymptomRepo
 	rows  []biz.ShadowRow
 	total int64
-	err   error
+	// formal 是正式口径（事实）的原料：真的落库的症状与它们绑定的证据。
+	formal []biz.ConvergenceRow
+	err    error
 }
 
 func (f *routeSymptomRepo) ScanShadow(_ context.Context, _ biz.ShadowQuery) ([]biz.ShadowRow, int64, error) {
@@ -50,6 +52,17 @@ func (f *routeSymptomRepo) ScanShadow(_ context.Context, _ biz.ShadowQuery) ([]b
 	}
 	return f.rows, total, nil
 }
+
+// ScanSymptomConvergence / CountOpenSymptoms 是 T-18 正式版加的端口方法。
+//
+// 报表末尾现在多一段 formal（正式口径），所以这两个方法必须存在：不实现的话
+// 嵌在 struct 里的 nil 接口会在调用时 panic，红的是一个看不懂的栈。它们返回
+// "窗口内还没有症状行"这一诚实答案，让影子口径的用例继续只断言影子。
+func (f *routeSymptomRepo) ScanSymptomConvergence(_ context.Context, _ biz.ConvergenceQuery) ([]biz.ConvergenceRow, error) {
+	return f.formal, nil
+}
+
+func (f *routeSymptomRepo) CountOpenSymptoms(_ context.Context) (int, error) { return 0, nil }
 
 // shadowTestBase 是固定的窗口基准（UTC），避免用例随机器时间漂移。
 var shadowTestBase = time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)

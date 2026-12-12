@@ -161,6 +161,18 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// 补写是**写操作**，必须与上面几个同组：WHERE fa_id IS NULL 让结果
 			// 仍然正确，但多实例同时补同一批会产生无谓的写冲突与锁等待。
 			wg.Go(func() error { return mechops.domainSvc.RunSymptomShadowLoop(wctx) })
+			// T-18 正式版：症状落库与状态收敛（Pass A 绑定 / B 空症状收敛 /
+			// C 证据增量重开，同 30s 循环）。
+			//
+			// 必须在这一组（advisory lock 内）：
+			//   - Pass A 是"先算后写"，多实例同时跑会让同一 (FA, 族) 撞唯一键
+			//     （靠 uniqueViolation 重试能活，但白烧写带宽与日志）；
+			//   - Pass B/C 是 UPDATE 且要写 alert_events（每拍每条一行
+			//     resolved/reopened 事件），并发跑会产生重复事件。
+			//
+			// 与 RunSymptomShadowLoop 的分工：那个是**预测**口径（如果聚合会怎样，
+			// 每小时一次），这个是**事实**口径（真的建了哪些症状，30s 一次）。
+			wg.Go(func() error { return mechops.domainSvc.RunSymptomLoop(wctx) })
 			return wg.Wait()
 		})
 	}

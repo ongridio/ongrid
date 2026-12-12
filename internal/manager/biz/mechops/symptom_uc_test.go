@@ -3,6 +3,7 @@ package mechops
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,6 +35,33 @@ type fakeSymptomRepo struct {
 	setErr    error
 	lastQuery ShadowQuery
 	scanCalls int
+	// ---- T-18 正式版：正式口径（事实） ----
+	convRows     []ConvergenceRow
+	convErr      error
+	convCalls    int
+	lastConvQ    ConvergenceQuery
+	openSymptoms int
+	openErr      error
+}
+
+// ScanSymptomConvergence 返回"真的落库的症状与它们绑定的证据"。
+//
+// 刻意与 ScanShadow 的 rows 完全分开：正式口径与影子口径**互不为输入**，让
+// 两条用例各自控制自己那份数据，才测得出"症状行不进影子分母"。
+func (f *fakeSymptomRepo) ScanSymptomConvergence(_ context.Context, q ConvergenceQuery) ([]ConvergenceRow, error) {
+	f.convCalls++
+	f.lastConvQ = q
+	if f.convErr != nil {
+		return nil, f.convErr
+	}
+	return f.convRows, nil
+}
+
+func (f *fakeSymptomRepo) CountOpenSymptoms(_ context.Context) (int, error) {
+	if f.openErr != nil {
+		return 0, f.openErr
+	}
+	return f.openSymptoms, nil
 }
 
 func (f *fakeSymptomRepo) ScanShadow(_ context.Context, q ShadowQuery) ([]ShadowRow, int64, error) {
@@ -571,5 +599,109 @@ func TestShadowReportFailsClosedForEmptyScope(t *testing.T) {
 	}
 	if repo2.lastQuery.Domains != nil {
 		t.Fatalf("超级用户 domains = %v, want nil", repo2.lastQuery.Domains)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T-18 正式版：formal 段（正式口径 / 事实口径）
+// ---------------------------------------------------------------------------
+//
+// formal 与 convergence **互不为输入**：前者扫症状行，后者扫设备级行。这两条用例
+// 各自控制自己那份数据，就是为了证明"两个数字来自两个数据源"，而不是同一个数字
+// 换了名字。
+
+// TestFormalConvergenceEmptyIsNullRatio 钉住"空表 → ratio=null 而不是 0"。
+//
+// 0 会被读成"一条都没并"，而真相是"窗口内还没有症状行"（正式版刚上线、或开关
+// 还没打开）。这与 fa_scoped_ratio 是同一条口径。
+func TestFormalConvergenceEmptyIsNullRatio(t *testing.T) {
+	repo := &fakeSymptomRepo{}
+	report, err := newShadowService(repo).SymptomShadowReport(
+		context.Background(), Scope{IsSuperuser: true}, shadowQuery())
+	if err != nil {
+		t.Fatalf("SymptomShadowReport: %v", err)
+	}
+	if report.Formal.Symptoms != 0 || report.Formal.Evidence != 0 {
+		t.Fatalf("空 formal = %d/%d, want 0/0", report.Formal.Symptoms, report.Formal.Evidence)
+	}
+	if report.Formal.Ratio != nil {
+		t.Fatalf("空表 ratio = %v, want null（0 会被读成「一条都没并」）", *report.Formal.Ratio)
+	}
+	if report.Formal.ByFamily == nil {
+		t.Fatal("by_family 必须是 []（JSON null 会让前端崩）")
+	}
+	if report.Formal.Basis == "" {
+		t.Fatal("basis 必须写死口径（这是「哪个是事实、哪个是预测」的唯一线索）")
+	}
+}
+
+// TestFormalConvergenceSixToOne：6 条证据 / 1 条症状 → ratio = 6。
+func TestFormalConvergenceSixToOne(t *testing.T) {
+	repo := &fakeSymptomRepo{convRows: []ConvergenceRow{{
+		FaultFamily: FaultFamilyUnreachable, Symptoms: 1, Evidence: 6,
+		OpenSymptoms: 1, P1Symptoms: 1,
+	}}}
+	report, err := newShadowService(repo).SymptomShadowReport(
+		context.Background(), Scope{IsSuperuser: true}, shadowQuery())
+	if err != nil {
+		t.Fatalf("SymptomShadowReport: %v", err)
+	}
+	if report.Formal.Ratio == nil || *report.Formal.Ratio != 6 {
+		t.Fatalf("formal.ratio = %v, want 6", report.Formal.Ratio)
+	}
+	if report.Formal.OpenSymptoms != 1 || report.Formal.P1Symptoms != 1 {
+		t.Fatalf("open/p1 = %d/%d, want 1/1", report.Formal.OpenSymptoms, report.Formal.P1Symptoms)
+	}
+	if len(report.Formal.ByFamily) != 1 || report.Formal.ByFamily[0].Evidence != 6 {
+		t.Fatalf("by_family = %+v, want 1 行含 6 条证据", report.Formal.ByFamily)
+	}
+	if repo.convCalls != 1 {
+		t.Fatalf("ScanSymptomConvergence 调用 %d 次, want 1", repo.convCalls)
+	}
+	// 窗口与域过滤必须**复用**调用方解析好的那份（两次取 now 会让两个口径落在
+	// 不同的窗口上）。
+	if !repo.lastConvQ.From.Equal(repo.lastQuery.From) || !repo.lastConvQ.To.Equal(repo.lastQuery.To) {
+		t.Fatalf("formal 窗口 = [%s,%s)，影子窗口 = [%s,%s)：必须同一份",
+			repo.lastConvQ.From, repo.lastConvQ.To, repo.lastQuery.From, repo.lastQuery.To)
+	}
+}
+
+// TestFormalConvergenceIgnoresGroupBy：formal 是附加段，group_by 只裁影子视图。
+func TestFormalConvergenceIgnoresGroupBy(t *testing.T) {
+	repo := &fakeSymptomRepo{convRows: []ConvergenceRow{{
+		FaultFamily: FaultFamilyServiceDown, Symptoms: 2, Evidence: 11,
+	}}}
+	q := shadowQuery()
+	q.GroupBy = "fa"
+	report, err := newShadowService(repo).SymptomShadowReport(
+		context.Background(), Scope{IsSuperuser: true}, q)
+	if err != nil {
+		t.Fatalf("SymptomShadowReport: %v", err)
+	}
+	if len(report.ByWindow) != 0 || len(report.ByFamily) != 0 {
+		t.Fatal("group_by=fa 时另外两个视图应为空")
+	}
+	if report.Formal.Ratio == nil || *report.Formal.Ratio != 5.5 {
+		t.Fatalf("formal.ratio = %v, want 5.5（group_by 不该影响正式口径）", report.Formal.Ratio)
+	}
+}
+
+// TestShadowNotesExplainFormalAndExclusion：两条口径声明必须是报表的一部分。
+func TestShadowNotesExplainFormalAndExclusion(t *testing.T) {
+	notes := strings.Join(shadowNotes(false), "\n")
+	for _, want := range []string{"formal", "scope_type='fa'"} {
+		if !strings.Contains(notes, want) {
+			t.Fatalf("notes 缺口径声明 %q：\n%s", want, notes)
+		}
+	}
+}
+
+// TestFormalConvergenceErrorIsNotSwallowed：查不到就报错，不返回空 formal 段 ——
+// 空段看起来像"还没有症状行"。
+func TestFormalConvergenceErrorIsNotSwallowed(t *testing.T) {
+	repo := &fakeSymptomRepo{convErr: errors.New("db down")}
+	if _, err := newShadowService(repo).SymptomShadowReport(
+		context.Background(), Scope{IsSuperuser: true}, shadowQuery()); err == nil {
+		t.Fatal("formal 查询失败必须上抛，不能吞成空段")
 	}
 }

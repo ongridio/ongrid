@@ -246,7 +246,24 @@ type Incident struct {
 	//
 	// 空串 = 未归类（DDL 默认值，只可能来自存量行 / 回滚期间的旧二进制），
 	// 新代码永不写空串：未命中映射写 other。
-	FaultFamily     string         `gorm:"column:fault_family;size:64;not null;default:''"`
+	FaultFamily string `gorm:"column:fault_family;size:64;not null;default:''"`
+	// ParentID 指向「这条告警被并进的那条症状行」（alert_incidents.id，其
+	// scope_type='fa'）。T-18 正式版的第 3 列。
+	//
+	// 语义**只有一种**：parent_id IS NOT NULL ⇔ 本行是一条**证据行**；
+	// parent_id IS NULL ⇔ 本行不是证据行（普通设备告警，或症状行自己 ——
+	// 症状是父，所以它的 parent_id 永远为 NULL）。
+	//
+	// 写入方只有 mechops 域的 store.UpsertSymptoms（与 fa_id / fault_family
+	// 同一条边界：alert 域只读不写）。它**不在** UpsertIncidents 的 UPDATE 列
+	// 清单里 —— 这一点是这个关系能活下来的全部原因：evaluator 每 10s 一拍会用
+	// `Updates(map[string]any{...})` 覆写 labels_json（store/alert.go 的更新
+	// 分支无条件写 "labels_json"），任何写在 label 里的关联活不过一个评估拍。
+	//
+	// 为什么不是外键：本表无外键先例，且症状行的软删策略未定（本期不软删）。
+	// 为什么不是「父子工单」那类通用关系：列注释与设计 §4.2 都已写死它只表达
+	// 「证据行 → 症状行」，语义蔓延会让别处的父子查询悄悄命中它。
+	ParentID        *uint64        `gorm:"column:parent_id;index:idx_alert_incidents_parent_id"`
 	Title           string         `gorm:"column:title;size:256;not null;default:''"`
 	Scope           string         `gorm:"column:scope;size:32;not null;default:''"`
 	ScopeType       string         `gorm:"column:scope_type;size:32;not null;default:''"`

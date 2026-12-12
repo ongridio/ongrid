@@ -49,6 +49,16 @@ func (f *backfillRepo) ScanShadow(_ context.Context, _ ShadowQuery) ([]ShadowRow
 	return nil, 0, nil
 }
 
+// ScanSymptomConvergence / CountOpenSymptoms 是 T-18 正式版加的端口方法。
+// 本文件的用例只关心补写，但影子汇总现在会在报表末尾补一段 formal，所以这两个
+// 方法必须存在（返回"窗口内没有症状行"这一诚实答案，而不是靠嵌入的 nil 接口
+// panic —— 那样红的是用例，看不出是哪个口径缺实现）。
+func (f *backfillRepo) ScanSymptomConvergence(_ context.Context, _ ConvergenceQuery) ([]ConvergenceRow, error) {
+	return nil, nil
+}
+
+func (f *backfillRepo) CountOpenSymptoms(_ context.Context) (int, error) { return 0, nil }
+
 func (f *backfillRepo) SetIncidentFaIDs(_ context.Context, sets []IncidentFaIDSet) (int64, error) {
 	if f.setErr != nil {
 		return 0, f.setErr

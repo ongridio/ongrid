@@ -128,9 +128,10 @@ func bootstrapMechOps(
 		// T-55：备件四表（主数据 / 库位 / 分地点库存 / 消耗基线）。
 		// 同一个 *store.Repo 实现，一次交付即可。
 		Spares: repo,
-		// T-18：影子统计的三个方法（ScanShadow / ListFaIDMissing /
-		// SetIncidentFaIDs）。同样是同一个 *store.Repo；不接会让
-		// GET /symptoms/shadow 与影子 worker 报 501 not_wired，而不是返回一张
+		// T-18：影子统计 + 症状落库的存储方法（ScanShadow / ListFaIDMissing /
+		// SetIncidentFaIDs / ListUnboundEvidence / UpsertSymptoms / Reconcile /
+		// 正式收敛比）。同样是同一个 *store.Repo；不接会让
+		// GET /symptoms/shadow 与两个 worker 报 501 not_wired，而不是返回一张
 		// 看起来"一切安静"的空报表。
 		Symptoms: repo,
 		// T-21：告警标注（mechops_alert_labels）。同一个 *store.Repo。
@@ -218,6 +219,9 @@ func mechOpsBizConfig(cfg *config.Config) bizmechops.Config {
 		MetricLabelAllowlist:   m.MetricLabelAllowlist,
 		SeedCatalogs:           m.MigrateSeedCatalogs,
 		FeatureFlags:           m.FeatureFlags,
+		// T-18 正式版：症状落库开关。默认 false 时 Pass A 不发查询、不写库；
+		// Pass B/C 仍每 30s 跑（既有症状要能收敛）。
+		SymptomWrite: m.SymptomWrite,
 	}
 }
 

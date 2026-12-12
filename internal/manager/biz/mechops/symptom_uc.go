@@ -57,17 +57,38 @@ const (
 // {items,total}**（与 GET /alerts/quality-board 的 QualityBoard 同形状）：套上
 // 列表信封会让前端把 convergence / p1 整段漏掉。
 type ShadowReport struct {
-	Window      ShadowWindow      `json:"window"`
-	Convergence Convergence       `json:"convergence"`
-	P1          P1Summary         `json:"p1"`
-	ByWindow    []WindowBucketRow `json:"by_window"`
-	ByFA        []FaGroupRow      `json:"by_fa"`
-	ByFamily    []FamilyGroupRow  `json:"by_family"`
-	TopGroups   []GroupPreview    `json:"top_groups"`
-	Unassigned  Unassigned        `json:"unassigned"`
-	GoLive      GoLiveReadiness   `json:"go_live"`
-	Truncated   bool              `json:"truncated"`
-	Notes       []string          `json:"notes"`
+	Window      ShadowWindow `json:"window"`
+	Convergence Convergence  `json:"convergence"`
+	P1          P1Summary    `json:"p1"`
+	// Formal 是**正式口径**（事实口径）：真的落库的症状行 ÷ 它们绑定的证据行。
+	// 与 Convergence（影子 / 预测口径）并列而不是嵌套：两者互不为输入，谁也不是
+	// 谁的上位。读报表的人必须能一眼分出"哪个是预测、哪个是事实"。
+	Formal     FormalConvergence `json:"formal"`
+	ByWindow   []WindowBucketRow `json:"by_window"`
+	ByFA       []FaGroupRow      `json:"by_fa"`
+	ByFamily   []FamilyGroupRow  `json:"by_family"`
+	TopGroups  []GroupPreview    `json:"top_groups"`
+	Unassigned Unassigned        `json:"unassigned"`
+	GoLive     GoLiveReadiness   `json:"go_live"`
+	Truncated  bool              `json:"truncated"`
+	Notes      []string          `json:"notes"`
+}
+
+// FormalConvergence 是正式口径的收敛比。
+//
+// Ratio 是 ***float64**（不是 float64）：`symptoms == 0` 时必须序列化成 JSON
+// null，而不是 0。0 会被读成"一条都没并"，而真相是"窗口内还没有症状行"
+// （正式版刚上线、或开关还没打开）—— 这与 fa_scoped_ratio 的 null 是**同一条
+// 口径**（类型上与设计类图的 float64 有差异，理由就是这条验收要求）。
+type FormalConvergence struct {
+	Symptoms     int              `json:"symptoms"`
+	Evidence     int              `json:"evidence"`
+	Ratio        *float64         `json:"ratio"`
+	OpenSymptoms int              `json:"open_symptoms"`
+	P1Symptoms   int              `json:"p1_symptoms"`
+	ByFamily     []ConvergenceRow `json:"by_family"`
+	// Basis 写死口径说明：这两个数字是**事实**（真的落库的行），不是影子的预测。
+	Basis string `json:"basis"`
 }
 
 // ShadowWindow 回显窗口与量级。**窗口沿用调用方的时间基准（通常是进程本地
@@ -445,7 +466,69 @@ func (s *Service) SymptomShadowReport(ctx context.Context, sc Scope, q ShadowQue
 	report.TopGroups = buildTopGroups(groups, q.PreviewLimit)
 	report.GoLive = goLiveReadiness(report.Convergence, truncated, faNullIncidents, incidents)
 	report.Notes = shadowNotes(q.FaID > 0)
+	// 正式口径（事实）。**与上面全部数字互不为输入**：它扫的是症状行，上面的
+	// 都是设备级行。放在最后算是因为它多一次查询，前面的分支不该被它拖慢。
+	formal, err := s.SymptomFormalConvergence(ctx, q)
+	if err != nil {
+		// 不返回空 formal 段：那样看起来像"还没有症状行"，而真相是"查不到"。
+		return nil, err
+	}
+	report.Formal = formal
 	return report, nil
+}
+
+// SymptomFormalConvergence 算**正式口径**：窗口内症状行数 ÷ 它们绑定的证据行数。
+//
+// 三个必须说清的口径：
+//
+//  1. **分母是症状行，分子是它们绑定的证据行**。不是"窗口内的证据行 ÷ 窗口内的
+//     症状行"：那会出现"证据在窗内、症状在窗外"，分子分母对不上。
+//  2. **ratio 为 null 当且仅当 symptoms == 0**（与 fa_scoped_ratio 同口径）：
+//     0 会被读成"一条都没并"，而真相是"还没有症状行"。
+//  3. **它不受 group_by 影响**：group_by 只裁剪影子报表的三个视图，正式口径是
+//     独立的一段，永远都出。
+//
+// 窗口与域过滤复用调用方已经解析好的那份（q.From / q.To / q.Domains），不重新
+// 取 now：两次取 now 会让影子与正式两个口径落在不同的窗口上，报表读者会以为
+// 差的那两条是算法问题。
+func (s *Service) SymptomFormalConvergence(ctx context.Context, q ShadowQuery) (FormalConvergence, error) {
+	out := FormalConvergence{
+		ByFamily: []ConvergenceRow{},
+		Basis: "症状行 ÷ 它们绑定的证据行（真实落库的聚合结果，不是影子的预测）；" +
+			"窗口切在症状行的 first_fired_at 上，ratio 为 null 表示窗口内还没有症状行。",
+	}
+	if s.dep.Symptoms == nil {
+		return out, fmt.Errorf("%w: mechops.symptom_not_wired", errs.ErrNotWiredYet)
+	}
+	rows, err := s.dep.Symptoms.ScanSymptomConvergence(ctx, ConvergenceQuery{
+		From: q.From, To: q.To, Domains: q.Domains, FaID: q.FaID,
+		GroupBy: "family",
+	})
+	if err != nil {
+		return out, err
+	}
+	for _, row := range rows {
+		out.Symptoms += row.Symptoms
+		out.Evidence += row.Evidence
+		out.OpenSymptoms += row.OpenSymptoms
+		out.P1Symptoms += row.P1Symptoms
+	}
+	out.ByFamily = rows
+	if out.ByFamily == nil {
+		out.ByFamily = []ConvergenceRow{}
+	}
+	out.Ratio = formalRatioOf(out.Evidence, out.Symptoms)
+	return out, nil
+}
+
+// formalRatioOf 在分母为 0 时返回 nil（JSON null），不是 0 —— 与 faScopedRatioOf
+// 同一条口径：0 会被读成"一条都没并"，null 才是"没有样本"。
+func formalRatioOf(evidence, symptoms int) *float64 {
+	if symptoms <= 0 {
+		return nil
+	}
+	v := round2(float64(evidence) / float64(symptoms))
+	return &v
 }
 
 // ratioOf 返回 incidents/groups，分母为 0 时返回 0（不是 NaN）。
@@ -637,6 +720,8 @@ func shadowNotes(faFiltered bool) []string {
 		"窗口是半开区间 [from, to)，基准与 first_fired_at 的写入基准一致（进程本地时区），分桶 600s 对齐翻滚窗；不做滑动窗（同一条告警会在多个窗口里重复计数）。",
 		"fa_id 为空或 fault_family 为空的告警逐条自成一组，不进 fa_scoped 口径 —— 把「我们不知道」当成「它们一样」就是虚构收敛。",
 		"含 P1 的组在正式版 T+0 建症状行（不等窗口关闭），所以本期 P1 收敛比是下界。",
+		"formal 段是**正式口径**（事实）：真的落库的症状行数与它们绑定的证据行数；它是附加字段，与 group_by 无关，与上面 convergence 的影子口径互不为输入。",
+		`症状行（scope_type='fa'）不计入 convergence 的分子分母 —— 它是聚合的产出，不是输入；把它数进去会让收敛比凭空掉三成，看起来像「聚合上线后指标崩了」。`,
 	}
 	if faFiltered {
 		notes = append(notes, "本次带了 fa_id 过滤：未归属（fa_id 为空）的告警不在结果里，unassigned 段会偏小。")

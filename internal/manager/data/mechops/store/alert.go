@@ -271,12 +271,16 @@ func toIncidentRow(i *alertmodel.Incident) *biz.IncidentRow {
 		AckAt: i.AcknowledgedAt, AckBy: i.AcknowledgedBy, ResolvedAt: i.ResolvedAt,
 		ResolvedBy: i.ResolvedBy, CreatedAt: i.CreatedAt, UpdatedAt: i.UpdatedAt,
 		FaID: copyFaID(i.FaID), FaultFamily: i.FaultFamily,
+		ScopeType: i.ScopeType, ParentID: copyFaID(i.ParentID),
 	}
 	return row
 }
 
 // copyFaID 复制指针而不是共享：FaScope 里的 *uint64 可能被调用方复用（同一批
 // 命中里多个 hit 共用一次反查结果），共享会让一次误改扩散到整批告警。
+//
+// 同一套复制语义也给 parent_id 用（toIncidentRow）：两个字段都是"可空的
+// alert_incidents.id"，共享一个指针的后果一样（投影被下游改一次，整批跟着错）。
 func copyFaID(id *uint64) *uint64 {
 	if id == nil {
 		return nil
@@ -300,11 +304,23 @@ func faultFamilyOrOther(family string) string {
 
 // ActiveIncidentsByPrefix seeds the evaluator after a restart. The only
 // permitted `rule LIKE` query in the domain (bounded active set).
+//
+// ⚠️ **T-18 正式版最严重的一处读侧隔离**（设计 R-1 / M1）。症状行
+// rule='mechops_symptom' 也匹配 `mechops!_%`，而这条查询是 evaluator 重启后的
+// 种子：种子把 `mechops_symptom → {症状 dedupe key}` 灌进 lastFired，下一拍的
+// resolveMissing 发现 seen["mechops_symptom"] 为空（模板命中构造的 seen 里永远
+// 没有这个 ruleKey），于是对每个症状 key 调 ResolveByDedupeKey
+// —— **进程每重启一次，全场 open 症状被静默置 resolved**，日志里只有一条
+// resolved 事件，两周内几乎不可能被发现。
+//
+// 所以 `COALESCE(scope_type,”) <> 'fa'` 不是可选项。去掉它之前请先读
+// alert_scope_type_test.go 的 TestActiveIncidentsByPrefixSkipsSymptoms。
 func (r *Repo) ActiveIncidentsByPrefix(ctx context.Context) ([]*biz.IncidentRow, error) {
 	var rows []*alertmodel.Incident
 	err := r.ctx(ctx).
-		Where("rule LIKE ? ESCAPE '!' AND status IN ?", "mechops!_%",
-			[]string{alertmodel.StatusOpen, alertmodel.StatusAcknowledged, alertmodel.StatusSilenced}).
+		Where("rule LIKE ? ESCAPE '!' AND status IN ? AND COALESCE(scope_type, '') <> ?", "mechops!_%",
+			[]string{alertmodel.StatusOpen, alertmodel.StatusAcknowledged, alertmodel.StatusSilenced},
+			biz.SymptomScopeTypeFA).
 		Find(&rows).Error
 	if err != nil {
 		return nil, err
@@ -357,6 +373,12 @@ func (r *Repo) ListIncidents(ctx context.Context, q biz.IncidentQuery) ([]*biz.I
 	if q.To != nil {
 		db = db.Where("i.first_fired_at <= ?", *q.To)
 	}
+	// T-18 正式版：可选的"只看某个症状的证据行"（T-23 的现成下钻接口）。
+	// 0 = 不加谓词 —— 列表默认行集合与改动前完全一致（决策 D-2：默认隐藏证据行
+	// 会让子告警在 UI 里彻底不可达，因为本期没有"展开证据"的入口）。
+	if q.ParentID > 0 {
+		db = db.Where("i.parent_id = ?", q.ParentID)
+	}
 	db = db.Where("i.deleted_at IS NULL")
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
@@ -374,14 +396,23 @@ func (r *Repo) ListIncidents(ctx context.Context, q biz.IncidentQuery) ([]*biz.I
 // acknowledged, fired at or before the cutoff. The cutoff is the smallest
 // after_minutes in the level catalog, so the caller never sees an incident
 // that cannot be due yet.
+//
+// ⚠️ **T-18 正式版读侧隔离 M2**：症状行必须排除。两重后果：
+//  1. 症状会按 after_minutes 被自动升级 → 与子告警**重复升级、重复打扰**；
+//  2. 更隐蔽：escalateIncident 会 UpdateIncidentLevel(..., labelsJSON) **整列
+//     覆写 labels_json**，症状的 resource_id / symptom_* 键随之消失 → 下一拍
+//     Pass A 再用 canonical labels 覆写回来 → **每拍一次 UPDATE 抖动**，且
+//     event_count 语义漂移。
+//
+// 症状的级别由 Pass A 从子告警推导（只升不降），本来就不该自己再走一遍升级梯。
 func (r *Repo) ListUnackedIncidents(ctx context.Context, firedBefore time.Time, limit int) ([]*biz.IncidentRow, error) {
 	if limit <= 0 {
 		limit = escalationScanLimit
 	}
 	var rows []*alertmodel.Incident
 	if err := r.ctx(ctx).
-		Where("rule LIKE ? AND status = ? AND acknowledged_at IS NULL AND first_fired_at <= ? AND deleted_at IS NULL",
-			"mechops%", alertmodel.StatusOpen, firedBefore).
+		Where("rule LIKE ? AND status = ? AND acknowledged_at IS NULL AND first_fired_at <= ? AND deleted_at IS NULL AND COALESCE(scope_type, '') <> ?",
+			"mechops%", alertmodel.StatusOpen, firedBefore, biz.SymptomScopeTypeFA).
 		Order("first_fired_at asc").Order("id asc").Limit(limit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -668,6 +699,11 @@ func (r *Repo) noiseRows(ctx context.Context, ruleKey string, from, to time.Time
 			COUNT(*) AS incidents,
 			COUNT(DISTINCT COALESCE(s.primary_resource_id, 0)) AS devices`).
 		Where("i.scope = ? AND i.deleted_at IS NULL", "mechops").
+		// T-18 正式版读侧隔离 M3：症状行必须排除。不排除的话红黑榜会多出一个
+		// **不存在的规则** `mechops_symptom`，条数还不小（PRD 量级 300 症状/日，
+		// 在所有规则里排第一），噪声预算白算一份。噪声治理的对象是**原始告警**，
+		// 不是聚合结果。
+		Where("COALESCE(i.scope_type, '') <> ?", biz.SymptomScopeTypeFA).
 		Where("i.first_fired_at >= ? AND i.first_fired_at < ?", from, to)
 	if ruleKey != "" {
 		q = q.Where("i.rule = ?", ruleKey)

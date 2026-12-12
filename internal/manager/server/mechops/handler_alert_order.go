@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -182,6 +183,25 @@ func (h *Handler) instantiateRuleTemplate(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// parentIDParam 解析可选的 `parent_id` 过滤（T-18 正式版的症状下钻）。
+//
+// 语义（三条都要成立，否则前端会拿到一个"看起来能用但结果不对"的过滤器）：
+//   - 不传 / 空串 → 0（不过滤，列表默认行集合与改动前完全一致）；
+//   - `0` → 也是不过滤（0 不是合法的 incident id，"等于 0 的行"不存在）；
+//   - 非数字 → 400 mechops.invalid_argument（**早于任何查询**，否则一个拼错的
+//     参数会静默变成"不过滤"，运维以为自己在看一个症状的证据，其实在看全部告警）。
+func parentIDParam(raw string) (uint64, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, invalidErr("parent_id must be a non-negative integer")
+	}
+	return id, nil
+}
+
 func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	q := r.URL.Query()
@@ -195,11 +215,16 @@ func (h *Handler) listAlerts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	parentID, err := parentIDParam(q.Get("parent_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
 	items, total, err := h.svc.Domain().ListAlerts(r.Context(), sc, biz.IncidentQuery{
 		Page:      svc.Page(q.Get("page"), q.Get("page_size")),
 		LevelCode: q.Get("level_code"), Status: q.Get("status"),
 		SectionCode: q.Get("section_code"), ResourceType: q.Get("resource_type"),
-		From: from, To: to,
+		From: from, To: to, ParentID: parentID,
 	})
 	if err != nil {
 		writeErr(w, r, err)

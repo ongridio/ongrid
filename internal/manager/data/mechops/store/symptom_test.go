@@ -385,3 +385,53 @@ func TestBackfillIsIdempotentAndCursorSafe(t *testing.T) {
 		t.Fatalf("剩余待补写 = %v, want [3]", incidentIDs(rows))
 	}
 }
+
+// TestScanShadowExcludesSymptomRows 是 T-18 正式版 M4 的正向断言：
+// 症状行（scope_type='fa'）**不进影子扫描**。
+//
+// 后果说明（写在这里，因为它不报错、只是数字变小）：症状行进来之后分子分母同时
+// +1 —— 24h 窗口内 incidents=1800、groups=187+300，overall_ratio 从 ~6.4 掉到
+// ~3.7、meets_target=false。**上线当天验收指标自己判自己不达标**，而真相是把
+// 聚合的产出数进了它的输入。
+func TestScanShadowExcludesSymptomRows(t *testing.T) {
+	db := newLedgerDB(t)
+	repo := New(db)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+
+	// 6 条设备级证据（同一 FA 同族）
+	for i := uint64(1); i <= 6; i++ {
+		insertShadowIncident(t, db, i, "mechops_server_unreachable", ptrU64(12),
+			biz.FaultFamilyUnreachable, at.Add(time.Duration(i)*time.Second))
+		insertShadowScope(t, db, i, 3100+i, "S01", "dom:1", "P2")
+	}
+	// 1 条症状行：scope_type='fa'，fa_id 与族都有值（不排除的话它会被当一条"设备
+	// 级告警"并进同一组，分子分母同时 +1）
+	if err := db.Create(&alertmodel.Incident{
+		ID: 900, Rule: biz.SymptomRuleKey, RuleName: biz.SymptomRuleName,
+		Scope: "mechops", ScopeType: biz.SymptomScopeTypeFA,
+		Severity: "critical", Status: alertmodel.StatusOpen, Title: "symptom",
+		DedupeKey:  biz.SymptomDedupeKey(12, biz.FaultFamilyUnreachable),
+		LabelsJSON: `{"resource_id":"3101","mechops_level":"P2"}`, EventCount: 6,
+		FirstFiredAt: at, LastFiredAt: at.Add(6 * time.Second),
+		FaID: ptrU64(12), FaultFamily: biz.FaultFamilyUnreachable,
+	}).Error; err != nil {
+		t.Fatalf("insert symptom row: %v", err)
+	}
+	insertShadowScope(t, db, 900, 3101, "S01", "dom:1", "P2")
+
+	rows, total, err := repo.ScanShadow(ctx, biz.ShadowQuery{
+		From: at.Add(-time.Hour), To: at.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("ScanShadow: %v", err)
+	}
+	if len(rows) != 6 || total != 6 {
+		t.Fatalf("rows=%d total=%d, want 6/6（症状行不得进影子扫描）", len(rows), total)
+	}
+	for _, r := range rows {
+		if r.IncidentID == 900 {
+			t.Fatal("症状行 900 出现在影子扫描结果里：分子分母会同时 +1，收敛比自己判自己不达标")
+		}
+	}
+}
