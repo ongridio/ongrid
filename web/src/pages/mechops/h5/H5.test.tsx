@@ -17,6 +17,7 @@ import H5DeviceCard from './H5DeviceCard';
 import H5Entry, { extractScannedCode } from './H5Entry';
 import H5Gate from './H5Gate';
 import H5Report from './H5Report';
+import { H5_DEVICE_CACHE_TTL_MS, saveH5Device } from './h5DeviceCache';
 
 const SESSION_URL = '/api/v1/mechops/h5/session';
 const DEVICE_URL = '/api/v1/mechops/h5/devices/:code';
@@ -45,6 +46,9 @@ const device = {
 beforeEach(() => {
   // H5Gate 直接读 window.location，测试靠 pushState 造出「从企微带 code 回来」的现场。
   window.history.pushState({}, '', '/mechops/h5');
+  // 设备卡的离线缓存是跨用例的全局状态：不清的话，"断网该报错"的用例会读到
+  // 上一个用例存下的快照，断言就变成"缓存生效"而不是"网络失败"。
+  localStorage.clear();
 });
 
 describe('H5Gate', () => {
@@ -249,5 +253,63 @@ describe('H5Report', () => {
     renderReport('HF-RSU-009');
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/调度|dispatcher/);
+  });
+});
+
+// T-25 验收「离线读 7 天缓存」。四条边界都要钉住：
+// 有缓存能用、过期不能用、被别人拒绝时不能用、离线时不给报修入口。
+describe('H5DeviceCard offline cache', () => {
+  const CACHE_KEY = 'ongrid.h5.device.HF-RSU-001';
+
+  const renderCard = (code = 'HF-RSU-001') =>
+    render(
+      <MemoryRouter initialEntries={[`/mechops/h5/devices/${code}`]}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code" element={<H5DeviceCard />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+  beforeEach(() => {
+    // 缓存是跨用例的全局状态，不清会让"没有缓存"的用例读到上一个用例存下的卡。
+    localStorage.removeItem(CACHE_KEY);
+  });
+
+  it('断网时用 7 天内的缓存，并标明这是离线数据', async () => {
+    saveH5Device(device as Parameters<typeof saveH5Device>[0]);
+    server.use(http.get(DEVICE_URL, () => HttpResponse.error()));
+    renderCard();
+
+    expect(await screen.findByTestId('h5-offline-banner')).toHaveTextContent(/离线|Offline/);
+    expect(screen.getByTestId('h5-device-code')).toHaveTextContent('HF-RSU-001');
+    // 离线不能报修：写操作缓存不了，给一个点了必然失败的按钮比不给更糟。
+    expect(screen.getByRole('button', { name: /离线中|Offline/ })).toBeDisabled();
+  });
+
+  it('缓存超过 7 天就不再拿出来用', async () => {
+    localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({ savedAt: Date.now() - H5_DEVICE_CACHE_TTL_MS - 60_000, device })
+    );
+    server.use(http.get(DEVICE_URL, () => HttpResponse.error()));
+    renderCard();
+
+    expect(await screen.findByText(/连不上服务器|Cannot reach the server/)).toBeInTheDocument();
+    expect(screen.queryByTestId('h5-offline-banner')).toBeNull();
+  });
+
+  // 服务端明确拒绝（403/409）时绝不能拿缓存顶上 —— 那不是离线能力，是用旧
+  // 数据绕过一次授权判断。
+  it('被服务端拒绝时不回落到缓存', async () => {
+    saveH5Device(device as Parameters<typeof saveH5Device>[0]);
+    server.use(
+      http.get(DEVICE_URL, () =>
+        HttpResponse.json({ error: 'conflict: device_unbound', code: 'mechops.conflict' }, { status: 409 })
+      )
+    );
+    renderCard();
+
+    expect(await screen.findByText(/无法打开这台设备|cannot be opened/)).toBeInTheDocument();
+    expect(screen.queryByTestId('h5-offline-banner')).toBeNull();
   });
 });

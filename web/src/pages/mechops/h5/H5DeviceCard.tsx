@@ -6,12 +6,13 @@
 
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, RefreshCw } from 'lucide-react';
+import { ArrowLeft, RefreshCw, WifiOff } from 'lucide-react';
 import { H5ApiError, fetchH5Device, isDeviceUnbound } from '@/api/h5';
 import type { H5Device } from '@/api/h5';
 import { resourceTypeLabelPair } from '@/api/mechops';
 import { tr } from '@/i18n/locale';
 import { StatusChip } from '../_shared';
+import { describeAge, loadH5Device, saveH5Device } from './h5DeviceCache';
 
 // 后端 6 态（model/mechops/resource.go 的 Lifecycle*）。H5 只念给人听，不做派生。
 const LIFECYCLE_LABELS: Record<string, [string, string]> = {
@@ -43,7 +44,8 @@ function fmtTime(iso?: string): string {
 
 type Load =
   | { kind: 'loading' }
-  | { kind: 'ready'; device: H5Device }
+  // offlineAgeMs 有值 = 这张卡来自本地缓存，界面必须标注数据有多旧。
+  | { kind: 'ready'; device: H5Device; offlineAgeMs?: number }
   | { kind: 'error'; title: string; detail: string; reloadable: boolean };
 
 export default function H5DeviceCard() {
@@ -56,7 +58,10 @@ export default function H5DeviceCard() {
     setState({ kind: 'loading' });
     fetchH5Device(code)
       .then((device) => {
-        if (alive) setState({ kind: 'ready', device });
+        if (!alive) return;
+        // 成功一次就存一份快照 —— 现场走进隧道断网前，这张卡大概率刚打开过。
+        saveH5Device(device);
+        setState({ kind: 'ready', device });
       })
       .catch((err: unknown) => {
         if (!alive) return;
@@ -84,6 +89,14 @@ export default function H5DeviceCard() {
           return;
         }
         if (err instanceof H5ApiError && err.status === 0) {
+          // 网络不通时先看有没有 7 天内的缓存（T-25 验收）。
+          // 只在这个分支回落：403/401 说明服务端明确答复了，拿缓存顶上等于
+          // 用旧数据绕过一次拒绝 —— 那不是离线能力，是越权。
+          const cached = loadH5Device(code);
+          if (cached) {
+            setState({ kind: 'ready', device: cached.device, offlineAgeMs: cached.ageMs });
+            return;
+          }
           setState({
             kind: 'error',
             title: tr('连不上服务器', 'Cannot reach the server'),
@@ -134,6 +147,20 @@ export default function H5DeviceCard() {
 
       {state.kind === 'ready' ? (
         <>
+          {state.offlineAgeMs !== undefined ? (
+            <div
+              className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200"
+              data-testid="h5-offline-banner"
+            >
+              <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+              <span>
+                {tr(
+                  `离线数据 · ${describeAge(state.offlineAgeMs, tr)}缓存，恢复网络后刷新可获取最新状态。`,
+                  `Offline · cached ${describeAge(state.offlineAgeMs, tr)}. Refresh once you are back online.`
+                )}
+              </span>
+            </div>
+          ) : null}
           <div className="space-y-1.5">
             <div className="flex items-start justify-between gap-3">
               <h2 className="text-lg font-medium leading-snug text-zinc-50">{state.device.name}</h2>
@@ -161,14 +188,25 @@ export default function H5DeviceCard() {
             <Field label={tr('最近扫码', 'Last scanned')} value={fmtTime(state.device.last_scanned_at)} />
           </section>
 
-          {/* 报修入口（T-26）。这里不再禁用：上一轮它挂着"S1-B 开放"的占位，
-              而 S1-B 的报修端点现在已经在线上了。 */}
-          <Link
-            to={`/mechops/h5/devices/${encodeURIComponent(state.device.resource_code)}/report`}
-            className="block w-full rounded bg-emerald-600 px-4 py-3 text-center text-sm font-medium text-white"
-          >
-            {tr('报修', 'Report a fault')}
-          </Link>
+          {/* 报修入口（T-26）。离线时不放行：报修是一次写操作，缓存得了卡片
+              缓存不了"提交"，给一个点了必然失败的按钮比不给更糟。 */}
+          {state.offlineAgeMs === undefined ? (
+            <Link
+              to={`/mechops/h5/devices/${encodeURIComponent(state.device.resource_code)}/report`}
+              className="block w-full rounded bg-emerald-600 px-4 py-3 text-center text-sm font-medium text-white"
+            >
+              {tr('报修', 'Report a fault')}
+            </Link>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="w-full rounded border border-zinc-700 px-4 py-3 text-sm text-zinc-500"
+              title={tr('离线状态无法提交报修', 'Cannot report while offline')}
+            >
+              {tr('离线中，无法报修', 'Offline — reporting unavailable')}
+            </button>
+          )}
         </>
       ) : null}
     </div>
