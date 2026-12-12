@@ -1,11 +1,13 @@
 package mechops
 
 import (
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -108,17 +110,66 @@ func jsonUnmarshalMaps(raw string, out *[]map[string]any) error {
 	return json.Unmarshal([]byte(raw), out)
 }
 
+// orderNoSeq 是工单号的**进程内自增序号**（见 NewOrderNo）。
+var orderNoSeq atomic.Uint64
+
+// orderProcTag 是**进程级标识**，跨实例区分用（4 位小写十六进制）。
+//
+// ⚠️ **不要改回 `os.Getpid()%100`**：本项目是 docker compose 部署，容器里的主
+// 进程 **PID 恒为 1**，所以 `pid%100` 在每个容器里都是 1。单实例无所谓，但一旦
+// 起两个副本，所有实例的进程标识会**全部相同**，跨实例撞号就只剩"同一秒 + 序号
+// 相同"两道，而两个副本的序号都从 1 开始、处理速率相近 —— 序号对齐是常态不是
+// 巧合。于是窗口不是 1/100，而是**接近 1**，只是要等到扩容那天才暴露。这是最糟
+// 的一类缺陷：单机测试永远绿，扩容当天开始偶发 500，没人会想到是工单号。
+//
+// 启动时用 crypto/rand 随机一次，则每个实例（不管 pid 是不是 1）天然不同：
+// 65536 个取值，跨实例碰撞要"同一秒 + 标识相同 + 序号相同"三者同时成立。
+//
+// 注意这里是 **crypto/rand**（不是 math/rand）：本 Go 版本（1.24+）的
+// `crypto/rand.Read` 不会返回错误，失败时 panic，所以不存在"读到全零标识"的
+// 静默降级路径。
+var orderProcTag = func() string {
+	var b [2]byte
+	cryptorand.Read(b[:]) //nolint:errcheck // crypto/rand.Read 不返回错误（失败即 panic）
+	return hex.EncodeToString(b[:])
+}()
+
 // NewOrderNo 生成工单号，**所有建单路径共用**（告警 / 症状转单 / 现场报修 /
 // 台账整改）。
 //
-// 为什么不是 `MO+秒级时间戳`：多人同时建单的场景（现场报修、症状批量转单）
-// 同一秒两条就会撞 uk_order_no，第二条直接 500。加三位随机后，同一秒内碰撞
-// 概率从"必然"降到 1/1000，而工单号本身不承担排序职责（按 id 排）。
+// ⚠️ **不要改回"时间戳 + 小随机数"**：order_no 上有唯一索引（uk_order_no），
+// 而 CreateOrder / store 层都**没有唯一冲突重试** —— 撞上就是一次 500。
+// 旧实现是 `MO + 秒级时间戳 + rand.Intn(1000)`，同一秒内建两张单的碰撞概率是
+// 1/1000；测试包一轮建几百张单且大量落在同一秒，按生日问题算**每轮期望碰撞
+// 接近 1 次**，表现是 `TestE2ECancelledOrderDoesNotBlock` 一类用例偶发红
+// （整包 4 次红 1 次、单跑永远绿）。生产上两个人同一秒建单同样会撞，只是概率低。
 //
-// T-29 把它从 report_uc.go 的 fieldOrderNo 抽出来：症状转单是**第二条**会
-// 在同一秒内批量建单的路径，把它留在现场报修那边等于给转单留下同一个坑。
+// 编号 = 秒级时间戳 + 进程标识 + 进程内自增序号：
+//
+//		MO 20261212210000 7f3a 0013
+//		   └─ 14 位时间   └4 hex └序号%10000
+//		                 └ 启动时随机一次，见 orderProcTag
+//
+//	  - **同进程内**：序号保证唯一（同一秒最多 10000 张单，远超实际量级）；
+//	  - **跨进程**：需要"同一秒 + 进程标识相同（1/65536）+ 序号相同"三者同时成立，
+//	    再叠上实例数，实际可忽略。
+//
+// 刻意**不用随机数做序号**：随机会让"撞不撞"取决于运气，而唯一性不该是概率
+// 问题 —— 这个缺陷的教训正是"把唯一性交给概率"。进程标识用随机是另一回事：
+// 它只需要**每个实例不同**，一次抽取即可，不影响同进程内的确定性。
+//
+// 已知边界（什么时候该换成另一个方案）：**多副本 + 高并发建单**。若同一秒内
+// 单个实例建单量逼近 10000（序号回绕），或副本数多到 1/65536 不再可忽略，
+// 就应该升级成"数据库唯一冲突重试"——那需要跨方言识别唯一键冲突（SQLite
+// `SQLITE_CONSTRAINT` / MySQL 1062），属于本补丁之外的独立改动。当前体量
+// （一个路段几十号人、峰值每实例每秒钟级个位数建单）远未触及。
+//
+// 格式仍以 `MO` 开头、仍可读、仍可按字典序按秒粗排（排序权威仍是 id）。
+// T-29 把它从 report_uc.go 的 fieldOrderNo 抽出来：症状转单是**第二条**会在
+// 同一秒内批量建单的路径，把它留在现场报修那边等于给转单留下同一个坑。
 func NewOrderNo() string {
-	return fmt.Sprintf("MO%s%03d", time.Now().Format("20060102150405"), rand.Intn(1000))
+	seq := orderNoSeq.Add(1) % 10000
+	return fmt.Sprintf("MO%s%s%04d", time.Now().Format("20060102150405"), orderProcTag, seq)
 }
 
 // withPropsDefaults 把一批"服务端已知事实"补进 props_json（缺键才补），

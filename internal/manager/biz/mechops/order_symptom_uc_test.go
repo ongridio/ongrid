@@ -167,8 +167,9 @@ func TestCreateOrderFromSymptomMapsEveryColumn(t *testing.T) {
 	if order.Title != src.Title {
 		t.Fatalf("title = %q, want 沿用症状标题 %q", order.Title, src.Title)
 	}
-	if !strings.HasPrefix(order.OrderNo, "MO") || len(order.OrderNo) != len("MO20060102150405123") {
-		t.Fatalf("order_no = %q, want MO+秒级时间戳+三位随机（同一秒两次转单不该撞 uk_order_no）", order.OrderNo)
+	if !strings.HasPrefix(order.OrderNo, "MO") || len(order.OrderNo) != orderNoLen {
+		t.Fatalf("order_no = %q，want MO + 秒级时间戳 + 进程标识 + 自增序号（%d 位；同一秒两次转单不该撞 uk_order_no）",
+			order.OrderNo, orderNoLen)
 	}
 
 	props := map[string]any{}
