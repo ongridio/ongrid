@@ -161,16 +161,14 @@ export default function H5DeviceCard() {
             <Field label={tr('最近扫码', 'Last scanned')} value={fmtTime(state.device.last_scanned_at)} />
           </section>
 
-          {/* 报修入口属 T-26（S1-B 批）。这里不做假按钮：禁用并写明什么时候能点，
-              比放一个点了弹「敬请期待」的按钮诚实。 */}
-          <button
-            type="button"
-            disabled
-            className="w-full rounded border border-zinc-700 px-4 py-3 text-sm text-zinc-500 disabled:cursor-not-allowed"
-            title={tr('报修入口在 S1-B 批开放', 'Reporting opens in S1-B')}
+          {/* 报修入口（T-26）。这里不再禁用：上一轮它挂着"S1-B 开放"的占位，
+              而 S1-B 的报修端点现在已经在线上了。 */}
+          <Link
+            to={`/mechops/h5/devices/${encodeURIComponent(state.device.resource_code)}/report`}
+            className="block w-full rounded bg-emerald-600 px-4 py-3 text-center text-sm font-medium text-white"
           >
-            {tr('报修（S1-B 开放）', 'Report a fault (opens in S1-B)')}
-          </button>
+            {tr('报修', 'Report a fault')}
+          </Link>
         </>
       ) : null}
     </div>

@@ -16,6 +16,7 @@ import { server } from '@/test/msw-server';
 import H5DeviceCard from './H5DeviceCard';
 import H5Entry, { extractScannedCode } from './H5Entry';
 import H5Gate from './H5Gate';
+import H5Report from './H5Report';
 
 const SESSION_URL = '/api/v1/mechops/h5/session';
 const DEVICE_URL = '/api/v1/mechops/h5/devices/:code';
@@ -170,5 +171,83 @@ describe('H5DeviceCard', () => {
     expect(await screen.findByText(/连不上服务器|Cannot reach the server/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: /重试|Retry/ }));
     expect(await screen.findByText('合福 K12 上行 RSU')).toBeInTheDocument();
+  });
+});
+
+// T-26 现场报修：预检提示 + 最少两次交互提交。
+describe('H5Report', () => {
+  const PREVIEW_URL = '/api/v1/mechops/h5/reports/preview';
+  const REPORT_URL = '/api/v1/mechops/h5/reports';
+
+  const renderReport = (code = 'HF-RSU-001') =>
+    render(
+      <MemoryRouter initialEntries={[`/mechops/h5/devices/${code}/report`]}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code/report" element={<H5Report />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+  it('打开报修页就提示同组设备的在途单', async () => {
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json({
+          resource_code: 'HF-RSU-001',
+          device_name: '合福 K12 上行 RSU',
+          existing_orders: [
+            { id: 1, order_no: 'MO-EXIST', title: '先前报修', status: 'processing', created_at: '2026-12-12T06:00:00Z' },
+          ],
+        })
+      )
+    );
+    renderReport();
+
+    const box = await screen.findByTestId('h5-existing-orders');
+    expect(box).toHaveTextContent('MO-EXIST');
+    expect(box).toHaveTextContent(/1 条在途单|1 open order/);
+  });
+
+  it('选一个故障类型再提交，就能拿到单号（两次交互）', async () => {
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
+      ),
+      http.post(REPORT_URL, async ({ request }) => {
+        const body = (await request.json()) as { resource_code: string; fault_type: string };
+        expect(body.resource_code).toBe('HF-RSU-001');
+        expect(body.fault_type).toBe('camera');
+        return HttpResponse.json(
+          {
+            order: {
+              id: 9, order_no: 'MO202612120800001', title: '报修', status: 'pending',
+              created_at: '2026-12-12T08:00:00Z', level_code: 'P3', primary_resource_id: 12,
+            },
+            existing_orders: [],
+          },
+          { status: 201 }
+        );
+      })
+    );
+    renderReport();
+
+    await userEvent.click(await screen.findByRole('button', { name: /视频/ }));
+    await userEvent.click(screen.getByRole('button', { name: /提交报修|Submit/ }));
+
+    expect(await screen.findByTestId('h5-report-order-no')).toHaveTextContent('MO202612120800001');
+  });
+
+  it('设备不在可见范围时给出可操作提示，而不是空白表单', async () => {
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json(
+          { error: 'conflict: device_unbound: HF-RSU-009 is not in the ledger', code: 'mechops.conflict' },
+          { status: 409 }
+        )
+      )
+    );
+    renderReport('HF-RSU-009');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/调度|dispatcher/);
   });
 });

@@ -112,6 +112,60 @@ export function fetchH5Device(code: string): Promise<H5Device> {
   return h5Fetch<H5Device>('GET', `/mechops/h5/devices/${encodeURIComponent(code)}`);
 }
 
+/** 现场报修的故障现象集合，与后端 biz.FieldFaultTypes 一一对应。 */
+export const H5_FAULT_TYPES = [
+  { key: 'rsu_link', zh: 'RSU / 门架通信', en: 'RSU / gantry link' },
+  { key: 'lane_device', zh: '车道设备', en: 'Lane device' },
+  { key: 'power', zh: '供电', en: 'Power' },
+  { key: 'network', zh: '网络传输', en: 'Network' },
+  { key: 'camera', zh: '视频 / 摄像机', en: 'Video / camera' },
+  { key: 'vms', zh: '情报板', en: 'VMS' },
+  { key: 'other', zh: '其他', en: 'Other' },
+] as const;
+
+export type H5FaultType = (typeof H5_FAULT_TYPES)[number]['key'];
+
+export type H5OrderBrief = {
+  id: number;
+  order_no: string;
+  title: string;
+  status: string;
+  created_at: string;
+};
+
+export type H5ReportPreview = {
+  resource_code: string;
+  device_name: string;
+  /** 同组设备最近 24h 内仍未关闭的工单（T-26）。 */
+  existing_orders: H5OrderBrief[];
+};
+
+export type H5ReportInput = {
+  resource_code: string;
+  fault_type: H5FaultType;
+  description: string;
+};
+
+export type H5ReportResult = {
+  order: H5OrderBrief & { level_code: string; primary_resource_id: number };
+  existing_orders: H5OrderBrief[];
+};
+
+/**
+ * 报修页第一屏的预检。
+ *
+ * 单独一次请求而不是塞进设备卡：设备卡允许离线缓存 7 天，而"有没有在途单"
+ * 必须是最新的 —— 缓存里带着一条已经关掉的单，现场会以为有人还在处理。
+ */
+export function previewH5Report(code: string): Promise<H5ReportPreview> {
+  return h5Fetch<H5ReportPreview>('GET', `/mechops/h5/reports/preview?resource_code=${encodeURIComponent(code)}`);
+}
+
+/** POST /h5/reports —— 建现场报修工单（201）。 */
+export function submitH5Report(input: H5ReportInput): Promise<H5ReportResult> {
+  return h5Fetch<H5ReportResult>('POST', '/mechops/h5/reports', input);
+}
+
 /**
  * device_unbound 判定。
  *

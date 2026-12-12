@@ -8,6 +8,7 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import H5DeviceCard from './H5DeviceCard';
 import H5Entry from './H5Entry';
 import H5Gate from './H5Gate';
+import H5Report from './H5Report';
 
 export default function MeChOpsH5Page() {
   return (
@@ -18,6 +19,7 @@ export default function MeChOpsH5Page() {
       <Route path="/mechops/h5" element={<H5Gate />}>
         <Route index element={<H5Entry />} />
         <Route path="devices/:code" element={<H5DeviceCard />} />
+        <Route path="devices/:code/report" element={<H5Report />} />
       </Route>
       {/* 现场扫到平台链接、或手输多余路径时，回到入口而不是落到 SPA 的 /。 */}
       <Route path="*" element={<Navigate to="/mechops/h5" replace />} />
