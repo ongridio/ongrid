@@ -1013,6 +1013,67 @@ func TestVerifyInspectionDisabledPlanNotScheduled(t *testing.T) {
 	}
 }
 
+// TestVerifyInspectionFutureBaselineIsSkippedButVisible 钉住一条**边界行为**：
+// `last_scheduled_at` 落在未来（时钟回拨 / 手改 DB）时，调度 pass 会**静默跳过**
+// 这个计划（不补跑、不报错），唯一的可见信号是 `GET /plans` 的
+// `runnable=false` + `reason=last_scheduled_at_in_future`。
+//
+// 为什么值得单钉一条：这是"计划看起来一切正常、但就是不触发"的第三种形状
+// （前两种是永不触发的 cron 与坏 JSON，都有 Warn）。调度 pass 这一侧**没有 Warn**，
+// 只有列表里那个 reason —— 谁要是把 reason 去掉或把 `Skipped` 改成 `Invalid`，
+// 运维就再没有地方能看见它。
+func TestVerifyInspectionFutureBaselineIsSkippedButVisible(t *testing.T) {
+	s := newInspStack(t)
+	view := s.createPlan("PLAN-FUTURE", "*/5 * * * *", verifyScope(), nil)
+	// 这条**必须用真实当前时刻**，不能用 verifySchedulerNow()：列表视图
+	// （inspectionPlanView）拿的是 time.Now() 去判断"基线是否在未来"。
+	// 如果我造一个 2026-03-01 的假 now，基线（3 月 1 日 11:30）对系统真实时钟
+	// 来说是**过去**，runnable 就会是 true —— 那验的是我的夹具，不是被测行为。
+	now := time.Now()
+	// 只增不减的推进接口允许"往未来推"（时钟回拨就是这样落到库里的）。
+	s.advance(view.ID, now.Add(time.Hour))
+
+	res := s.scan(now)
+	if res.Created != 0 {
+		t.Fatalf("Created = %d，want 0（基线在未来，不该触发）", res.Created)
+	}
+	if res.Skipped != 1 {
+		t.Fatalf("Skipped = %d，want 1（应记「未到点」，不是 invalid —— 配置本身是好的）", res.Skipped)
+	}
+	if res.Invalid != 0 {
+		t.Fatalf("Invalid = %d，want 0（基线在未来不是配置错误）", res.Invalid)
+	}
+	if n := s.runCount(view.ID); n != 0 {
+		t.Fatalf("产生了 %d 条 run，want 0", n)
+	}
+
+	// 唯一的可见信号在列表里。
+	listResp := s.do(http.MethodGet, "/v1/mechops/inspection/plans", nil, sectionAdmin)
+	if listResp.Status != http.StatusOK {
+		t.Fatalf("GET /plans status = %d", listResp.Status)
+	}
+	var body struct {
+		Items []biz.InspectionPlanView `json:"items"`
+	}
+	listResp.JSON(t, &body)
+	var got *biz.InspectionPlanView
+	for i := range body.Items {
+		if body.Items[i].ID == view.ID {
+			got = &body.Items[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("列表里找不到 PLAN-FUTURE（id=%d）", view.ID)
+	}
+	if got.Runnable || got.Reason != "last_scheduled_at_in_future" {
+		t.Fatalf("runnable=%v reason=%q，want false / last_scheduled_at_in_future —— "+
+			"没有这个 reason，这条计划就是「静默永不触发」", got.Runnable, got.Reason)
+	}
+	if !got.Enabled {
+		t.Fatalf("enabled 应为 true（配置没错，只是基线异常），got %v", got.Enabled)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 边界
 // ---------------------------------------------------------------------------
