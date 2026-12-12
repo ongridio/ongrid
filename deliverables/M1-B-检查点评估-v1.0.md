@@ -7,15 +7,15 @@
 
 ## 0 结论
 
-**M1-B 不能关闭。三条门条件满足一条，两条未满足。**
+**M1-B 不能关闭。三条门条件满足两条，只剩症状聚合这一条。**
 
 | # | 门条件 | 结论 |
 |---|---|---|
 | 1 | 两口径修正 + 分桶 | ✅ **满足** |
-| 2 | 症状聚合影子跑通 | ❌ **未开工** |
-| 3 | 深采两条验收过 | ❌ **实现与验收都没有** |
+| 2 | 症状聚合影子跑通 | ❌ **未开工**（唯一未满足项） |
+| 3 | 深采两条验收过 | ✅ **满足**（2026-12-12 补齐，见 §1.3） |
 
-其中第 2 条有一个**日历下限**：它要求影子**跑**两周攒收敛比，不是"代码写完"就算。这一点决定了 M1-B 的最早可关闭时间，加班解决不了。
+第 2 条有一个**日历下限**：它要求影子**跑**两周攒收敛比，不是"代码写完"就算。这一点决定了 M1-B 的最早可关闭时间，加班解决不了。
 
 ---
 
@@ -44,24 +44,21 @@
 
 T-18 的六项交付（`symptom_uc.go`、`evaluator.go` 插聚合、`store/symptom.go`、`ports.go`、`service.go`、`model/alert/model.go` +2 列）**一项都没动**。
 
-### 1.3 第 3 条：深采两条验收 —— 实现与验收都没有
+### 1.3 第 3 条：深采两条验收 —— 已满足（2026-12-12 补齐）
 
-先说清**做了什么**，避免把"部分完成"说成"没做"：
+补齐前这里记的是"实现与验收都没有"，现在两条都落了，两端一起改：
 
-| 已做 | 证据 |
-|---|---|
-| T2 深采会话槽位管理（≤5 会话/Edge、FA 级匹配、注入时钟、惰性过期） | `biz/mechops/t2_session.go`；`tier_uc_test.go` 5 个会话用例（`:410` `:429` `:437`） |
-| 档位分类支持 T2 会话优先 | `tier_uc.go:114-118`「T2 会话压过一切」 |
-| 按目标下发档位周期 | `ApplyEdgeTiers`；`TestDispatchSpecCarriesTierInterval` |
+| # | 方案要求 | 实现 | 测试 |
+|---|---|---|---|
+| 1 | 深采期间暂停该 target 的 `collect_overdue` 判定 | spec 新增 `suppress_overdue`（仅 T2 档为 true）；Edge 的 `overdueFlag` 见到它就返回 0 | `TestOverdueFlagIsSuppressedDuringDeepDive`（**先验基线**：普通 5s 档 + 12s 无样本 = 1，再验抑制后 = 0）、`TestOverdueSuppressionIsPerTarget`、`TestParseSpecCarriesSuppressOverdue` |
+| 2 | `generation` churn：一次会话恰好 2 次递增、回退后 interval 回原值、并发会话不互踩 | `StartDeepDive` / `StopDeepDive` 各触发一次 `ApplyEdgeTiers`；`SweepExpiredDeepDives` 处理过期 | `TestDeepDiveSessionDrivesExactlyTwoDispatches`、`TestConcurrentDeepDiveSessionsDoNotCollide`、`TestSweepExpiredDeepDivesRestoresTier` |
 
-**没做的正是方案 §2.4.1 那两条**：
+两处设计取舍值得记：
 
-| # | 方案要求 | 实测 |
-|---|---|---|
-| 1 | 深采期间暂停该 target 的 `collect_overdue` 判定 | **无实现**。`overdueFlag` 在 Edge 侧 `edgeagent/plugins/mechops/plugin.go:379-384`（2×interval 无样本即报）。5s 档下 10s 无样本就报 `collect_overdue` —— 深采一开始就误报采集失败 |
-| 2 | `generation` churn 测试：一次深采会话**恰好 2 次**递增、回退后 interval 回原值、并发两会话不互踩 | **无测试**。现有 `TestApplyEdgeTiersBumpsGenerationWithoutNewRows`（`tier_uc_test.go:204`）测的是"重复下发 `generation+1` 不新增行"，与深采的两次 dispatch 不是一回事 |
+- **为什么不透传 `tier` 给 Edge**：tier 是 manager 的运营分类，Edge 不该理解；而"别拿 `2×interval` 判采集过期"是采集语义，Edge 必须理解。两者分开传，避免运营把 T1 配成 5s 时被误抑制。
+- **为什么不靠"下一次定时分档"回退**：定时分档是分钟级、深采 TTL 是 30 分钟，结束后 Edge 会多采一个周期，链路继续被压满而运营看不见；且"恰好两次"可断言，定时器兜底不可断言。
 
-也就是说：**深采会话能建、能占槽、能被分类成 T2，但没有"会话启动 → 升档下发 → 到期回退下发"这条链路**，也没有 Edge 侧的误报抑制。这正是 B-3 裁决（"批准两次 dispatch"）要求补的部分。
+**一处遗留，写明不算已实现**：`SweepExpiredDeepDives` 目前**没有接到任何定时循环**（worker 装配在 `cmd/ongrid`，本切片不动那条）。也就是说显式 Start/Stop 的两条下发是通的，而"TTL 到期自动回档"要等接线后才生效。
 
 ---
 
@@ -86,17 +83,15 @@ T-18 的六项交付（`symptom_uc.go`、`evaluator.go` 插聚合、`store/sympt
 
 ## 3 关闭路线图
 
-按依赖排序，三件事：
+只剩两件事，第二件含不可压缩的等待：
 
-| 序 | 事项 | 依赖 | 代价 | 谁 |
+| 序 | 事项 | 依赖 | 代价 | 状态 |
 |---|---|---|---|---|
-| 1 | **发出会签单** | 无（材料已就绪） | 0（等对方回） | Jerry |
-| 2 | **T-16 补完两条验收** | 无（不依赖会签） | ~1.0 人日（深采两次 dispatch 接线 + Edge overdue 抑制 + churn 测试） | 可立即开工 |
-| 3 | **T-18 症状聚合** | 会签签字 + `alert_incidents` 加列 | 3 人日 + 影子 14 天 | 会签后 |
+| 1 | ~~T-16 补完两条验收~~ | 无 | ~1.0 人日 | ✅ **已完成**（`ed748302`） |
+| 2 | **发出会签单** | 无（材料已就绪） | 0（等对方回） | **待发** |
+| 3 | **T-18 症状聚合** | 会签签字 + `alert_incidents` 加列 | 3 人日 + 影子 14 天 | 未开工 |
 
-**建议顺序：先 2 后 3。** 理由：T-16 不依赖任何人，一个人日就能把第 3 条门条件补绿；T-18 卡在会签上，等的这段时间正好用来做 T-16。等 T-18 开工时，M1-B 就只剩"跑时间"这一件事。
-
-如果把顺序反过来（等会签时干等），两周的日历下限会被白白推后。
+**现在的关键路径就是会签。** T-16 已经清掉，Roadmap 上再没有"不依赖任何人"的活可干 —— 会签单每压一天，两周的日历下限就往后推一天。
 
 ---
 
@@ -120,8 +115,8 @@ M1-B 未关闭**不影响** B 批其余任务并行：
 ## 5 建议
 
 1. **M1-A 先关**（报告见 `deliverables/M1-A-检查点关闭报告-v1.0.md`），它的五项门条件都已满足，只剩 CI 补 `-race`。
-2. **M1-B 改成两个里程碑**，别让它挂在"未关闭"状态里没有进度感：
-   - **M1-B′（代码完成）**：第 1 条 ✅ + 第 3 条补绿 + T-18 代码合入影子模式 → 目标：会签后 1 周内
+2. **M1-B 剩两个里程碑**，别让它挂在"未关闭"状态里没有进度感：
+   - **M1-B′（代码完成）**：第 1 条 ✅ + 第 3 条 ✅（已满足）+ T-18 代码合入影子模式 → 目标：会签后 1 周内
    - **M1-B（检查点关闭）**：影子满 14 天、收敛比 ≥5:1 → 目标：M1-B′ 后 2 周
 3. **会签单今天就发**。它现在是关键路径上唯一"等别人"的环节，早一天签，日历下限就早一天起跑。
 
@@ -131,14 +126,17 @@ M1-B 未关闭**不影响** B 批其余任务并行：
 
 ```
 $ ls internal/manager/biz/mechops/symptom_uc.go internal/manager/data/mechops/store/symptom.go
-  → No such file or directory        （T-18 未开工）
+  → No such file or directory        （第 2 条仍未开工 —— 唯一剩的一条）
 
-$ grep -rn "collect_overdue" --include=*_test.go internal/
-  → 无输出                            （深采 overdue 抑制无测试）
+$ go test -run 'DeepDive|Overdue|ParseSpec' \
+    ./internal/manager/biz/mechops/ ./internal/edgeagent/plugins/mechops/
+  → 6 个用例全绿                      （第 3 条的证据，提交 ed748302）
 
-$ grep -n "T2\|t2" internal/manager/biz/mechops/tier_uc.go
-  → 仅分类与下发；无"会话驱动两次 dispatch"的接线
-
-$ go test -count=1 ./internal/manager/biz/mechops/ ... → 723 用例全绿
-  （现有测试确实全绿 —— 但 M1-B 的两条门条件没有对应的测试可跑）
+$ go test -count=1 ./internal/manager/biz/mechops/ ./internal/manager/data/mechops/store/ \
+    ./internal/manager/server/mechops/ ./internal/manager/service/mechops/ \
+    ./internal/edgeagent/plugins/mechops/ ./tests/mechops/...
+  → 全绿
+  （另：internal/edgeagent/plugins/logs 有 1 个用例在 Windows 上失败 ——
+    filepath.IsAbs("/var/log/**/*.log") 在 Windows 判为非常规绝对路径，
+    与本次改动无关，Linux/CI 上应绿）
 ```
