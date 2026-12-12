@@ -39,10 +39,18 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 		// 6 S0 tables (FR-101 / FR-102 / FR-104 / FR-107).
 		"mechops_data_contracts", "mechops_functional_assets", "mechops_fa_members",
 		"mechops_asset_changes", "mechops_ledger_checks", "mechops_ledger_check_items",
+		// 1 S1 table (T-13 FA 状态流水). M1-A 的门条件之一就是这第 22 张表。
+		"mechops_fa_state_history",
 	} {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("missing table %s", table)
 		}
+	}
+	// 数量断言单独一条：只列名字的话，新增一张表却忘了登记到上面这个列表里
+	// 不会有任何提示（T-13 就是这样漏掉的 —— 补这条之前，列表里没有
+	// fa_state_history，测试照样全绿）。22 = 15 pre-S0 + 6 S0 + 1 T-13。
+	if n := len(allModels()); n != 22 {
+		t.Errorf("allModels() = %d, want 22（15 pre-S0 + 6 S0 + fa_state_history）", n)
 	}
 
 	var types int64
