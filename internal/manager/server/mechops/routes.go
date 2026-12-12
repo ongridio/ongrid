@@ -203,6 +203,13 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	h.r(r, "POST", "/h5/session", "", h.h5Session)
 	// 设备卡读要 h5:use —— 只有 F 有这个键。
 	h.r(r, "GET", "/h5/devices/{code}", "mechops:h5:use", h.h5Device)
+	// 现场报修（T-26）：同样只授 F。方法内部还会再校验一次 FieldOnly ——
+	// 路由键被误授给别的角色时，那一层是最后一道。
+	h.r(r, "POST", "/h5/reports", "mechops:h5:use", h.h5Report)
+	// 报修页第一屏的预检：同组设备 24h 内有没有在途单（T-26）。
+	// 单独一条 GET 而不是塞进设备卡响应：设备卡会被离线缓存 7 天，
+	// 而"在途单"必须是最新的 —— 缓存里带着一条已关闭的单会误导现场。
+	h.r(r, "GET", "/h5/reports/preview", "mechops:h5:use", h.h5ReportPreview)
 }
 
 func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFunc) {

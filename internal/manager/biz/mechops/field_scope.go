@@ -3,6 +3,7 @@ package mechops
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -56,6 +57,14 @@ type ListOrdersQuery struct {
 	LevelCode   string
 	SectionCode string
 	AssigneeID  uint64
+	// PrimaryResourceIDs 非空时只返回主设备落在该集合里的工单（T-26 的
+	// 「同 FA 同故障 24h 提示既有单」用它查同一组设备的在途单）。
+	//
+	// 为什么按「主设备」而不是 resource_ids_json：后者是 JSON 文本，LIKE 匹配
+	// 会把 12 命中到 123 —— 这种错在联调时表现为"偶尔多出一条提示"。
+	PrimaryResourceIDs []uint64
+	// CreatedAfter 只看该时刻之后创建的（T-26 的 24 小时窗口）。
+	CreatedAfter *time.Time
 }
 
 // OrderListQuery builds the storage query from the caller's scope.

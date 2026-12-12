@@ -83,36 +83,11 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 		return nil, err
 	}
 	// 可见范围：与列表同一套谓词（我名下工单的设备 ∪ 我扫过的设备）。
-	//
-	// 抽成 bool 而不是中途 return，是为了让"判定通过之后才留痕"这件事只有
-	// 一个出口 —— 两个 return 点各写一次 TouchScan，迟早会漏一个。
-	visible := false
-	rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
-		Page: Page{Page: 1, PageSize: 1}, ResourceType: res.ResourceType, Subtype: res.Subtype,
-	}))
+	// 抽成方法而不是内联，是因为现场报修（T-26）要用同一套判定 —— 两处各写
+	// 一遍，迟早会出现"能报修但打不开设备卡"。
+	visible, err := s.h5ResourceVisible(ctx, sc, res)
 	if err != nil {
 		return nil, err
-	}
-	for _, row := range rows {
-		if row.ID == res.ID {
-			visible = true
-			break
-		}
-	}
-	if !visible {
-		// 列表被类型过滤收窄了，再用精确查询确认一次（避免"类型填错导致误拒"）。
-		all, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
-			Page: Page{Page: 1, PageSize: 200},
-		}))
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range all {
-			if row.ID == res.ID {
-				visible = true
-				break
-			}
-		}
 	}
 	if !visible {
 		return nil, conflict("device_unbound: %s is not among your work orders or scans", resourceCode)
@@ -137,6 +112,43 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 		}
 	}
 	return res, nil
+}
+
+// h5ResourceVisible reports whether one ledger resource is inside the caller's
+// field scope (devices on my work orders ∪ devices I have scanned).
+//
+// 两次查询是刻意的：第一次带资源类型收窄（走 idx_res_type_status），没命中
+// 再去掉类型过滤精确确认 —— 台账里 subtype 填错时，类型过滤会把本该可见的
+// 设备挡在外面，现场表现为"扫了打不开"。
+//
+// 调用方必须先通过 FieldOnly 校验：这个函数不判角色，它假设 sc 已经是 F。
+func (s *Service) h5ResourceVisible(ctx context.Context, sc Scope, res *mechops.Resource) (bool, error) {
+	if res == nil {
+		return false, nil
+	}
+	rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
+		Page: Page{Page: 1, PageSize: 1}, ResourceType: res.ResourceType, Subtype: res.Subtype,
+	}))
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		if row.ID == res.ID {
+			return true, nil
+		}
+	}
+	all, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
+		Page: Page{Page: 1, PageSize: 200},
+	}))
+	if err != nil {
+		return false, err
+	}
+	for _, row := range all {
+		if row.ID == res.ID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ErrH5Upstream 表示"企微侧不可用"（超时、5xx、access_token 拿不到）。

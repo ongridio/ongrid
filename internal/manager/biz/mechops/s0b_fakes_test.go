@@ -198,6 +198,40 @@ func (f *fakeOrderRepo) CreateOrder(_ context.Context, o *mechops.WorkOrder, _ *
 	return nil
 }
 
+// ListOrders 按真实谓词过滤（T-26 的「同设备组 24h 在途单」依赖它）。
+// 不做成返回全部：那样"提示既有单"的用例会在无关数据上假绿。
+func (f *fakeOrderRepo) ListOrders(_ context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error) {
+	out := make([]*mechops.WorkOrder, 0, len(f.orders))
+	for _, o := range f.orders {
+		if len(q.PrimaryResourceIDs) > 0 {
+			hit := false
+			for _, id := range q.PrimaryResourceIDs {
+				if o.PrimaryResourceID == id {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		if q.CreatedAfter != nil && !o.CreatedAt.After(*q.CreatedAfter) {
+			continue
+		}
+		if q.Status != "" && o.Status != q.Status {
+			continue
+		}
+		out = append(out, o)
+	}
+	// 按 id 升序：断言与接口输出都要可复现（map 迭代无序）。
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].ID < out[j-1].ID; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out, int64(len(out)), nil
+}
+
 // ledgerService builds a Service with the ledger + order collaborators wired.
 type ledgerService struct {
 	svc       *Service

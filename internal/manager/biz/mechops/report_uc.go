@@ -1,0 +1,310 @@
+package mechops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"strings"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// ---------------------------------------------------------------------------
+// 现场报修（T-26 / FR-106）
+//
+// 与 CreateOrder 的关系要说清楚：那条路径强制要求 incident_id（S-13
+// 「本期不自动建单，也不允许无告警的孤儿工单」）。而现场报修的前提恰恰是
+// **没有告警** —— 技师走到设备前发现它坏了，采集却没告出来。要求先有告警
+// 才能报修，等于把"漏报"变成了"无法上报"。
+//
+// 所以这里是 S-13 的**受控例外**，用三条约束关住：
+//
+//	1. 只有 F（H5 会话）能调 —— 非 F 的 scope 直接拒；
+//	2. 设备必须在台账里且在调用者可见范围内（与设备卡同一套谓词）；
+//	3. 工单 props 里显式记 source=field_report 与故障类型 —— 于是
+//	   「现场报修里有多少条没有对应告警」是可统计的，它正是漏报率的分子。
+//
+// 第 3 条是这个例外能被接受的前提。如果现场报修和告警工单在数据上分不开，
+// 事后就无法判断告警体系漏了多少 —— 那等于用"允许报修"换掉了唯一能发现
+// 漏报的信号。
+// ---------------------------------------------------------------------------
+
+// FieldFaultTypes 是现场报修的故障现象封闭集合。
+//
+// 用封闭集合而不是自由文本：一是报表要按类型聚合，二是自由文本在手机上
+// 打不了几个字（现场戴手套）。未知值不拒绝，落 other —— 拦住一条真实报修
+// 的代价远大于统计上丢一个分类。
+var FieldFaultTypes = map[string]bool{
+	"rsu_link":    true, // RSU / 门架通信
+	"lane_device": true, // 车道设备（栏杆机、费显、线圈）
+	"power":       true, // 供配电
+	"network":     true, // 网络与传输
+	"camera":      true, // 摄像机 / 视频
+	"vms":         true, // 情报板
+	"other":       true,
+}
+
+// NormalizeFieldFaultType 把入参归一成封闭集合里的键。
+func NormalizeFieldFaultType(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if k == "" {
+		return ""
+	}
+	if FieldFaultTypes[k] {
+		return k
+	}
+	return "other"
+}
+
+// FieldReportInput is the body of POST /h5/reports.
+type FieldReportInput struct {
+	ResourceCode string `json:"resource_code"`
+	FaultType    string `json:"fault_type"`
+	Description  string `json:"description"`
+	// LevelCode 可选：现场优先用默认 P3（设备坏了但服务还在跑）。真正的
+	// 定级由调度在 PC 端按影响面调整，现场不该背这个判断。
+	LevelCode string `json:"level_code,omitempty"`
+}
+
+// FieldReportResult carries the created order plus the in-flight orders that
+// the field app should show before the technician submits.
+type FieldReportResult struct {
+	Order *mechops.WorkOrder `json:"order"`
+	// ExistingOrders 是最近 24 小时内同一组设备上仍未关闭的工单。
+	//
+	// 验收原文是「同 FA 同故障 24h 提示既有单」。**同故障这一维做不到**：
+	// 工单表没有 fault_family 列（那是 alert_incidents 的，且还没加）。所以
+	// 这里退化成「同设备组 + 24h」，宁可多提示一条，也不漏提示。
+	ExistingOrders []*mechops.WorkOrder `json:"existing_orders"`
+}
+
+// ReportFaultFromField 建一条现场报修工单，并带出同组设备的在途单。
+func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldReportInput) (*FieldReportResult, error) {
+	if !sc.FieldOnly() {
+		// H5 只服务 F。非 F 走到这里说明接线错了，不能让它用"没有隔离"的身份
+		// 建单 —— 那会造出一条 assignee 不是现场人的工单，后续谁都不敢改。
+		return nil, errs.ErrForbidden
+	}
+	if s.dep.Resources == nil || s.dep.Orders == nil {
+		return nil, fmt.Errorf("%w: resources or orders are not wired", errs.ErrNotWiredYet)
+	}
+	code := strings.TrimSpace(in.ResourceCode)
+	if code == "" {
+		return nil, invalid("resource_code is required")
+	}
+	faultType := NormalizeFieldFaultType(in.FaultType)
+	desc := strings.TrimSpace(in.Description)
+	if faultType == "" && desc == "" {
+		// 两个都空 = "有人报了个故障但什么都没说"。这种工单派不下去。
+		return nil, invalid("fault_type or description is required")
+	}
+
+	res, err := s.dep.Resources.GetResourceByCode(ctx, code)
+	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) {
+			// 与设备卡同一个 403 口径：对现场来说"不在台账"和"你不能报"是
+			// 同一件事 —— 都该找调度，而不是去猜哪个环节错了。
+			return nil, conflict("device_unbound: %s is not in the ledger", code)
+		}
+		return nil, err
+	}
+	visible, err := s.h5ResourceVisible(ctx, sc, res)
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		return nil, conflict("device_unbound: %s is not among your work orders or scans", code)
+	}
+
+	open, err := s.existingOpenOrdersFor(ctx, res)
+	if err != nil {
+		return nil, err
+	}
+
+	level := strings.TrimSpace(in.LevelCode)
+	if level == "" {
+		level = mechops.LevelP3
+	}
+	if !mechops.IsValidLevelCode(level) {
+		return nil, invalid("invalid level_code")
+	}
+
+	title := res.Name + " · " + faultTypeLabel(faultType)
+	order := &mechops.WorkOrder{
+		OrderNo:           fieldOrderNo(),
+		Title:             title,
+		PrimaryResourceID: res.ID,
+		ResourceIDsJSON:   marshalJSON([]uint64{res.ID}),
+		LevelCode:         level,
+		Status:            mechops.OrderPending,
+		AssigneeID:        &sc.UserID,
+		SectionCode:       res.SectionCode,
+		SiteCode:          res.SiteCode,
+		Dom:               res.Dom,
+		// 现场报修时故障已经在发生，用上报时刻作为故障起点：宁可略微低估
+		// 停机时长，也不要留空导致 MTTR 算不出来。
+		FaultStartedAt:  ptrTime(time.Now().UTC()),
+		ImpactScopeJSON: marshalJSON([]uint64{res.ID}),
+		AttachmentsJSON: "[]",
+		PropsJSON: marshalJSON(map[string]any{
+			// 这三个键是这个例外的"出口"：有了它们，现场报修才能和告警工单
+			// 分开统计，漏报率才有分子。
+			"source":       "field_report",
+			"fault_type":   faultType,
+			"reported_by":  sc.UserID,
+			"has_incident": false,
+			"description":  desc,
+		}),
+		ReviewJSON: "{}",
+	}
+	ev := &mechops.WorkOrderEvent{
+		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
+		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
+		PayloadJSON: marshalJSON(map[string]any{"source": "field_report", "fault_type": faultType}),
+		Note:        "现场报修",
+	}
+	if err := s.dep.Orders.CreateOrder(ctx, order, ev); err != nil {
+		return nil, err
+	}
+	return &FieldReportResult{Order: order, ExistingOrders: open}, nil
+}
+
+// existingOpenOrdersFor 查同组设备 24h 内仍未关闭的工单。
+//
+// 报修与预检（PreviewFieldReport）共用这一处：两边的"什么时候该提示"必须
+// 一致，否则会出现"预检说没有、提交后说有一条"的错位。
+func (s *Service) existingOpenOrdersFor(ctx context.Context, res *mechops.Resource) ([]*mechops.WorkOrder, error) {
+	// 同组设备：一台 RSU 报修，同一条隧道里另一台 RSU 的在途单也该提示。
+	// 取 FA 的全部成员而不只是报修的这一台 —— 现场"这台也坏了"很常见。
+	groupIDs := []uint64{res.ID}
+	if s.dep.FA != nil {
+		if faIDs, err := s.dep.FA.FAsOfResource(ctx, res.ID); err == nil {
+			for _, faID := range faIDs {
+				if members, err := s.dep.FA.ListMembers(ctx, faID); err == nil {
+					for _, m := range members {
+						groupIDs = append(groupIDs, m.ResourceID)
+					}
+				}
+			}
+		}
+		// FA 查不到不算失败：报修本身不该因为"这台设备还没建模"而失败。
+	}
+	since := time.Now().UTC().Add(-24 * time.Hour)
+	same, _, err := s.dep.Orders.ListOrders(ctx, ListOrdersQuery{
+		Page:               Page{Page: 1, PageSize: 20},
+		PrimaryResourceIDs: dedupeIDs(groupIDs),
+		CreatedAfter:       &since,
+	})
+	if err != nil {
+		return nil, err
+	}
+	open := make([]*mechops.WorkOrder, 0, len(same))
+	for _, o := range same {
+		if isOpenOrderStatus(o.Status) {
+			open = append(open, o)
+		}
+	}
+	return open, nil
+}
+
+// FieldReportPreview 是报修页打开时的预检结果。
+type FieldReportPreview struct {
+	ResourceCode   string               `json:"resource_code"`
+	DeviceName     string               `json:"device_name"`
+	ExistingOrders []*mechops.WorkOrder `json:"existing_orders"`
+}
+
+// PreviewFieldReport 让报修页在**提交之前**看到同组设备的在途单。
+//
+// 为什么需要这个端点：只在提交响应里返回提示，用户是"填完点提交"才知道
+// 重复了 —— 那时他要么撤销刚建的单，要么就留着两条。预检把提醒放在第一屏。
+func (s *Service) PreviewFieldReport(ctx context.Context, sc Scope, resourceCode string) (*FieldReportPreview, error) {
+	if !sc.FieldOnly() {
+		return nil, errs.ErrForbidden
+	}
+	if s.dep.Resources == nil || s.dep.Orders == nil {
+		return nil, fmt.Errorf("%w: resources or orders are not wired", errs.ErrNotWiredYet)
+	}
+	code := strings.TrimSpace(resourceCode)
+	if code == "" {
+		return nil, invalid("resource_code is required")
+	}
+	res, err := s.dep.Resources.GetResourceByCode(ctx, code)
+	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) {
+			return nil, conflict("device_unbound: %s is not in the ledger", code)
+		}
+		return nil, err
+	}
+	visible, err := s.h5ResourceVisible(ctx, sc, res)
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		return nil, conflict("device_unbound: %s is not among your work orders or scans", code)
+	}
+	open, err := s.existingOpenOrdersFor(ctx, res)
+	if err != nil {
+		return nil, err
+	}
+	return &FieldReportPreview{ResourceCode: res.ResourceCode, DeviceName: res.Name, ExistingOrders: open}, nil
+}
+
+// fieldOrderNo 生成现场报修单号。
+//
+// 不复用 CreateOrder 的 `MO+秒级时间戳`：现场是多人同时报修的场景，同一秒
+// 两条就会撞 uk_order_no，第二条直接 500。加三位随机后，同一秒内碰撞概率
+// 从"必然"降到 1/1000，而工单号本身不承担排序职责（按 id 排）。
+func fieldOrderNo() string {
+	return fmt.Sprintf("MO%s%03d", time.Now().Format("20060102150405"), rand.Intn(1000))
+}
+
+func faultTypeLabel(k string) string {
+	switch k {
+	case "rsu_link":
+		return "RSU 通信异常"
+	case "lane_device":
+		return "车道设备故障"
+	case "power":
+		return "供电异常"
+	case "network":
+		return "网络异常"
+	case "camera":
+		return "视频异常"
+	case "vms":
+		return "情报板异常"
+	default:
+		return "现场报修"
+	}
+}
+
+// isOpenOrderStatus 判断工单是否仍"在途"（提示用）。
+//
+// resolved 也算在途：修完了但没归档的单，现场再报一次同样的问题时，应该先
+// 看到"这条刚修过" —— 那是复查线索，不是噪音。
+func isOpenOrderStatus(status string) bool {
+	switch status {
+	case mechops.OrderPending, mechops.OrderAssigned, mechops.OrderProcessing,
+		mechops.OrderEscalated, mechops.OrderResolved:
+		return true
+	}
+	return false
+}
+
+func dedupeIDs(ids []uint64) []uint64 {
+	seen := make(map[uint64]bool, len(ids))
+	out := make([]uint64, 0, len(ids))
+	for _, id := range ids {
+		if id == 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }

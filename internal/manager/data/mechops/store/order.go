@@ -49,6 +49,13 @@ func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mecho
 	if sectionCode != "" {
 		q = q.Where("section_code = ?", sectionCode)
 	}
+	// T-26：同设备组 24h 内的在途单提示。两条都是可选过滤，不改变既有调用。
+	if len(in.PrimaryResourceIDs) > 0 {
+		q = q.Where("primary_resource_id IN ?", in.PrimaryResourceIDs)
+	}
+	if in.CreatedAfter != nil {
+		q = q.Where("created_at > ?", *in.CreatedAfter)
+	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
