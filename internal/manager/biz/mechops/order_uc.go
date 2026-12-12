@@ -136,7 +136,6 @@ func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrd
 			props["fault_started_source"] = FaultStartedSourceIncident
 		}
 	}
-	props["fault_started_source"] = FaultStartedSourceIncident // QA-MUTATION-D（临时）：恢复旧行为，无条件写来源键
 	// `props.source` 与故障起点无关（"这张单从哪来"），显式路径照写。
 	in.PropsJSON = withPropsDefaults(in.PropsJSON, props)
 	in.ReviewJSON = "{}"
