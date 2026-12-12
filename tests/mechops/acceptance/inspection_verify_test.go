@@ -1074,6 +1074,66 @@ func TestVerifyInspectionFutureBaselineIsSkippedButVisible(t *testing.T) {
 	}
 }
 
+// TestVerifyInspectionReenableCatchesUpOnce 钉住 §3.3.1 的第二条口径：
+// **PATCH `enabled` false→true 不重置基线**，于是"停用一段时间再启用"会立刻补一次
+// （且只补一次）——这正是"最多补一次"在用户视角的样子。
+//
+// 为什么值得单钉：如果将来有人"好心"在启用时把基线推到 now（看起来更安全：
+// 别一启用就狂跑），这条用例会红。而那个改动的真实后果是：停用三天期间**一次都没看过**
+// 的那片区域，启用后第一拍也不会看 —— 静默跳过一整个周期，正是本任务最不想留的形状。
+func TestVerifyInspectionReenableCatchesUpOnce(t *testing.T) {
+	s := newInspStack(t)
+	view := s.createPlan("PLAN-REENABLE", "*/30 * * * *", verifyScope(), map[string]any{"enabled": false})
+	if view.Enabled {
+		t.Fatal("新建时 enabled 应为 false")
+	}
+	if got := s.enabledRaw(view.ID); got != 0 {
+		t.Fatalf("库里 enabled = %d，want 0", got)
+	}
+
+	// 模拟"停用期间调度器不动它"：基线停在两小时前。
+	now := verifySchedulerNow()
+	s.advance(view.ID, now.Add(-2*time.Hour))
+
+	// 停用期间跑一拍：不得建 run（基线已过期也不补 —— 停用就是不看）。
+	if res := s.scan(now); res.Created != 0 {
+		t.Fatalf("停用期间 Created = %d，want 0", res.Created)
+	}
+	if n := s.runCount(view.ID); n != 0 {
+		t.Fatalf("停用期间建了 %d 条 run", n)
+	}
+
+	// 重新启用（只 PATCH enabled，不碰 cron）。
+	patch := s.do(http.MethodPatch, "/v1/mechops/inspection/plans/"+uitoa(view.ID),
+		map[string]any{"enabled": true}, sectionAdmin)
+	if patch.Status != http.StatusOK {
+		t.Fatalf("PATCH enabled=true status = %d（body=%s）", patch.Status, patch.Body)
+	}
+	var patched biz.InspectionPlanView
+	patch.JSON(t, &patched)
+	if !patched.Enabled {
+		t.Fatal("PATCH 之后 enabled 应为 true")
+	}
+	if patched.LastScheduledAt == nil || !patched.LastScheduledAt.Equal(now.Add(-2*time.Hour)) {
+		t.Fatalf("PATCH enabled 动了基线（%v），want %v —— 启用时重置基线会静默跳过一整个周期",
+			patched.LastScheduledAt, now.Add(-2*time.Hour))
+	}
+
+	// 启用后的第一拍必须补一次，并且只补一次。
+	if res := s.scan(now); res.Created != 1 {
+		t.Fatalf("启用后第一拍 Created = %d，want 1（停用期间那段必须被补看一次）", res.Created)
+	}
+	if n := s.runCount(view.ID); n != 1 {
+		t.Fatalf("启用后 run 数 = %d，want 1", n)
+	}
+	if res := s.scan(now.Add(30 * time.Second)); res.Created != 0 {
+		t.Fatalf("启用后第二拍又建了 %d 条（补跑没有收敛）", res.Created)
+	}
+	if n := s.runCount(view.ID); n != 1 {
+		t.Fatalf("两拍之后 run 数 = %d，want 1", n)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 边界
 // ---------------------------------------------------------------------------
