@@ -181,6 +181,14 @@ const (
 	// 审计日志是这条链上唯一的防篡改线（没有删除接口，所以"抹掉标注"这条更
 	// 便宜的旁路不存在）。
 	ActionMechopsAlertLabel = "mechops_alert_label"
+
+	// T-32：技术员档案的登记与修改（POST / PATCH /technicians）。
+	//
+	// 为什么必须留痕：技能是**手工录的、没有历史版本**，而它直接决定派单排序
+	// （"谁会修这类设备"）。一次误改没有留痕就无法复原 —— 这也是 POST 撞
+	// user_id 一律 409、禁止 upsert 的另一半理由。
+	ActionMechopsTechnicianCreate = "mechops_technician_create"
+	ActionMechopsTechnicianUpdate = "mechops_technician_update"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

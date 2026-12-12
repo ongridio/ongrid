@@ -899,7 +899,8 @@ type ConvergenceQuery struct {
 // T-21 告警标注闭环（FR-305）
 // ---------------------------------------------------------------------------
 
-// LabelRepo 拥有 mechops_alert_labels（第 27 张表）。
+// LabelRepo 拥有 mechops_alert_labels（第 27 张表；T-32 之后全库共 28 张，
+// 第 28 张是 mechops_technicians，见 TechnicianRepo）。
 //
 // 为什么它不挂在 AlertRepo 下：AlertRepo 是"读告警 / 写告警状态"的端口，
 // 而标注是 mechops 域自己的表（alert 域不认识它）。分开也让"alert 域零改动"
@@ -1808,3 +1809,141 @@ type SkillInfo struct {
 	DangerLevel string `json:"danger_level"`
 	Description string `json:"description"`
 }
+
+// ---------------------------------------------------------------------------
+// T-32 / FR-403 技术人员画像与派单候选（mechops_technicians，第 28 张表）
+// ---------------------------------------------------------------------------
+
+// TechnicianRepo 拥有 mechops_technicians（第 28 张表）。
+//
+// 为什么它不挂在 OrderRepo 下：工单是"要做的事"，技术员画像是"谁能做"，两者
+// 的生命周期与写入方都不同（画像是管理员维护的静态档案，工单是每天上千行的
+// 事实）。分开也让"派单不污染工单端口的职责"在类型系统里可见。
+//
+// ⚠️ **没有 `load_score` 相关的方法，也不许加**：负荷是"此刻在途单数"，实时
+// COUNT（InFlightCounts）。派生值落库必然过期，而且过期了看不出来（设计 §2.4）。
+type TechnicianRepo interface {
+	// CreateTechnician 插入一行。`user_id` 撞 uk_tech_user 时返回
+	// errs.ErrConflict —— **绝不 upsert**：upsert 会用新人的技能覆盖老人的，
+	// 而技能是手工录的、没有历史版本，不可撤销（设计 §8.7 第 2 条）。
+	CreateTechnician(ctx context.Context, t *mechops.Technician) error
+
+	// UpdateTechnician 整行改写白名单列（name / team_code / home_site_id /
+	// skills_json / on_duty / on_duty_updated_at）。
+	//
+	// `on_duty` 与 `on_duty_updated_at` **必须在同一条 UPDATE 里**：只改布尔不写
+	// 时间戳，`stale` 会读到一个几周前的时间，刚点的"上班"立刻被判过期。
+	UpdateTechnician(ctx context.Context, t *mechops.Technician) error
+
+	// GetTechnician 按主键点查；不存在返回 errs.ErrNotFound。
+	GetTechnician(ctx context.Context, id uint64) (*mechops.Technician, error)
+
+	// GetTechnicianByUser 按平台用户 ID 点查（uk_tech_user）。
+	//
+	// 派单入口用它：**请求里带的是 user_id**（与 assignee_id 同域），不是本表
+	// 自增主键 —— 客户端不该知道技术员表的内部 id。
+	GetTechnicianByUser(ctx context.Context, userID uint64) (*mechops.Technician, error)
+
+	// ListTechnicians 是花名册：JOIN 站点取 section_code / dom / site_code，
+	// 支持 section / team / on_duty 过滤。
+	//
+	// **必须支持 section 过滤**，否则调度会看到全域的人（设计 §8.7 第 1 条）。
+	ListTechnicians(ctx context.Context, q TechnicianQuery) ([]TechnicianRow, int64, error)
+
+	// ListDispatchCandidates 返回一个中心内**当班**的技术员（`on_duty = true`
+	// 在 SQL 里硬过滤），外加该中心**登记在册**的技术员总数（不看待班状态）。
+	//
+	// 第二个返回值存在的唯一理由：区分 `no_technicians`（这个路段根本没人）
+	// 与 `no_on_duty`（有人，但当班为 0）。两种空态给运维的下一步动作完全不同，
+	// 合成一个 "empty" 会让"先去登记人员"的提示出现在一个已经登记了 10 个人的
+	// 路段上。
+	ListDispatchCandidates(ctx context.Context, q DispatchCandidateQuery) ([]TechnicianRow, int64, error)
+
+	// InFlightCounts 返回 user_id → 在途单数。
+	//
+	// 在途 = status IN (pending, assigned, processing, escalated)。**resolved 不
+	// 计入**：它是"活干完了等关单"，把它算进负荷会让关单慢的人永远排最后。
+	// （与 T-29 判重占位包含 resolved 不同 —— 两个集合不同是刻意的，别统一。）
+	InFlightCounts(ctx context.Context, userIDs []uint64) (map[uint64]int, error)
+
+	// TouchOnDuty 只刷新 on_duty_updated_at（接活自愈，设计 §4.4）。
+	//
+	// 找不到该 user_id 的行是**正常情况**（技术员未登记），不是错误：派单画像
+	// 不该阻断工单流转。调用方据此吞掉错误。
+	TouchOnDuty(ctx context.Context, userID uint64, at time.Time) error
+}
+
+// TechnicianRow 是花名册 / 候选查询的一行投影。
+//
+// 为什么是**扁平投影**而不是内嵌 mechops.Technician：JOIN 出来的三列
+// （home_site_code / section_code / dom）不属于表结构，内嵌会让"这一列是表里的
+// 还是 JOIN 出来的"在读取处变得模糊。
+type TechnicianRow struct {
+	ID              uint64     `gorm:"column:id"`
+	UserID          uint64     `gorm:"column:user_id"`
+	Name            string     `gorm:"column:name"`
+	TeamCode        string     `gorm:"column:team_code"`
+	HomeSiteID      uint64     `gorm:"column:home_site_id"`
+	SkillsJSON      string     `gorm:"column:skills_json"`
+	OnDuty          bool       `gorm:"column:on_duty"`
+	OnDutyUpdatedAt *time.Time `gorm:"column:on_duty_updated_at"`
+	CreatedAt       time.Time  `gorm:"column:created_at"`
+	UpdatedAt       time.Time  `gorm:"column:updated_at"`
+	// 以下三列来自 JOIN mechops_sites（站点行不存在时为空串）。
+	HomeSiteCode string `gorm:"column:home_site_code"`
+	SectionCode  string `gorm:"column:section_code"`
+	Dom          string `gorm:"column:dom"`
+}
+
+// TechnicianQuery 是花名册的存储查询。
+//
+// Domains 由用例按 Scope 补上（`domFilter(sc)` 的产物），handler 不能传 ——
+// 与 OrderListQuery 的 Domains 同一条纪律：域过滤是授权，不是过滤条件。
+type TechnicianQuery struct {
+	Page        Page
+	Domains     []string
+	SectionCode string
+	TeamCode    string
+	// OnDuty 为 nil = 不过滤；显式 true/false 才加谓词（指针而不是 bool：
+	// false 是**有意义**的过滤值 —— "只看下班的人"是管理员核对排班的真实需求）。
+	OnDuty *bool
+}
+
+// DispatchCandidateQuery 是候选查询的存储查询。
+//
+// 为什么 Dom 与 Domains 并存：
+//   - `Dom` 是**工单自己的** dom（已过 requireDomain，最精确）；
+//   - `Domains` 只在工单行的 dom 为空（存量行）时兜底，用 Scope 的域集合。
+//
+// 两者只填空一个：`Dom` 非空时用 `Dom`，否则用 `Domains`。两个都填会让"这张单
+// 属于哪个域"出现两个答案。
+type DispatchCandidateQuery struct {
+	SectionCode string
+	Dom         string
+	Domains     []string
+}
+
+// UserDirectoryPort 回答"这个账号还能不能用"（T-32 问题 8）。
+//
+// **不管姓名**：档案名在 mechops_technicians.name（设计 §8.4.3）。一个端口只
+// 解决一件事，免得下一个人以为 name 有两条写入路径。
+//
+// 形状跟着 IAM 的实际能力走：internal/iam/biz/user 只有 GetByID（单查，N 次
+// 往返）与 List（全量、无分页，一次）。百级用户选后者，由适配器加 60s TTL 缓存。
+//
+// 与 RootCauseKnowledgePort（T-31）同一形状：消费者定义、cmd 侧装配、nil = 未
+// 接入。**区别**：知识端口 nil 时功能降级；本端口 nil 时**候选照常返回**，只是
+// 不做"停用账号"过滤 —— 过滤依据缺失不能变成 5xx，更不能变成空列表。
+type UserDirectoryPort interface {
+	// Statuses 返回 user_id → 账号状态（active / disabled）。
+	//
+	// 实现方负责短 TTL 缓存（60s）且**错误不缓存**（IAM 抖一下不该让后面 60 秒
+	// 全丢过滤能力）；调用方把它当只读数据、**不得修改返回的 map**。
+	Statuses(ctx context.Context) (map[uint64]string, error)
+}
+
+// UserStatusActive 是账号"还能用"的唯一取值（其余一律视为不可派）。
+//
+// 用白名单而不是黑名单 disabled：IAM 将来加 pending / locked 时，黑名单会
+// 静默放行 —— 而"放行一个不能登录的账号"等于把工单扔进黑洞。
+const UserStatusActive = "active"

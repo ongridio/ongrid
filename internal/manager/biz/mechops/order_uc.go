@@ -78,6 +78,33 @@ func (s *Service) buildOrderDetail(o *mechops.WorkOrder, events []*mechops.WorkO
 	return d
 }
 
+// touchOnDuty 刷新技术员画像的 on_duty_updated_at（T-32 接活自愈）。
+//
+// **故意吞掉所有错误**：这是派单画像对一个已有主流程的加法，而主流程（工单流转）
+// 不能因为画像缺失/故障而失败。吞错误在这里是设计，不是疏忽 —— 所以留 log.Debug
+// 而不是无声 return（真出问题时能查到，但不会淹日志）。
+func (s *Service) touchOnDuty(ctx context.Context, userID uint64, at time.Time) {
+	if s.dep.Technicians == nil || userID == 0 {
+		return
+	}
+	if err := s.dep.Technicians.TouchOnDuty(ctx, userID, at); err != nil {
+		s.log.Debug("mechops: on_duty touch failed (ignored)", "user_id", userID, "err", err)
+	}
+}
+
+// GetOrderCost 是 GET /orders/{id}/cost 的用例。
+//
+// **它就是 GET /orders/{id} 响应里 `cost` 段的那一个对象**，逐字段相等：这里
+// 直接复用 GetOrder 的派生结果，没有第二套计算。给"只看成本"的调用方一个薄入口，
+// 而不是让他们为了一个派生值去拉整条事件链。
+func (s *Service) GetOrderCost(ctx context.Context, sc Scope, id uint64) (*CostView, error) {
+	detail, err := s.GetOrder(ctx, sc, id)
+	if err != nil {
+		return nil, err
+	}
+	return detail.Cost, nil
+}
+
 // CreateOrder creates a work order by hand. It MUST reference an incident
 // (S-13: 本期不自动建单，也不允许无告警的孤儿工单), and the incident's
 // resource supplies the domain / section / impact scope.
@@ -310,6 +337,18 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	case mechops.OrderProcessing:
 		if o.AcknowledgedAt == nil {
 			o.AcknowledgedAt = &now
+		}
+		// T-32「接活自愈」：`assigned→processing` = 人在干活 = 铁证，顺手刷新
+		// 技术员画像的 on_duty_updated_at，把 `stale` 的出现概率降下来。
+		//
+		// 三条纪律（这是唯一在既有热路径上的侵入，必须写清楚）：
+		//   ① **只在这一条边**，不是每次状态流转 —— 关单、取消不代表"我在班上"；
+		//   ② **失败不影响主流程**：找不到技术员行（未登记）、DB 错、端口没装配
+		//      → log.Debug 后继续。派单画像不该阻断工单流转；
+		//   ③ 只写时间戳，**不写 on_duty=true**：排班是人的主观声明，系统不该
+		//      替他上班（否则"下班没关"这个真实故障就永远看不见了）。
+		if from == mechops.OrderAssigned && o.AssigneeID != nil {
+			s.touchOnDuty(ctx, *o.AssigneeID, now)
 		}
 	case mechops.OrderResolved:
 		o.ResolvedAt = &now

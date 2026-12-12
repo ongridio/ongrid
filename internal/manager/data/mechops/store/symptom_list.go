@@ -8,7 +8,7 @@ package store
 //
 // 四条口径写在这里，改之前先读：
 //
-//  1. **只读 alert_incidents，不加表不加视图**（表数保持 27）。症状行仍然是
+//  1. **只读 alert_incidents，不加表不加视图**（表数保持不变）。症状行仍然是
 //     `scope='mechops' AND scope_type='fa'` 的一行，判据与全部读侧隔离同一处
 //     （biz.SymptomScopeTypeFA）。**再加一道 `parent_id IS NULL`**：症状是父、
 //     证据是子，自相矛盾的"fa 行带 parent_id"不许进列表（详见 filter() 里的注释）。

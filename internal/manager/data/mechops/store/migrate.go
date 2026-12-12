@@ -15,9 +15,9 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// 27 tables = the 15 that shipped before the S0 slice, the 6 the S0 slice
-// introduced, fa_state_history (T-13), the 4 spare-part tables of T-55 and
-// alert_labels (T-21):
+// 28 tables = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
+// alert_labels (T-21) and technicians (T-32):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -37,12 +37,21 @@ import (
 //
 //	alert_labels          FR-305 关单三问（一条 incident 至多一条）
 //
+// T-32 的第 28 张表（技术人员画像，FR-403）：
+//
+//	technicians           派单画像：技能 / 驻地 / 当班三态（**没有 load_score 列**，
+//	                      负荷实时 COUNT，派生值不落库）
+//
 // fa_state_history is deliberately kept here (T-13 owns the writes): the FA
 // status pipeline cannot run without it, so it is part of the schema the
 // manager creates at boot.
 //
 // alert_labels 也属于"关单路径离不开它"的表：门禁 GetLabel 读它，缺表等于
 // 所有关单动作 500（设计 R-4），所以它必须随启动建好。
+//
+// technicians 是**加表**而不是加列：这是唯一对旧库零破坏的 schema 变更 ——
+// 旧代码不认识它，不读不写；新代码跑旧库时 AutoMigrate 直接把表建出来
+// （加列则会让新代码跑旧库报 1064/1054）。
 func allModels() []any {
 	return []any{
 		&mechops.ResourceType{},
@@ -76,10 +85,14 @@ func allModels() []any {
 		// 单独一段而不是并进上面那组：它与备件域没有任何关系，混在一起会让
 		// "哪些表属于同一个批次"变得不可读。
 		&mechops.AlertLabel{},
+		// T-32 的第 28 张表：技术人员画像（FR-403 派单候选）。
+		// 同样单独一段。**这张表没有 load_score 列**（负荷实时 COUNT），
+		// 加它的人请先读 deliverables/T-32-增量设计-v1.0.md §2.4。
+		&mechops.Technician{},
 	}
 }
 
-// Migrate creates / patches the 27 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 28 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

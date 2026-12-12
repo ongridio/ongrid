@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	iambizuser "github.com/ongridio/ongrid/internal/iam/biz/user"
 	manageralertbiz "github.com/ongridio/ongrid/internal/manager/biz/alert"
 	managerbizedge "github.com/ongridio/ongrid/internal/manager/biz/edge"
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
@@ -111,6 +112,7 @@ func bootstrapMechOps(
 	repo := mechopsdata.New(storage.db)
 	edgeConfig := newEdgeConfigAdapter(devices, log)
 	iamAdapter := newIAMDomainAdapter(iam)
+	userDirectory := newUserDirectoryAdapter(iam)
 	domain := bizmechops.New(bizmechops.Options{
 		Config:    mechOpsBizConfig(cfg),
 		Types:     repo,
@@ -172,7 +174,18 @@ func bootstrapMechOps(
 		// nil 只会在 settings 模块缺失时出现（正常装配不会）：那会让成本补录
 		// 报 501，而**不会**让详情页失败 —— 派生只看行上的快照。
 		Settings: newSettingsAdapter(settings),
-		Log:      log,
+		// T-32：技术人员画像（mechops_technicians）。同一个 *store.Repo。
+		//
+		// 漏装配的后果是确定的：候选列表与名录都 501 not_wired，而提示文案还
+		// 写着"先登记人员"—— 那个入口打不开。所以它与表在同一个 PR 内交付。
+		Technicians: repo,
+		// T-32：账号状态（只解决"这个账号还能不能用"）。
+		//
+		// nil（iam 未装配）时**候选照常返回**，只是不做停用账号过滤；
+		// 装配了但 List 报错时同样不过滤，只是把 directory_available 置 false
+		// 并留一条 Warn。绝不 5xx、绝不空列表 —— 过滤依据缺失不能变成故障。
+		Users: userDirectory,
+		Log:   log,
 	})
 	svc := mechopssvc.New(domain, iamAdapter)
 	// T-24 现场端：企微 OAuth 适配器 + 复用平台签发器。
@@ -282,6 +295,68 @@ func (a *iamDomainAdapter) Allow(ctx context.Context, userID uint64, dom, obj, a
 }
 
 func (a *iamDomainAdapter) Domains() ([]string, error) { return nil, nil }
+
+// ---------------------------------------------------------------------------
+// T-32 账号目录适配器（UserDirectoryPort）
+// ---------------------------------------------------------------------------
+
+// userDirectoryTTL 是快照的存活时间。
+//
+// 60s 的出处：派单面板是**人工点击**的频率（秒级到分钟级），而 IAM 的用户表在
+// 内网是百级规模 —— 一次全量 List 在这个频率下可以忽略。真正的风险不是频率而是
+// **缓存错误的后果**：把停用账号当成可用会让工单派进黑洞，所以错误一律不缓存。
+const userDirectoryTTL = 60 * time.Second
+
+// userDirectoryAdapter 把 IAM 的用户表收窄成"user_id → status"。
+//
+// 形状为什么是 List 全量而不是 GetByID 单查：internal/iam/biz/user 只有
+// GetByID（单查，N 次往返）与 List（全量、无分页）。一个路段十几号人，选后者。
+// IAM 侧将来加 ListBrief 时**只改这个适配器**（端口契约不变，设计 R-8）。
+//
+// 三条实现纪律：
+//   - **错误不缓存**：IAM 抖一下不该让后面 60 秒全丢过滤能力；
+//   - 缓存的是只读快照，调用方不得修改返回的 map；
+//   - sync.Mutex 串行化，不引 singleflight（人工点击频率，没有惊群）。
+type userDirectoryAdapter struct {
+	uc   *iambizuser.Usecase
+	now  func() time.Time
+	mu   sync.Mutex
+	at   time.Time
+	snap map[uint64]string
+}
+
+func newUserDirectoryAdapter(iam *iamModule) *userDirectoryAdapter {
+	if iam == nil || iam.userUC == nil {
+		return nil // = 端口未接入，用例降级（不做停用过滤），不是故障
+	}
+	return &userDirectoryAdapter{uc: iam.userUC, now: time.Now}
+}
+
+func (a *userDirectoryAdapter) Statuses(ctx context.Context) (map[uint64]string, error) {
+	if a == nil || a.uc == nil {
+		return nil, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.snap != nil && a.now().Sub(a.at) < userDirectoryTTL {
+		return a.snap, nil
+	}
+	// Usecase.List 已清空 PassHash（usecase.go），所以这里不会把口令哈希带进
+	// mechops 域 —— 这是"用既有能力而不是新开一条查询"的前提。
+	users, err := a.uc.List(ctx)
+	if err != nil {
+		return nil, err // ⚠️ 错误不缓存
+	}
+	snap := make(map[uint64]string, len(users))
+	for _, u := range users {
+		if u == nil {
+			continue
+		}
+		snap[u.ID] = u.Status
+	}
+	a.snap, a.at = snap, a.now()
+	return snap, nil
+}
 
 func parseDom(dom string) (uint64, error) {
 	v, err := strconv.ParseUint(strings.TrimPrefix(dom, "dom:"), 10, 64)

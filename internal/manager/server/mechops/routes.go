@@ -226,6 +226,25 @@ func (h *Handler) Register(r chi.Router) {
 	// F（现场技师）有这个键，现场能填工时与备件金额是必须的，否则成本永远
 	// 填不上；零新增权限键。
 	h.r(r, "PATCH", "/orders/{id}/cost", "mechops:orders:write", h.updateOrderCost)
+	// T-32 成本读面（任务书 §7.2 列了 GET /orders/{id}/cost，T-30 只落了 PATCH
+	// 与 /orders/cost-summary）。**薄端点**：返回的对象与 `GET /orders/{id}` 响应
+	// 里 `cost` 段逐字段相同，不新增任何计算逻辑。
+	//
+	// 段数（3 段）与 `/orders/{id}`（2 段）不同，chi 按整段匹配，所以不存在
+	// "被通配段吃掉"的问题 —— 与 cost-summary 那种静态 2 段的情形不同。
+	h.r(r, "GET", "/orders/{id}/cost", "mechops:orders:list", h.getOrderCost)
+	// T-32 派单候选与代派。
+	//
+	// 为什么候选是订单的**只读子资源**而不是 `POST /dispatch/candidates`：
+	// 候选是"这张单"的派生视图，只读、幂等；POST 会暗示副作用，而写入是下一条
+	// 路由的事（"只出候选，人工选定才写工单"）。
+	//
+	// 权限：候选复用 orders:list（读的是"谁可以接这张单"，属于订单读面；
+	// V 只读不写正合适），代派复用 orders:write（与 POST /orders 同键）。
+	// **不用 orders:action** —— 那是处置动作（O 专属），而 S（路段管理员）没有
+	// 该键，排班与派单恰恰是路段管理员的日常。零新增权限键。
+	h.r(r, "GET", "/orders/{id}/assign-candidates", "mechops:orders:list", h.assignCandidates)
+	h.r(r, "POST", "/orders/{id}/assign", "mechops:orders:write", h.assignOrder)
 	h.r(r, "POST", "/orders/{id}/events", "mechops:orders:write", h.transitionOrder)
 	h.r(r, "POST", "/orders/{id}/review", "mechops:orders:write", h.reviewOrder)
 	h.r(r, "POST", "/orders/{id}/actions", "mechops:orders:action", h.orderAction)
@@ -233,6 +252,23 @@ func (h *Handler) Register(r chi.Router) {
 	// V 没有该键 —— 与"V 不能改工单"的既有语义一致。T-37 的
 	// POST /spare-issues（带库存原子扣减）落地时复用同一个 biz 用例。
 	h.r(r, "POST", "/orders/{id}/part-issues", "mechops:orders:write", h.recordPartIssue)
+
+	// E2. 技术员画像（T-32 / FR-403）。
+	//
+	// 三条路由，**零新增权限键**；三条都不是通配段，`/technicians` 不会被
+	// `/orders/{id}` 之类吃掉（chi 按整段字面匹配，`technicians` 是静态段）。
+	//
+	// 三条规矩：
+	//   ① 读用 orders:list（花名册是派单面板的一部分，A/O/S/F 全有该键；
+	//      F 只读且仍然过 dom 过滤）；
+	//   ② 写用 orders:write，但 **F 的写面只有自己的 on_duty**（用例里判：
+	//      `sc.FieldOnly()` + `patch.touchesAnythingButOnDuty()`）。照字面实现
+	//      会让 F 给自己加技能、给别人改班组、给比自己级别高的人开在岗；
+	//   ③ **没有 DELETE** —— 停用由 on_duty=false 与 IAM 账号状态表达，
+	//      删行会让历史工单的 assignee_id 变悬空（与 T-21 同一条理由）。
+	h.r(r, "GET", "/technicians", "mechops:orders:list", h.listTechnicians)
+	h.r(r, "POST", "/technicians", "mechops:orders:write", h.createTechnician)
+	h.r(r, "PATCH", "/technicians/{id}", "mechops:orders:write", h.updateTechnician)
 
 	// F. audit
 	h.r(r, "GET", "/audit", "mechops:audit:list", h.listAudit)
@@ -412,6 +448,12 @@ func mapError(err error) (int, string) {
 		return http.StatusUnauthorized, "mechops.unauthenticated"
 	case errors.Is(err, errs.ErrForbidden), errors.Is(err, errs.ErrTenantMismatch):
 		return http.StatusForbidden, "mechops.forbidden"
+	case errors.Is(err, biz.ErrTechnicianNotFound):
+		// T-32：该 user_id 没有技术员档案。**必须排在 errs.ErrNotFound 之前**
+		// （technicianNotFoundError.Is 同时命中两个哨兵，mapError 是顺序 switch）：
+		// 排反了前端只看到 mechops.not_found，就没法把"这个人没登记，去名录里加"
+		// 与"订单不存在"分开。
+		return http.StatusNotFound, "mechops.technician_not_found"
 	case errors.Is(err, errs.ErrNotFound):
 		return http.StatusNotFound, "mechops.not_found"
 	case errors.Is(err, biz.ErrNoContract):
@@ -444,6 +486,23 @@ func mapError(err error) (int, string) {
 		// 写反了前端只看到 mechops.conflict，就没法把"请先去系统设置配费率"
 		// 这条可操作的提示与"非法操作"区分开。
 		return http.StatusConflict, "mechops.cost_rate_missing"
+	case errors.Is(err, biz.ErrTechnicianExists):
+		// T-32 档案已存在（uk_tech_user）。**同样必须排在 errs.ErrConflict
+		// 之前**：它不是"操作非法"，而是"这个人已经有档案了，去改他"
+		// （details 直接给 technician_id）。
+		return http.StatusConflict, "mechops.technician_exists"
+	case errors.Is(err, biz.ErrDispatchCrossSection):
+		// T-32 跨中心。用 409 而不是 403：调用方明明有 orders:write，403 会让
+		// 他去求权限、找管理员，而真正的问题是"这个人不在你的路段" ——
+		// **能改的是请求本身**（与 T-29 用 409 表达"同故障已有在途单"同一用法）。
+		return http.StatusConflict, "mechops.dispatch_cross_section"
+	case errors.Is(err, biz.ErrDispatchNotAllowed):
+		// T-32 该状态不允许派单（processing 及之后：人已在干，改派等于抢活）。
+		return http.StatusConflict, "mechops.dispatch_not_allowed"
+	case errors.Is(err, biz.ErrUnknownUser):
+		// T-32 登记一个不存在的账号（目录可用时才判）。400 而不是 404：
+		// 被引用的账号不存在，但**请求内容**写错了。
+		return http.StatusBadRequest, "mechops.unknown_user"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, errs.ErrInvalid):

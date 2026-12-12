@@ -1,7 +1,7 @@
 package store
 
 // ---------------------------------------------------------------------------
-// QA 独立验证（T-55 / T-01）：四表落地、26 表断言、索引列序、DDL 可空性
+// QA 独立验证（T-55 / T-01）：四表落地、28 表断言、索引列序、DDL 可空性
 //
 // 这个文件刻意**不复用** migrate_test.go 的断言，而是从另一侧取证据：
 //
@@ -27,10 +27,10 @@ import (
 // set from it means the assertion cannot drift from the implementation.
 type tableNamer interface{ TableName() string }
 
-// TestVerifyAllModelsMatchesRealSchema ①：allModels() 27 项，且它声明的表集合
+// TestVerifyAllModelsMatchesRealSchema ①：allModels() 28 项，且它声明的表集合
 // 与 SQLite 里真实建出来的 mechops_* 表集合**完全相等**。
 //
-// 为什么不能只断言 len(allModels())==27：那样"加了两张表、忘了删清单里的
+// 为什么不能只断言 len(allModels())==28：那样"加了两张表、忘了删清单里的
 // 两个旧名字"照样绿。集合比对是这条断言唯一能自证的形式。
 func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
 	db := newIsolatedDB(t)
@@ -39,11 +39,11 @@ func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
 	}
 
 	models := allModels()
-	if n := len(models); n != 27 {
-		t.Fatalf("allModels() = %d 项, want 27（15 pre-S0 + 6 S0 + fa_state_history + 4 T-55 + alert_labels）", n)
+	if n := len(models); n != 28 {
+		t.Fatalf("allModels() = %d 项, want 28（15 pre-S0 + 6 S0 + fa_state_history + 4 T-55 + alert_labels + technicians）", n)
 	}
 
-	// ①a 26 项里必须有四张新表（按类型，不是按字符串）。
+	// ①a 28 项里必须有四张 T-55 的表（按类型，不是按字符串）。
 	wantTypes := map[string]bool{
 		"mechops_spare_parts":        false,
 		"mechops_stock_locations":    false,
@@ -74,8 +74,8 @@ func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
 	for _, n := range real {
 		realSet[n] = struct{}{}
 	}
-	if len(real) != 27 {
-		t.Errorf("SQLite 实际 mechops_* 表 = %d 张, want 27（%v）", len(real), real)
+	if len(real) != 28 {
+		t.Errorf("SQLite 实际 mechops_* 表 = %d 张, want 28（%v）", len(real), real)
 	}
 	for _, n := range real {
 		if _, ok := declaredSetOf(declared)[n]; !ok {

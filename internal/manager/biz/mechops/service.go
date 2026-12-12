@@ -169,6 +169,18 @@ type Options struct {
 	// Scopes is the injectable scope resolver (#62). nil = handlers keep
 	// resolving through service/mechops (production behaviour).
 	Scopes ScopePort
+	// Technicians 拥有 mechops_technicians（T-32 的技术员画像 / 第 28 张表）。
+	//
+	// nil = 派单与档案用例报 not-wired（→ 501 mechops.not_wired），**不返回空
+	// 候选**：空候选长得像"这个路段没人"，会让调度去改排班而真正的问题是装配。
+	Technicians TechnicianRepo
+	// Users 只解决"这个账号还能不能用"（T-32 问题 8）。
+	//
+	// nil 与"装配了但报错"**必须可区分**（同 T-31 的 knowledge 口径）：
+	//   - nil（未装配）→ 候选照常返回，不做停用过滤，**不记 degraded**；
+	//   - 报错 → 候选照常返回，不做停用过滤，记 `directory_available=false` + log.Warn。
+	// 两条都不许让接口 5xx，也不许让列表变空。
+	Users UserDirectoryPort
 	// Tuning injects the S-12 time knobs. Zero value = production defaults.
 	Tuning TuningConfig
 	Log    *slog.Logger

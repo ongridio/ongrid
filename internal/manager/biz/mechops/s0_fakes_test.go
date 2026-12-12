@@ -784,3 +784,197 @@ func (f *fakeRuleTemplateRepo) enabled() []*mechops.RuleTemplate {
 	}
 	return out
 }
+
+// ---------------------------------------------------------------------------
+// T-32 派单候选的测试替身
+// ---------------------------------------------------------------------------
+
+// fakeTechnicianRepo 是 TechnicianRepo 的替身。
+//
+// 刻意复刻 store 的三条**语义**（而不是留空让断言假绿）：
+//   - CreateTechnician 撞 user_id 返回 errs.ErrConflict（绝不 upsert）；
+//   - ListDispatchCandidates 在"SQL 层"过滤 on_duty 与 section（于是用例里
+//     那个 if 被删掉时，硬过滤仍然成立 —— 这条断言测的是**端口契约**，
+//     SQL 谓词本身由 store/technician_test.go 单独验证）；
+//   - InFlightCounts 只在给定 userIDs 里返回（不返回 0，缺键就是 0）。
+type fakeTechnicianRepo struct {
+	TechnicianRepo
+	rows      []*mechops.Technician
+	nextID    uint64
+	inFlight  map[uint64]int
+	sites     map[uint64]*mechops.Site
+	touched   []uint64
+	createErr error
+}
+
+func newFakeTechnicianRepo(sites map[uint64]*mechops.Site) *fakeTechnicianRepo {
+	return &fakeTechnicianRepo{nextID: 1, inFlight: map[uint64]int{}, sites: sites}
+}
+
+func (f *fakeTechnicianRepo) add(t *mechops.Technician) *mechops.Technician {
+	t.ID = f.nextID
+	f.nextID++
+	f.rows = append(f.rows, t)
+	return t
+}
+
+func (f *fakeTechnicianRepo) CreateTechnician(_ context.Context, t *mechops.Technician) error {
+	if f.createErr != nil {
+		return f.createErr
+	}
+	for _, row := range f.rows {
+		if row.UserID == t.UserID && row.DeleteMarker == 0 {
+			return fmt.Errorf("%w: technician user_id %d already exists", errs.ErrConflict, t.UserID)
+		}
+	}
+	t.ID = f.nextID
+	f.nextID++
+	f.rows = append(f.rows, t)
+	return nil
+}
+
+func (f *fakeTechnicianRepo) UpdateTechnician(_ context.Context, t *mechops.Technician) error {
+	for i, row := range f.rows {
+		if row.ID == t.ID {
+			f.rows[i] = t
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: technician", errs.ErrNotFound)
+}
+
+func (f *fakeTechnicianRepo) GetTechnician(_ context.Context, id uint64) (*mechops.Technician, error) {
+	for _, row := range f.rows {
+		if row.ID == id && row.DeleteMarker == 0 {
+			return row, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: technician", errs.ErrNotFound)
+}
+
+func (f *fakeTechnicianRepo) GetTechnicianByUser(_ context.Context, userID uint64) (*mechops.Technician, error) {
+	for _, row := range f.rows {
+		if row.UserID == userID && row.DeleteMarker == 0 {
+			return row, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: technician", errs.ErrNotFound)
+}
+
+// technicianRowOf 把一行档案 + 它的驻地站点拼成 TechnicianRow（等价于 store
+// 的 JOIN）。
+func (f *fakeTechnicianRepo) technicianRowOf(t *mechops.Technician) TechnicianRow {
+	row := TechnicianRow{
+		ID: t.ID, UserID: t.UserID, Name: t.Name, TeamCode: t.TeamCode,
+		HomeSiteID: t.HomeSiteID, SkillsJSON: t.SkillsJSON, OnDuty: t.OnDuty,
+		OnDutyUpdatedAt: t.OnDutyUpdatedAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
+	}
+	if site, ok := f.sites[t.HomeSiteID]; ok && site != nil {
+		row.HomeSiteCode = site.SiteCode
+		row.SectionCode = site.SectionCode
+		row.Dom = site.Dom
+	}
+	return row
+}
+
+func (f *fakeTechnicianRepo) ListTechnicians(_ context.Context, q TechnicianQuery) ([]TechnicianRow, int64, error) {
+	out := make([]TechnicianRow, 0, len(f.rows))
+	for _, t := range f.rows {
+		if t.DeleteMarker != 0 {
+			continue
+		}
+		row := f.technicianRowOf(t)
+		if q.SectionCode != "" && row.SectionCode != q.SectionCode {
+			continue
+		}
+		if q.TeamCode != "" && row.TeamCode != q.TeamCode {
+			continue
+		}
+		if q.OnDuty != nil && row.OnDuty != *q.OnDuty {
+			continue
+		}
+		if len(q.Domains) > 0 && !containsString(q.Domains, row.Dom) {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out, int64(len(out)), nil
+}
+
+func (f *fakeTechnicianRepo) ListDispatchCandidates(_ context.Context, q DispatchCandidateQuery) ([]TechnicianRow, int64, error) {
+	sectionTotal := 0
+	out := make([]TechnicianRow, 0, len(f.rows))
+	for _, t := range f.rows {
+		if t.DeleteMarker != 0 {
+			continue
+		}
+		row := f.technicianRowOf(t)
+		if row.SectionCode != q.SectionCode {
+			continue
+		}
+		if q.Dom != "" && row.Dom != q.Dom {
+			continue
+		}
+		if q.Dom == "" && len(q.Domains) > 0 && !containsString(q.Domains, row.Dom) {
+			continue
+		}
+		sectionTotal++
+		// 硬过滤：on_duty=false 的人**不进返回值**（验收原文），但仍计入
+		// sectionTotal（"有人，只是没人上班"）。
+		if !row.OnDuty {
+			continue
+		}
+		out = append(out, row)
+	}
+	return out, int64(sectionTotal), nil
+}
+
+func (f *fakeTechnicianRepo) InFlightCounts(_ context.Context, userIDs []uint64) (map[uint64]int, error) {
+	out := make(map[uint64]int, len(userIDs))
+	for _, id := range userIDs {
+		if n, ok := f.inFlight[id]; ok {
+			out[id] = n
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeTechnicianRepo) TouchOnDuty(_ context.Context, userID uint64, at time.Time) error {
+	f.touched = append(f.touched, userID)
+	for _, row := range f.rows {
+		if row.UserID == userID {
+			row.OnDutyUpdatedAt = &at
+		}
+	}
+	return nil
+}
+
+// fakeUserDirectory 是三态目录替身（正常 / 报错 / nil 由"不装配端口"表达）。
+//
+// 三个旋钮分开是刻意的：`statuses == nil` 与 `err != nil` 在用例里走的是**两条
+// 不同的分支**（未装配不记日志、报错要 Warn），合并成一个旋钮就测不出来了。
+type fakeUserDirectory struct {
+	statuses map[uint64]string
+	err      error
+	calls    int
+}
+
+func (f *fakeUserDirectory) Statuses(_ context.Context) (map[uint64]string, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.statuses, nil
+}
+
+// SiteParentIndex 复刻 store 的三列投影（T-32 的 LCA 距离要用它）。
+//
+// 只读 f.sites，不按 domains 过滤时也照实返回全部：测试里的域过滤由
+// ListTechnicians 的 Domains 谓词覆盖，这里保持"树是完整的"。
+func (f *fakeSiteRepo) SiteParentIndex(_ context.Context, _ []string) ([]SiteParentRow, error) {
+	out := make([]SiteParentRow, 0, len(f.sites))
+	for _, s := range f.sites {
+		out = append(out, SiteParentRow{ID: s.ID, ParentID: s.ParentID, SiteCode: s.SiteCode})
+	}
+	return out, nil
+}

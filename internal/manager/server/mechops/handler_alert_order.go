@@ -710,6 +710,132 @@ func (h *Handler) orderCostSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// getOrderCost 是 GET /v1/mechops/orders/{id}/cost（T-32 补齐的读面）。
+//
+// **薄端点**：返回的对象与 `GET /orders/{id}` 响应里 `cost` 段**逐字段相同**
+// （同一个 biz 用例、同一份派生），不新增任何计算逻辑。存在的理由是任务书 §7.2
+// 列了这一条，而 T-30 只实现了 `PATCH` 与 `GET /orders/cost-summary`。
+//
+// 为什么不给独立的分页/窗口参数：成本的四列输入与两列费率快照都在工单行上，
+// 这张单的成本就是那一个数 —— 加窗口只会让人以为它和 cost-summary 是同一件事。
+func (h *Handler) getOrderCost(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().GetOrderCost(r.Context(), sc, id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// assignCandidates 是 GET /v1/mechops/orders/{id}/assign-candidates（T-32）。
+//
+// 参数：
+//
+//	limit  1..20，默认 5。**>20 直接 400**，不静默截到 20
+//	       （静默截断会让"我要 50 个"变成一个看起来正常的 5）。
+//
+// 响应七段：items / total（**截断前**的候选数）/ reason / directory_available /
+// excluded_inactive / target。
+//
+// 三条给前端的消费规则（不要按状态码统一处理，这里根本没有错误状态）：
+//
+//	items 为空 + reason  → 200 的正常状态，不是 404/409：
+//	                       no_technicians（本路段没人，去登记）
+//	                       no_on_duty     （有人但当班 0，去点上班或改派）
+//	                       no_active_account（当班的人账号都停了，去 IAM 处理）
+//	directory_available=false → 本次**没有**做停用账号过滤（依据缺失）；
+//	                       要提示"名单可能包含已停用账号"，不要当成"全员已停用"。
+//	skills_unregistered / skills_invalid 逐行 → 技能分是中性 50，排序由位置+负荷
+//	                       决定；面板必须把这件事说出来，否则读者以为那是技能排序。
+func (h *Handler) assignCandidates(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	limit := biz.DispatchDefaultLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		v, perr := strconv.Atoi(raw)
+		if perr != nil || v < 1 {
+			writeErr(w, r, invalidErr("limit must be an integer between 1 and 20"))
+			return
+		}
+		if v > biz.DispatchMaxLimit {
+			// 明确拒绝而不是悄悄截断：截断会让调用方以为看全了。
+			writeErr(w, r, invalidErr("limit must be at most 20"))
+			return
+		}
+		limit = v
+	}
+	out, err := h.svc.Domain().DispatchCandidates(r.Context(), sc, id, limit)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// assignOrder 是 POST /v1/mechops/orders/{id}/assign（T-32 代派）。
+//
+// 请求体：
+//
+//	{"user_id": 1007, "note": "张工在 3 号隧道附近"}
+//
+// **注意请求里带的是平台用户 ID（= technician.user_id），不是技术员表的自增
+// 主键**：工单的 assignee_id 与 F 的行级隔离都靠这个域，客户端不该知道内部 id。
+//
+// 四种拒绝，前端要能分开处理：
+//
+//	403 `mechops.forbidden`                     F 派给别人（只能自领）
+//	404 `mechops.technician_not_found`          该 user_id 没有技术员档案
+//	409 `mechops.dispatch_cross_section`        技术员不在本路段，details 带两侧
+//	409 `mechops.dispatch_not_allowed`          状态不是 pending / assigned
+//	    （processing 及之后：人已经在干了，改派等于抢活）
+//
+// 首派与改派的事件都是 `assigned`（既有 11 类之一，不扩闭集）：
+// 首派 from=pending，改派 from==to==assigned（与 note / action / part_issued 同形）。
+func (h *Handler) assignOrder(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		UserID uint64 `json:"user_id"`
+		Note   string `json:"note"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	if in.UserID == 0 {
+		writeErr(w, r, invalidErr("user_id is required"))
+		return
+	}
+	out, err := h.svc.Domain().AssignOrder(r.Context(), sc, id, in.UserID, in.Note)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	// 留痕两条：工单事件（永久、在事件链里，带 mode/previous_assignee_id）与
+	// 这条审计行（跨模块可查）。派单是"谁把活交给了谁"，两条都要。
+	assignee := uint64(0)
+	if out != nil && out.Order != nil && out.Order.AssigneeID != nil {
+		assignee = *out.Order.AssigneeID
+	}
+	auditSuccess(r, auditmodel.ActionMechopsOrderTransition, strconv.FormatUint(id, 10), orderNo(out),
+		map[string]any{"assign_user_id": in.UserID, "assignee_id": assignee, "note": in.Note})
+	writeJSON(w, http.StatusOK, out)
+}
+
 // transitionOrder 是 POST /v1/mechops/orders/{id}/events。
 //
 // ⚠️ **T-30 起合法边集变宽了**（对 HLD 7.4 的登记偏离）：`pending→escalated`
