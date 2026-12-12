@@ -47,6 +47,14 @@ fi
 # shellcheck source=pcap-parser-auth.sh
 source "$PCAP_PARSER_AUTH_LIB"
 
+CONTAINER_RUNTIME_LIB="$SCRIPT_DIR/container-runtime.sh"
+if [[ ! -r "$CONTAINER_RUNTIME_LIB" ]]; then
+    log_error "install package is missing container-runtime.sh"
+    exit 1
+fi
+# shellcheck source=container-runtime.sh
+source "$CONTAINER_RUNTIME_LIB"
+
 generate_self_signed_tls_cert() {
     local cert_dir="$1"
     local cert_file="$cert_dir/tls.crt"
@@ -92,25 +100,8 @@ EOF
     chmod 644 "$cert_file"
 }
 
-docker_supports_host_gateway() {
-    local version major minor
-    version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)
-    version=${version%%-*}
-    version=${version%%+*}
-    IFS=. read -r major minor _ <<<"$version"
-
-    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
-    (( major > 20 || (major == 20 && minor >= 10) ))
-}
-
-detect_docker_bridge_gateway() {
-    local gateway
-    gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null | head -n 1 || true)
-    if [[ -z "$gateway" ]] && command -v ip >/dev/null 2>&1; then
-        gateway=$(ip -4 addr show docker0 2>/dev/null | sed -n -E 's/.*inet ([0-9.]+)\/.*/\1/p' | head -n 1 || true)
-    fi
-    printf '%s' "$gateway"
-}
+docker_supports_host_gateway() { ongrid_supports_host_gateway; }
+detect_docker_bridge_gateway() { ongrid_detect_bridge_gateway; }
 
 set_env_value() {
     local key="$1" value="$2" esc
@@ -166,13 +157,13 @@ ensure_host_gateway_env() {
 
     gateway=$(detect_docker_bridge_gateway)
     if [[ -z "$gateway" ]]; then
-        log_error "docker daemon does not support host-gateway and docker bridge gateway could not be detected"
-        log_error "set ONGRID_HOST_GATEWAY=<docker0 gateway IP> in ${ENV_FILE}, then re-run sudo ./install.sh"
+        log_error "${CONTAINER_ENGINE:-container} does not support host-gateway and bridge gateway could not be detected"
+        log_error "set ONGRID_HOST_GATEWAY=<bridge gateway IP> in ${ENV_FILE}, then re-run sudo ./install.sh"
         return 1
     fi
 
     set_env_value ONGRID_HOST_GATEWAY "$gateway"
-    log_warn "docker daemon does not support host-gateway; using ONGRID_HOST_GATEWAY=${gateway}"
+    log_warn "${CONTAINER_ENGINE:-container} does not support host-gateway; using ONGRID_HOST_GATEWAY=${gateway}"
 }
 
 on_error() {
@@ -273,7 +264,7 @@ Usage: sudo ./install.sh [OPTIONS]
 
 Options:
   --profile monitoring   Also start Prometheus
-                         (docker compose --profile monitoring).
+                         (ongrid_compose --profile monitoring).
   --no-seed              Skip the admin-bootstrap user notice.
   --force                Reinstall on top of existing
                          (preserves .env / data volume).
@@ -307,85 +298,8 @@ fi
 # ---------- preflight ----------
 log_info "preflight checks"
 
-# Detect distro family from /etc/os-release. ID + ID_LIKE between them cover
-# Ubuntu/Debian, RHEL/Rocky/Alma/CentOS/Fedora, Arch, openSUSE, Alpine, etc.
-# Falls back to "unknown" if /etc/os-release is missing.
-detect_distro_family() {
-    local id="" id_like=""
-    if [[ -r /etc/os-release ]]; then
-        # shellcheck disable=SC1091
-        id=$(. /etc/os-release && printf '%s' "${ID:-}")
-        id_like=$(. /etc/os-release && printf '%s' "${ID_LIKE:-}")
-    fi
-    local probe="${id} ${id_like}"
-    case " ${probe} " in
-        *" debian "*|*" ubuntu "*)             echo "debian"; return ;;
-        *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*) echo "rhel"; return ;;
-    esac
-    echo "unknown"
-}
-
-# Try Docker's official convenience script first — it ships docker-ce AND the
-# compose v2 plugin in one shot. CN networks frequently can't reach
-# get.docker.com, so we fall back to the distro packages when that fails.
-auto_install_docker() {
-    local family
-    family=$(detect_distro_family)
-    log_info "attempting docker auto-install (distro family: ${family})"
-
-    # --- attempt 1: Docker's convenience script (universal) ---
-    if curl -sSf --max-time 5 -o /dev/null https://get.docker.com 2>/dev/null; then
-        log_info "fetching https://get.docker.com | sh"
-        if curl -fsSL https://get.docker.com | sh; then
-            return 0
-        fi
-        log_warn "get.docker.com installer failed; trying distro packages"
-    else
-        log_warn "get.docker.com unreachable (CN network?); falling back to distro packages"
-    fi
-
-    # --- attempt 2: distro package manager ---
-    case "$family" in
-        debian)
-            # docker.io + docker-compose-v2 are in Ubuntu 22.04+ universe and
-            # Debian 12 main. Older Ubuntu (20.04) won't have the v2 plugin
-            # via apt; the post-check below will catch that.
-            DEBIAN_FRONTEND=noninteractive apt-get update -y || true
-            DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 || \
-                DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-plugin || true
-            ;;
-        rhel)
-            dnf install -y docker docker-compose-plugin || \
-                yum install -y docker docker-compose-plugin || true
-            ;;
-        *)
-            log_error "unsupported distro family for auto-install: ${family}"
-            log_error "install docker manually, then re-run: https://docs.docker.com/engine/install/"
-            return 1
-            ;;
-    esac
-
-    # Enable + start docker. Best-effort: a fresh container/VM without
-    # systemd (e.g. WSL1) will fail here and the user will see the next
-    # check trip.
-    systemctl enable --now docker 2>/dev/null || true
-    return 0
-}
-
-if ! command -v docker >/dev/null 2>&1; then
-    log_warn "docker CLI not found; attempting auto-install"
-    auto_install_docker || true
-    if ! command -v docker >/dev/null 2>&1; then
-        log_error "docker auto-install failed; install docker >= 24 manually and re-run"
-        log_error "manual install guide: https://docs.docker.com/engine/install/"
-        exit 1
-    fi
-    log_info "docker installed: $(docker --version 2>/dev/null || true)"
-fi
-
-docker info >/dev/null 2>&1 || { log_error "docker daemon not reachable (permission or not running)"; exit 1; }
-
-docker compose version >/dev/null 2>&1 || { log_error "docker compose v2 not found (need the 'docker compose' subcommand)"; exit 1; }
+# Prefer Podman (CONTAINER_ENGINE=podman); fall back to Docker when needed.
+ongrid_init_container_runtime 1 || exit 1
 
 # ---------- install dir ----------
 INSTALL_DIR="${ONGRID_INSTALL_DIR:-/opt/ongrid}"
@@ -565,7 +479,7 @@ for v in \
     ongrid_loki_data loki_data \
     ongrid_tempo_data tempo_data \
     ongrid_qdrant_data qdrant_data; do
-    if docker volume inspect "$v" >/dev/null 2>&1; then
+    if "$CONTAINER_CLI" volume inspect "$v" >/dev/null 2>&1; then
         LEGACY_VOLS+=("$v")
     fi
 done
@@ -600,7 +514,7 @@ ongrid_prepare_pcap_parser_auth "$ONGRID_DATA_DIR" || {
     exit 1
 }
 
-# Export so the docker compose subprocess inherits — compose substitutes
+# Export so the ongrid_compose subprocess inherits — compose substitutes
 # ${ONGRID_DATA_DIR:-...} into the bind paths at up time.
 export ONGRID_DATA_DIR ONGRID_LOG_DIR
 
@@ -829,7 +743,7 @@ fi
 log_info "validating and pulling runtime images from CNB"
 if ! RUNTIME_IMAGES=$(
     cd "$INSTALL_DIR"
-    docker compose "${COMPOSE_ARGS[@]}" config --images | sort -u
+    ongrid_compose "${COMPOSE_ARGS[@]}" config --images | sort -u
 ); then
     log_error "docker-compose configuration is invalid; no containers were started"
     exit 1
@@ -837,7 +751,7 @@ fi
 while IFS= read -r image; do
     [[ -n "$image" ]] || continue
     log_info "pulling $image"
-    if ! docker pull "$image"; then
+    if ! "$CONTAINER_CLI" pull "$image"; then
         log_error "required runtime image is unavailable: $image"
         log_error "fix access to docker.cnb.cool and re-run sudo ./install.sh"
         exit 1
@@ -850,10 +764,10 @@ done <<<"$RUNTIME_IMAGES"
 # through the other-permission bits.
 ongrid_normalize_shared_asset_modes "$INSTALL_DIR"
 
-log_info "starting stack: docker compose ${COMPOSE_ARGS[*]} up -d"
+log_info "starting stack: ongrid_compose ${COMPOSE_ARGS[*]} up -d"
 (
     cd "$INSTALL_DIR"
-    docker compose "${COMPOSE_ARGS[@]}" up -d
+    ongrid_compose "${COMPOSE_ARGS[@]}" up -d
 )
 
 # A running container keeps its bind mount attached to the old directory inode
@@ -863,7 +777,7 @@ if [[ $EDGE_RECREATE_REQUIRED -eq 1 ]]; then
     log_info "recreating Manager, nginx and Collector to activate replaced assets"
     (
         cd "$INSTALL_DIR"
-        docker compose "${COMPOSE_ARGS[@]}" up -d --no-deps --force-recreate ongrid nginx profiles-gateway
+        ongrid_compose "${COMPOSE_ARGS[@]}" up -d --no-deps --force-recreate ongrid nginx profiles-gateway
     )
 fi
 
@@ -884,8 +798,8 @@ done
 printf '\n'
 if [[ $HEALTH_OK -eq 0 ]]; then
     log_warn "ongrid did not become healthy within 60s"
-    log_warn "check logs: docker compose -f $INSTALL_DIR/docker-compose.yml logs ongrid"
-    log_warn "             docker compose -f $INSTALL_DIR/docker-compose.yml logs nginx"
+    log_warn "check logs: ${CONTAINER_CLI} compose -f $INSTALL_DIR/docker-compose.yml logs ongrid"
+    log_warn "             ${CONTAINER_CLI} compose -f $INSTALL_DIR/docker-compose.yml logs nginx"
 fi
 
 # Re-installation keeps the previous Edge directory until every hard-failing
@@ -939,7 +853,7 @@ fi
 echo ""
 echo "${C_YELLOW}TLS:${C_RESET} self-signed cert in ${INSTALL_DIR}/certs/ — browsers will warn"
 echo "      on first visit. Replace tls.crt + tls.key with a real cert and"
-echo "      'docker compose -f ${INSTALL_DIR}/docker-compose.yml restart nginx'."
+echo "      '${CONTAINER_CLI} compose -f ${INSTALL_DIR}/docker-compose.yml restart nginx'."
 echo ""
 
 if [[ $NO_SEED -eq 0 ]]; then
@@ -959,7 +873,7 @@ fi
 
 echo "${C_BOLD}Next steps:${C_RESET}"
 echo "  1. Service management:"
-echo "       sudo docker compose -f $INSTALL_DIR/docker-compose.yml logs -f ongrid"
-echo "       sudo docker compose -f $INSTALL_DIR/docker-compose.yml restart ongrid"
+echo "       sudo ${CONTAINER_CLI} compose -f $INSTALL_DIR/docker-compose.yml logs -f ongrid"
+echo "       sudo ${CONTAINER_CLI} compose -f $INSTALL_DIR/docker-compose.yml restart ongrid"
 echo ""
 echo "${C_BOLD}${C_CYAN}===============================================================${C_RESET}"

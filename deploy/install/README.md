@@ -5,14 +5,16 @@
 ## 要求
 
 - Linux amd64 / arm64（Ubuntu 22.04+ / Debian 12+ / CentOS Stream 9 / Rocky 9 均可）。
-- Docker >= 24.0；Docker Compose v2（即 `docker compose` 子命令，不是旧版 `docker-compose`）。
+- **Podman 4.1+**（推荐，本分支默认）或 Docker >= 24.0；需要 `podman compose` / `podman-compose` 或 `docker compose` v2。
 - 至少 2 GB 内存、10 GB 可用磁盘。
 - 以 root 身份或具备 sudo 权限的用户执行脚本。
 - 可访问 `docker.cnb.cool` 和 `cnb.cool`；所有容器运行镜像从 CNB 制品库拉取，Edge 安装制品从 CNB Release 附件直链下载。发布包不携带容器镜像、Manager 原生二进制或大型 Edge 二进制。
 
+详见仓库根目录 [PODMAN.md](../../PODMAN.md)。
+
 ## 安装形态
 
-Manager 仅支持 Docker Compose 部署。`install.sh` 拉取版本锁定的容器镜像并启动完整服务栈；`uninstall.sh` 只管理该 Compose 部署。Edge 仍按设备安装流程在目标 Linux 主机上作为 systemd 服务运行。
+Manager 通过 Compose 部署（**优先 Podman**，可用 `CONTAINER_ENGINE=docker` 回退）。`install.sh` 拉取版本锁定的容器镜像并启动完整服务栈；`uninstall.sh` 只管理该 Compose 部署。Edge 仍按设备安装流程在目标 Linux 主机上作为 systemd 服务运行。
 
 ## 安装
 

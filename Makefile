@@ -6,6 +6,8 @@ BIN_DIR     := bin
 VERSION     := $(shell cat VERSION 2>/dev/null || git describe --tags --always --dirty 2>/dev/null || echo v0.0.0-dev)
 LDFLAGS     := -X main.version=$(VERSION)
 GO_BUILD    := go build -trimpath -ldflags '$(LDFLAGS)'
+# Prefer Podman when present. Override: make CONTAINER_CLI=docker ...
+CONTAINER_CLI ?= $(shell command -v podman >/dev/null 2>&1 && echo podman || echo docker)
 
 # Release/packaging paths
 ifneq ($(filter command line environment,$(origin PLATFORM)),)
@@ -213,10 +215,10 @@ ONGRID_BUILD_CONTEXT ?= .
 docker: docker-ongrid docker-ongrid-edge ## 构建全部镜像
 
 docker-ongrid: ## 构建 ongrid 镜像
-	docker build --build-arg VERSION=$(VERSION) -t ongrid:$(VERSION) -f "$(ONGRID_DOCKERFILE)" "$(ONGRID_BUILD_CONTEXT)"
+	$(CONTAINER_CLI) build --build-arg VERSION=$(VERSION) -t ongrid:$(VERSION) -f "$(ONGRID_DOCKERFILE)" "$(ONGRID_BUILD_CONTEXT)"
 
 docker-ongrid-edge: ## 构建 ongrid-edge 镜像
-	docker build \
+	$(CONTAINER_CLI) build \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg NODE_EXPORTER_VERSION=$(NODE_EXPORTER_VERSION) \
 		--build-arg PROCESS_EXPORTER_VERSION=$(PROCESS_EXPORTER_VERSION) \
@@ -230,15 +232,15 @@ docker-ongrid-edge: ## 构建 ongrid-edge 镜像
 # compose
 # ----------------------------------------------------------------------------
 
-COMPOSE ?= docker compose
+COMPOSE ?= $(CONTAINER_CLI) compose
 COMPOSE_ARGS ?= -f deploy/docker-compose.yml
 COMPOSE_SERVICES ?=
 
 .PHONY: compose-up compose-down
-compose-up: ## 本地 docker compose 启动
+compose-up: ## 本地 compose 启动（优先 podman，可回退 docker）
 	$(COMPOSE) $(COMPOSE_ARGS) up -d $(COMPOSE_SERVICES)
 
-compose-down: ## 本地 docker compose 停止
+compose-down: ## 本地 compose 停止
 	$(COMPOSE) $(COMPOSE_ARGS) down
 
 # ----------------------------------------------------------------------------

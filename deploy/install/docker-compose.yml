@@ -368,12 +368,11 @@ services:
       - --web.route-prefix=/prometheus/
     # Phase-A unblock for missing host metrics: let prometheus.yml's
     # node-exporter-host job reach the host's node_exporter on Linux too.
-    # `${ONGRID_HOST_GATEWAY:-host-gateway}` uses Docker's special value on
-    # modern engines; install.sh / upgrade.sh backfill a bridge IP on older
-    # engines that reject the special value. Phase-B (edge metrics plugin tunnel-RPC push)
-    # will eventually obviate this static job, but the entry stays
-    # harmless when no node_exporter is listening (Prom marks the target
-    # DOWN and continues).
+    # `${ONGRID_HOST_GATEWAY:-host-gateway}` works on modern Docker and
+    # Podman 4+. install.sh / upgrade.sh backfill a bridge IP (docker0 /
+    # podman0) when the engine rejects the special value. Phase-B (edge
+    # metrics plugin tunnel-RPC push) will eventually obviate this static
+    # job; the entry stays harmless when no node_exporter is listening.
     extra_hosts:
       - "host.docker.internal:${ONGRID_HOST_GATEWAY:-host-gateway}"
     volumes:

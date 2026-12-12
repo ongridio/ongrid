@@ -16,6 +16,14 @@ log_info()  { printf '%s[INFO]%s %s\n'  "$C_GREEN"  "$C_RESET" "$*"; }
 log_warn()  { printf '%s[WARN]%s %s\n'  "$C_YELLOW" "$C_RESET" "$*"; }
 log_error() { printf '%s[ERROR]%s %s\n' "$C_RED"    "$C_RESET" "$*" >&2; }
 
+CONTAINER_RUNTIME_LIB="$SCRIPT_DIR/container-runtime.sh"
+if [[ ! -r "$CONTAINER_RUNTIME_LIB" ]]; then
+    log_error "uninstall package is missing container-runtime.sh"
+    exit 1
+fi
+# shellcheck source=container-runtime.sh
+source "$CONTAINER_RUNTIME_LIB"
+
 trap 'log_error "uninstall failed at line $LINENO"' ERR
 
 PURGE=0
@@ -59,6 +67,8 @@ INSTALL_DIR="${ONGRID_INSTALL_DIR:-/opt/ongrid}"
 COMPOSE_FILE="$INSTALL_DIR/docker-compose.yml"
 ENV_FILE="$INSTALL_DIR/.env"
 
+ongrid_init_container_runtime 0 || exit 1
+
 if [[ ! -f "$COMPOSE_FILE" ]]; then
     log_warn "no compose file at $COMPOSE_FILE; nothing to stop"
 else
@@ -67,9 +77,9 @@ else
         cd "$INSTALL_DIR"
         # No explicit -f so docker-compose.override.yml (if present) loads too.
         if [[ -f "$ENV_FILE" ]]; then
-            docker compose --env-file .env down || true
+            ongrid_compose --env-file .env down || true
         else
-            docker compose down || true
+            ongrid_compose down || true
         fi
     )
 fi
@@ -99,7 +109,7 @@ elif [[ -f "$ENV_FILE" ]]; then
 fi
 
 log_info "removing named volumes"
-docker volume rm ongrid_mysql_data ongrid_logs 2>/dev/null || true
+"$CONTAINER_CLI" volume rm ongrid_mysql_data ongrid_logs 2>/dev/null || true
 
 # /var/lib/ongrid is the bind-mount root used by ADR-026 (mysql /
 # prometheus / loki / tempo / grafana / qdrant data dirs live here).

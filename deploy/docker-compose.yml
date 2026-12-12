@@ -256,10 +256,10 @@ services:
       - --web.external-url=/prometheus/
       - --web.route-prefix=/prometheus/
     # Phase-A unblock: let the prometheus.yml `node-exporter-host` job
-    # resolve `host.docker.internal` on Linux too. Docker Desktop already
-    # provides this name; on Linux the docker-engine resolves the special
-    # value `host-gateway` to the docker0 bridge address. Set
-    # ONGRID_HOST_GATEWAY to the docker bridge IP on older engines.
+    # resolve `host.docker.internal` on Linux too. Docker Desktop / Podman
+    # Machine already provide host aliases; engines resolve `host-gateway`
+    # to the bridge address (docker0 / podman0). Set ONGRID_HOST_GATEWAY
+    # to the bridge IP on older engines that reject the special value.
     extra_hosts:
       - "host.docker.internal:${ONGRID_HOST_GATEWAY:-host-gateway}"
     ports:

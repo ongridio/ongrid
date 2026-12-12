@@ -54,6 +54,14 @@ fi
 # shellcheck source=pcap-parser-auth.sh
 source "$PCAP_PARSER_AUTH_LIB"
 
+CONTAINER_RUNTIME_LIB="$SCRIPT_DIR/container-runtime.sh"
+if [[ ! -r "$CONTAINER_RUNTIME_LIB" ]]; then
+    log_error "upgrade package is missing container-runtime.sh"
+    exit 1
+fi
+# shellcheck source=container-runtime.sh
+source "$CONTAINER_RUNTIME_LIB"
+
 generate_self_signed_tls_cert() {
     local cert_dir="$1"
     local cert_file="$cert_dir/tls.crt"
@@ -99,25 +107,8 @@ EOF
     chmod 644 "$cert_file"
 }
 
-docker_supports_host_gateway() {
-    local version major minor
-    version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)
-    version=${version%%-*}
-    version=${version%%+*}
-    IFS=. read -r major minor _ <<<"$version"
-
-    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
-    (( major > 20 || (major == 20 && minor >= 10) ))
-}
-
-detect_docker_bridge_gateway() {
-    local gateway
-    gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null | head -n 1 || true)
-    if [[ -z "$gateway" ]] && command -v ip >/dev/null 2>&1; then
-        gateway=$(ip -4 addr show docker0 2>/dev/null | sed -n -E 's/.*inet ([0-9.]+)\/.*/\1/p' | head -n 1 || true)
-    fi
-    printf '%s' "$gateway"
-}
+docker_supports_host_gateway() { ongrid_supports_host_gateway; }
+detect_docker_bridge_gateway() { ongrid_detect_bridge_gateway; }
 
 set_env_value() {
     local key="$1" value="$2" esc
@@ -197,13 +188,13 @@ ensure_host_gateway_env() {
 
     gateway=$(detect_docker_bridge_gateway)
     if [[ -z "$gateway" ]]; then
-        log_error "docker daemon does not support host-gateway and docker bridge gateway could not be detected"
+        log_error "${CONTAINER_ENGINE:-container} does not support host-gateway and bridge gateway could not be detected"
         log_error "set ONGRID_HOST_GATEWAY=<docker0 gateway IP> in ${ENV_FILE}, then re-run sudo ./upgrade.sh"
         return 1
     fi
 
     set_env_value ONGRID_HOST_GATEWAY "$gateway"
-    log_warn "docker daemon does not support host-gateway; using ONGRID_HOST_GATEWAY=${gateway}"
+    log_warn "${CONTAINER_ENGINE:-container} does not support host-gateway; using ONGRID_HOST_GATEWAY=${gateway}"
 }
 
 preflight_runtime_images() {
@@ -221,7 +212,7 @@ preflight_runtime_images() {
     grafana_password=$(grep -E '^GRAFANA_ADMIN_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)
     : "${grafana_password:=preflight-only}"
     if ! images=$(ONGRID_VERSION="$NEW_VERSION" GRAFANA_ADMIN_PASSWORD="$grafana_password" \
-        docker compose "${compose_args[@]}" --env-file "$ENV_FILE" config --images | sort -u); then
+        ongrid_compose "${compose_args[@]}" --env-file "$ENV_FILE" config --images | sort -u); then
         log_error "new docker-compose.yml is invalid with the existing .env"
         return 1
     fi
@@ -229,7 +220,7 @@ preflight_runtime_images() {
     while IFS= read -r image; do
         [[ -n "$image" ]] || continue
         log_info "pulling required runtime image before stopping the old stack: $image"
-        if ! docker pull "$image"; then
+        if ! "$CONTAINER_CLI" pull "$image"; then
             log_error "required runtime image is unavailable: $image"
             log_error "the existing stack was not stopped; fix registry access and retry"
             return 1
@@ -358,9 +349,7 @@ if [[ $EUID -ne 0 ]]; then
     exec sudo -E bash "$0" "${UPGRADE_ARGS[@]}"
 fi
 
-command -v docker >/dev/null 2>&1 || { log_error "docker CLI not found"; exit 1; }
-docker info >/dev/null 2>&1 || { log_error "docker daemon not reachable"; exit 1; }
-docker compose version >/dev/null 2>&1 || { log_error "docker compose v2 required"; exit 1; }
+ongrid_init_container_runtime 0 || exit 1
 
 INSTALL_DIR="${ONGRID_INSTALL_DIR:-/opt/ongrid}"
 ENV_FILE="$INSTALL_DIR/.env"
@@ -447,7 +436,7 @@ fi
 # (default = install-dir basename, i.e. "ongrid" → real volume names look
 # like ongrid_qdrant_data). The pre-v0.7.45 compose declared bare names
 # (qdrant_data) which compose then prefixed; older installs that started
-# with `docker compose` at /opt/ongrid/ end up with ongrid_<name>_data.
+# with `ongrid_compose` at /opt/ongrid/ end up with ongrid_<name>_data.
 # We list both forms — first hit wins per dst. The 2026-05-19 test-env
 # migration lost 521MB of mysql + 121MB of qdrant (knowledge base) +
 # 547MB of prometheus TSDB because v0.7.45's upgrade.sh only looked at
@@ -471,7 +460,7 @@ declare -A LEGACY_VOL_TO_DST=(
 )
 LEGACY_FOUND=()
 for v in "${!LEGACY_VOL_TO_DST[@]}"; do
-    if docker volume inspect "$v" >/dev/null 2>&1; then
+    if "$CONTAINER_CLI" volume inspect "$v" >/dev/null 2>&1; then
         LEGACY_FOUND+=("$v")
     fi
 done
@@ -495,7 +484,7 @@ fi
 log_info "stopping stack"
 if ! (
     cd "$INSTALL_DIR"
-    docker compose --env-file .env down
+    ongrid_compose --env-file .env down
 ); then
     log_error "failed to stop the existing stack"
     if ! ongrid_restore_existing_stack "$INSTALL_DIR"; then
@@ -528,7 +517,7 @@ if (( ${#LEGACY_FOUND[@]} > 0 )); then
         declare -A SRC_BY_DST=()
         for v in "${LEGACY_FOUND[@]}"; do
             d="${LEGACY_VOL_TO_DST[$v]}"
-            sz=$(docker run --rm --user 0 --entrypoint sh \
+            sz=$("$CONTAINER_CLI" run --rm --user 0 --entrypoint sh \
                 -v "$v":/d:ro "$MIGRATION_HELPER_IMAGE" \
                 -c 'du -sb /d' 2>/dev/null | cut -f1)
             sz=${sz:-0}
@@ -547,12 +536,12 @@ if (( ${#LEGACY_FOUND[@]} > 0 )); then
                 log_warn "  $dst already populated; skipping ($v left intact for operator review)"
                 continue
             fi
-            docker run --rm --user 0 --entrypoint sh \
+            "$CONTAINER_CLI" run --rm --user 0 --entrypoint sh \
                 -v "$v":/src:ro \
                 -v "$dst":/dst \
                 "$MIGRATION_HELPER_IMAGE" -c 'cp -a /src/. /dst/'
         done
-        log_info "migration complete — legacy volumes preserved; remove with: docker volume rm ${LEGACY_FOUND[*]}"
+        log_info "migration complete — legacy volumes preserved; remove with: ${CONTAINER_CLI} volume rm ${LEGACY_FOUND[*]}"
     elif [[ -n "$NO_MIGRATE_VOLUMES" ]]; then
         log_warn "legacy volumes left as-is (--no-migrate-volumes): ${LEGACY_FOUND[*]}"
         log_warn "new stack will start with empty data; you MUST migrate manually before users see it"
@@ -699,7 +688,7 @@ ongrid_normalize_shared_asset_modes "$INSTALL_DIR"
 log_info "starting stack with new version"
 (
     cd "$INSTALL_DIR"
-    docker compose --env-file .env up -d
+    ongrid_compose --env-file .env up -d
 )
 
 # v0.7.20+: existing Grafana volumes from older installs predate
@@ -713,14 +702,14 @@ if [[ -n "$GRAFANA_PWD" ]]; then
     log_info "syncing Grafana admin password from .env"
     # Wait for Grafana sqlite to be ready (cli refuses while migrations run).
     for i in $(seq 1 20); do
-        if docker exec ongrid-grafana grafana cli admin reset-admin-password "$GRAFANA_PWD" >/dev/null 2>&1; then
+        if "$CONTAINER_CLI" exec ongrid-grafana grafana cli admin reset-admin-password "$GRAFANA_PWD" >/dev/null 2>&1; then
             log_info "Grafana admin password synced (took ~$((i*2))s)"
             break
         fi
         sleep 2
         if [[ $i -eq 20 ]]; then
             log_warn "could not sync Grafana admin password after 40s — bootstrap may fail; reset manually with:"
-            log_warn "  docker exec ongrid-grafana grafana cli admin reset-admin-password \"\$(grep ^GRAFANA_ADMIN_PASSWORD= $ENV_FILE | cut -d= -f2-)\""
+            log_warn "  ${CONTAINER_CLI} exec ongrid-grafana grafana cli admin reset-admin-password \"\$(grep ^GRAFANA_ADMIN_PASSWORD= $ENV_FILE | cut -d= -f2-)\""
         fi
     done
     # Manager's bootstrap goroutine runs ~10s after its own startup. Restart
@@ -748,13 +737,13 @@ done
 printf '\n'
 if [[ $HEALTH_OK -eq 0 ]]; then
     log_error "upgrade health check failed: ongrid did not become healthy within 90s"
-    log_error "check: docker compose -f $INSTALL_DIR/docker-compose.yml logs ongrid"
+    log_error "check: ongrid_compose -f $INSTALL_DIR/docker-compose.yml logs ongrid"
     if [[ -n "$EDGE_BACKUP_DIR" && -d "$EDGE_BACKUP_DIR/edge" ]]; then
         printf -v rollback_current '%q' "$INSTALL_DIR/edge"
         printf -v rollback_source '%q' "$EDGE_BACKUP_DIR/edge"
         printf -v rollback_install_dir '%q' "$INSTALL_DIR"
         log_warn "previous Edge assets retained at $EDGE_BACKUP_DIR"
-        log_warn "manual Edge rollback: rm -rf -- $rollback_current && mv -- $rollback_source $rollback_current && cd $rollback_install_dir && docker compose --env-file .env up -d --force-recreate ongrid nginx"
+        log_warn "manual Edge rollback: rm -rf -- $rollback_current && mv -- $rollback_source $rollback_current && cd $rollback_install_dir && ongrid_compose --env-file .env up -d --force-recreate ongrid nginx"
     fi
     # A health timeout needs operator diagnosis, so keep the previous Edge tree
     # available instead of letting the ERR trap perform a partial automatic

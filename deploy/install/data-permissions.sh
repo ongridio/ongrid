@@ -182,13 +182,13 @@ ongrid_restore_existing_stack() {
 
     printf '[WARN] attempting to restore the existing stack\n' >&2
     if (
-        cd "$install_dir" && docker compose --env-file .env up -d
+        cd "$install_dir" && ongrid_compose --env-file .env up -d
     ); then
         printf '[INFO] existing stack restore requested successfully\n'
         return 0
     fi
 
-    printf '[ERROR] failed to restore the existing stack; inspect docker compose status\n' >&2
+    printf '[ERROR] failed to restore the existing stack; inspect compose status\n' >&2
     return 1
 }
 
