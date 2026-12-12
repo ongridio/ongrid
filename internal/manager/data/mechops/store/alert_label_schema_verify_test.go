@@ -1,11 +1,11 @@
 package store
 
 // ---------------------------------------------------------------------------
-// QA 独立验证（T-21 / T-01）：mechops_alert_labels 落地与 28 表断言
+// QA 独立验证（T-21 / T-01）：mechops_alert_labels 落地与 30 表断言
 //
 // 这个文件刻意**不复用** migrate_test.go 的手写清单，而是从另一侧取证据：
 //
-//	① 表数量：allModels() == 28（T-32 之后），且与 SQLite 里真实存在的 mechops_* 表做
+//	① 表数量：allModels() == 30（T-34 之后），且与 SQLite 里真实存在的 mechops_* 表做
 //	   **双向集合比对** —— 少一张、多一张、建了却没登记都会红；
 //	② 列与可空性读 PRAGMA table_info：三列答案是 NOT NULL（+ 长度上限由 biz
 //	   的闭集校验兜住，SQLite 把 VARCHAR(16) 折成 TEXT，DDL 层断言不了长度）；
@@ -53,9 +53,9 @@ func labelColumns(t *testing.T, db *gorm.DB, table string) map[string]labelColum
 	return out
 }
 
-// TestAlertLabelTableIsRegisteredAndBuilt 覆盖 ①②：28/28 双向比对。
+// TestAlertLabelTableIsRegisteredAndBuilt 覆盖 ①②：30/30 双向比对。
 func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
-	// ① 模型列表里必须有它，且总数是 28（T-32 之后）。
+	// ① 模型列表里必须有它，且总数是 30（T-34 之后；它是第 27 张）。
 	declared := make([]string, 0, len(allModels()))
 	for _, m := range allModels() {
 		namer, ok := m.(tableNamer)
@@ -64,8 +64,8 @@ func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
 		}
 		declared = append(declared, namer.TableName())
 	}
-	if len(declared) != 28 {
-		t.Fatalf("allModels() = %d 项, want 28（T-21 加了第 27 张 mechops_alert_labels；T-32 加了第 28 张 mechops_technicians）", len(declared))
+	if len(declared) != 30 {
+		t.Fatalf("allModels() = %d 项, want 30（T-21 第 27 张 mechops_alert_labels；T-32 第 28 张 mechops_technicians；T-34 第 29/30 张巡检两张表）", len(declared))
 	}
 	found := false
 	for _, n := range declared {
@@ -77,14 +77,14 @@ func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
 		t.Fatalf("allModels() 里没有 mechops_alert_labels（当前清单：%v）", declared)
 	}
 
-	// ② 真实 schema 必须是 28 张，且集合与模型列表完全相等。
+	// ② 真实 schema 必须是 30 张，且集合与模型列表完全相等。
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	real := realMechopsTables(t, db)
-	if len(real) != 28 {
-		t.Fatalf("SQLite 实际 mechops_* 表 = %d 张, want 28（%v）", len(real), real)
+	if len(real) != 30 {
+		t.Fatalf("SQLite 实际 mechops_* 表 = %d 张, want 30（%v）", len(real), real)
 	}
 	declaredSet := declaredSetOf(declared)
 	realSet := map[string]struct{}{}

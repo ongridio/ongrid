@@ -1,6 +1,7 @@
 package store
 
-// T-21 告警标注的读写侧（mechops_alert_labels，第 27 张表；T-32 之后全库共 28 张）。
+// T-21 告警标注的读写侧（mechops_alert_labels，第 27 张表；T-32 之后是 28 张，
+// T-34 之后全库共 **30** 张）。
 //
 // 一个文件一个关注点：symptom.go 是"读症状聚合报表"，symptom_backfill.go 是
 // "写存量回填"，这里是"标注 CRUD + 标注率统计 + 评测集导出"。三件事互不

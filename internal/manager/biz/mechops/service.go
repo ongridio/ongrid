@@ -70,6 +70,12 @@ type TuningConfig struct {
 	// 部署的"时间压缩"旋钮，不是运维参数（沿用 S-12 对 ProjectionTick /
 	// EscalationTick 的做法）。
 	OrderSLATick time.Duration
+	// InspectionTick is how often RunInspectionLoop 的 Pass A/B 跑（T-34）。0 → 30s。
+	//
+	// 30s 而不是 60s：巡检的最小粒度是"每 5 分钟一次"这种班次级计划，30s 的
+	// 扫描误差（相对 5min）是 10%；60s 就到 20% 了，而一次扫描只是"列几个
+	// enabled 计划 + 算 next-fire"，几乎不花钱。
+	InspectionTick time.Duration
 }
 
 // Options are all collaborators of the domain service.
@@ -181,6 +187,17 @@ type Options struct {
 	//   - 报错 → 候选照常返回，不做停用过滤，记 `directory_available=false` + log.Warn。
 	// 两条都不许让接口 5xx，也不许让列表变空。
 	Users UserDirectoryPort
+	// Inspections 拥有巡检两张表（T-34 / FR-501，第 29/30 张表）。
+	//
+	// nil = 巡检用例与 RunInspectionLoop 报 not-wired（→ 501），**不返回空列表**：
+	// 空列表长得像"还没配任何计划"，装配缺陷会被当成"运维还没开始用"。
+	Inspections InspectionRepo
+	// InspectionActions 是"向设备下发一次写操作"的端口（T-34 §4.5）。
+	//
+	// **本期恒为 nil**（bootstrap_mechops.go 显式写 nil）：dry-run 路径不碰它，
+	// 而非 dry-run 路径本期被 HTTP 400 挡住 —— 两道锁，去掉任何一道都等于把真
+	// 下发打开了。nil 时非 dry-run 路径 failed(action_not_wired)，绝不静默成功。
+	InspectionActions InspectionActionPort
 	// Tuning injects the S-12 time knobs. Zero value = production defaults.
 	Tuning TuningConfig
 	Log    *slog.Logger
@@ -205,6 +222,9 @@ type Service struct {
 	escalationTick time.Duration
 	// orderSLATick is the same kind of knob for the T-30 work-order SLA scan.
 	orderSLATick time.Duration
+	// inspectionTick is the same kind of knob for the T-34 inspection loop
+	// (Pass A 调度 / Pass B 超时回收).
+	inspectionTick time.Duration
 	// t2 holds the on-demand deep-dive sessions (T-15). Process-local by design:
 	// S1 runs one manager, and a restart is allowed to drop deep-dive sessions.
 	t2 *T2SessionStore
@@ -350,7 +370,11 @@ func newService(opts Options) *Service {
 	if orderSLATick <= 0 {
 		orderSLATick = time.Minute
 	}
-	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, eval: newEvaluatorState(), quality: newQualityMeter()}
+	inspectionTick := opts.Tuning.InspectionTick
+	if inspectionTick <= 0 {
+		inspectionTick = 30 * time.Second
+	}
+	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, eval: newEvaluatorState(), quality: newQualityMeter()}
 	// T-20：没有外部注入时把噪声预算接到自身实现上。T-19 的「连续 7 天超
 	// 预算自动降级」依赖这个端口，不接的话那条规则永远不会触发。
 	if s.dep.NoiseBudget == nil && s.dep.Alerts != nil {
@@ -377,6 +401,9 @@ func (s *Service) EscalationTick() time.Duration { return s.escalationTick }
 
 // OrderSLATick returns the T-30 work-order SLA scan period.
 func (s *Service) OrderSLATick() time.Duration { return s.orderSLATick }
+
+// InspectionTick returns the T-34 inspection loop period.
+func (s *Service) InspectionTick() time.Duration { return s.inspectionTick }
 
 // ---------------------------------------------------------------------------
 // helpers

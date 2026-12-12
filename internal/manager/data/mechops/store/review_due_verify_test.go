@@ -321,12 +321,17 @@ func TestVerifyReviewStateBucketsPartition(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ③ 表数仍 28（T-33 只加列，第四张表一张都不建）
+// ③ 表数：T-33 只加列，一张表都不建（T-33 当时的锁是 28）
+//
+// ⚠️ T-34 把表数推到 30（巡检两张表）。这条断言守的不变量是"T-33 没加表"，
+// 而不是"全库永远是 28" —— 所以它跟着表数一起走，函数名保留（改名字会让
+// git blame 断在这条无意义的改动上），并在下面写清每个批次各加了几张。
 // ---------------------------------------------------------------------------
 
 func TestVerifyModelCountStillTwentyEight(t *testing.T) {
-	if n := len(allModels()); n != 28 {
-		t.Fatalf("allModels() = %d, want 28（T-33 只加两列，表数锁 28）", n)
+	// 30 = 28（T-33 时的锁）+ 2（T-34 的 inspection_plans / inspection_runs）。
+	if n := len(allModels()); n != 30 {
+		t.Fatalf("allModels() = %d, want 30（T-33 只加两列不建表；T-34 加了第 29/30 张巡检表）", n)
 	}
 }
 

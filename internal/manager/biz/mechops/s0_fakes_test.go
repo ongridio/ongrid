@@ -978,3 +978,210 @@ func (f *fakeSiteRepo) SiteParentIndex(_ context.Context, _ []string) ([]SitePar
 	}
 	return out, nil
 }
+
+// ---------------------------------------------------------------------------
+// T-34 巡检
+// ---------------------------------------------------------------------------
+
+// fakeInspectionRepo 是巡检两张表的替身。
+//
+// 三件事必须与 store 的实现**逐字一致**，否则测试会在错的地方变绿：
+//   - CreateScheduledRun 同时建 run **并推进 last_scheduled_at**（一个事务）；
+//   - AdvancePlanSchedule **只增不减**；
+//   - ReapStaleRunningRuns 返回**受影响行数**（不是"扫到几行"）。
+//
+// 三条 fixture 由 addPlan 的 enabled / cron 决定：
+//
+//	到点    cron "*/1 * * * *" + last_scheduled_at = now-3min（下一跳已过）
+//	未到点  cron "*/1 * * * *" + last_scheduled_at = now      （下一跳在将来）
+//	invalid cron "0 0 31 2 *"                                 （永不触发）
+type fakeInspectionRepo struct {
+	InspectionRepo
+	plans   map[uint64]*mechops.InspectionPlan
+	runs    map[uint64]*mechops.InspectionRun
+	nextID  uint64
+	nextRun uint64
+	// scheduleCalls 记下 CreateScheduledRun 的调用次数：断言"只补一次"时
+	// 光看 run 数不够（同一 plan 建两条会被 run_code 唯一键挡住而看起来正常）。
+	scheduleCalls int
+}
+
+func newFakeInspectionRepo() *fakeInspectionRepo {
+	return &fakeInspectionRepo{
+		plans:  map[uint64]*mechops.InspectionPlan{},
+		runs:   map[uint64]*mechops.InspectionRun{},
+		nextID: 1, nextRun: 1,
+	}
+}
+
+func (f *fakeInspectionRepo) addPlan(p *mechops.InspectionPlan) *mechops.InspectionPlan {
+	p.ID = f.nextID
+	f.nextID++
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now()
+	}
+	f.plans[p.ID] = p
+	return p
+}
+
+func (f *fakeInspectionRepo) CreatePlan(_ context.Context, p *mechops.InspectionPlan) error {
+	for _, row := range f.plans {
+		if row.PlanCode == p.PlanCode {
+			return fmt.Errorf("%w: inspection plan code", errs.ErrConflict)
+		}
+	}
+	p.ID = f.nextID
+	f.nextID++
+	p.CreatedAt = time.Now()
+	f.plans[p.ID] = p
+	return nil
+}
+
+func (f *fakeInspectionRepo) UpdatePlan(_ context.Context, p *mechops.InspectionPlan) error {
+	cur, ok := f.plans[p.ID]
+	if !ok {
+		return fmt.Errorf("%w: inspection plan", errs.ErrNotFound)
+	}
+	// last_scheduled_at 不在白名单里（与 store 的 UpdatePlan 一致）。
+	cur.Name, cur.CronSpec = p.Name, p.CronSpec
+	cur.ScopeJSON, cur.CheckItemsJSON = p.ScopeJSON, p.CheckItemsJSON
+	cur.Enabled, cur.WriteVerifyEnabled = p.Enabled, p.WriteVerifyEnabled
+	return nil
+}
+
+func (f *fakeInspectionRepo) GetPlan(_ context.Context, id uint64) (*mechops.InspectionPlan, error) {
+	if p, ok := f.plans[id]; ok {
+		// 返回副本：store 是值返回，测试里共享指针会让"写没写进去"看不出来。
+		cp := *p
+		return &cp, nil
+	}
+	return nil, fmt.Errorf("%w: inspection plan", errs.ErrNotFound)
+}
+
+func (f *fakeInspectionRepo) ListPlans(_ context.Context, q InspectionPlanQuery) ([]*mechops.InspectionPlan, error) {
+	out := make([]*mechops.InspectionPlan, 0, len(f.plans))
+	for _, p := range f.plans {
+		if q.Enabled != nil && p.Enabled != *q.Enabled {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (f *fakeInspectionRepo) ListEnabledPlans(_ context.Context) ([]*mechops.InspectionPlan, error) {
+	out := make([]*mechops.InspectionPlan, 0, len(f.plans))
+	for _, p := range f.plans {
+		if p.Enabled {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeInspectionRepo) AdvancePlanSchedule(_ context.Context, planID uint64, at time.Time) error {
+	p, ok := f.plans[planID]
+	if !ok {
+		return fmt.Errorf("%w: inspection plan", errs.ErrNotFound)
+	}
+	// **只增不减**（与 store 的 WHERE 一致）。
+	if p.LastScheduledAt != nil && !p.LastScheduledAt.Before(at) {
+		return nil
+	}
+	stamp := at
+	p.LastScheduledAt = &stamp
+	return nil
+}
+
+func (f *fakeInspectionRepo) CreateRun(_ context.Context, r *mechops.InspectionRun) error {
+	for _, row := range f.runs {
+		if row.RunCode == r.RunCode {
+			return fmt.Errorf("%w: run code", errs.ErrConflict)
+		}
+		if r.ClientOpID != nil && row.ClientOpID != nil && *row.ClientOpID == *r.ClientOpID {
+			return fmt.Errorf("%w: client op id", errs.ErrConflict)
+		}
+	}
+	r.ID = f.nextRun
+	f.nextRun++
+	f.runs[r.ID] = r
+	return nil
+}
+
+func (f *fakeInspectionRepo) CreateScheduledRun(_ context.Context, r *mechops.InspectionRun, at time.Time) error {
+	f.scheduleCalls++
+	if err := f.CreateRun(context.Background(), r); err != nil {
+		return err
+	}
+	return f.AdvancePlanSchedule(context.Background(), r.PlanID, at)
+}
+
+func (f *fakeInspectionRepo) GetRun(_ context.Context, id uint64) (*mechops.InspectionRun, error) {
+	if r, ok := f.runs[id]; ok {
+		cp := *r
+		return &cp, nil
+	}
+	return nil, fmt.Errorf("%w: inspection run", errs.ErrNotFound)
+}
+
+func (f *fakeInspectionRepo) GetRunByClientOpID(_ context.Context, opID string) (*mechops.InspectionRun, error) {
+	for _, r := range f.runs {
+		if r.ClientOpID != nil && *r.ClientOpID == opID {
+			cp := *r
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: inspection run", errs.ErrNotFound)
+}
+
+func (f *fakeInspectionRepo) ListRuns(_ context.Context, q InspectionRunQuery) ([]*mechops.InspectionRun, int64, error) {
+	out := make([]*mechops.InspectionRun, 0, len(f.runs))
+	for _, r := range f.runs {
+		if q.PlanID > 0 && r.PlanID != q.PlanID {
+			continue
+		}
+		if q.State != "" && r.State != q.State {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, int64(len(out)), nil
+}
+
+func (f *fakeInspectionRepo) ReapStaleRunningRuns(_ context.Context, cutoff time.Time, reason string) (int64, error) {
+	var n int64
+	for _, r := range f.runs {
+		if r.State != mechops.InspectionRunning || !r.StartedAt.Before(cutoff) {
+			continue
+		}
+		r.State = mechops.InspectionAborted
+		r.AbortReason = reason
+		now := time.Now()
+		r.FinishedAt = &now
+		n++
+	}
+	return n, nil
+}
+
+// fakeInspectionAction 是下发端口的**计数器**。
+//
+// 它是设计 §4.4 ③ 唯一的证据形式："默认关闭"与"没做"的区别，只能在
+// "打开之后会发生什么"被观察到时成立。所以这个 fake 存在的全部意义是 calls。
+type fakeInspectionAction struct {
+	calls  int
+	lastID uint64
+	last   string
+	dryRun bool
+	err    error
+}
+
+func (f *fakeInspectionAction) Execute(_ context.Context, resourceID uint64, action string, _ map[string]any, dryRun bool) (map[string]any, error) {
+	f.calls++
+	f.lastID = resourceID
+	f.last = action
+	f.dryRun = dryRun
+	if f.err != nil {
+		return nil, f.err
+	}
+	return map[string]any{"detail": "fake action executed"}, nil
+}

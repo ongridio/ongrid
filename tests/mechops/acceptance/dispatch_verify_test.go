@@ -1103,17 +1103,17 @@ func TestVerifyT32EventClosedSetAndTableCount(t *testing.T) {
 		}
 	}
 
-	// 表数仍 28（mechops_ 前缀的表）。
+	// 表数：T-32 之后是 28，T-34 加了巡检两张表 → 30（mechops_ 前缀的表）。
 	var tableCount int64
 	if err := h.DB.Raw(`SELECT COUNT(*) FROM sqlite_master
 		WHERE type = 'table' AND name LIKE 'mechops\_%' ESCAPE '\'`).Scan(&tableCount).Error; err != nil {
 		t.Fatalf("count mechops_ tables: %v", err)
 	}
-	if tableCount != 28 {
+	if tableCount != 30 {
 		var names []string
 		_ = h.DB.Raw(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'mechops\_%' ESCAPE '\' ORDER BY name`).
 			Scan(&names).Error
-		t.Errorf("mechops_ 表数 = %d, want 28（新增 technician 后仍是 28 张）；现有：%v",
+		t.Errorf("mechops_ 表数 = %d, want 30（T-32 的 28 张 + T-34 的巡检两张表）；现有：%v",
 			tableCount, names)
 	}
 	var hasTech int64

@@ -182,7 +182,8 @@ func TestPermissionsMePayload(t *testing.T) {
 	}
 
 	// viewerObjs 是 SRS 5.4 权限矩阵 V 列的全部 ✓ 项（11 个只读 obj:act），
-	// 加 S0 的 mechops:fa:list（FR-104：功能体对 A/D/S/V/F 全部可读）。
+	// 加 S0 的 mechops:fa:list（FR-104：功能体对 A/D/S/V/F 全部可读），
+	// 加 T-34 的 mechops:inspection:list（巡检计划与报告对 V 可读）。
 	// 注意：`Allowed()` 在 casbin 无策略时走 roleFallback，所以"没有 mechops
 	// dom 的 viewer"依然能看到只读菜单 —— 这是 FR-702 的口径，不是越权。
 	viewerObjs := []string{
@@ -190,6 +191,7 @@ func TestPermissionsMePayload(t *testing.T) {
 		"mechops:collect:list", "mechops:status:list", "mechops:alerts:list",
 		"mechops:diagnosis:list", "mechops:orders:list", "mechops:audit:list",
 		"mechops:views:list", "mechops:screen:view", "mechops:fa:list",
+		"mechops:inspection:list",
 	}
 
 	cases := []struct {
@@ -197,16 +199,16 @@ func TestPermissionsMePayload(t *testing.T) {
 		caller  caller
 		wantDom []string
 		// wantObjs is the expected obj:act count; superuser/section operators
-		// resolve all 34 (superuser short-circuit / casbin grant on their dom,
-		// plus the 4 S0 keys and the 2 S1 keys that reach them through the role
-		// bridge).
+		// resolve all 35 (superuser short-circuit / casbin grant on their dom,
+		// plus the 4 S0 keys, the 2 S1 keys that reach them through the role
+		// bridge, and T-34's mechops:inspection:list).
 		wantObjs int
 		// readOnlyMeans every menu item must report can_write=false.
 		readOnly bool
 	}{
-		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 34, false},
-		{"section operator", sectionA, []string{fixtures.DomA}, 34, false},
-		{"foreign section", sectionB, []string{fixtures.DomB}, 34, false},
+		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 35, false},
+		{"section operator", sectionA, []string{fixtures.DomA}, 35, false},
+		{"foreign section", sectionB, []string{fixtures.DomB}, 35, false},
 		{"viewer", viewer, nil, len(viewerObjs), true},
 	}
 	for _, tc := range cases {

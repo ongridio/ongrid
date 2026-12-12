@@ -189,6 +189,15 @@ const (
 	// user_id 一律 409、禁止 upsert 的另一半理由。
 	ActionMechopsTechnicianCreate = "mechops_technician_create"
 	ActionMechopsTechnicianUpdate = "mechops_technician_update"
+
+	// T-34：巡检计划与执行（POST/PATCH /inspection/plans、POST /inspection/runs）。
+	//
+	// 为什么必须留痕：一份计划决定"哪些设备多久被看一次"。把 scope 悄悄改小
+	// 或者把 enabled 关掉，在报表上只表现为"报告变少了" —— 与"设备变少了"
+	// 完全无法区分。写验证的开关同理（谁能打开 write_verify_enabled 是安全面）。
+	ActionMechopsInspectionPlanCreate = "mechops_inspection_plan_create"
+	ActionMechopsInspectionPlanUpdate = "mechops_inspection_plan_update"
+	ActionMechopsInspectionRunSubmit  = "mechops_inspection_run_submit"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

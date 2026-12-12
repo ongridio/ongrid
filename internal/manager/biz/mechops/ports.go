@@ -899,8 +899,9 @@ type ConvergenceQuery struct {
 // T-21 告警标注闭环（FR-305）
 // ---------------------------------------------------------------------------
 
-// LabelRepo 拥有 mechops_alert_labels（第 27 张表；T-32 之后全库共 28 张，
-// 第 28 张是 mechops_technicians，见 TechnicianRepo）。
+// LabelRepo 拥有 mechops_alert_labels（第 27 张表；T-32 之后是 28 张，T-34 之后
+// 全库共 **30** 张 —— 第 28 张是 mechops_technicians（TechnicianRepo），
+// 第 29/30 张是巡检两张表（InspectionRepo））。
 //
 // 为什么它不挂在 AlertRepo 下：AlertRepo 是"读告警 / 写告警状态"的端口，
 // 而标注是 mechops 域自己的表（alert 域不认识它）。分开也让"alert 域零改动"
@@ -1947,3 +1948,77 @@ type UserDirectoryPort interface {
 // 用白名单而不是黑名单 disabled：IAM 将来加 pending / locked 时，黑名单会
 // 静默放行 —— 而"放行一个不能登录的账号"等于把工单扔进黑洞。
 const UserStatusActive = "active"
+
+// ---------------------------------------------------------------------------
+// T-34 / FR-501 巡检（mechops_inspection_plans / mechops_inspection_runs，
+// 第 29、30 张表；T-32 之后全库共 30 张）
+// ---------------------------------------------------------------------------
+
+// InspectionRepo 拥有巡检的两张表。
+//
+// 为什么不挂在 OrderRepo 下：巡检是"按计划主动看一遍"，工单是"出问题之后去做"。
+// 两者的写入方（一个 ticker、一个人）、生命周期与保留策略都不同，混在一个端口
+// 里会让"调度器只写巡检表"这条争表分析（设计 §8.3）在类型系统里看不见。
+//
+// ⚠️ 调度 pass 只用到四个方法（ListEnabledPlans / CreateScheduledRun /
+// AdvancePlanSchedule / ReapStaleRunningRuns）。多出来的计划 CRUD 是为了让同一
+// 个 *store.Repo 一次交付（与 TechnicianRepo 的既有形状一致）。
+type InspectionRepo interface {
+	// CreatePlan 插入一份计划。plan_code 撞 uk_insp_plan_code 时返回
+	// errs.ErrConflict（**绝不 upsert**：换掉别人的 cron 与 scope 是不可撤销的）。
+	CreatePlan(ctx context.Context, p *mechops.InspectionPlan) error
+	// UpdatePlan 整行改写白名单列（name / cron_spec / scope_json /
+	// check_items_json / enabled / write_verify_enabled）。
+	//
+	// **last_scheduled_at 不在白名单里**：它是调度器自己的状态（设计 §3.3），
+	// 只增不减、人工不可改。写进去会让"最多补一次"失效（往前改立刻补一次，
+	// 往后改静默跳过一整个周期）。
+	UpdatePlan(ctx context.Context, p *mechops.InspectionPlan) error
+	// GetPlan 按主键点查；不存在返回 errs.ErrNotFound。
+	GetPlan(ctx context.Context, id uint64) (*mechops.InspectionPlan, error)
+	// ListPlans 是计划列表（只按 enabled 过滤；section_code 在 biz 里过滤 ——
+	// 计划表没有 section_code 列，见 InspectionPlanQuery 的说明）。
+	ListPlans(ctx context.Context, q InspectionPlanQuery) ([]*mechops.InspectionPlan, error)
+	// ListEnabledPlans 是调度 pass 的入口：enabled=1 且未软删。
+	ListEnabledPlans(ctx context.Context) ([]*mechops.InspectionPlan, error)
+	// AdvancePlanSchedule 把 last_scheduled_at 推到 at（**只增不减**）。
+	AdvancePlanSchedule(ctx context.Context, planID uint64, at time.Time) error
+
+	// CreateRun 插入一条 run。撞 uk_insp_run_code / uk_insp_run_client_op 时
+	// 返回 errs.ErrConflict —— 调用方据此区分"并发补传"（回既有 run）与真失败。
+	CreateRun(ctx context.Context, r *mechops.InspectionRun) error
+	// CreateScheduledRun 在**一个事务**里建 run 并推进 last_scheduled_at。
+	//
+	// 为什么必须合成一个方法：决策与状态不能分家。分开写时"建了 run 但没推进
+	// 基线"会让下一拍再建一条（同一时间点补 N 次），而"推进了基线但没建 run"
+	// 会让这个周期**永远没有报告**。
+	CreateScheduledRun(ctx context.Context, r *mechops.InspectionRun, at time.Time) error
+	// GetRun 按主键点查；不存在返回 errs.ErrNotFound。
+	GetRun(ctx context.Context, id uint64) (*mechops.InspectionRun, error)
+	// GetRunByClientOpID 解析现场端的幂等键（T-27 同款）。不存在返回
+	// errs.ErrNotFound —— **不是错误**，调用方据此走"新建"分支。
+	GetRunByClientOpID(ctx context.Context, opID string) (*mechops.InspectionRun, error)
+	// ListRuns 是执行历史（**不返回 report_md**：正文只在报告端点给）。
+	ListRuns(ctx context.Context, q InspectionRunQuery) ([]*mechops.InspectionRun, int64, error)
+	// ReapStaleRunningRuns 把 `started_at < cutoff AND state='running'` 的 run
+	// 推到 aborted，abort_reason 写 reason，并盖上 finished_at。
+	//
+	// 第二返回值是**被更新的行数**：只返回 error 的话"扫到了但一行都没动"与
+	// "根本没扫到"无法区分。
+	ReapStaleRunningRuns(ctx context.Context, cutoff time.Time, reason string) (int64, error)
+}
+
+// InspectionActionPort 是巡检项里"向设备下发一次写操作"的消费方端口。
+//
+// 本期**只有 dry-run 路径**不被调用 —— 准确地说：`write_verify_enabled=true` +
+// `dry_run=true` 时也**不调用**它（dry-run 连端口都不碰，只在报告里写明意图）。
+// 之所以现在就把端口定义出来：没有端口，`write_verify` 的分支后面就是空的，
+// 也就无法证明"功能在、被关着"（设计 §4.4 ③）。
+//
+// nil = 未装配：此时 dry_run 之外的路径一律 `failed(action_not_wired)`，
+// 绝不静默成功 —— 静默成功会让"演练"变成"以为做过"。
+//
+// **bootstrap_mechops.go 里本期恒为 nil**（第二道锁）。
+type InspectionActionPort interface {
+	Execute(ctx context.Context, resourceID uint64, action string, params map[string]any, dryRun bool) (map[string]any, error)
+}

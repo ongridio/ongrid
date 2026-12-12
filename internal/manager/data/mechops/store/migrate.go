@@ -18,9 +18,9 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// 28 tables = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **30 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
-// alert_labels (T-21) and technicians (T-32):
+// alert_labels (T-21), technicians (T-32) and the 2 inspection tables of T-34:
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -44,6 +44,12 @@ import (
 //
 //	technicians           派单画像：技能 / 驻地 / 当班三态（**没有 load_score 列**，
 //	                      负荷实时 COUNT，派生值不落库）
+//
+// T-34 的第 29、30 张表（巡检计划与执行，FR-501）：
+//
+//	inspection_plans      一份计划 = cron + scope + check_items（**无 dom / 无
+//	                      section_code 列**：计划由它的选择器定义）
+//	inspection_runs       一次执行的事实行（append-only，**没有 delete_marker**）
 //
 // fa_state_history is deliberately kept here (T-13 owns the writes): the FA
 // status pipeline cannot run without it, so it is part of the schema the
@@ -92,10 +98,18 @@ func allModels() []any {
 		// 同样单独一段。**这张表没有 load_score 列**（负荷实时 COUNT），
 		// 加它的人请先读 deliverables/T-32-增量设计-v1.0.md §2.4。
 		&mechops.Technician{},
+		// T-34 的第 29、30 张表：巡检计划与执行（FR-501）。
+		//
+		// runs **没有 delete_marker**：run 是"发生过的事"，与
+		// mechops_work_order_events 同级，不提供删除（也没有删除端点）。
+		// 要重跑就新建一条 —— 这是它们不共用软删基类的唯一理由，
+		// 所以别"顺手"给它补上 delete_marker。
+		&mechops.InspectionPlan{},
+		&mechops.InspectionRun{},
 	}
 }
 
-// Migrate creates / patches the 28 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 30 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

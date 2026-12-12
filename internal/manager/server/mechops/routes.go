@@ -270,6 +270,29 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/technicians", "mechops:orders:write", h.createTechnician)
 	h.r(r, "PATCH", "/technicians/{id}", "mechops:orders:write", h.updateTechnician)
 
+	// E3. 巡检计划与执行（T-34 / FR-501）。
+	//
+	// 六条路由，**新增一个权限键**（`mechops:inspection:list`）。
+	//
+	// 三条规矩：
+	//   ① 读用 `inspection:list`、写用 `inspection:write`。list 是本期唯一新增
+	//      键：`write` 从 T-24 起只给了 F，而"看计划与报告"是 O/S/V 的日常 ——
+	//      没有 list 他们连页面都打不开，给 write 又会让他们能改计划和执行。
+	//      已知粒度问题（F 同时有 write，意味着 F 能编计划）登记给 T-51。
+	//   ② `/inspection/runs/{id}/report` 是 4 段静态后缀，与 `/inspection/runs`
+	//      （3 段）不冲突 —— chi 按整段匹配。它排在 `/inspection/runs` 之后注册，
+	//      与 `/orders/cost-summary` 排在 `/orders/{id}` 之前那种"静态段必须抢先"
+	//      的情形不同（段数不同，不存在被通配段吃掉的可能）。
+	//   ③ POST /inspection/runs 同时是 T-39 的补传入口。它**不在 H5 组**：
+	//      补传用的是 F 已有的 `inspection:write`，H5 组的 cookie 鉴权只服务
+	//      企微内嵌浏览器，而补传可能来自 PC 或后台同步。
+	h.r(r, "GET", "/inspection/plans", "mechops:inspection:list", h.listInspectionPlans)
+	h.r(r, "POST", "/inspection/plans", "mechops:inspection:write", h.createInspectionPlan)
+	h.r(r, "PATCH", "/inspection/plans/{id}", "mechops:inspection:write", h.updateInspectionPlan)
+	h.r(r, "GET", "/inspection/runs", "mechops:inspection:list", h.listInspectionRuns)
+	h.r(r, "POST", "/inspection/runs", "mechops:inspection:write", h.createInspectionRun)
+	h.r(r, "GET", "/inspection/runs/{id}/report", "mechops:inspection:list", h.inspectionRunReport)
+
 	// F. audit
 	h.r(r, "GET", "/audit", "mechops:audit:list", h.listAudit)
 	h.r(r, "GET", "/audit/export", "mechops:audit:export", h.exportAudit)
@@ -505,6 +528,12 @@ func mapError(err error) (int, string) {
 		return http.StatusBadRequest, "mechops.unknown_user"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
+	case errors.Is(err, biz.ErrInvalidCron):
+		// T-34 巡检计划：cron 表达式不可用（语法错，或语法合法但永不触发）。
+		// **必须排在 errs.ErrInvalid 之前**：它同时 wrap 了 errs.ErrInvalid，而
+		// mapError 是顺序 switch —— 写反了前端永远只看到公共码
+		// mechops.invalid_argument，拿不到"去改 cron_spec"这条可操作的提示。
+		return http.StatusBadRequest, "mechops.invalid_cron"
 	case errors.Is(err, errs.ErrInvalid):
 		return http.StatusBadRequest, "mechops.invalid_argument"
 	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):

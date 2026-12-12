@@ -40,6 +40,19 @@ var allObjActs = []string{
 	// S1 T-56/T-24 additions. 这两个键不给 F 之外的任何角色（见 roleFallback），
 	// 但必须先进入封闭集合，否则 Allowed() 会在第一行就把它们判成 unknown。
 	"mechops:h5:use", "mechops:inspection:write",
+	// T-34：巡检的**读**键（本期唯一新增的权限键）。
+	//
+	// 为什么要单独一个键：`write` 从 T-24 起就只给了 F，而"看计划与报告"是
+	// O（调度）/S（路段管理员）/V（只读）的日常 —— 没有 list 他们连巡检页都
+	// 打不开，而给 write 又会让他们能改计划和执行。
+	//
+	// ⚠️ 已知粒度问题（设计 R-4 / Q-6，登记给 T-51 与 T-43）：
+	//   ① `write` 同时覆盖"执行巡检"与"编计划"。F 有 write 意味着 F 也能建/改
+	//      计划 —— 这是 T-24 的既成事实，本期**不拆键**（拆了会动 T-39 已用的
+	//      键），把"执行"与"编计划"拆成两键归 T-51。
+	//   ② 菜单项（下方 PermissionsMe）仍挂在 `write` 上，所以 O/S/V 拿到 list
+	//      也看不到巡检菜单。归 T-43 一起修。
+	"mechops:inspection:list",
 }
 
 // AllObjActs returns the permission keys (read-only copy).
@@ -239,6 +252,8 @@ var roleFallback = map[string][]string{
 		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
 		// FR-104: every role may read the functional-asset model; only A/S write it.
 		"mechops:fa:list",
+		// T-34：调度要看计划与报告，但计划由路段管理员编（不给他 write）。
+		"mechops:inspection:list",
 	},
 	// Section: domain-scoped writes plus the exports, no config-class keys and
 	// no A/D-only triage keys (19 keys, HLD 11.2.1 S 列).
@@ -253,15 +268,20 @@ var roleFallback = map[string][]string{
 		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
 		// FR-104 S 列：功能体建模是路段管理员的日常动作。
 		"mechops:fa:list", "mechops:fa:write",
+		// T-34：**计划的下发者是 S** —— 不给 S 就没人能建计划（只给 F 会让计划
+		// 只能由现场编，那不是分工）。write 与 list 都要。
+		"mechops:inspection:list", "mechops:inspection:write",
 	},
 	RoleViewer: {
 		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
 		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
 		"mechops:screen:view", "mechops:types:list", "mechops:fa:list",
+		// T-34：只读角色能看巡检计划与报告，不能建也不能执行。
+		"mechops:inspection:list",
 	},
 	// F（现场技师）：设备卡/扫码（h5:use）、我的工单（orders:read/write）、
-	// 巡检执行（inspection:write）。
+	// 巡检执行（inspection:write + inspection:list，T-34 补 list）。
 	//
 	// 刻意**不给**的键，都是"现场不决策"的那一类：
 	//   resources:write  改台账 —— 现场只上报，台账由路段管理员维护
@@ -274,7 +294,9 @@ var roleFallback = map[string][]string{
 		"mechops:fa:list",
 		"mechops:orders:list", "mechops:orders:write",
 		"mechops:sites:list",
-		"mechops:h5:use", "mechops:inspection:write",
+		// T-34：巡检的 list 与 write 都要 —— 少一个 H5 就打不开巡检列表
+		// （write 从 T-24 起就有；list 是本任务新增的）。
+		"mechops:h5:use", "mechops:inspection:write", "mechops:inspection:list",
 	},
 }
 

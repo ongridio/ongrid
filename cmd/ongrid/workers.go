@@ -178,6 +178,18 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// 写两条事件（`sla_escalated_at` 的 write-once 只挡时间戳，不挡
 			// 事件行）。
 			wg.Go(func() error { return mechops.domainSvc.RunOrderSLALoop(wctx) })
+			// T-34：巡检调度与超时回收。
+			//
+			// 必须在这一组（advisory lock 内）：
+			//   - Pass A 会创建 run 行并推进 plans.last_scheduled_at —— 两个实例
+			//     同时跑会给同一个到点计划建两条 run（run_code 的唯一键能挡住，
+			//     但会白烧写与日志，而且"补跑"会被记两次）；
+			//   - Pass B 是 UPDATE，并发跑会把同一条 run 写两次 aborted。
+			//
+			// 争表：本 loop 只写 mechops_inspection_plans / _runs，与上面几个
+			// worker 不争表（对 mechops_resources / _metric_defs / _fa_members
+			// 只做读，解析 scope 用）。
+			wg.Go(func() error { return mechops.domainSvc.RunInspectionLoop(wctx) })
 			return wg.Wait()
 		})
 	}

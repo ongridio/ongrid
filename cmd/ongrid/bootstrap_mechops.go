@@ -185,7 +185,23 @@ func bootstrapMechOps(
 		// 装配了但 List 报错时同样不过滤，只是把 directory_available 置 false
 		// 并留一条 Warn。绝不 5xx、绝不空列表 —— 过滤依据缺失不能变成故障。
 		Users: userDirectory,
-		Log:   log,
+		// T-34：巡检计划与执行（第 29/30 张表）。同一个 *store.Repo。
+		//
+		// 漏装配的后果是确定的：巡检全部端点 501、RunInspectionLoop 直接返回
+		// not-wired（而不是空转）—— 空转会让"巡检从来没有触发过"看起来像
+		// "计划都还没到点"。所以它与两张表在同一个 PR 内交付。
+		Inspections: repo,
+		// T-34：**本期显式为 nil，这是"dry_run=false 不可达"的第二道锁**。
+		//
+		// 第一道是 HTTP 层（POST /inspection/runs 传 dry_run=false → 400
+		// mechops.write_verify_locked），这里是第二道：即使有人把 400 去掉，
+		// 非 dry-run 路径也只会 failed(action_not_wired)，**绝不静默成功**
+		// （静默成功会让"演练"变成"以为做过"）。
+		//
+		// 打开真下发的那一天必须同时做三件事：装配一个真的 InspectionActionPort、
+		// 去掉 HTTP 400、补权限键与二次确认（设计 Q-5 登记给 T-51）。
+		InspectionActions: nil,
+		Log:               log,
 	})
 	svc := mechopssvc.New(domain, iamAdapter)
 	// T-24 现场端：企微 OAuth 适配器 + 复用平台签发器。
