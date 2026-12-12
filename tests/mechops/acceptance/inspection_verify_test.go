@@ -953,6 +953,36 @@ func TestVerifyInspectionDisabledPlanNotScheduled(t *testing.T) {
 		t.Fatalf("停用的计划不该有 next_fire_at，got %v", off.NextFireAt)
 	}
 
+	// 正交性的**价值**验证（工程师问"要不要把停用判成 runnable=false"，我的答案：不要）。
+	// 造一条"停用 + 配置坏了"的计划：如果两个信号合并成一个，它在列表里只会显示
+	// "停用"，于是"某人停用期间把 scope 改坏了"永远看不出来；保持正交就能同时看到
+	// enabled=false 且 runnable=false + reason=bad_scope。
+	brokenID := s.insertRawPlan("PLAN-OFF-BROKEN", "0 9 * * *", `{"section_code":`, "", false)
+	listResp := s.do(http.MethodGet, "/v1/mechops/inspection/plans", nil, sectionAdmin)
+	if listResp.Status != http.StatusOK {
+		t.Fatalf("GET /plans status = %d（body=%s）", listResp.Status, listResp.Body)
+	}
+	var listBody struct {
+		Items []biz.InspectionPlanView `json:"items"`
+	}
+	listResp.JSON(t, &listBody)
+	var broken *biz.InspectionPlanView
+	for i := range listBody.Items {
+		if listBody.Items[i].ID == brokenID {
+			broken = &listBody.Items[i]
+		}
+	}
+	if broken == nil {
+		t.Fatalf("列表里找不到刚插的 PLAN-OFF-BROKEN（id=%d），共 %d 行", brokenID, len(listBody.Items))
+	}
+	if broken.Enabled {
+		t.Fatalf("PLAN-OFF-BROKEN 的 enabled = true，want false（raw 插的是停用）")
+	}
+	if broken.Runnable || broken.Reason != "bad_scope" {
+		t.Fatalf("停用+坏 scope 必须是 runnable=false/reason=bad_scope，got runnable=%v reason=%q —— "+
+			"把停用混进 runnable 会让「停用期间配置被改坏」永远不可见", broken.Runnable, broken.Reason)
+	}
+
 	on := s.createPlan("PLAN-ON", "*/5 * * * *", verifyScope(), nil)
 	now := verifySchedulerNow()
 	s.advance(off.ID, now.Add(-2*time.Hour))
