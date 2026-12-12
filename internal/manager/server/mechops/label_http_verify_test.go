@@ -165,6 +165,9 @@ func (s *qaLabelStack) qaSeedResolvedOrder(t *testing.T) (incidentID, orderID ui
 		ResourceIDsJSON: fmt.Sprintf("[%d]", res.ID), IncidentID: &inc.ID,
 		LevelCode: mechops.LevelP3, Status: mechops.OrderResolved,
 		Dom: "dom:1", SectionCode: "S01", SiteCode: "SITE-1",
+		// T-29 起关单的第一道门禁是"处置措施未填"（零依赖，排在标注之前）。
+		// 本文件量的是标注门禁的 HTTP 形状，所以 fixture 先满足第一道门。
+		Resolution:      "已处置（QA fixture）",
 		ImpactScopeJSON: "{}", AttachmentsJSON: "[]", PropsJSON: "{}", ReviewJSON: "{}",
 	}
 	if err := s.db.Create(order).Error; err != nil {

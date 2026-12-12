@@ -151,6 +151,10 @@ func (e *vfyEnv) vfyOrder(no string, incidentID *uint64, resourceID uint64,
 		OrderNo: no, Title: "验证工单 " + no, PrimaryResourceID: resourceID,
 		ResourceIDsJSON: fmt.Sprintf("[%d]", resourceID), IncidentID: incidentID,
 		LevelCode: level, Status: status, Dom: dom, SectionCode: "S01", SiteCode: "SITE-1",
+		// T-29 起 `resolved→closed` 上的**第一道**门禁是"处置措施未填"
+		// （resolution_missing，零依赖，排在标注之前）。本文件量的是标注门禁，
+		// 所以 fixture 先让单据满足"活干完了"，否则每条用例都会停在第一道门上。
+		Resolution:      "已处置（QA fixture）",
 		ImpactScopeJSON: "{}", AttachmentsJSON: "[]", PropsJSON: props, ReviewJSON: "{}",
 	}
 	if err := e.db.Create(order).Error; err != nil {

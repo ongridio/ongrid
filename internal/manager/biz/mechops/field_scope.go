@@ -65,15 +65,49 @@ type ListOrdersQuery struct {
 	PrimaryResourceIDs []uint64
 	// CreatedAfter 只看该时刻之后创建的（T-26 的 24 小时窗口）。
 	CreatedAfter *time.Time
+
+	// ---- T-29 判重与症状转单的过滤面 ----
+	//
+	// FaID / FaultFamily 是 24h 判重键的两维：0 / "" 都表示**不过滤**（判重键
+	// 不完整时不该退化成"查全部单"）。
+	FaID        uint64
+	FaultFamily string
+	// LiveSince 非空时只返回"仍占判重位"的单：
+	//
+	//	status <> 'cancelled' AND (status <> 'closed' OR closed_at > *LiveSince)
+	//
+	// 把这条业务规则放进查询结构体是**有意的**：它是占位口径的唯一 SQL 落点。
+	// 摊成三个通用字段（Statuses + ClosedAfter + 排除 cancelled）会让调用方自己
+	// 拼出一个可以拼错的谓词，而拼错的后果是**硬 409 误伤**。
+	LiveSince *time.Time
+	// IncidentID 非空时只返回来源为该 incident / 症状的单（症状转单反查：
+	// `GET /orders?incident_id=<symptomID>`，走 idx_order_incident）。
+	IncidentID uint64
+}
+
+// OrderListFilter 是 GET /orders 的查询维度（T-29 把判重与反查用到的三个
+// 过滤键也放进来，让 handler 只用一个结构体传给用例）。
+//
+// 与 ListOrdersQuery 分开：那个是**存储**查询（含分页偏移与下推谓词），这个是
+// **调用方**的过滤意图；dom / assignee 这两层由用例按 Scope 补上，handler
+// 不能传。
+type OrderListFilter struct {
+	Status      string
+	LevelCode   string
+	SectionCode string
+	FaID        uint64
+	FaultFamily string
+	IncidentID  uint64
 }
 
 // OrderListQuery builds the storage query from the caller's scope.
 //
 // 这里是"F 只看到自己的单"的唯一入口：其它角色 AssigneeID 恒为 0，
 // SQL 里那条谓词根本不会出现。
-func OrderListQuery(sc Scope, p Page, status, levelCode, sectionCode string) ListOrdersQuery {
+func OrderListQuery(sc Scope, p Page, f OrderListFilter) ListOrdersQuery {
 	q := ListOrdersQuery{
-		Page: p, Status: status, LevelCode: levelCode, SectionCode: sectionCode,
+		Page: p, Status: f.Status, LevelCode: f.LevelCode, SectionCode: f.SectionCode,
+		FaID: f.FaID, FaultFamily: f.FaultFamily, IncidentID: f.IncidentID,
 	}
 	q.Domains, _ = domFilter(sc)
 	if sc.FieldOnly() {

@@ -17,9 +17,9 @@ type indexSpec struct {
 	Columns []string
 }
 
-// documentedIndexes is the 13 composite indexes of HLD 5.1.2 / 5.1.3 / 5.1.6 /
-// 5.1.7 / 5.1.9 / 5.1.12 plus the 3 of the T-55 spare tables (the ones the
-// design doc spells out as multi-column).
+// documentedIndexes is every composite index the design documents spell out
+// (HLD 5.1.2 / 5.1.3 / 5.1.6 / 5.1.7 / 5.1.9 / 5.1.12, the T-55 spare tables
+// and T-29's dedupe key).
 var documentedIndexes = []indexSpec{
 	// mechops_sites (5.1.2)
 	{"mechops_sites", "idx_sites_stake", []string{"section_code", "stake_number"}},
@@ -42,6 +42,13 @@ var documentedIndexes = []indexSpec{
 	// mechops_work_orders (5.1.12)
 	{"mechops_work_orders", "idx_order_dom", []string{"dom", "section_code"}},
 	{"mechops_work_orders", "idx_order_assignee", []string{"assignee_id", "status"}},
+	// T-29 判重键。列序即查询谓词顺序（fa_id 等值 → fault_family 等值）。
+	//
+	// 这条必须钉住：判重是**硬 409**，列序写反（fault_family 在前）会让
+	// `WHERE fa_id=? AND fault_family=?` 退化成"扫全部同族的单再回表过滤"
+	// —— 索引看起来还在，`PRAGMA index_info` 也只有名字对不对，不看顺序就
+	// 发现不了。
+	{"mechops_work_orders", "idx_order_fa", []string{"fa_id", "fault_family"}},
 	// T-55 备件域（§4.2 / §4.4.1）。
 	//
 	// uk_forecast 的四列顺序是全项目最关键的一条断言：业务键

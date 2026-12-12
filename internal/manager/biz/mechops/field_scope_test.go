@@ -90,7 +90,7 @@ func TestNonFieldScopeIsNotIsolated(t *testing.T) {
 		if sc.FieldOnly() {
 			t.Fatalf("角色 %s 被判成 F", role)
 		}
-		if q := OrderListQuery(sc, Page{Page: 1, PageSize: 20}, "", "", ""); q.AssigneeID != 0 {
+		if q := OrderListQuery(sc, Page{Page: 1, PageSize: 20}, OrderListFilter{}); q.AssigneeID != 0 {
 			t.Fatalf("角色 %s 的工单查询带上了 assignee=%d（隔离外溢）", role, q.AssigneeID)
 		}
 		rq := ResourceQueryForField(sc, ResourceQuery{})
@@ -103,7 +103,7 @@ func TestNonFieldScopeIsNotIsolated(t *testing.T) {
 // 正向：F 的查询确实带上了谓词，而且身份字符串是十进制 user id。
 func TestFieldScopeAddsPredicates(t *testing.T) {
 	sc := fieldScope(42)
-	if q := OrderListQuery(sc, Page{Page: 1, PageSize: 20}, "", "", ""); q.AssigneeID != 42 {
+	if q := OrderListQuery(sc, Page{Page: 1, PageSize: 20}, OrderListFilter{}); q.AssigneeID != 42 {
 		t.Fatalf("F 的工单查询 assignee = %d, want 42", q.AssigneeID)
 	}
 	rq := ResourceQueryForField(sc, ResourceQuery{})
@@ -112,7 +112,7 @@ func TestFieldScopeAddsPredicates(t *testing.T) {
 	}
 	// 没有 user id 的 F（数据缺失）不该退化成"看全部"。
 	empty := Scope{Role: RoleField}
-	if q := OrderListQuery(empty, Page{Page: 1, PageSize: 20}, "", "", ""); q.AssigneeID != 0 {
+	if q := OrderListQuery(empty, Page{Page: 1, PageSize: 20}, OrderListFilter{}); q.AssigneeID != 0 {
 		t.Fatalf("空 user id 的 F 拿到了 assignee=%d", q.AssigneeID)
 	}
 	if rq := ResourceQueryForField(empty, ResourceQuery{}); rq.FieldUserID == "" {

@@ -217,8 +217,9 @@ func (f *fakeOrderRepo) CreateOrder(_ context.Context, o *mechops.WorkOrder, _ *
 	return nil
 }
 
-// ListOrders 按真实谓词过滤（T-26 的「同设备组 24h 在途单」依赖它）。
-// 不做成返回全部：那样"提示既有单"的用例会在无关数据上假绿。
+// ListOrders 按真实谓词过滤（T-26 的「同设备组 24h 在途单」与 T-29 的判重
+// 都依赖它）。不做成返回全部：那样"提示既有单""命中判重"的用例会在无关数据
+// 上假绿 —— 而这正是 fake 与真实 SQL 之间最容易漂移的地方。
 func (f *fakeOrderRepo) ListOrders(_ context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error) {
 	out := make([]*mechops.WorkOrder, 0, len(f.orders))
 	for _, o := range f.orders {
@@ -239,6 +240,27 @@ func (f *fakeOrderRepo) ListOrders(_ context.Context, q ListOrdersQuery) ([]*mec
 		}
 		if q.Status != "" && o.Status != q.Status {
 			continue
+		}
+		// T-29 的三个新谓词。缺了它们，判重用例会在"没过滤 = 全部命中"上
+		// 得出与生产相反的结论。
+		if q.FaID > 0 && (o.FaID == nil || *o.FaID != q.FaID) {
+			continue
+		}
+		if q.FaultFamily != "" && o.FaultFamily != q.FaultFamily {
+			continue
+		}
+		if q.IncidentID > 0 && (o.IncidentID == nil || *o.IncidentID != q.IncidentID) {
+			continue
+		}
+		// LiveSince 的谓词与 store/order.go 逐字对应（status<>cancelled AND
+		// (status<>closed OR closed_at>since)）。
+		if q.LiveSince != nil {
+			if o.Status == mechops.OrderCancelled {
+				continue
+			}
+			if o.Status == mechops.OrderClosed && (o.ClosedAt == nil || !o.ClosedAt.After(*q.LiveSince)) {
+				continue
+			}
 		}
 		out = append(out, o)
 	}

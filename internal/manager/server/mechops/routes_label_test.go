@@ -176,7 +176,10 @@ func newLabelServer(t *testing.T, role string) *labelServer {
 	}}
 	orders := &routeOrderRepo{orders: map[uint64]*mechops.WorkOrder{
 		88: {ID: 88, OrderNo: "MO-88", IncidentID: u64p(9001), Status: mechops.OrderResolved,
-			LevelCode: mechops.LevelP3, Dom: "dom:1", ReviewJSON: "{}"},
+			LevelCode: mechops.LevelP3, Dom: "dom:1", ReviewJSON: "{}",
+			// T-29 起 `resolved→closed` 的第一道门禁是"处置措施未填"（零依赖）。
+			// 本文件的用例量的是**标注**门禁，所以先让单满足"活干完了"。
+			Resolution: "已更换摄像机电源"},
 	}}
 	domain := biz.New(biz.Options{Labels: labels, Alerts: alerts, Resources: resources, Orders: orders})
 	// 传一个固定 dom 的 IAM：没有它，非 admin 的 scope.Domains 是空的，任何

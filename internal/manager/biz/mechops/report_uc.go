@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
 	"time"
 
@@ -79,9 +78,16 @@ type FieldReportResult struct {
 	Order *mechops.WorkOrder `json:"order"`
 	// ExistingOrders 是最近 24 小时内同一组设备上仍未关闭的工单。
 	//
-	// 验收原文是「同 FA 同故障 24h 提示既有单」。**同故障这一维做不到**：
-	// 工单表没有 fault_family 列（那是 alert_incidents 的，且还没加）。所以
-	// 这里退化成「同设备组 + 24h」，宁可多提示一条，也不漏提示。
+	// 验收原文是「同 FA 同故障 24h 提示既有单」。这条提示是**软提示**（返回
+	// 列表给前端展示），与 T-29 的硬 409 判重是两件事：
+	//
+	//   - T-29 的判重键是 (fa_id, fault_family)，只看"同一功能体的同一故障族"；
+	//   - 这里的现场报修单**有意不带 fa_id**（见文件头：现场报修的定位就是
+	//     "采集没报出来的故障"，给它补 FA 归属会造出第二个真相源，而把提示
+	//     升级成门禁会堵住唯一的上报通道）。
+	//
+	// 所以两条口径的窗口函数必须共用（orderDedupeWindowStart），过滤键则各自
+	// 成立：共用是为了不出现"预检说没有、提交说 409"的错位。
 	ExistingOrders []*mechops.WorkOrder `json:"existing_orders"`
 }
 
@@ -152,7 +158,7 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 
 	title := res.Name + " · " + faultTypeLabel(faultType)
 	order := &mechops.WorkOrder{
-		OrderNo:           fieldOrderNo(),
+		OrderNo:           NewOrderNo(),
 		Title:             title,
 		PrimaryResourceID: res.ID,
 		ResourceIDsJSON:   marshalJSON([]uint64{res.ID}),
@@ -237,6 +243,11 @@ func (s *Service) appendReplayNote(ctx context.Context, order *mechops.WorkOrder
 //
 // 报修与预检（PreviewFieldReport）共用这一处：两边的"什么时候该提示"必须
 // 一致，否则会出现"预检说没有、提交后说有一条"的错位。
+//
+// 窗口用 orderDedupeWindowStart（T-29 把它变成全仓唯一的 24h 定义），与硬
+// 409 判重同源。时间基准从 `now.UTC()` 改成 `now`（进程本地）：驱动按 DSN 的
+// loc 归一化参数，写读两侧一致，两种写法等价（设计 §12.4 已核查，不要再怀疑
+// 一遍）；而"两个函数各写一个 24h"迟早会漂移成 24h 与 23h。
 func (s *Service) existingOpenOrdersFor(ctx context.Context, res *mechops.Resource) ([]*mechops.WorkOrder, error) {
 	// 同组设备：一台 RSU 报修，同一条隧道里另一台 RSU 的在途单也该提示。
 	// 取 FA 的全部成员而不只是报修的这一台 —— 现场"这台也坏了"很常见。
@@ -253,7 +264,7 @@ func (s *Service) existingOpenOrdersFor(ctx context.Context, res *mechops.Resour
 		}
 		// FA 查不到不算失败：报修本身不该因为"这台设备还没建模"而失败。
 	}
-	since := time.Now().UTC().Add(-24 * time.Hour)
+	since := orderDedupeWindowStart(time.Now())
 	same, _, err := s.dep.Orders.ListOrders(ctx, ListOrdersQuery{
 		Page:               Page{Page: 1, PageSize: 20},
 		PrimaryResourceIDs: dedupeIDs(groupIDs),
@@ -312,15 +323,6 @@ func (s *Service) PreviewFieldReport(ctx context.Context, sc Scope, resourceCode
 		return nil, err
 	}
 	return &FieldReportPreview{ResourceCode: res.ResourceCode, DeviceName: res.Name, ExistingOrders: open}, nil
-}
-
-// fieldOrderNo 生成现场报修单号。
-//
-// 不复用 CreateOrder 的 `MO+秒级时间戳`：现场是多人同时报修的场景，同一秒
-// 两条就会撞 uk_order_no，第二条直接 500。加三位随机后，同一秒内碰撞概率
-// 从"必然"降到 1/1000，而工单号本身不承担排序职责（按 id 排）。
-func fieldOrderNo() string {
-	return fmt.Sprintf("MO%s%03d", time.Now().Format("20060102150405"), rand.Intn(1000))
 }
 
 func faultTypeLabel(k string) string {

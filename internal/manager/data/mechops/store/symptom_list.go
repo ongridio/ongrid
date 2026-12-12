@@ -30,11 +30,13 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // symptomListMaxPageSize 是 store 侧的防御上限，与 biz 的
@@ -205,4 +207,132 @@ func (r *Repo) countEvidenceByParents(ctx context.Context, ids []uint64) (map[ui
 		out[row.ParentID] = row.Evidence
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// T-29 症状转单的读模型：GetSymptomForOrder
+// ---------------------------------------------------------------------------
+
+// symptomOrderScanRow 是症状行 + 投影列 + 锚点的扫描目标（列名与 Select 别名
+// 一一对应）。
+type symptomOrderScanRow struct {
+	ID               uint64    `gorm:"column:id"`
+	FaID             uint64    `gorm:"column:fa_id"`
+	FaCode           string    `gorm:"column:fa_code"`
+	FaultFamily      string    `gorm:"column:fault_family"`
+	Status           string    `gorm:"column:status"`
+	LevelCode        string    `gorm:"column:level_code"`
+	Title            string    `gorm:"column:title"`
+	LabelsJSON       string    `gorm:"column:labels_json"`
+	FirstFiredAt     time.Time `gorm:"column:first_fired_at"`
+	AnchorResourceID uint64    `gorm:"column:anchor_resource_id"`
+}
+
+// GetSymptomForOrder 是"症状 → 工单"的一次性读模型（T-29）。
+//
+// 两条 SQL，都不是逐条 COUNT：
+//
+//	① 症状行本身（fa_id / fault_family / status / 标题 / first_fired_at /
+//	   投影表的 level_code 与 primary_resource_id / FA 的 fa_code）；
+//	② 证据按**设备**分组（`GROUP BY COALESCE(primary_resource_id,0)`）：一组
+//	   一行，同时给出"这台设备有几条证据"与设备 id 集合。
+//
+// 为什么 ② 按设备分组而不是按证据行取：证据条数可能上千，而工单要的是
+// **设备集合**（resource_ids_json）加**总条数**（evidence_count 文案）。
+// 按设备分组的结果行数被设备数上界，一次查询就给全两个数，不用第三条 SQL。
+//
+// 判据与 ListSymptoms 逐字一致（scope='mechops' + scope_type='fa' +
+// parent_id IS NULL + deleted_at IS NULL，站点/域不过滤 —— 域校验在 biz 层
+// 用锚点设备的 dom 做）。**不是症状行 → errs.ErrNotFound**。
+func (r *Repo) GetSymptomForOrder(ctx context.Context, symptomID uint64) (*biz.SymptomOrderSource, error) {
+	if symptomID == 0 {
+		return nil, fmt.Errorf("%w: symptom", errs.ErrNotFound)
+	}
+	var row symptomOrderScanRow
+	res := r.ctx(ctx).Table("alert_incidents i").
+		// LEFT JOIN 投影表：投影积压时症状行仍然要能转单（level / 锚点走
+		// labels_json 兜底），INNER JOIN 会让"投影落后两秒"变成 404。
+		Joins("LEFT JOIN mechops_alert_scope sc ON sc.incident_id = i.id").
+		// LEFT JOIN FA 只为标题用的 fa_code；FA 被删也照转（fa_id 仍在行上）。
+		Joins("LEFT JOIN mechops_functional_assets fa ON fa.id = i.fa_id AND fa.delete_marker = 0").
+		Select(`i.id AS id,
+			COALESCE(i.fa_id, 0) AS fa_id,
+			COALESCE(fa.fa_code, '') AS fa_code,
+			COALESCE(i.fault_family, '') AS fault_family,
+			i.status AS status,
+			COALESCE(sc.level_code, '') AS level_code,
+			i.title AS title,
+			i.labels_json AS labels_json,
+			i.first_fired_at AS first_fired_at,
+			COALESCE(sc.primary_resource_id, 0) AS anchor_resource_id`).
+		Where("i.id = ?", symptomID).
+		Where("i.scope = ? AND i.deleted_at IS NULL", "mechops").
+		Where("i.scope_type = ?", biz.SymptomScopeTypeFA).
+		Where("i.parent_id IS NULL").
+		Limit(1).
+		Scan(&row)
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		// 调用方拿 symptom id 打进来，找不到就该 404：拿一条证据行去转单会
+		// 建出一张指向错对象的单，而且不报错。
+		return nil, fmt.Errorf("%w: symptom %d", errs.ErrNotFound, symptomID)
+	}
+
+	src := &biz.SymptomOrderSource{
+		ID:           row.ID,
+		FaID:         row.FaID,
+		FaCode:       row.FaCode,
+		FaultFamily:  row.FaultFamily,
+		Status:       row.Status,
+		Title:        row.Title,
+		FirstFiredAt: row.FirstFiredAt,
+		// 级别口径：投影表优先、labels 兜底（与 shadowRowLevel /
+		// SymptomLevelOf 同一条），解析不出是空串（biz 落 P3）。
+		LevelCode: "",
+		// 锚点同理：0 = 未投影 → labels.resource_id 兜底。
+		AnchorResourceID: biz.SymptomResourceIDOf(row.AnchorResourceID, row.LabelsJSON),
+	}
+	if level, ok := biz.SymptomLevelOf(row.LevelCode, row.LabelsJSON); ok {
+		src.LevelCode = level
+	}
+
+	groups, err := r.symptomEvidenceGroups(ctx, symptomID)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		src.EvidenceCount += g.N
+		if g.ResourceID == 0 {
+			// 未投影的证据行：条数照算（它真实存在），但设备集合里不写 0。
+			continue
+		}
+		if len(src.EvidenceResourceIDs) >= biz.SymptomOrderMaxEvidence {
+			continue
+		}
+		src.EvidenceResourceIDs = append(src.EvidenceResourceIDs, g.ResourceID)
+	}
+	return src, nil
+}
+
+// symptomEvidenceGroups 按设备分组数证据（一条 SQL，结果行数被设备数上界）。
+type symptomEvidenceGroup struct {
+	ResourceID uint64 `gorm:"column:resource_id"`
+	N          int    `gorm:"column:n"`
+}
+
+func (r *Repo) symptomEvidenceGroups(ctx context.Context, symptomID uint64) ([]symptomEvidenceGroup, error) {
+	var rows []symptomEvidenceGroup
+	err := r.ctx(ctx).Table("alert_incidents e").
+		Joins("LEFT JOIN mechops_alert_scope sc ON sc.incident_id = e.id").
+		Select("COALESCE(sc.primary_resource_id, 0) AS resource_id, COUNT(*) AS n").
+		Where("e.parent_id = ? AND e.deleted_at IS NULL", symptomID).
+		Group("COALESCE(sc.primary_resource_id, 0)").
+		Order("resource_id asc").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }

@@ -408,7 +408,41 @@ func (s *Service) ExportLabels(ctx context.Context, sc Scope, q LabelExportQuery
 	return out, nil
 }
 
-// requireAlertLabel 是关单门禁。
+// labelMissing 是"这张单关单前还差标注吗"的唯一点查。
+//
+// T-29 把它从 requireAlertLabel 里抽出来：关单现在有三道门禁，它们要**一次
+// 收集全部未满足项**（409 的 details.blockers 要给全集），所以判定必须能返回
+// 一个布尔值而不是直接抛错。requireAlertLabel 保留为薄包装（单门禁调用方仍然
+// 读得懂），行为一个字不变。
+//
+// 三条分支的义务：
+//   - 没有关联 incident → 不差（现场报修 / 台账整改天生没有告警可标）；
+//   - 端口没装配 → ErrNotWiredYet（501，fail-closed）；
+//   - 查不到（nil, nil）→ missing=true；查不了（err）→ 原样上抛（500）。
+//     "查不到 ≠ 查不了"，两者在门禁上的处置相反。
+func (s *Service) labelMissing(ctx context.Context, o *mechops.WorkOrder) (bool, error) {
+	if o == nil {
+		return false, nil
+	}
+	if o.IncidentID == nil || *o.IncidentID == 0 {
+		// 现场报修 / 台账整改：没有告警就没有可标注的对象。
+		// 这不是"漏掉了门禁"，是门禁的定义域边界 —— 标注的主体是 incident。
+		return false, nil
+	}
+	if err := s.requireLabels(); err != nil {
+		return false, err
+	}
+	label, err := s.dep.Labels.GetLabel(ctx, *o.IncidentID)
+	if err != nil {
+		// 数据库故障不放行：把"查不了"当成"没标注"会让 DB 抖动变成一条
+		// 误导用户去补标注的业务拒绝。
+		return false, err
+	}
+	return label == nil, nil
+}
+
+// requireAlertLabel 是关单门禁的**单门禁**形态（T-21 的形状，T-29 起由
+// checkCloseGates 统一调用，本函数保留给"只问标注"的调用方）。
 //
 // 三条分支的义务写在这里而不是 order_uc.go：门禁的判据属于标注域，order_uc
 // 只负责"在 closed 边上调用它"。
@@ -421,27 +455,16 @@ func (s *Service) ExportLabels(ctx context.Context, sc Scope, q LabelExportQuery
 //	③ 查不到（nil, nil）→ 409；查不了（err）→ 原样上抛（500）。
 //	   "查不到 ≠ 查不了"，两者在门禁上的处置相反。
 func (s *Service) requireAlertLabel(ctx context.Context, o *mechops.WorkOrder) error {
-	if o == nil {
-		return nil
-	}
-	if o.IncidentID == nil || *o.IncidentID == 0 {
-		return nil
-	}
-	if err := s.requireLabels(); err != nil {
-		return err
-	}
-	label, err := s.dep.Labels.GetLabel(ctx, *o.IncidentID)
+	missing, err := s.labelMissing(ctx, o)
 	if err != nil {
-		// 数据库故障不放行：把"查不了"当成"没标注"会让 DB 抖动变成一条
-		// 误导用户去补标注的业务拒绝。
 		return err
 	}
-	if label == nil {
-		return labelRequiredError(
-			"work order %d requires an alert label on incident %d before closing",
-			o.ID, *o.IncidentID)
+	if !missing {
+		return nil
 	}
-	return nil
+	return labelRequiredError(
+		"work order %d requires an alert label on incident %d before closing",
+		o.ID, *o.IncidentID)
 }
 
 // ---------------------------------------------------------------------------

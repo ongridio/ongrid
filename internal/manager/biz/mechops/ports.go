@@ -603,6 +603,55 @@ type SymptomRepo interface {
 	// 有几条未恢复的症状"。一个会误导排障的 gauge 比没有 gauge 更糟。
 	// 实现是一条 COUNT(*)（走 idx_alert_incidents_status + scope_type 过滤）。
 	CountOpenSymptoms(ctx context.Context) (int, error)
+
+	// GetSymptomForOrder 是"症状 → 工单"的一次性读模型（T-29）：症状行本身 +
+	// 锚点设备 + 证据设备集合，一次给全。
+	//
+	// 三条都要，少一条就得在 biz 里再补一次查询，而 biz 不该知道
+	// alert_incidents 与 mechops_alert_scope 怎么 join。
+	//
+	// 判据：scope='mechops' AND scope_type='fa' AND parent_id IS NULL AND
+	// deleted_at IS NULL（与 ListSymptoms 逐字一致）。**不是症状行 →
+	// errs.ErrNotFound**（调用方拿 symptom id 打进来，找不到就该 404，不能当成
+	// "普通告警"继续 —— 拿一条证据行去转单会建出一张指向错对象的单）。
+	GetSymptomForOrder(ctx context.Context, symptomID uint64) (*SymptomOrderSource, error)
+}
+
+// SymptomOrderSource 是症状转单的输入投影（T-29）。字段名即用途，不再二次推导。
+//
+// FaID / FaultFamily 由 T-18 在建行时就保证非空（聚合的立足点就是这两维）；
+// 真的为 0 / 空串时用例层拒转（`ResourceID` 同理）——那是数据缺口，不是
+// "可以不判重"的信号。
+type SymptomOrderSource struct {
+	ID uint64
+	// FaID 是症状行 fa_id（> 0）。
+	FaID uint64
+	// FaCode 仅用于工单标题（为空时用例层兜底成 "fa#<id>"）。
+	FaCode string
+	// FaultFamily 是故障族闭集取值（非空串）。
+	FaultFamily string
+	// Status 是 alert_incidents.status：open / acknowledged / silenced / resolved。
+	Status string
+	// LevelCode 是投影表优先、labels_json 兜底的结果；解析不出时为空串
+	// （用例层落到 P3，**不猜 P1**）。
+	LevelCode string
+	Title     string
+	// FirstFiredAt 是这个故障"从什么时候开始"的唯一已知事实，直接作为工单的
+	// fault_started_at（**不用 time.Now()**：那会让 MTTR 从转单时刻起算，
+	// 一条挂了两天的症状转出来的单永远显示 0 分钟）。
+	FirstFiredAt time.Time
+	// AnchorResourceID 来自 mechops_alert_scope.primary_resource_id，
+	// 0 = 未投影 → 实现已用 labels.resource_id 兜底（与 SymptomResourceIDOf
+	// 同口径）。仍为 0 → 转单失败（定位不到设备就没有主设备、没有 dom，
+	// 工单建不出来）。
+	AnchorResourceID uint64
+	// EvidenceResourceIDs 是证据行的 distinct 资源 id，升序，上限
+	// SymptomOrderMaxEvidence。上限不是性能考虑而是**响应体**考虑：一条症状
+	// 绑 2000 条证据时 resource_ids_json 会有几十 KB，而它每次列表查询都会被
+	// 搬出来。
+	EvidenceResourceIDs []uint64
+	// EvidenceCount 是证据行的**总条数**（不受上面那个上限影响）。
+	EvidenceCount int
 }
 
 // ShadowQuery 是影子扫描的过滤集。

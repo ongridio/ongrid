@@ -153,7 +153,7 @@ func TestNonFieldSeesEverything(t *testing.T) {
 
 	// operator 的查询：AssigneeID 恒为 0 → 无谓词 → 两张都看得到。
 	q := biz.OrderListQuery(biz.Scope{UserID: 42, Role: biz.RoleOperator, Domains: []string{"dom-a"}},
-		biz.Page{Page: 1, PageSize: 50}, "", "", "")
+		biz.Page{Page: 1, PageSize: 50}, biz.OrderListFilter{})
 	rows, total, err := repo.ListOrders(ctx, q)
 	if err != nil {
 		t.Fatalf("list: %v", err)

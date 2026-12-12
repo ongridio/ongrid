@@ -192,6 +192,16 @@ func (h *Handler) Register(r chi.Router) {
 	// 静态段 /symptoms/shadow 已在下面单独注册，两段不冲突（chi 按整段匹配）。
 	h.r(r, "GET", "/symptoms", "mechops:alerts:list", h.symptomList)
 	h.r(r, "GET", "/symptoms/shadow", "mechops:alerts:list", h.symptomShadow)
+	// T-29 症状转单：把一条症状变成一张待派工单。
+	//
+	// 权限键复用 **mechops:orders:write**（不是 alerts:write）：建单动作属于
+	// orders 域，与 POST /orders 同键；而 F（现场技师）有 orders:write、刻意没有
+	// alerts:write，用 alerts 会让"最该派单的那几条症状"只有调度能转。
+	// 读症状用 alerts:list（T-23 已定），不需要新键。
+	//
+	// 路径段数与 /symptoms/shadow 不同（3 段 vs 2 段），chi 按段匹配，不冲突；
+	// 但 `{id}` 段仍然只吃 GET 之外的这一条 POST，不会抢走 /symptoms/shadow。
+	h.r(r, "POST", "/symptoms/{id}/orders", "mechops:orders:write", h.createSymptomOrder)
 
 	// E. diagnosis & work orders
 	h.r(r, "GET", "/diagnosis/topology", "mechops:diagnosis:list", h.diagnosisTopology)
@@ -309,10 +319,23 @@ func auditSuccess(r *http.Request, action, resourceID, resourceName string, payl
 
 // --- shared responses ---
 
+// errorBody is the error envelope shared by every mechops endpoint (HLD 6.5).
+//
+// Details 是 T-29 加的**唯一**新字段，且 omitempty：只有带结构化补充信息的
+// 两类 409 会填它（`mechops.order_duplicate` 的既有单、关单门禁的 blockers
+// 全集）。其余端点的响应字节与改动前完全一致 —— 这是"局部修复不改响应结构"
+// 那条规则的做法：只增字段，旧客户端忽略即兼容。
 type errorBody struct {
-	Error string `json:"error"`
-	Code  string `json:"code"`
+	Error   string `json:"error"`
+	Code    string `json:"code"`
+	Details any    `json:"details,omitempty"`
 }
+
+// detailedError 是"这个错误要在 409 body 里带 details"的契约。
+//
+// 只有 order_guards.go 的 OrderConflictError / CloseGateError 实现它。
+// 400、403、404、500 一律不带 —— 前端已按"400 只有 error+code"写了通用提示。
+type detailedError interface{ ErrorDetail() any }
 
 func writeJSON(w http.ResponseWriter, code int, body any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -352,7 +375,17 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 			ErrorMessage: err.Error(),
 		})
 	}
-	writeJSON(w, status, errorBody{Error: err.Error(), Code: code})
+	writeJSON(w, status, errorBody{Error: err.Error(), Code: code, Details: errorDetails(err)})
+}
+
+// errorDetails 取出 409 的结构化补充信息（没有就返回 nil → 字段被 omitempty
+// 丢掉，响应字节与改动前一致）。
+func errorDetails(err error) any {
+	var detailed detailedError
+	if errors.As(err, &detailed) {
+		return detailed.ErrorDetail()
+	}
+	return nil
 }
 
 func mapError(err error) (int, string) {
@@ -377,6 +410,18 @@ func mapError(err error) (int, string) {
 		// 写反了前端永远只看到 mechops.conflict，无法把它与"非法流转""复盘未
 		// 提交"区分开，关单三问的弹窗就没有触发条件。
 		return http.StatusConflict, "mechops.label_required"
+	case errors.Is(err, biz.ErrOrderDuplicate):
+		// T-29 判重（同 FA 同族已有在途单）。它与 mechops.conflict 同为 409，
+		// 但客户端要据此弹"已有单 #345 正在处理（张三），仍然新建？"并提供
+		// 理由输入框 —— 与"非法操作"是两个完全不同的分支。
+		// **同样必须排在 errs.ErrConflict 之前**（OrderConflictError.Is 同时
+		// 命中两个哨兵），这是 T-21 踩过的同一个坑。
+		return http.StatusConflict, "mechops.order_duplicate"
+	case errors.Is(err, biz.ErrResolutionRequired):
+		// T-29 关单门禁的第一道（未填处置措施）。它也是全量条件，排在标注
+		// （label_required）与复盘（conflict）之前；三者由 checkCloseGates
+		// 一次收集，code 只报第一个。
+		return http.StatusConflict, "mechops.resolution_required"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, errs.ErrInvalid):

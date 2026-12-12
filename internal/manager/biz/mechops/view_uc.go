@@ -208,7 +208,7 @@ func (s *Service) Screen(ctx context.Context, sc Scope, sectionCode string) (*Sc
 	if err == nil {
 		out.Alerts = alerts
 	}
-	orders, _, err := s.ListOrders(ctx, sc, Page{Page: 1, PageSize: 10}, "", "", sectionCode)
+	orders, _, err := s.ListOrders(ctx, sc, Page{Page: 1, PageSize: 10}, OrderListFilter{SectionCode: sectionCode})
 	if err == nil {
 		out.Orders = orders
 	}

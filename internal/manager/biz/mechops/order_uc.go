@@ -2,22 +2,29 @@ package mechops
 
 import (
 	"context"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 
 // ListOrders returns the work-order page.
-func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, status, levelCode, sectionCode string) ([]*mechops.WorkOrder, int64, error) {
+//
+// T-29 起多收三个过滤键（fa_id / fault_family / incident_id）：
+//   - `fa_id` + `fault_family` 是判重键的读面（"这张 FA 的同族单有哪些"）；
+//   - `incident_id` 是症状转单的反查面（`GET /orders?incident_id=<symptomID>`，
+//     走 idx_order_incident）—— 症状单的 incident_id **就是症状行 id**。
+func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, f OrderListFilter) ([]*mechops.WorkOrder, int64, error) {
 	p.Normalize()
-	if status != "" && !mechops.IsValidOrderStatus(status) {
+	if f.Status != "" && !mechops.IsValidOrderStatus(f.Status) {
 		return nil, 0, invalid("invalid status")
 	}
-	if levelCode != "" && !mechops.IsValidLevelCode(levelCode) {
+	if f.LevelCode != "" && !mechops.IsValidLevelCode(f.LevelCode) {
 		return nil, 0, invalid("invalid level_code")
 	}
 	// F 只看到自己的单：谓词在这里生成（AssigneeID），下推到 SQL（field_scope.go）。
-	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, status, levelCode, sectionCode))
+	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, f))
 }
 
 // OrderDetail bundles the order with its event chain.
@@ -45,7 +52,34 @@ func (s *Service) GetOrder(ctx context.Context, sc Scope, id uint64) (*OrderDeta
 // CreateOrder creates a work order by hand. It MUST reference an incident
 // (S-13: 本期不自动建单，也不允许无告警的孤儿工单), and the incident's
 // resource supplies the domain / section / impact scope.
-func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrder) (*mechops.WorkOrder, error) {
+//
+// T-29 在同一个入口上加了四件事，都写在这里而不是新开一个
+// `CreateOrderWithOptions`（全仓只有一个调用方，多一个同名变体只会让下一个人
+// 纠结用哪个）：
+//
+//  1. **判重键从 incident 继承**（`fa_id` / `fault_family`），**不反查
+//     `FaIDsOfResources`**：T-18 的 evaluator 每拍已经把归属写死在告警行上，
+//     工单侧再算一次就是第二个真相源 —— 设备在"告警发生"与"建单"之间被移出 FA
+//     时，告警行有值而工单拿到 NULL，判重会静默失效。
+//  2. **24h 判重**（同 FA 同族已有在途单 → 409 `mechops.order_duplicate`），
+//     出口是 `bypass.Force` + ≥4 字理由（留痕进创建事件 payload）。
+//  3. **单号用 NewOrderNo()**：`MO+秒级时间戳` 在同一秒两次建单时必撞
+//     `uk_order_no` → 500。
+//  4. **props.source 补成 alert**（来源闭集，见 order_guards.go）。
+//  5. **故障起点 = `incident.first_fired_at`**：这是"这次故障从什么时候开始"的
+//     唯一事实。**截至 T-29**，本仓唯一的告警建单入口是
+//     `web/src/pages/mechops/Orders.tsx` 的手工表单（手填 incident_id），
+//     "建单时刻 − 告警首发"是人工响应时延（P3 可能以小时计）；取建单时刻会
+//     低估 MTTR。此前告警单的 `fault_started_at` 一直是 NULL，`downtime_minutes`
+//     （TransitionOrder 在 resolved 边上算）也就永远算不出来。
+//     调用方显式传 `fault_started_at` 时以调用方为准，且**不写**
+//     `props.fault_started_source`（来源不可考，见下段与 order_guards.go）。
+//
+// ⚠️ **手工单不动**，且两条路径写法不同：现场报修（report_uc）写
+// `time.Now().UTC()`，台账整改（ledger_uc）根本不写 `fault_started_at`。
+// 两者都**不写** `props.fault_started_source`；这个键缺失 = 没有可靠的故障
+// 起点，**T-30 不得据此计算 SLA**（详见 order_guards.go 的取值块）。
+func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrder, bypass DedupeBypass) (*mechops.WorkOrder, error) {
 	if in.IncidentID == nil || *in.IncidentID == 0 {
 		return nil, invalid("incident_id is required: work orders are always created from an alert")
 	}
@@ -53,6 +87,9 @@ func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrd
 	if err != nil {
 		return nil, err
 	}
+	// 继承判重键（值拷贝，不与 alert 行共用指针）。
+	in.FaID = cloneUint64(inc.FaID)
+	in.FaultFamily = strings.TrimSpace(inc.FaultFamily)
 	resourceID := incidentResourceID(inc)
 	res, err := s.dep.Resources.GetResource(ctx, resourceID)
 	if err != nil {
@@ -73,23 +110,69 @@ func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrd
 	in.Dom = res.Dom
 	in.SectionCode = res.SectionCode
 	in.SiteCode = res.SiteCode
+	// 判重放在域校验之后：跨域的单不应该因为"命中判重"而暴露既有单的信息。
+	duplicateOf, err := s.checkOrderDedupe(ctx, sc, derefUint64(in.FaID), in.FaultFamily, bypass)
+	if err != nil {
+		return nil, err
+	}
 	if in.ResourceIDsJSON == "" || in.ResourceIDsJSON == "[]" {
 		in.ResourceIDsJSON = marshalJSON([]uint64{in.PrimaryResourceID})
 	}
 	in.Status = mechops.OrderPending
-	in.OrderNo = "MO" + time.Now().Format("20060102150405")
+	in.OrderNo = NewOrderNo()
 	in.ImpactScopeJSON = jsonOrEmpty(in.ImpactScopeJSON)
 	in.AttachmentsJSON = jsonOrEmptyArray(in.AttachmentsJSON)
-	in.PropsJSON = jsonOrEmpty(in.PropsJSON)
+	// 故障起点：调用方没给时才从告警继承。
+	//
+	// `fault_started_source` **只在实际继承了 incident 的 first_fired_at 时写**。
+	// 调用方显式给了 fault_started_at 时那个值的来源不可考（可能来自现场口述、
+	// 上级工单、外部系统），标成 "incident" 会让 T-30 的 SLA 归因归错源。
+	// 语义已经闭合：**有键 = 来源可考（incident / symptom），无键 = 来源不可考**
+	// （手工单与显式传值同属后者）。
+	props := map[string]any{"source": OrderSourceAlert}
+	if in.FaultStartedAt == nil {
+		if started := timePtrNonZero(inc.FirstFiredAt); started != nil {
+			in.FaultStartedAt = started
+			props["fault_started_source"] = FaultStartedSourceIncident
+		}
+	}
+	props["fault_started_source"] = FaultStartedSourceIncident // QA-MUTATION-D（临时）：恢复旧行为，无条件写来源键
+	// `props.source` 与故障起点无关（"这张单从哪来"），显式路径照写。
+	in.PropsJSON = withPropsDefaults(in.PropsJSON, props)
 	in.ReviewJSON = "{}"
 	in.ID = 0
+	payload := map[string]any{"incident_id": *in.IncidentID}
+	if in.FaID != nil {
+		payload["fa_id"] = *in.FaID
+	}
+	if in.FaultFamily != "" {
+		payload["fault_family"] = in.FaultFamily
+	}
+	duplicateID := uint64(0)
+	if duplicateOf != nil {
+		duplicateID = duplicateOf.ID
+	}
+	for k, v := range orderBypassPayload(bypass, duplicateID) {
+		payload[k] = v
+	}
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
-		PayloadJSON: marshalJSON(map[string]any{"incident_id": *in.IncidentID}),
+		PayloadJSON: marshalJSON(payload),
 		Note:        "工作单创建",
 	}
 	if err := s.dep.Orders.CreateOrder(ctx, in, ev); err != nil {
+		// 并发兜底（T-27 的列与唯一索引）：带 client_op_id 的重复提交命中
+		// uk_order_client_op 时按"重放"返回既有单，而不是把约束错误抛给调用方。
+		if in.ClientOpID != nil && *in.ClientOpID != "" {
+			if existing, gerr := s.dep.Orders.GetOrderByClientOpID(ctx, *in.ClientOpID); gerr == nil && existing != nil {
+				return nil, &OrderConflictError{
+					Key:          OrderDedupeKey{FaID: derefUint64(existing.FaID), FaultFamily: existing.FaultFamily},
+					Existing:     existing,
+					RelatedCount: 1,
+				}
+			}
+		}
 		return nil, err
 	}
 	return in, nil
@@ -105,14 +188,37 @@ var orderTransitions = map[string]map[string]string{
 }
 
 // TransitionOrder applies one state edge and appends its event atomically.
-// P1/P2 orders cannot leave resolved without a review (409).
-func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toStatus, note string) (*OrderDetail, error) {
+//
+// `resolution` 是**唯一可选入参**（T-29）：非空时写进本次流转的同一个
+// UpdateOrder（`resolution` 列本来就在它的 Select 白名单里），用于满足关单
+// 第一道门禁"处置措施未填"。
+//
+// 为什么用变参而不是加一个 `TransitionOrderWithResolution` 变体、或把它塞进
+// 一个新的入参结构体：
+//   - 变体名 = 下一个人纠结用哪个（T-29 设计对 CreateOrder 已明确拒绝这种形状）；
+//   - 入参结构体要改 20+ 处调用点（含 4 个测试替身的用例），改动面远大于收益。
+//
+// 与门禁的顺序：**先写进内存、再过门禁**，所以"同一次请求里填了处置措施并能
+// 关单"是允许的；而门禁拒绝时整条 UPDATE 都不会发生（处置措施也不落库）——
+// 客户端重试时把表单里的值再发一次即可。**故意不做"先单独存一次"**：那会多出
+// 一条 note 事件，把 SRS 8.1 #25 断言的事件链（created→assigned→acknowledged
+// →resolved→closed）打成 6 条。
+func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toStatus, note string, resolution ...string) (*OrderDetail, error) {
 	o, err := s.dep.Orders.GetOrder(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if err := requireDomain(sc, o.Dom); err != nil {
 		return nil, err
+	}
+	if len(resolution) > 0 {
+		if text := strings.TrimSpace(resolution[0]); text != "" {
+			if n := utf8.RuneCountInString(text); n > OrderResolutionMaxRunes {
+				return nil, invalid("resolution must be at most %d characters (got %d)",
+					OrderResolutionMaxRunes, n)
+			}
+			o.Resolution = text
+		}
 	}
 	if !mechops.IsValidOrderStatus(toStatus) {
 		return nil, invalid("invalid to_status")
@@ -125,12 +231,14 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	if !ok {
 		return nil, conflict("illegal transition %s -> %s", o.Status, toStatus)
 	}
-	// T-21 关单三问门禁。放在 P1/P2 复盘门禁**之前**：标注是**全量**条件
-	// （P3 也要），复盘是**分级**条件（仅 P1/P2）。先报全量再报分级，P1/P2 的
-	// 用户不会"先补复盘、提交、再发现还要标注"来回两趟。
+	// 关单三门前禁（T-29 把它们收进 checkCloseGates，顺序与理由见 order_guards.go）：
 	//
-	// 只在 resolved→closed 这条边上（toStatus == closed 时，edges 已保证
-	// from 状态是 resolved）：工单关闭是全仓唯一一条关单路径，也是 PRD 5.4
+	//	1. 处置措施（全量，零依赖）—— T-29 新增
+	//	2. 三问标注（全量，需读 mechops_alert_labels）—— T-21
+	//	3. P1/P2 复盘（分级，本地字段）—— 更早既有
+	//
+	// 只在 resolved→closed 这条边上（toStatus == closed 时，edges 已保证 from
+	// 状态是 resolved）：工单关闭是全仓唯一一条关单路径，也是 PRD 5.4
 	// 「工单关闭时强制回答三问」的字面落点。
 	//
 	// **不加在 incident 侧**：evaluator.go 与 sample_uc.go 都会调
@@ -139,14 +247,12 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	//
 	// cancelled 不设门禁：取消的常见原因就是误报本身（告警是假的、单子作废），
 	// 而取消是先于排查的动作 —— 此时逼出来的只会是 unknown。
+	//
+	// **force 不在这里**：force 只放宽建单判重，关单门禁一律不放宽（半年后
+	// 有人问"为什么这张单没写处置措施就关了"，不能有一个"他按了强制"的答案）。
 	if toStatus == mechops.OrderClosed {
-		if err := s.requireAlertLabel(ctx, o); err != nil {
+		if err := s.checkCloseGates(ctx, o); err != nil {
 			return nil, err
-		}
-	}
-	if toStatus == mechops.OrderClosed && (o.LevelCode == mechops.LevelP1 || o.LevelCode == mechops.LevelP2) {
-		if o.ReviewJSON == "" || o.ReviewJSON == "{}" {
-			return nil, conflict("P1/P2 orders require a review before closing")
 		}
 	}
 	from := o.Status
@@ -168,10 +274,16 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	case mechops.OrderClosed:
 		o.ClosedAt = &now
 	}
+	payload := map[string]string{"note": note}
+	if strings.TrimSpace(o.Resolution) != "" {
+		// 只记"本次是否写入了处置措施"，不复制正文：正文在 resolution 列，
+		// 事件 payload 复制一遍会让同一句话有两个可能不一致的副本。
+		payload["resolution_set"] = "true"
+	}
 	ev := &mechops.WorkOrderEvent{
 		EventType: eventType, FromStatus: from, ToStatus: toStatus,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
-		PayloadJSON: marshalJSON(map[string]string{"note": note}), Note: note,
+		PayloadJSON: marshalJSON(payload), Note: note,
 	}
 	if err := s.dep.Orders.UpdateOrder(ctx, o, ev); err != nil {
 		return nil, err

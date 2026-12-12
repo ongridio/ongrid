@@ -81,6 +81,9 @@ func newLabelE2EFixture(t *testing.T) *labelE2EFixture {
 		ResourceIDsJSON: fmt.Sprintf("[%d]", res.ID), IncidentID: ptrU64(inc.ID),
 		LevelCode: mechops.LevelP3, Status: mechops.OrderResolved,
 		Dom: "dom:1", SectionCode: "S01", SiteCode: "SITE-1",
+		// T-29 起关单的第一道门禁是"处置措施未填"（零依赖，排在标注之前）。
+		// 这个 fixture 量的是标注门禁，所以先让单据满足"活干完了"。
+		Resolution:      "已更换摄像机电源",
 		ImpactScopeJSON: "{}", AttachmentsJSON: "[]", PropsJSON: "{}", ReviewJSON: "{}",
 	}
 	if err := db.Create(order).Error; err != nil {
@@ -264,7 +267,7 @@ func TestE2ELabelIsRewritableOnce(t *testing.T) {
 	}
 }
 
-// TestE2ELabelGateExemptsOrderWithoutIncident 是主理人点名要的那条：
+// TestE2ELabelGateExemptsOrderWithoutIncident 是门禁定义域边界那条：
 // 造一条**现场报修**形状的单（不设 IncidentID），确认它能关掉。
 func TestE2ELabelGateExemptsOrderWithoutIncident(t *testing.T) {
 	db := newLedgerDB(t)
@@ -284,6 +287,8 @@ func TestE2ELabelGateExemptsOrderWithoutIncident(t *testing.T) {
 		ResourceIDsJSON: fmt.Sprintf("[%d]", res.ID), IncidentID: nil,
 		LevelCode: mechops.LevelP3, Status: mechops.OrderResolved,
 		Dom: "dom:1", SectionCode: "S01", SiteCode: "SITE-1",
+		// 同上：处置措施是关单的第一道门禁，先满足它才能量到标注豁免。
+		Resolution:      "现场紧固接线端子",
 		ImpactScopeJSON: "{}", AttachmentsJSON: "[]",
 		PropsJSON: `{"source":"field_report","has_incident":false}`, ReviewJSON: "{}",
 	}

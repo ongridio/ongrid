@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -50,6 +51,12 @@ func TestMapErrorTable(t *testing.T) {
 		// 客户端要据此弹出关单三问，而 conflict 同时承载"非法流转""终态"
 		// "P1/P2 需复盘"三种含义。
 		{"label required", biz.ErrLabelRequired, http.StatusConflict, "mechops.label_required"},
+		// T-29：判重（同 FA 同族已有在途单）与关单缺处置措施。两者也都是 409，
+		// 但客户端分支完全不同：前者弹"已有单 #345 正在处理，仍然新建？"（可
+		// force），后者弹"请填写处置措施"。collapsing 到 conflict 会让两个弹窗
+		// 都失去触发条件。
+		{"order duplicate", biz.ErrOrderDuplicate, http.StatusConflict, "mechops.order_duplicate"},
+		{"resolution required", biz.ErrResolutionRequired, http.StatusConflict, "mechops.resolution_required"},
 		{"unknown", errors.New("connection reset by peer"), http.StatusInternalServerError, "mechops.internal"},
 
 		// Wrapped forms: this is how biz/mechops surfaces every one of the
@@ -68,6 +75,29 @@ func TestMapErrorTable(t *testing.T) {
 		// 这一行是 mapError 分支顺序的回归：把 ErrLabelRequired 的 case 排到
 		// errs.ErrConflict 之后，这里就会得到 mechops.conflict。
 		{"wrapped label required", fmt.Errorf("%w: %w: work order 88 requires an alert label", errs.ErrConflict, biz.ErrLabelRequired), http.StatusConflict, "mechops.label_required"},
+		// T-29 的**真实形状**：两个自定义 409 载体（不是 fmt.Errorf）。它们的
+		// Is 方法同时命中自己的哨兵与 errs.ErrConflict —— 与 labelRequiredError
+		// 的双 %w 是同一个坑，所以这里必须用真实类型跑一遍，而不是只测裸哨兵。
+		{"order duplicate carrier", &biz.OrderConflictError{
+			Key:          biz.OrderDedupeKey{FaID: 12, FaultFamily: "unreachable"},
+			Existing:     &mechops.WorkOrder{ID: 345, Status: mechops.OrderProcessing},
+			RelatedCount: 2,
+		}, http.StatusConflict, "mechops.order_duplicate"},
+		{"close gate resolution primary", &biz.CloseGateError{
+			OrderID: 88, IncidentID: 9001, Primary: biz.CloseBlockerResolution,
+			Blockers: []string{biz.CloseBlockerResolution, biz.CloseBlockerLabel},
+		}, http.StatusConflict, "mechops.resolution_required"},
+		// 同一个载体、不同 primary → 落到 T-21 既有的 label_required。
+		// 这一行钉住"三门前禁一次收集、code 只报第一个"的对外契约。
+		{"close gate label primary", &biz.CloseGateError{
+			OrderID: 88, IncidentID: 9001, Primary: biz.CloseBlockerLabel,
+			Blockers: []string{biz.CloseBlockerLabel, biz.CloseBlockerReview},
+		}, http.StatusConflict, "mechops.label_required"},
+		// 复盘缺口的 primary → 不细分，仍是 mechops.conflict（既有语义不变）。
+		{"close gate review primary", &biz.CloseGateError{
+			OrderID: 88, IncidentID: 9001, Primary: biz.CloseBlockerReview,
+			Blockers: []string{biz.CloseBlockerReview},
+		}, http.StatusConflict, "mechops.conflict"},
 	}
 
 	for _, tc := range cases {
@@ -84,14 +114,16 @@ func TestMapErrorTable(t *testing.T) {
 }
 
 // TestMapErrorDistinctCodes freezes the count: the union of every branch's
-// output must be exactly these thirteen literals. Adding a fourteenth code, or
+// output must be exactly these fifteen literals. Adding a sixteenth code, or
 // letting two sentinels drift onto the same code by accident, has to be a
 // deliberate change to this list.
 //
 // The two S0 codes were added here (not only in the companion
 // s0_maperror_codes_test.go) because this is the test whose docstring claims to
 // enumerate the table: without them it silently stopped covering the two
-// FR-101 branches (QA S0-R2). mechops.label_required is the thirteenth (T-21).
+// FR-101 branches (QA S0-R2). mechops.label_required is the thirteenth (T-21);
+// mechops.order_duplicate / mechops.resolution_required are the fourteenth and
+// fifteenth (T-29).
 func TestMapErrorDistinctCodes(t *testing.T) {
 	want := []string{
 		"mechops.unauthenticated",
@@ -101,6 +133,8 @@ func TestMapErrorDistinctCodes(t *testing.T) {
 		"mechops.no_contract",
 		"mechops.contract_conflict",
 		"mechops.label_required",
+		"mechops.order_duplicate",
+		"mechops.resolution_required",
 		"mechops.invalid_argument",
 		"mechops.rate_limited",
 		"mechops.dependency_unavailable",
@@ -117,6 +151,7 @@ func TestMapErrorDistinctCodes(t *testing.T) {
 		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
 		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
 		biz.ErrNoContract, biz.ErrContractConflict, biz.ErrLabelRequired,
+		biz.ErrOrderDuplicate, biz.ErrResolutionRequired,
 		errors.New("boom"),
 	}
 	seen := map[string]struct{}{}
@@ -136,8 +171,8 @@ func TestMapErrorDistinctCodes(t *testing.T) {
 	sortedWant := append([]string(nil), want...)
 	sort.Strings(sortedWant)
 
-	if len(got) != 13 {
-		t.Fatalf("distinct codes = %d (%v), want 13", len(got), got)
+	if len(got) != 15 {
+		t.Fatalf("distinct codes = %d (%v), want 15", len(got), got)
 	}
 	if strings.Join(got, ",") != strings.Join(sortedWant, ",") {
 		t.Fatalf("codes = %v\nwant %v", got, sortedWant)

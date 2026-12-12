@@ -56,11 +56,15 @@ func (h *labelService) addIncident(id uint64, dom string) *IncidentRow {
 }
 
 // addOrder 直接放一张工单进仓储（绕开 CreateOrder，这样 ID 可控）。
+//
+// Resolution 必须非空：T-29 起 `resolved→closed` 上的**第一道**门禁是"处置
+// 措施未填"（resolution_missing，零依赖，排在标注之前）。本文件量的是标注
+// 门禁，所以先让单据满足"活干完了"，否则每条用例都会停在第一道门上。
 func (h *labelService) addOrder(id uint64, incidentID *uint64, status, level string) *mechops.WorkOrder {
 	o := &mechops.WorkOrder{
 		ID: id, OrderNo: fmt.Sprintf("MO-%d", id), IncidentID: incidentID,
 		Status: status, LevelCode: level, Dom: "dom-a", SectionCode: "SEC-1",
-		Title: "摄像机离线", ReviewJSON: "{}",
+		Title: "摄像机离线", Resolution: "已更换摄像机电源", ReviewJSON: "{}",
 	}
 	h.orders.orders[id] = o
 	return o
@@ -189,6 +193,8 @@ func TestCloseOrderWithoutLabelPortIsNotWired(t *testing.T) {
 	orders.orders[95] = &mechops.WorkOrder{
 		ID: 95, OrderNo: "MO-95", IncidentID: &incID, Status: mechops.OrderResolved,
 		LevelCode: mechops.LevelP3, Dom: "dom-a", ReviewJSON: "{}",
+		// 处置措施先满足：本用例量的是"标注端口没装配 → 501"，不是第一道门禁。
+		Resolution: "已复位",
 	}
 
 	_, err := svc.TransitionOrder(context.Background(), superScope(), 95, mechops.OrderClosed, "")

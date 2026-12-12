@@ -426,12 +426,38 @@ func (h *Handler) investigation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// listOrders 是 GET /v1/mechops/orders。
+//
+// T-29 加了三个可选过滤键（全部下推到 SQL，不是取回来再过滤 —— 先查后过滤在
+// 分页下会少页）：
+//
+//	fa_id         "这张功能体有哪些单"
+//	fault_family  与 fa_id 一起构成判重键的读面
+//	incident_id   症状转单的反查：incident_id **就是症状行 id**
+//	              （`GET /orders?incident_id=<symptomID>`，走 idx_order_incident）
 func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	q := r.URL.Query()
+	faID, err := optionalUint(q.Get("fa_id"), "fa_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	incidentID, err := optionalUint(q.Get("incident_id"), "incident_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
 	items, total, err := h.svc.Domain().ListOrders(r.Context(), sc,
 		svc.Page(q.Get("page"), q.Get("page_size")),
-		q.Get("status"), q.Get("level_code"), q.Get("section_code"))
+		biz.OrderListFilter{
+			Status:      q.Get("status"),
+			LevelCode:   q.Get("level_code"),
+			SectionCode: q.Get("section_code"),
+			FaID:        faID,
+			FaultFamily: strings.TrimSpace(q.Get("fault_family")),
+			IncidentID:  incidentID,
+		})
 	if err != nil {
 		writeErr(w, r, err)
 		return
@@ -439,20 +465,105 @@ func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 	writeItems(w, items, total)
 }
 
+// optionalUint 解析可选的整型查询参数。
+//
+// 空串 → 0（不过滤）；非数字 → 400（**早于任何查询**）。静默当成"不过滤"会让
+// 一个拼错的参数变成"给你看全部单"，而调用方以为自己在看一张 FA 的单。
+func optionalUint(raw, name string) (uint64, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, invalidErr(name + " must be a non-negative integer")
+	}
+	return id, nil
+}
+
+// orderCreateBody 是 POST /v1/mechops/orders 的请求体。
+//
+// 用匿名嵌入而不是复制一遍 WorkOrder 的 20 个字段：DTO 与模型同形是本域的
+// 既有约定（handler 直接把 body 绑到 mechops.WorkOrder），T-29 只多两个字段。
+//
+// force / dedupe_bypass_reason 是**两个不同的字段**，不是"force 带个理由字符串"：
+// force 决定要不要放宽判重，reason 是审计留痕。合成一个会让"想留理由但不想
+// 绕过"的表达变得不可能（而那正是最该被记录的情形）。
+type orderCreateBody struct {
+	mechops.WorkOrder
+	Force              bool   `json:"force"`
+	DedupeBypassReason string `json:"dedupe_bypass_reason"`
+	// client_op_id 在 WorkOrder 里已有（T-27 的列与唯一索引），这里不重复声明。
+}
+
+// createOrder 是 POST /v1/mechops/orders（告警转工单）。
+//
+// 409 现在有**两种**可能：
+//   - `mechops.order_duplicate`（同 FA 同族已有在途单，可以 force + 理由重建）
+//     响应带 details.existing_order（id / order_no / status / level_code /
+//     title / created_at / assignee{id,team}；**无 name**，见 OrderAssignerView）；
+//   - `mechops.conflict`（非法流转 / 其它业务冲突），保持原样。
+//
+// 前端**不要按 409 状态码统一处理**（T-40）。
 func (h *Handler) createOrder(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
-	var in mechops.WorkOrder
-	if err := decode(r, &in); err != nil {
+	var body orderCreateBody
+	if err := decode(r, &body); err != nil {
 		writeErr(w, r, err)
 		return
 	}
-	out, err := h.svc.Domain().CreateOrder(r.Context(), sc, &in)
+	bypass := biz.DedupeBypass{Force: body.Force, Reason: body.DedupeBypassReason}
+	out, err := h.svc.Domain().CreateOrder(r.Context(), sc, &body.WorkOrder, bypass)
 	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
 	auditSuccess(r, auditmodel.ActionMechopsOrderCreate, strconv.FormatUint(out.ID, 10), out.OrderNo,
-		map[string]any{"incident_id": in.IncidentID, "level_code": in.LevelCode})
+		map[string]any{
+			"incident_id": body.IncidentID, "level_code": out.LevelCode,
+			"fa_id": out.FaID, "fault_family": out.FaultFamily,
+			"force": body.Force, "dedupe_bypass_reason": body.DedupeBypassReason,
+		})
+	writeJSON(w, http.StatusOK, out)
+}
+
+// createSymptomOrder 是 POST /v1/mechops/symptoms/{id}/orders（T-29 症状转单）。
+//
+// 权限 mechops:orders:write（见 routes.go 的注释：F 有 orders:write 而没有
+// alerts:write，用后者会让最该派单的症状只有调度能转）。
+//
+// 请求体（全部可选）：
+//
+//	{"level_code":"P2", "note":"换班交接", "force":false, "dedupe_bypass_reason":""}
+//
+// 响应 200 + 工单（与 POST /orders 同形）；前端随后刷新
+// `GET /orders?incident_id=<symptomID>` 看这条症状转过几张单。
+//
+// 三个 409 的语义必须分清：
+//   - `mechops.order_duplicate` → 这条症状的同族已有在途单（可 force 重建）；
+//   - `mechops.conflict` → 症状已 resolved（等它 reopen）或没有 FA / 族 / 锚点；
+//   - `mechops.not_found` → id 不是一条症状行。
+func (h *Handler) createSymptomOrder(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in biz.SymptomOrderInput
+	// body 可以完全为空（全部字段可选）：EOF 不算错误，与 h5Report 同做法。
+	_ = decode(r, &in)
+	out, err := h.svc.Domain().CreateOrderFromSymptom(r.Context(), sc, id, in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsOrderCreate, strconv.FormatUint(out.ID, 10), out.OrderNo,
+		map[string]any{
+			"symptom_id": id, "fa_id": out.FaID, "fault_family": out.FaultFamily,
+			"level_code": out.LevelCode, "source": "symptom",
+			"force": in.Force, "dedupe_bypass_reason": in.BypassReason,
+		})
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -471,6 +582,18 @@ func (h *Handler) getOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// transitionOrder 是 POST /v1/mechops/orders/{id}/events。
+//
+// T-29 起 body 多收一个可选字段 `resolution`（处置措施）。它是关单第一道门禁
+// 的**补偿动作**：`resolution` 列此前没有任何写入路径（只有 store.UpdateOrder
+// 的白名单里提到它，处理层从未赋值），只加门禁而不给写入口等于让所有工单都
+// 关不掉 —— 没有补偿动作的门禁不是质量约束，是停机开关。
+//
+//	{"to_status":"closed","resolution":"已更换电源模块","note":"关单"}
+//
+// 处置措施写进**本次流转的同一次 UPDATE**（一个事务、一条事件），所以：
+//   - 事件链仍是 created→assigned→acknowledged→resolved→closed（SRS 8.1 #25）；
+//   - 门禁拒绝时处置措施也不会落库 —— 客户端把表单里的值再发一次即可。
 func (h *Handler) transitionOrder(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	id, err := pathID(r, "id")
@@ -482,18 +605,23 @@ func (h *Handler) transitionOrder(w http.ResponseWriter, r *http.Request) {
 		EventType string `json:"event_type"`
 		ToStatus  string `json:"to_status"`
 		Note      string `json:"note"`
+		// Resolution 可选：非空时随本次流转一起写入（关单门禁的补偿动作）。
+		Resolution string `json:"resolution"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, r, err)
 		return
 	}
-	out, err := h.svc.Domain().TransitionOrder(r.Context(), sc, id, in.ToStatus, in.Note)
+	out, err := h.svc.Domain().TransitionOrder(r.Context(), sc, id, in.ToStatus, in.Note, in.Resolution)
 	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
 	auditSuccess(r, auditmodel.ActionMechopsOrderTransition, strconv.FormatUint(id, 10), orderNo(out),
-		map[string]any{"to_status": in.ToStatus, "note": in.Note})
+		map[string]any{
+			"to_status": in.ToStatus, "note": in.Note,
+			"resolution_written": strings.TrimSpace(in.Resolution) != "",
+		})
 	writeJSON(w, http.StatusOK, out)
 }
 

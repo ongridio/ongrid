@@ -71,6 +71,30 @@ func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mecho
 	if in.CreatedAfter != nil {
 		q = q.Where("created_at > ?", *in.CreatedAfter)
 	}
+	// T-29 判重键：`fa_id = ? AND fault_family = ?`，走复合索引 idx_order_fa
+	// (fa_id, fault_family) —— 列序即谓词顺序，改顺序会退化成大范围扫。
+	if in.FaID > 0 {
+		q = q.Where("fa_id = ?", in.FaID)
+	}
+	if in.FaultFamily != "" {
+		q = q.Where("fault_family = ?", in.FaultFamily)
+	}
+	if in.IncidentID > 0 {
+		q = q.Where("incident_id = ?", in.IncidentID)
+	}
+	// T-29 占位谓词。**这是"哪些单还占着判重位"的唯一 SQL 落点**
+	// （T-29 设计 §3.2）：
+	//
+	//	pending/assigned/processing/escalated/resolved  永占位（不看时间）
+	//	cancelled                                      永不占位
+	//	closed                                         自 closed_at 起冷却 24h
+	//
+	// 用 NOT IN (...) 的等价写法而不是把五个状态列出来：状态集合会增删，
+	// 而"取消的作废单不该拦住真单"是一条稳定的业务判断。
+	if in.LiveSince != nil {
+		q = q.Where("status <> ?", mechops.OrderCancelled).
+			Where("(status <> ? OR closed_at > ?)", mechops.OrderClosed, *in.LiveSince)
+	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
