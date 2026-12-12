@@ -239,6 +239,37 @@ func (f *fakeFaRepo) FAsOfResource(_ context.Context, resourceID uint64) ([]uint
 	return out, nil
 }
 
+// FaIDsOfResources 是 T-18 的批量反查（FaRepo 加方法会让所有 fake 编译失败，
+// 这是接口新增的必然代价）。语义与 store 实现一致：跳过已删除的成员、跳过
+// 不存在/停用/已删的 FA、多归属取 MIN(fa_id)、缺 key = 无归属。
+//
+// ⚠️ 注意：**Enabled=false 的 FA 不产生归属**（与 store 的 f.enabled = 1 同口径）。
+// 用例里手工构造 FunctionalAsset 时必须显式写 Enabled: true —— 零值是 false，
+// 与线上默认值（DDL default true）相反，漏写会让"有归属"的断言莫名其妙地失败。
+func (f *fakeFaRepo) FaIDsOfResources(_ context.Context, resourceIDs []uint64) (map[uint64]uint64, error) {
+	out := make(map[uint64]uint64, len(resourceIDs))
+	wanted := make(map[uint64]struct{}, len(resourceIDs))
+	for _, rid := range resourceIDs {
+		wanted[rid] = struct{}{}
+	}
+	for _, row := range f.members {
+		if _, ok := wanted[row.ResourceID]; !ok {
+			continue
+		}
+		if row.DeleteMarker != 0 {
+			continue
+		}
+		fa, ok := f.fas[row.FaID]
+		if !ok || !fa.Enabled || fa.DeleteMarker != 0 {
+			continue
+		}
+		if cur, seen := out[row.ResourceID]; !seen || row.FaID < cur {
+			out[row.ResourceID] = row.FaID
+		}
+	}
+	return out, nil
+}
+
 // --- resources -------------------------------------------------------------
 
 type fakeResourceRepo struct {

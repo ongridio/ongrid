@@ -214,6 +214,23 @@ type FaRepo interface {
 	// The 换机 flow uses it to copy the membership onto the replacement device.
 	FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, error)
 
+	// FaIDsOfResources 批量反查「资源 → 归属功能体」（T-18 写入侧回填）。
+	//
+	// 返回的 map 里**缺 key = 该资源不属于任何活跃功能体**，调用方据此写 NULL，
+	// 不许猜。同一资源属于多个 FA 时取 MIN(fa_id)：确定性（与插入顺序、成员数、
+	// 查询计划都无关）、可解释（id 最小 = 最早建模的那个 FA）。
+	//
+	// 过滤条件（f.enabled = 1 AND f.delete_marker = 0 AND m.delete_marker = 0）
+	// 必须与 SymptomRepo.ScanShadow 的兜底派生表**逐字一致**，否则写侧回填数与
+	// 报表归因数会对不上，排查时会先怀疑代码再怀疑数据，浪费两天。
+	//
+	// 为什么不做缓存：evaluator 10s 一拍、每拍最多一次批量查询（500 个
+	// distinct resource 分一块），日上限 ≤8640 次索引 range scan；而 fa_id 是
+	// 「写一次就固化在告警行上」的值，缓存陈旧会写错数据，且最常见的路径恰恰
+	// 是"查不到"（设备还没建模进 FA），空结果缓存最容易被下一次 AddMember 推翻。
+	// 引入缓存的触发条件写在 store/fa.go 的实现注释里。
+	FaIDsOfResources(ctx context.Context, resourceIDs []uint64) (map[uint64]uint64, error)
+
 	// ApplyFAStateTransition 原子地写流水并更新实体的当前状态（T-13）。
 	//
 	// 为什么必须是一个方法、一个事务：状态推导一拍里要做两件事——推进
@@ -485,6 +502,82 @@ type NoiseRow struct {
 	Budget float64
 }
 
+// SymptomRepo 是 T-18 症状聚合的存储端口。本期（降级版）只有影子期要用的
+// 三个方法；正式版在这里加 UpsertSymptoms —— 症状行仍然是 alert_incidents 的
+// 一行（写 scope_type='fa'），不是第 27 张表。
+type SymptomRepo interface {
+	// ScanShadow 按 UTC 半开窗口 [From, To) 取可参与聚合的告警投影。
+	//
+	// 返回 (rows, total, err)：rows 最多 Limit 行（按 first_fired_at, id 升序），
+	// total 是本次扫到的行数上界（实现取 Limit+1 行，取到 Limit+1 即说明被截断；
+	// 调用方必须把 total > len(rows) 透出成 truncated，并如实标注）。
+	// 空表返回 (nil, 0, nil)，**不报错**。
+	ScanShadow(ctx context.Context, q ShadowQuery) ([]ShadowRow, int64, error)
+	// ListFaIDMissing 按 id 游标取 fa_id 仍为 NULL 的 mechops 告警，用于存量补写。
+	// 只返回能定位到 resource_id 的行（拿不到 resource_id 的行补不出来，跳过）。
+	ListFaIDMissing(ctx context.Context, afterID uint64, limit int) ([]ShadowRow, error)
+	// SetIncidentFaIDs 批量补写 fa_id。实现必须只更新 `WHERE fa_id IS NULL` 的行，
+	// 绝不覆盖已有值 —— 否则一轮补写会把写入侧刚算出的新归属改回旧值。
+	SetIncidentFaIDs(ctx context.Context, sets []IncidentFaIDSet) (int64, error)
+}
+
+// ShadowQuery 是影子扫描的过滤集。
+//
+// Domains 为空表示"不限"（fail-closed 由 biz 层用 domFilter 给出 [""] 表达，
+// 与 NoiseRows 同口径）。
+type ShadowQuery struct {
+	From        time.Time
+	To          time.Time
+	FaID        uint64 // 0 = 不限
+	SectionCode string // "" = 不限
+	Domains     []string
+	// Limit 是**扫描**行数上限（0 → ShadowScanLimit = 50000）。它不是
+	// top_groups 的条数，后者是 PreviewLimit。
+	Limit int
+	// GroupBy 是报表视图选择：window（默认）/ fa / family / all。只影响返回
+	// 哪些数组，不影响分组与收敛比的计算。
+	GroupBy string
+	// PreviewLimit 是 top_groups 的条数（0 → symptomPreviewGroups = 20）。
+	PreviewLimit int
+}
+
+// ShadowRow 是影子扫描的一行投影。字段名即列名，store 直接 Scan 进来。
+//
+// FaID 是**COALESCE 过**的 uint64：0 = 无归属（i.fa_id 为 NULL 且派生表也查不到），
+// 因为报表要拿它当分组键（指针当 map 键既不能比较也不好读）。真正写库的那两列
+// 仍然用指针表达 NULL，两处语义不同，别互相套用。
+type ShadowRow struct {
+	IncidentID   uint64    `json:"incident_id"`
+	FaID         uint64    `json:"fa_id"`
+	FaultFamily  string    `json:"fault_family"`
+	FirstFiredAt time.Time `json:"first_fired_at"`
+	// LevelCode 来自 mechops_alert_scope；空串表示这条 incident 还没被投影到。
+	LevelCode   string `json:"level_code"`
+	LabelsJSON  string `json:"labels_json"`
+	SectionCode string `json:"section_code"`
+	ResourceID  uint64 `json:"resource_id"`
+	FaCode      string `json:"fa_code"`
+}
+
+// IncidentFaIDSet 是存量补写的一行写入意图（incident → fa_id）。
+type IncidentFaIDSet struct {
+	IncidentID uint64
+	FaID       uint64
+}
+
+// BackfillResult 是一轮存量补写的计数（T-04 验收 ②：补写批次的计数要能看见）。
+type BackfillResult struct {
+	// Scanned 是本轮扫到的 fa_id IS NULL 行数。
+	Scanned int
+	// Attributed 是反查命中、准备写入的行数。
+	Attributed int
+	// Unattributed 是反查没命中的行数（**不写 NULL**：它们本来就是 NULL，
+	// 再写一次是无意义的写放大，且会抹掉将来可能算出的归属）。
+	Unattributed int
+	// Updated 是实际被 UPDATE 命中的行数（WHERE fa_id IS NULL 的行数）。
+	Updated int
+}
+
 // IncidentUpsert is one hit of the evaluator for a single dedupe_key.
 type IncidentUpsert struct {
 	DedupeKey   string
@@ -499,6 +592,28 @@ type IncidentUpsert struct {
 	Annotations string
 	RunbookURL  string
 	FiredAt     time.Time
+	// FaScope 是「这条告警归属哪个功能体、哪种故障族」的写入意图（T-18）。
+	FaScope FaAttribution
+}
+
+// FaAttribution 是 fa_id / fault_family 两列的写入意图，三态而不是两个字段。
+//
+// 为什么不用 (*uint64 + string) 两个平铺字段：它们无法区分
+//
+//	① 归属 = NULL（设备不属于任何活跃 FA，要让"移出 FA"能自愈回 NULL）
+//	② 本拍不知道（反查失败，必须**保留旧值**）
+//
+// 把 ① 当 ② 会让"移出 FA"的设备永远留着旧 fa_id；把 ② 当 ① 会把好数据洗成
+// NULL（一次 fa_members 抖动就抹掉一批正确归属）。
+type FaAttribution struct {
+	// Resolved 为 false 表示本拍反查失败：两列都**不写**，保留旧值。
+	// 告警照常写入 —— 一次 fa_members 抖动不该让 50 条真告警消失。
+	Resolved bool
+	// FaID 为 nil（且 Resolved）表示该资源不属于任何活跃功能体 → 写 NULL。
+	FaID *uint64
+	// Family 在 Resolved 时必写；未命中映射写 "other"，**绝不写空串**
+	// （空串的语义是"未归类"，只允许由 DDL 默认值产生）。
+	Family string
 }
 
 // IncidentWrite is the post-upsert state of one dedupe_key, telling the
@@ -536,6 +651,13 @@ type IncidentRow struct {
 	ResolvedBy      *uint64    `json:"resolved_by,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+	// FaID 是 alert_incidents.fa_id 的投影（T-18）。**nil = 无法归属到功能体**，
+	// 与 0 不是一回事：0 是合法自增 id。注意与 ShadowRow.FaID 的区别 —— 后者是
+	// SQL 里 COALESCE 过的 uint64（0 = 无归属），因为报表要拿它当分组键。
+	FaID *uint64 `json:"fa_id,omitempty"`
+	// FaultFamily 是故障族的投影（T-18）。空串 = 未归类（存量行），新代码
+	// 永不写空串；取值集合见 fault_family.go。
+	FaultFamily string `json:"fault_family,omitempty"`
 }
 
 // IncidentQuery is the whitelisted filter set of GET /alerts. Domain

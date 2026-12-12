@@ -97,7 +97,10 @@ type hit struct {
 	ruleKey    string
 	ruleName   string
 	resourceID uint64
-	up         IncidentUpsert
+	// templateCode 是命中这一拍的规则模板 code（T-18）。故障族只从它推导：
+	// 由模板 code 映射是封闭表（fault_family.go），不需要再读 template 行。
+	templateCode string
+	up           IncidentUpsert
 }
 
 // EvaluateOnce runs one deterministic evaluation round.
@@ -137,6 +140,7 @@ func (s *Service) EvaluateOnce(ctx context.Context) error {
 			stats.Hits++
 			hitsByRule[compiled.RuleKey] = append(hitsByRule[compiled.RuleKey], hit{
 				ruleKey: compiled.RuleKey, ruleName: compiled.Name, resourceID: rid,
+				templateCode: tpl.TemplateCode,
 				up: IncidentUpsert{
 					DedupeKey:   DedupeKey(compiled.RuleKey, rid),
 					RuleKey:     compiled.RuleKey,
@@ -194,6 +198,12 @@ func (s *Service) EvaluateOnce(ctx context.Context) error {
 	}
 	s.evalMu.Unlock()
 
+	// T-18：批量反查「资源 → 归属功能体」，把 fa_id / fault_family 写进本拍的
+	// 写入意图。放在锁外：这是一次只读查询，不该占着 evaluator 的状态锁；也放在
+	// writeIncidents 之前 —— 反查失败时 batch 里的 FaScope 保持 Resolved=false，
+	// 两列不写，告警照常落库。
+	s.resolveFaAttribution(ctx, flat)
+
 	silences := s.ActiveSilences(ctx)
 	writes, err := s.writeIncidents(ctx, batch)
 	if err != nil {
@@ -242,6 +252,69 @@ func (s *Service) EvaluateOnce(ctx context.Context) error {
 	s.eval.stats = stats
 	s.evalMu.Unlock()
 	return nil
+}
+
+// resolveFaAttribution 批量反查归属，把结果写进每个 hit 的写入意图（T-18）。
+//
+// 三件事必须同时成立，缺一条都会在两周后变成"数据看着对、数字不对"：
+//
+//  1. **批量**：每拍最多一次索引 range scan（500 个 distinct resource 一块），
+//     而不是每 hit 一次点查。50 hits/拍 × 10s = 432 万次点查/天，直接否。
+//  2. **失败降级**：反查报错 → FaScope 保持 zero value（Resolved=false）→
+//     store 两个分支都**跳过**这两列 → 保留旧值，告警照常写入。一次
+//     fa_members 抖动不该让 50 条真告警消失，也不该把已算出的归属洗成 NULL。
+//  3. **family 只在 Resolved 时确定**：它和 fa_id 是同一次判断的两面（"谁坏了、
+//     为什么坏"），分开写会出现"fa_id 写了新的、族还是旧的"这种半更新。
+//
+// len(flat)==0 时直接返回：这是稳态下最常见的一拍（没有规则命中）。
+func (s *Service) resolveFaAttribution(ctx context.Context, flat []hit) {
+	if len(flat) == 0 {
+		return
+	}
+	if s.dep.FA == nil {
+		// 端口没接上（单测 / 只跑告警的部署）：保持 Resolved=false，两列不写。
+		// 用 Debug 而不是 Warn：这是配置事实，不是每拍都该报的故障。
+		s.log.Debug("mechops: fa repo not wired; skipping fa attribution")
+		return
+	}
+	ids := make([]uint64, 0, len(flat))
+	seen := make(map[uint64]struct{}, len(flat))
+	for i := range flat {
+		rid := flat[i].resourceID
+		if rid == 0 {
+			continue
+		}
+		if _, ok := seen[rid]; ok {
+			continue
+		}
+		seen[rid] = struct{}{}
+		ids = append(ids, rid)
+	}
+	byResource := map[uint64]uint64{}
+	if len(ids) > 0 {
+		resolved, err := s.dep.FA.FaIDsOfResources(ctx, ids)
+		if err != nil {
+			s.log.Warn("mechops: fa attribution lookup failed, keeping previous values",
+				"err", err, "resources", len(ids), "hits", len(flat))
+			return
+		}
+		if resolved != nil {
+			byResource = resolved
+		}
+	}
+	for i := range flat {
+		attribution := FaAttribution{
+			Resolved: true,
+			Family:   FaultFamilyOfTemplate(flat[i].templateCode),
+		}
+		if faID, ok := byResource[flat[i].resourceID]; ok && faID > 0 {
+			id := faID
+			attribution.FaID = &id
+		}
+		// map 里没有这个资源 = 不属于任何活跃 FA → FaID 保持 nil → 写 NULL。
+		// 这正是"移出 FA 能自愈"的落地方式。
+		flat[i].up.FaScope = attribution
+	}
 }
 
 func (s *Service) writeIncidents(ctx context.Context, batch []*IncidentUpsert) ([]*IncidentWrite, error) {

@@ -157,6 +157,10 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// T-55：月度备件消耗聚合。必须在这一组里 —— samples_months 是
 			// "读-改-写"，两个实例同时跑会把月数多加一次。
 			wg.Go(func() error { return mechops.domainSvc.RunSpareForecastLoop(wctx) })
+			// T-18：影子统计（存量 fa_id 补写 + 每小时收敛比）。
+			// 补写是**写操作**，必须与上面几个同组：WHERE fa_id IS NULL 让结果
+			// 仍然正确，但多实例同时补同一批会产生无谓的写冲突与锁等待。
+			wg.Go(func() error { return mechops.domainSvc.RunSymptomShadowLoop(wctx) })
 			return wg.Wait()
 		})
 	}

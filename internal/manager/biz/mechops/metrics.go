@@ -45,6 +45,19 @@ var (
 	MechopsCredentialFailedTotal     prometheus.Counter
 	// MechopsStatusHistoryPrunedTotal is the #67 retention counter.
 	MechopsStatusHistoryPrunedTotal prometheus.Counter
+
+	// T-18 影子统计的两个读数（每小时由 RunSymptomShadowLoop 刷新）。
+	//
+	// **刻意不带 label**：fa_id / section_code 放进 label 是无界基数（FA 会随
+	// 建模增长，路段是运营概念），直接触 AGENTS.md 的高基数红线。要看切片数字
+	// 请走 GET /v1/mechops/symptoms/shadow（带 scope 的实时报表）。
+	//
+	// 只有两个 gauge，fa_scoped 口径不单独出一个：它的分母可能为 0（没有可归因
+	// 样本），gauge 上表达"不存在"只能靠 NaN 或哨兵值，两种都会被误读。那个数字
+	// 连同"是否存在"一起进结构化日志（ShadowSummaryOnce 的 fa_scoped_ratio=-1
+	// 表示 null），需要趋势时查日志。
+	MechopsSymptomShadowRatio   prometheus.Gauge
+	MechopsSymptomFaIDNullRatio prometheus.Gauge
 )
 
 // PromMetricWriter is the production MetricWriterPort: it forwards to the
@@ -111,6 +124,15 @@ func RegisterMetrics(reg *prometheus.Registry, log *slog.Logger) {
 		Name: "mechops_status_history_pruned_total",
 		Help: "mechops_status_history rows removed by the retention cleanup.",
 	}), log)
+	// T-18：两个无 label 的 gauge（口径与基数理由见文件头部的声明）。
+	MechopsSymptomShadowRatio = registerGauge(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "mechops_symptom_shadow_ratio",
+		Help: "Shadow convergence ratio of mechops alerts (incidents / groups, overall). Recomputed hourly over the trailing 24h; not persisted.",
+	}), log)
+	MechopsSymptomFaIDNullRatio = registerGauge(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "mechops_symptom_fa_id_null_ratio",
+		Help: "Share of mechops alerts whose fa_id is NULL (not attributable to a functional asset). Low attribution makes the overall convergence ratio look better than the aggregation really is.",
+	}), log)
 }
 
 // registerCounter registers a scalar counter, reusing a live collector of the
@@ -142,6 +164,39 @@ func registerCounterVec(registerer prometheus.Registerer, vec *prometheus.Counte
 		log.Warn("mechops: register metric failed", slog.Any("err", err))
 	}
 	return vec
+}
+
+// registerGauge registers a scalar gauge with the same reuse rule as
+// registerCounter (T-18 的两个影子读数都是无 label 的 gauge)。
+func registerGauge(registerer prometheus.Registerer, gauge prometheus.Gauge, log *slog.Logger) prometheus.Gauge {
+	if err := registerer.Register(gauge); err != nil {
+		var already prometheus.AlreadyRegisteredError
+		if errors.As(err, &already) {
+			if existing, ok := already.ExistingCollector.(prometheus.Gauge); ok {
+				return existing
+			}
+		}
+		log.Warn("mechops: register metric failed", slog.Any("err", err))
+	}
+	return gauge
+}
+
+// SetSymptomShadowRatio publishes the overall convergence ratio (T-18).
+//
+// fa_scoped 口径**不**单独出 gauge：它的分母可能为 0（没有可归因样本），gauge 上
+// 表达"不存在"只能靠 NaN 或哨兵值，两种都会被误读成"采集失败"或"一条都没并"。
+// 那个数字进结构化日志（ShadowSummaryOnce），趋势查日志。
+func SetSymptomShadowRatio(overall float64) {
+	if MechopsSymptomShadowRatio != nil {
+		MechopsSymptomShadowRatio.Set(overall)
+	}
+}
+
+// SetSymptomFaIDNullRatio publishes the attribution gap (T-18).
+func SetSymptomFaIDNullRatio(ratio float64) {
+	if MechopsSymptomFaIDNullRatio != nil {
+		MechopsSymptomFaIDNullRatio.Set(ratio)
+	}
 }
 
 // IncStormSuppressed records one storm-suppressed dedupe key.

@@ -173,6 +173,12 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/alerts/{id}/resolve", "mechops:alerts:ack", h.resolveAlert)
 	h.r(r, "GET", "/alert-events", "mechops:alerts:list", h.listAlertEvents)
 	h.r(r, "GET", "/notifications/deliveries", "mechops:alerts:list", h.listDeliveries)
+	// T-18 症状收敛影子报表。**放在 /alerts/{id} 之外的新前缀段**：将来加
+	// /symptoms/{id} 时静态段仍要排在通配段前面（同 /alerts/quality-board 的
+	// 规矩）。权限键复用 mechops:alerts:list —— 读的是同一批 incident 的聚合，
+	// 且本期不开前端入口，新键会变成 /permissions/me 里一个没有页面能加载的
+	// 可见项。
+	h.r(r, "GET", "/symptoms/shadow", "mechops:alerts:list", h.symptomShadow)
 
 	// E. diagnosis & work orders
 	h.r(r, "GET", "/diagnosis/topology", "mechops:diagnosis:list", h.diagnosisTopology)

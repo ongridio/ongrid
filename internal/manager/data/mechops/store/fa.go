@@ -215,7 +215,8 @@ func (r *Repo) ListMembersByFAIDs(ctx context.Context, faIDs []uint64) ([]*mecho
 	return out, nil
 }
 
-func (r *Repo) CountMembers(ctx context.Context, faID uint64) (int64, error) {	var n int64
+func (r *Repo) CountMembers(ctx context.Context, faID uint64) (int64, error) {
+	var n int64
 	err := r.ctx(ctx).Model(&mechops.FaMember{}).
 		Where("fa_id = ? AND delete_marker = 0", faID).Count(&n).Error
 	return n, err
@@ -229,4 +230,67 @@ func (r *Repo) FAsOfResource(ctx context.Context, resourceID uint64) ([]uint64, 
 		return nil, err
 	}
 	return ids, nil
+}
+
+// faAttributionChunk bounds one `resource_id IN (...)` bind list. 500 keeps the
+// statement well under both drivers' variable caps (SQLite 32766, MySQL 65535)
+// and matches evaluatorBatchSize, so one evaluator batch can never be split
+// into a pathological number of round trips.
+const faAttributionChunk = 500
+
+// FaIDsOfResources 批量反查「资源 → 归属功能体」（T-18 写入侧回填）。
+//
+// 口径（三条都必须与 symptom.go 的 ScanShadow 兜底派生表逐字一致，改一处
+// 必须改另一处，否则"写侧回填数"和"报表归因数"会对不上）：
+//
+//	JOIN mechops_functional_assets f ON f.id = m.fa_id AND f.delete_marker = 0 AND f.enabled = 1
+//	WHERE m.delete_marker = 0                      -- 成员被软删 = 不再属于该 FA
+//	MIN(m.fa_id) GROUP BY m.resource_id            -- 多归属取 id 最小者
+//
+// 为什么要 MIN(fa_id)：uk_fa_member 只约束"同一 FA 内不重复"，同一个资源**可以**
+// 出现在多个 FA 里（一台 UPS 同时是"3 号车道"和"收费站供电"的成员，这是真实
+// 建模）。取 id 最小的活跃 FA 是确定性的（与插入顺序、成员数、查询计划都无关），
+// 也是可解释的（最早建模的那个归属）。被放弃的归属不是丢失：报表按
+// (fa_id, fault_family) 分组时这条告警只进一个组 —— 多归属不能让一条告警进两个
+// 组，否则收敛比的分母会重复计数。
+//
+// 缺 key = 该资源不属于任何活跃 FA（调用方据此写 NULL，不许猜）。
+//
+// ⚠️ 未来若引入缓存，触发条件是以下任一（写进代码而不是口头约定）：
+//  1. 单拍 distinct resource > 2000；或
+//  2. EvaluateOnce 单轮 p95 > 500ms 且火焰图指向这里；或
+//  3. mechops_fa_members 行数 > 5 万（此时先加复合索引再谈缓存）。
+//
+// 三者都不满足时不要加：8640 次/天的索引 range scan 不值得一套跨 store/biz
+// 两层的失效机制，而 fa_id 是"写一次就固化在告警行上"的值，缓存陈旧要改数据。
+func (r *Repo) FaIDsOfResources(ctx context.Context, resourceIDs []uint64) (map[uint64]uint64, error) {
+	out := make(map[uint64]uint64, len(resourceIDs))
+	if len(resourceIDs) == 0 {
+		return out, nil
+	}
+	type attributionRow struct {
+		ResourceID uint64 `gorm:"column:resource_id"`
+		FaID       uint64 `gorm:"column:fa_id"`
+	}
+	for start := 0; start < len(resourceIDs); start += faAttributionChunk {
+		end := start + faAttributionChunk
+		if end > len(resourceIDs) {
+			end = len(resourceIDs)
+		}
+		var rows []attributionRow
+		// 只有 JOIN / IN / GROUP BY / MIN：没有日期函数，没有 JSON 函数，
+		// 两个方言通用。
+		if err := r.ctx(ctx).Table("mechops_fa_members m").
+			Select("m.resource_id AS resource_id, MIN(m.fa_id) AS fa_id").
+			Joins("JOIN mechops_functional_assets f ON f.id = m.fa_id AND f.delete_marker = 0 AND f.enabled = 1").
+			Where("m.delete_marker = 0 AND m.resource_id IN ?", resourceIDs[start:end]).
+			Group("m.resource_id").
+			Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.ResourceID] = row.FaID
+		}
+	}
+	return out, nil
 }

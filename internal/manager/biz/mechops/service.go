@@ -107,6 +107,10 @@ type Options struct {
 	EdgeConfig EdgeConfigPort
 	Topology   TopologyPort
 	Skills     SkillPort
+	// Symptoms 是 T-18 症状聚合的存储端口（本期只有影子扫描与存量补写）。
+	// nil = 三个用例报 not-wired（→ 501 mechops.not_wired），**不返回空报表**：
+	// 空报表长得像"一切安静"，会让影子期两周的结论变成"没有收敛问题"。
+	Symptoms SymptomRepo
 	// Edges gates collection dispatch on host-bound edges (S-9). nil = the
 	// gate is skipped (unit tests / binaries without the devices module).
 	Edges EdgeDevicePort

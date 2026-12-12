@@ -183,6 +183,12 @@ func (r *Repo) UpsertIncidents(ctx context.Context, batch []*biz.IncidentUpsert)
 					EventCount: 1, FirstFiredAt: b.FiredAt, LastFiredAt: b.FiredAt,
 					SourceType: "custom",
 				}
+				// T-18：只有反查成功才写这两列。反查失败（Resolved=false）时
+				// 两列落 DDL 默认值（NULL / ''），语义恰好是"未归类"。
+				if b.FaScope.Resolved {
+					row.FaID = copyFaID(b.FaScope.FaID)
+					row.FaultFamily = faultFamilyOrOther(b.FaScope.Family)
+				}
 				if err := tx.Create(row).Error; err != nil {
 					return err
 				}
@@ -209,6 +215,17 @@ func (r *Repo) UpsertIncidents(ctx context.Context, batch []*biz.IncidentUpsert)
 				// last_notified_at must not mute the reopen notification (#52).
 				updates["last_notified_at"] = nil
 			}
+			// T-18：两列只在反查成功时写。Resolved 且 FaID 为 nil 时**显式写
+			// NULL** —— 这是「设备已移出所有 FA」的自愈路径；漏掉它，一台被移出
+			// 功能体的设备会永远挂着旧 fa_id，报表把它算进那个 FA 的收敛比。
+			if b.FaScope.Resolved {
+				if b.FaScope.FaID != nil {
+					updates["fa_id"] = *b.FaScope.FaID
+				} else {
+					updates["fa_id"] = nil
+				}
+				updates["fault_family"] = faultFamilyOrOther(b.FaScope.Family)
+			}
 			if err := tx.Model(&alertmodel.Incident{}).Where("id = ?", cur.ID).Updates(updates).Error; err != nil {
 				return err
 			}
@@ -229,6 +246,11 @@ func (r *Repo) UpsertIncidents(ctx context.Context, batch []*biz.IncidentUpsert)
 				cur.ResolvedAt = nil
 				cur.LastNotifiedAt = nil
 			}
+			// 让返回给调用方的投影跟上刚落库的两列（同一个事务里，读-写一致）。
+			if b.FaScope.Resolved {
+				cur.FaID = copyFaID(b.FaScope.FaID)
+				cur.FaultFamily = faultFamilyOrOther(b.FaScope.Family)
+			}
 			out = append(out, &biz.IncidentWrite{Row: toIncidentRow(cur), Reopened: reopened})
 		}
 		return nil
@@ -248,8 +270,32 @@ func toIncidentRow(i *alertmodel.Incident) *biz.IncidentRow {
 		LastFiredAt: i.LastFiredAt, LastNotifiedAt: i.LastNotifiedAt, SilencedUntil: i.SilencedUntil,
 		AckAt: i.AcknowledgedAt, AckBy: i.AcknowledgedBy, ResolvedAt: i.ResolvedAt,
 		ResolvedBy: i.ResolvedBy, CreatedAt: i.CreatedAt, UpdatedAt: i.UpdatedAt,
+		FaID: copyFaID(i.FaID), FaultFamily: i.FaultFamily,
 	}
 	return row
+}
+
+// copyFaID 复制指针而不是共享：FaScope 里的 *uint64 可能被调用方复用（同一批
+// 命中里多个 hit 共用一次反查结果），共享会让一次误改扩散到整批告警。
+func copyFaID(id *uint64) *uint64 {
+	if id == nil {
+		return nil
+	}
+	v := *id
+	return &v
+}
+
+// faultFamilyOrOther 保证**永不把空串写进 fault_family**（T-18 硬要求）。
+//
+// 空串的语义是「未归类」，只允许由 DDL DEFAULT ” 产生（存量行 / 回滚期间的旧
+// 二进制）。新代码在映射未命中时必须写 other —— 否则一个季度的存量行和今天的
+// 新行会在报表里归成同一类，而且窗口内所有未归类告警只要同属一个 FA 就会并成
+// 一组，凭空造出收敛比。
+func faultFamilyOrOther(family string) string {
+	if family == "" {
+		return biz.FaultFamilyOther
+	}
+	return family
 }
 
 // ActiveIncidentsByPrefix seeds the evaluator after a restart. The only

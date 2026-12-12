@@ -128,6 +128,11 @@ func bootstrapMechOps(
 		// T-55：备件四表（主数据 / 库位 / 分地点库存 / 消耗基线）。
 		// 同一个 *store.Repo 实现，一次交付即可。
 		Spares: repo,
+		// T-18：影子统计的三个方法（ScanShadow / ListFaIDMissing /
+		// SetIncidentFaIDs）。同样是同一个 *store.Repo；不接会让
+		// GET /symptoms/shadow 与影子 worker 报 501 not_wired，而不是返回一张
+		// 看起来"一切安静"的空报表。
+		Symptoms: repo,
 		// T-13：状态循环的实时取数与流水。同一个 store.Repo 实现两个端口。
 		FAState:        repo,
 		FAStateHistory: repo,
