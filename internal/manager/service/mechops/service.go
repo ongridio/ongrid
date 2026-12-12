@@ -174,6 +174,99 @@ func (s *Service) AvailabilityExportCSV(ctx context.Context, sc biz.Scope, from,
 // 做透视图。不带 granularity 导出时这一列为空，老看板按列名字取值不会错位。
 var AvailabilityExportHeader = []string{"bucket", "key", "availability_pct", "mtbf_hours", "mttr_minutes", "ack_p95_seconds"}
 
+// ---------------------------------------------------------------------------
+// T-21 标注评测集导出（FR-305 验收 4）
+// ---------------------------------------------------------------------------
+
+// LabelDatasetVersion 是评测集格式版本。
+//
+// **列集合变更必须改这个值**：T-46 的消费脚本按它校验列，否则一份多了/少了
+// 一列的文件会被当成同格式读进来，指标静默错位。
+const LabelDatasetVersion = "mechops-eval-v1"
+
+// LabelExportHeader 是评测集的 26 列。
+//
+// 顺序即 CSV 列序，dataset_version 固定第一列。三列金标（is_true /
+// root_cause_confirmed / rework）用封闭枚举字符串而不是 0/1/2：T-46 的
+// Pydantic/pandas 脚本拿到 `false` 能直接当标签用；拿到 0 还得先猜"0 是
+// false 还是 unknown"、再猜"2 是什么"。
+//
+// 含 PII 检查：labeled_by 是**内部 user id**，没有姓名/邮箱 —— 导出不含 PII。
+var LabelExportHeader = []string{
+	"dataset_version", "label_id", "incident_id",
+	"is_true", "root_cause_confirmed", "rework", "note",
+	"labeled_by", "labeled_at",
+	"scope_type", "rule_key", "rule_name", "severity", "level_code",
+	"fa_id", "fa_code", "fault_family",
+	"section_code", "dom", "primary_resource_id", "resource_code",
+	"first_fired_at", "resolved_at", "event_count", "title", "labels_json",
+}
+
+// LabelExportCSV renders the evaluation dataset rows.
+//
+// 四条单元格规则（每一条都有下游后果）：
+//   - 空 `fa_id` / 空 `fa_code` 留**空单元格**，样本**保留**：剔除会让评测集
+//     系统性偏向已建模设备，而归因率低的设备恰恰是噪声最多的。
+//   - 空 `fault_family`（空串）留空，与 `other` **不合并**：空串 = 未归类
+//     （存量行），other = 已判定为其他。合并就是"把不知道当成它们一样"。
+//   - 空 `note` 留空，**不写 "NULL" 字面量**：写它会让 pandas 读成字符串、
+//     让 isna() 失效。
+//   - 时间一律 RFC3339（带时区），未恢复的 `resolved_at` 留空。
+func (s *Service) LabelExportCSV(ctx context.Context, sc biz.Scope, q biz.LabelExportQuery) ([][]string, error) {
+	rows, err := s.domain.ExportLabels(ctx, sc, q)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, []string{
+			LabelDatasetVersion,
+			strconv.FormatUint(r.LabelID, 10),
+			strconv.FormatUint(r.IncidentID, 10),
+			r.IsTrue,
+			r.RootCauseConfirmed,
+			r.Rework,
+			r.Note,
+			strconv.FormatUint(r.LabeledBy, 10),
+			r.LabeledAt.Format(time.RFC3339),
+			r.ScopeType,
+			r.RuleKey,
+			r.RuleName,
+			r.Severity,
+			r.LevelCode,
+			formatOptionalID(r.FaID),
+			r.FaCode,
+			r.FaultFamily,
+			r.SectionCode,
+			r.Dom,
+			formatOptionalID(r.PrimaryResourceID),
+			r.ResourceCode,
+			r.FirstFiredAt.Format(time.RFC3339),
+			formatOptionalTime(r.ResolvedAt),
+			strconv.FormatUint(r.EventCount, 10),
+			r.Title,
+			r.LabelsJSON,
+		})
+	}
+	return out, nil
+}
+
+// formatOptionalID 把 0 渲染成空单元格（0 不是任何合法主键）。
+func formatOptionalID(v uint64) string {
+	if v == 0 {
+		return ""
+	}
+	return strconv.FormatUint(v, 10)
+}
+
+// formatOptionalTime 把 nil 渲染成空单元格。
+func formatOptionalTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.Format(time.RFC3339)
+}
+
 // AtoiDefault parses an int query value with a fallback.
 func AtoiDefault(raw string, def int) int { return atoiDefault(raw, def) }
 

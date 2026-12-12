@@ -565,6 +565,192 @@ type IncidentFaIDSet struct {
 	FaID       uint64
 }
 
+// ---------------------------------------------------------------------------
+// T-21 告警标注闭环（FR-305）
+// ---------------------------------------------------------------------------
+
+// LabelRepo 拥有 mechops_alert_labels（第 27 张表）。
+//
+// 为什么它不挂在 AlertRepo 下：AlertRepo 是"读告警 / 写告警状态"的端口，
+// 而标注是 mechops 域自己的表（alert 域不认识它）。分开也让"alert 域零改动"
+// 这条会签边界在类型系统里可见 —— 任何人想在 alert 域写标注都得先加一个
+// 跨域 import，arch-lint 会拦。
+type LabelRepo interface {
+	// UpsertLabel 幂等写入：同一 incident 第二次调用是 UPDATE，绝不新增行
+	// （uk_al_incident 是硬约束；实现用 ON CONFLICT DO UPDATE 而不是"先查后
+	// 写"，两者并发下结果不同 —— 先查后写会撞唯一键）。
+	//
+	// 实现必须覆写 is_true / root_cause_confirmed / rework / note /
+	// labeled_by / labeled_at / updated_at，且**绝不**改 created_at。
+	// 返回时 l 被回读后的行覆盖（id / created_at 由库填）。
+	UpsertLabel(ctx context.Context, l *AlertLabelRow) error
+
+	// GetLabel 按 incident_id 点查（走 uk_al_incident）。
+	//
+	// **`(nil, nil)` = 这条告警还没有标注，不是错误** —— 关单门禁要靠它区分
+	// "没标注"（→ 409）与"查不了"（→ 500）。把错误吞成 nil 会让数据库故障
+	// 变成"请先去标注"，把 nil 当错误会让正常关单 500。
+	GetLabel(ctx context.Context, incidentID uint64) (*AlertLabelRow, error)
+
+	// ScanLabelRate 按 (scope_type) 分组算标注率与答案分布。
+	//
+	// ⚠️ 窗口切在 i.resolved_at 上，**不是** labeled_at：分子分母必须同一切窗
+	// 维度，否则比率可以 >100%（设计 §1.3 约束 1）。
+	// ⚠️ 域过滤必须用 LEFT JOIN mechops_alert_scope（INNER JOIN 会静默丢掉
+	// 未投影的 incident，分母变小、标注率虚高）。
+	// 空表返回空切片 + nil，不报错（空窗口是正常状态）。
+	ScanLabelRate(ctx context.Context, q LabelRateQuery) ([]LabelRateRow, error)
+
+	// ListLabelsForExport 按 labeled_at 半开窗口 [From, To) 取评测集行。
+	//
+	// 与 ScanLabelRate 的切窗维度**故意不同**（导出问"最近标了什么"，比率问
+	// "最近关闭的那些标了没有"）。返回 (rows, total, err)：rows 最多 Limit 行，
+	// total 是本次实际扫到的行数上界（实现取 Limit+1，取到 Limit+1 即说明被
+	// 截断）。**total > len(rows) 时调用方必须拒绝导出而不是部分导出**
+	// （设计 §1.4：数据集宁可不给，不可给一半）。
+	ListLabelsForExport(ctx context.Context, q LabelExportQuery) ([]LabelExportRow, int64, error)
+
+	// RuleFalsePositive 数一个规则在窗口内的三态分布，供 T-19 的
+	// FalsePositiveRatePort 用。窗口同样按 resolved_at 切（与 ScanLabelRate
+	// 同口径，否则规则准入用的误报率与报表上的误报率会对不上）。
+	RuleFalsePositive(ctx context.Context, ruleKey string, from, to time.Time) (FPCounts, error)
+}
+
+// AlertLabelRow 是一条标注的读写投影。字段名即列名，store 直接映射。
+//
+// 没有删除标记、没有 Dom/SectionCode/fa_id 冗余列：域与切片维度经
+// mechops_alert_scope 得到，冗余会让"资源改域后两边不一致"成为新 bug。
+type AlertLabelRow struct {
+	ID                 uint64    `json:"id"`
+	IncidentID         uint64    `json:"incident_id"`
+	IsTrue             string    `json:"is_true"`
+	RootCauseConfirmed string    `json:"root_cause_confirmed"`
+	Rework             string    `json:"rework"`
+	Note               string    `json:"note"`
+	LabeledBy          uint64    `json:"labeled_by"`
+	LabeledAt          time.Time `json:"labeled_at"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// LabelAnswer 是关单三问的作答。三问都必须有值：**不允许部分作答** ——
+// 一条只答了"是否返修"的标注在评测集里是废数据，而且会让误报率的分母出现
+// "有标注但没答案"的第三种状态。
+type LabelAnswer struct {
+	IsTrue             string `json:"is_true"`              // true | false | unknown
+	RootCauseConfirmed string `json:"root_cause_confirmed"` // confirmed | suspected | unknown
+	Rework             string `json:"rework"`               // yes | no
+	Note               string `json:"note"`
+}
+
+// LabelRateQuery 是标注率的过滤集。Domains 为空 = 不限（fail-closed 由 biz 层
+// 的 domFilter 给出 [""] 表达，与 ScanShadow / NoiseRows 同口径）。
+type LabelRateQuery struct {
+	From        time.Time
+	To          time.Time
+	Domains     []string
+	SectionCode string // "" = 不限
+	ScopeType   string // "" = 全部；resource / fa / unknown
+}
+
+// LabelRateRow 是一个 scope_type 的统计行。
+//
+// 答案用 SUM(CASE WHEN ...) 一次出：分两次查询（分母一次、分布一次）会给出
+// 可以互相矛盾的快照，一条 SQL 不会。
+//
+// 四个"诚实披露"计数与分母同源（同一条 SQL、同一个快照），理由见设计 §1.3：
+//   - Gated / GatedLabeled：门禁真的会拦的那部分（有 closed 工单）
+//   - Unprojected：没有 mechops_alert_scope 行的已关闭 incident（PROJECT 积压）
+//   - DataGap：status='resolved' 但 resolved_at IS NULL（恢复路径漏写时间，
+//     这些行**永远进不了分母**，所以必须单独报；=0 才说明分母可信）
+type LabelRateRow struct {
+	ScopeType     string // COALESCE(NULLIF(i.scope_type,''),'unknown')
+	Resolved      int    // 分母（窗口内已关闭）
+	Labeled       int    // 分子
+	Gated         int    // 其中"有 closed 工单"的
+	GatedLabeled  int    // 其中"有 closed 工单且已标注"的
+	IsTrueTrue    int
+	IsTrueFalse   int
+	IsTrueUnknown int
+	RootConfirmed int
+	RootSuspected int
+	RootUnknown   int
+	ReworkYes     int
+	ReworkNo      int
+	Unprojected   int
+	DataGap       int
+}
+
+// Rate 返回这一行的标注率；resolved == 0 时返回 nil（**不是 0**）。
+func (r LabelRateRow) Rate() *float64 { return labelRatio(r.Labeled, r.Resolved) }
+
+// LabelExportQuery 是评测集导出的过滤集。窗口按 labeled_at。
+type LabelExportQuery struct {
+	From        time.Time
+	To          time.Time
+	Domains     []string
+	SectionCode string
+	FaID        uint64 // 0 = 不限
+	ScopeType   string // "" = 全部
+	Limit       int    // 0 → LabelExportMaxRows
+}
+
+// LabelExportRow 是评测集的一行（一条标注一行，26 列取自它）。
+//
+// ResolvedAt / FaID 用零值表达"没有"：fa_id 的 0 与自增 id 不冲突（0 从不是
+// 合法主键），而导出单元格留空即可 —— 写 "NULL" 字面量会让 pandas 读成字符串、
+// 让 isna() 失效。
+type LabelExportRow struct {
+	LabelID            uint64
+	IncidentID         uint64
+	IsTrue             string
+	RootCauseConfirmed string
+	Rework             string
+	Note               string
+	LabeledBy          uint64
+	LabeledAt          time.Time
+	ScopeType          string
+	RuleKey            string
+	RuleName           string
+	Severity           string
+	LevelCode          string
+	FaID               uint64
+	FaCode             string
+	FaultFamily        string
+	SectionCode        string
+	Dom                string
+	PrimaryResourceID  uint64
+	ResourceCode       string
+	FirstFiredAt       time.Time
+	// ResolvedAt 是指针：**告警可以没恢复就被标注**（标完再去关单是正常流程），
+	// 此时 resolved_at 是 NULL。用 time.Time 接 NULL 会让整份导出报
+	// "converting NULL to time.Time is unsupported"。
+	ResolvedAt *time.Time
+	EventCount uint64
+	Title      string
+	LabelsJSON string
+}
+
+// FPCounts 是一个规则的三态计数。分母 = TrueCount + FalseCount，
+// **UnknownCount 不进分母**（设计 §1.3）：无法判断既不是误报也不是真故障。
+type FPCounts struct {
+	TrueCount    int
+	FalseCount   int
+	UnknownCount int
+}
+
+// labelRatio 是"有空样本 → nil，否则 n/d"的唯一实现。
+//
+// 返回 nil 而不是 0：0 会被读成"一条都没标"，而真相是"没有样本"（同 T-18
+// 对 fa_scoped_ratio 的处理）。
+func labelRatio(n, d int) *float64 {
+	if d <= 0 {
+		return nil
+	}
+	v := float64(n) / float64(d)
+	return &v
+}
+
 // BackfillResult 是一轮存量补写的计数（T-04 验收 ②：补写批次的计数要能看见）。
 type BackfillResult struct {
 	// Scanned 是本轮扫到的 fa_id IS NULL 行数。

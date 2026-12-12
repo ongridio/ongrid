@@ -27,10 +27,10 @@ import (
 // set from it means the assertion cannot drift from the implementation.
 type tableNamer interface{ TableName() string }
 
-// TestVerifyAllModelsMatchesRealSchema ①：allModels() 26 项，且它声明的表集合
+// TestVerifyAllModelsMatchesRealSchema ①：allModels() 27 项，且它声明的表集合
 // 与 SQLite 里真实建出来的 mechops_* 表集合**完全相等**。
 //
-// 为什么不能只断言 len(allModels())==26：那样"加了两张表、忘了删清单里的
+// 为什么不能只断言 len(allModels())==27：那样"加了两张表、忘了删清单里的
 // 两个旧名字"照样绿。集合比对是这条断言唯一能自证的形式。
 func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
 	db := newIsolatedDB(t)
@@ -39,8 +39,8 @@ func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
 	}
 
 	models := allModels()
-	if n := len(models); n != 26 {
-		t.Fatalf("allModels() = %d 项, want 26（15 pre-S0 + 6 S0 + fa_state_history + 4 T-55）", n)
+	if n := len(models); n != 27 {
+		t.Fatalf("allModels() = %d 项, want 27（15 pre-S0 + 6 S0 + fa_state_history + 4 T-55 + alert_labels）", n)
 	}
 
 	// ①a 26 项里必须有四张新表（按类型，不是按字符串）。
@@ -74,8 +74,8 @@ func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
 	for _, n := range real {
 		realSet[n] = struct{}{}
 	}
-	if len(real) != 26 {
-		t.Errorf("SQLite 实际 mechops_* 表 = %d 张, want 26（%v）", len(real), real)
+	if len(real) != 27 {
+		t.Errorf("SQLite 实际 mechops_* 表 = %d 张, want 27（%v）", len(real), real)
 	}
 	for _, n := range real {
 		if _, ok := declaredSetOf(declared)[n]; !ok {

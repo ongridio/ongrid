@@ -166,7 +166,17 @@ func (h *Handler) Register(r chi.Router) {
 	// T-20 红黑榜。放在 /alerts/{id} 之前：静态段优先，不依赖路由库的匹配顺序。
 	h.r(r, "GET", "/alerts/quality-board", "mechops:alerts:list", h.alertQualityBoard)
 	h.r(r, "GET", "/alerts/quality-board/export", "mechops:alerts:list", h.exportAlertQualityBoard)
+	// T-21 标注闭环（FR-305）。三条规矩：
+	//   ① 静态段 /alerts/labels/* 排在通配段 /alerts/{id} 之前（同 quality-board）；
+	//   ② 单条标注读写用 **orders 域键**，不用 alerts 域键 —— F（现场技师）有
+	//      orders:write/list、刻意没有 alerts:*，而关单门禁挂在 orders:write 上；
+	//      用 alerts 会让 F 陷入"必须先标注才能关单、但没有标注权限"的死锁。
+	//   ③ 聚合与导出用 alerts:list（与 quality-board/export 同一先例），零新增键。
+	h.r(r, "GET", "/alerts/labels/rate", "mechops:alerts:list", h.labelRate)
+	h.r(r, "GET", "/alerts/labels/export", "mechops:alerts:list", h.exportLabels)
 	h.r(r, "GET", "/alerts/{id}", "mechops:alerts:list", h.getAlert)
+	h.r(r, "GET", "/alerts/{id}/label", "mechops:orders:list", h.getAlertLabel)
+	h.r(r, "POST", "/alerts/{id}/label", "mechops:orders:write", h.putAlertLabel)
 	h.r(r, "POST", "/alerts/{id}/ack", "mechops:alerts:ack", h.ackAlert)
 	h.r(r, "POST", "/alerts/{id}/silence", "mechops:alerts:ack", h.silenceAlert)
 	h.r(r, "POST", "/alerts/{id}/escalate", "mechops:alerts:escalate", h.escalateAlert)
@@ -358,6 +368,12 @@ func mapError(err error) (int, string) {
 	case errors.Is(err, biz.ErrContractConflict):
 		// FR-101: (resource_type, vendor, model, version) already exists.
 		return http.StatusConflict, "mechops.contract_conflict"
+	case errors.Is(err, biz.ErrLabelRequired):
+		// T-21 关单门禁。**必须排在 errs.ErrConflict 之前**：labelRequiredError
+		// 同时 wrap 了 errs.ErrConflict，mapError 是顺序 switch，先命中的赢。
+		// 写反了前端永远只看到 mechops.conflict，无法把它与"非法流转""复盘未
+		// 提交"区分开，关单三问的弹窗就没有触发条件。
+		return http.StatusConflict, "mechops.label_required"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, errs.ErrInvalid):

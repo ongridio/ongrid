@@ -81,11 +81,16 @@ func verifyMechopsTableNames(t *testing.T, db *gorm.DB) []string {
 	return out
 }
 
-// TestVerifyTableCountStaysAt26 是边界 1 的双向比对。
-func TestVerifyTableCountStaysAt26(t *testing.T) {
-	// ① 模型列表：本期不允许出现第 27 个模型。
-	if got := len(allModels()); got != 26 {
-		t.Fatalf("len(allModels()) = %d, want 26（T-18 只加列，不加表）", got)
+// TestVerifyTableCountMatchesModels 是边界 1 的双向比对。
+//
+// ⚠️ T-21 把表数从 26 推到 27（新增 mechops_alert_labels），函数名随之从
+// TestVerifyTableCountStaysAt26 改成现在这个 —— "StaysAt26" 断言 27 会让下一个
+// 人以为这条还在守旧的不变量。断言的**语义**没变：模型列表 == 真实建表，
+// 双向比对。
+func TestVerifyTableCountMatchesModels(t *testing.T) {
+	// ① 模型列表：T-21 之后是 27（第 27 张是 mechops_alert_labels）。
+	if got := len(allModels()); got != 27 {
+		t.Fatalf("len(allModels()) = %d, want 27（T-18 只加列；T-21 加了第 27 张 alert_labels）", got)
 	}
 
 	db := newIsolatedDB(t)
@@ -94,13 +99,14 @@ func TestVerifyTableCountStaysAt26(t *testing.T) {
 	}
 	// ② 真实库里建出来的表：与模型列表逐条比对，而不是只数个数。
 	names := verifyMechopsTableNames(t, db)
-	if len(names) != 26 {
-		t.Fatalf("库里 mechops_* 表 = %d 张, want 26\n实际：%v", len(names), names)
+	if len(names) != 27 {
+		t.Fatalf("库里 mechops_* 表 = %d 张, want 27\n实际：%v", len(names), names)
 	}
-	// 不允许出现任何症状相关的表（"不落库、不加第 27 张表"是硬约束）。
+	// 不允许出现任何症状相关的表（T-18 的"不落库、不加症状表"仍是硬约束；
+	// T-21 加的是 alert_labels，与症状无关）。
 	for _, n := range names {
 		if strings.Contains(n, "symptom") {
-			t.Fatalf("出现了症状表 %q：降级版明确不落库（表数必须保持 26）", n)
+			t.Fatalf("出现了症状表 %q：降级版明确不落库（症状行仍在 alert_incidents 里）", n)
 		}
 	}
 
@@ -155,8 +161,8 @@ func TestVerifyTableCountStaysAt26(t *testing.T) {
 	if before != after {
 		t.Fatalf("第二次 Migrate 改变了 schema：\n--- before ---\n%s\n--- after ---\n%s", before, after)
 	}
-	if got := len(verifyMechopsTableNames(t, db)); got != 26 {
-		t.Fatalf("二次迁移后 mechops_* 表 = %d 张, want 26", got)
+	if got := len(verifyMechopsTableNames(t, db)); got != 27 {
+		t.Fatalf("二次迁移后 mechops_* 表 = %d 张, want 27", got)
 	}
 }
 

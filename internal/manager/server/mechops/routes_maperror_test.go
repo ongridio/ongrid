@@ -46,6 +46,10 @@ func TestMapErrorTable(t *testing.T) {
 		// "pick another version").
 		{"no contract", biz.ErrNoContract, http.StatusConflict, "mechops.no_contract"},
 		{"contract conflict", biz.ErrContractConflict, http.StatusConflict, "mechops.contract_conflict"},
+		// T-21：标注门禁。它与 mechops.conflict 同为 409，但**必须是不同的码** ——
+		// 客户端要据此弹出关单三问，而 conflict 同时承载"非法流转""终态"
+		// "P1/P2 需复盘"三种含义。
+		{"label required", biz.ErrLabelRequired, http.StatusConflict, "mechops.label_required"},
 		{"unknown", errors.New("connection reset by peer"), http.StatusInternalServerError, "mechops.internal"},
 
 		// Wrapped forms: this is how biz/mechops surfaces every one of the
@@ -59,6 +63,11 @@ func TestMapErrorTable(t *testing.T) {
 		// slug sentinel must survive the wrap for mapError to see them.
 		{"wrapped no contract", fmt.Errorf("%w: %w: no active data contract", errs.ErrConflict, biz.ErrNoContract), http.StatusConflict, "mechops.no_contract"},
 		{"wrapped contract conflict", fmt.Errorf("%w: %w: duplicate tuple", errs.ErrConflict, biz.ErrContractConflict), http.StatusConflict, "mechops.contract_conflict"},
+		// T-21 的**真实形状**：biz 的 labelRequiredError 同时 wrap 了
+		// errs.ErrConflict（给状态码）与 ErrLabelRequired（给可区分的错误码）。
+		// 这一行是 mapError 分支顺序的回归：把 ErrLabelRequired 的 case 排到
+		// errs.ErrConflict 之后，这里就会得到 mechops.conflict。
+		{"wrapped label required", fmt.Errorf("%w: %w: work order 88 requires an alert label", errs.ErrConflict, biz.ErrLabelRequired), http.StatusConflict, "mechops.label_required"},
 	}
 
 	for _, tc := range cases {
@@ -75,14 +84,14 @@ func TestMapErrorTable(t *testing.T) {
 }
 
 // TestMapErrorDistinctCodes freezes the count: the union of every branch's
-// output must be exactly these twelve literals. Adding a thirteenth code, or
+// output must be exactly these thirteen literals. Adding a fourteenth code, or
 // letting two sentinels drift onto the same code by accident, has to be a
 // deliberate change to this list.
 //
 // The two S0 codes were added here (not only in the companion
 // s0_maperror_codes_test.go) because this is the test whose docstring claims to
 // enumerate the table: without them it silently stopped covering the two
-// FR-101 branches (QA S0-R2).
+// FR-101 branches (QA S0-R2). mechops.label_required is the thirteenth (T-21).
 func TestMapErrorDistinctCodes(t *testing.T) {
 	want := []string{
 		"mechops.unauthenticated",
@@ -91,6 +100,7 @@ func TestMapErrorDistinctCodes(t *testing.T) {
 		"mechops.conflict",
 		"mechops.no_contract",
 		"mechops.contract_conflict",
+		"mechops.label_required",
 		"mechops.invalid_argument",
 		"mechops.rate_limited",
 		"mechops.dependency_unavailable",
@@ -106,7 +116,7 @@ func TestMapErrorDistinctCodes(t *testing.T) {
 		errs.ErrNotFound, errs.ErrConflict, errs.ErrInvalid,
 		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
 		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
-		biz.ErrNoContract, biz.ErrContractConflict,
+		biz.ErrNoContract, biz.ErrContractConflict, biz.ErrLabelRequired,
 		errors.New("boom"),
 	}
 	seen := map[string]struct{}{}
@@ -126,8 +136,8 @@ func TestMapErrorDistinctCodes(t *testing.T) {
 	sortedWant := append([]string(nil), want...)
 	sort.Strings(sortedWant)
 
-	if len(got) != 12 {
-		t.Fatalf("distinct codes = %d (%v), want 12", len(got), got)
+	if len(got) != 13 {
+		t.Fatalf("distinct codes = %d (%v), want 13", len(got), got)
 	}
 	if strings.Join(got, ",") != strings.Join(sortedWant, ",") {
 		t.Fatalf("codes = %v\nwant %v", got, sortedWant)
@@ -151,7 +161,7 @@ func TestMapErrorRetiredCodesAreGone(t *testing.T) {
 		errs.ErrNotFound, errs.ErrConflict, errs.ErrInvalid,
 		errs.ErrTooManyAttempts, errs.ErrBudgetExceeded,
 		errs.ErrEdgeOffline, errs.ErrNotWiredYet, biz.ErrStaleVersion,
-		biz.ErrNoContract, biz.ErrContractConflict,
+		biz.ErrNoContract, biz.ErrContractConflict, biz.ErrLabelRequired,
 		errors.New("boom"),
 	}
 	codePattern := regexp.MustCompile(`^mechops\.[a-z_]+$`)

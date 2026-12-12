@@ -156,7 +156,12 @@ func newHarnessWithConfig(tb testing.TB, opts fixtures.Options, cfg bizmechops.C
 		EdgeConfig: edgeCfg,
 		Skills:     skills,
 		Edges:      edges,
-		Log:        log,
+		// T-21：告警标注（mechops_alert_labels）。**必须装配**：关单门禁是
+		// fail-closed 的，缺这个端口会让所有 resolved→closed 变成 501，验收栈
+		// 里"关单"这条链就永远跑不到。生产上 bootstrap_mechops.go 用的是同
+		// 一个 *store.Repo，这里保持同形。
+		Labels: repo,
+		Log:    log,
 	})
 	svc := mechopssvc.New(domain, iam)
 	auditUC := auditbiz.New(auditstore.New(db), log)
@@ -217,7 +222,10 @@ func (h *harness) newDomainOnSameDB(cfg bizmechops.Config) *bizmechops.Service {
 		EdgeConfig: h.EdgeConfig,
 		Skills:     h.Skills,
 		Edges:      h.Edges,
-		Log:        slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		// T-21：restart 之后同样要带标注端口，否则关单在重启后的 domain 上会
+		// 变成 501（与 S0 的"restart 必须带同样的 port"同一条纪律）。
+		Labels: repo,
+		Log:    slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 	})
 }
 
@@ -327,6 +335,27 @@ func marshalBody(tb testing.TB, body any) []byte {
 	return b
 }
 
+// putAlertLabel writes one incident's annotation through the real endpoint.
+//
+// T-21 之后 resolved→closed 要求先标注（PRD 5.4「工单关闭时强制回答三问」），
+// 所以任何走到 closed 的验收用例都必须先过这一步。放在 harness 里而不是每个
+// 用例抄一遍：口径统一（三问都答、合法枚举），免得某个用例用空串写出一个
+// "看起来标了但实际没标"的谎。
+func (h *harness) putAlertLabel(incidentID uint64, as caller) {
+	h.TB.Helper()
+	resp := h.do(http.MethodPost, "/v1/mechops/alerts/"+uitoa(incidentID)+"/label",
+		map[string]any{
+			"is_true":              "true",
+			"root_cause_confirmed": "confirmed",
+			"rework":               "no",
+			"note":                 "验收夹具",
+		}, as)
+	if resp.Status != http.StatusOK {
+		h.TB.Fatalf("put alert label on incident %d: status = %d (body %.300s)",
+			incidentID, resp.Status, resp.Body)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // audit_logs assertions (S-18 / #4 / #31 / #32 / #54)
 // ---------------------------------------------------------------------------
@@ -366,8 +395,7 @@ func (h *harness) deniedCount() int64 { return h.auditCount(auditmodel.StatusDen
 // alert-domain harness (VP-8 / S-10 → #54)
 // ---------------------------------------------------------------------------
 
-// alertHarness mounts the EXISTING /v1/alerts/incidents/{id}/{ack,resolve,silence}
-// endpoints on the same SQLite database, behind the same audit middleware
+// alertHarness mounts the EXISTING /v1/alerts/incidents/{id}/{ack,resolve,silence} endpoints on the same SQLite database, behind the same audit middleware
 // chain, so the cross-domain refusal can be asserted down to the row.
 type alertHarness struct {
 	*harness

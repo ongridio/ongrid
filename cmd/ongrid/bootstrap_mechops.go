@@ -133,6 +133,15 @@ func bootstrapMechOps(
 		// GET /symptoms/shadow 与影子 worker 报 501 not_wired，而不是返回一张
 		// 看起来"一切安静"的空报表。
 		Symptoms: repo,
+		// T-21：告警标注（mechops_alert_labels）。同一个 *store.Repo。
+		//
+		// 这一行漏了会让**所有关闭工单的动作 501**（门禁 fail-closed，
+		// 设计 R-3）—— 所以它与 Labels 的实现在同一个 PR 内交付。表由启动时
+		// Migrate 建，不存在"表没建但代码在跑"的正常窗口。
+		//
+		// 同时它让 T-19 的误报率端口自愈装配上（newService 里接
+		// falsePositiveAdapter），否则规则准入闸门永远是 no_false_positive_data。
+		Labels: repo,
 		// T-13：状态循环的实时取数与流水。同一个 store.Repo 实现两个端口。
 		FAState:        repo,
 		FAStateHistory: repo,

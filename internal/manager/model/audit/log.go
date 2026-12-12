@@ -135,6 +135,7 @@ const (
 	ActionMechopsLedgerCheckItem         = auditctx.ActionMechopsLedgerCheckItem
 	ActionMechopsLedgerCheckSubmit       = auditctx.ActionMechopsLedgerCheckSubmit
 	ActionMechopsPartIssue               = auditctx.ActionMechopsPartIssue
+	ActionMechopsAlertLabel              = auditctx.ActionMechopsAlertLabel
 	ResourceUser                         = auditctx.ResourceUser
 	ResourceDevice                       = auditctx.ResourceDevice
 	ResourceIncident                     = auditctx.ResourceIncident

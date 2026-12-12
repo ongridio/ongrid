@@ -15,8 +15,9 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// 26 tables = the 15 that shipped before the S0 slice, the 6 the S0 slice
-// introduced, fa_state_history (T-13) and the 4 spare-part tables of T-55:
+// 27 tables = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// introduced, fa_state_history (T-13), the 4 spare-part tables of T-55 and
+// alert_labels (T-21):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -32,9 +33,16 @@ import (
 //	spare_stock_levels    分地点库存（T-37 维护）
 //	spare_forecasts       消耗基线事实行（T-55 唯一写入方）
 //
+// T-21 的第 27 张表（标注闭环）：
+//
+//	alert_labels          FR-305 关单三问（一条 incident 至多一条）
+//
 // fa_state_history is deliberately kept here (T-13 owns the writes): the FA
 // status pipeline cannot run without it, so it is part of the schema the
 // manager creates at boot.
+//
+// alert_labels 也属于"关单路径离不开它"的表：门禁 GetLabel 读它，缺表等于
+// 所有关单动作 500（设计 R-4），所以它必须随启动建好。
 func allModels() []any {
 	return []any{
 		&mechops.ResourceType{},
@@ -64,10 +72,14 @@ func allModels() []any {
 		&mechops.StockLocation{},
 		&mechops.SpareStockLevel{},
 		&mechops.SpareForecast{},
+		// T-21 的第 27 张表：告警标注（FR-305 关单三问）。
+		// 单独一段而不是并进上面那组：它与备件域没有任何关系，混在一起会让
+		// "哪些表属于同一个批次"变得不可读。
+		&mechops.AlertLabel{},
 	}
 }
 
-// Migrate creates / patches the 26 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 27 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

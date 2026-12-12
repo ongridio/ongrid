@@ -125,6 +125,25 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	if !ok {
 		return nil, conflict("illegal transition %s -> %s", o.Status, toStatus)
 	}
+	// T-21 关单三问门禁。放在 P1/P2 复盘门禁**之前**：标注是**全量**条件
+	// （P3 也要），复盘是**分级**条件（仅 P1/P2）。先报全量再报分级，P1/P2 的
+	// 用户不会"先补复盘、提交、再发现还要标注"来回两趟。
+	//
+	// 只在 resolved→closed 这条边上（toStatus == closed 时，edges 已保证
+	// from 状态是 resolved）：工单关闭是全仓唯一一条关单路径，也是 PRD 5.4
+	// 「工单关闭时强制回答三问」的字面落点。
+	//
+	// **不加在 incident 侧**：evaluator.go 与 sample_uc.go 都会调
+	// ResolveByDedupeKey 做系统自动恢复，没有用户在场也没有 UI 可以填三问，
+	// 加在那里会让"采集恢复后告警永远关不掉"。
+	//
+	// cancelled 不设门禁：取消的常见原因就是误报本身（告警是假的、单子作废），
+	// 而取消是先于排查的动作 —— 此时逼出来的只会是 unknown。
+	if toStatus == mechops.OrderClosed {
+		if err := s.requireAlertLabel(ctx, o); err != nil {
+			return nil, err
+		}
+	}
 	if toStatus == mechops.OrderClosed && (o.LevelCode == mechops.LevelP1 || o.LevelCode == mechops.LevelP2) {
 		if o.ReviewJSON == "" || o.ReviewJSON == "{}" {
 			return nil, conflict("P1/P2 orders require a review before closing")

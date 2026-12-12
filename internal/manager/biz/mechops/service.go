@@ -90,8 +90,18 @@ type Options struct {
 	// RuleStages persists the alert-rule lifecycle stage (T-19). nil = the
 	// governance use cases report not-wired. 存储缺口见 governance_uc.go 的说明。
 	RuleStages RuleStageRepo
+	// Labels owns mechops_alert_labels (T-21 告警标注闭环 / FR-305).
+	//
+	// nil 是**装配缺陷**而不是"功能未开启"：关单门禁要靠它区分"没标注 → 409"
+	// 与"查不了 → 500"，所以 nil 时 requireAlertLabel 返回 ErrNotWiredYet
+	// （501），而不是放行、更不是 409。代价必须一起量出来：漏装配会让**所有
+	// 关闭工单的动作 501**（设计 R-3）。缓解：装配在同一个 PR 内完成
+	// （bootstrap_mechops.go 一行）、表由启动时 Migrate 建、501 的 message 明确
+	// 写 "alert labels are not wired"，与 409 的 mechops.label_required 一眼可分。
+	Labels LabelRepo
 	// FalsePositive comes from T-21's annotation loop; nil = "no data yet"
-	// (which blocks canary on purpose, never treated as 0%).
+	// (which blocks canary on purpose, never treated as 0%). T-21 之后
+	// newService 会在 Labels 已装配时把它接到 falsePositiveAdapter 上。
 	FalsePositive FalsePositiveRatePort
 	// NoiseBudget comes from T-20; nil = 0 exceeded days.
 	NoiseBudget NoiseBudgetPort
@@ -297,6 +307,13 @@ func newService(opts Options) *Service {
 	// 预算自动降级」依赖这个端口，不接的话那条规则永远不会触发。
 	if s.dep.NoiseBudget == nil && s.dep.Alerts != nil {
 		s.dep.NoiseBudget = budgetExceededAdapter{svc: s}
+	}
+	// T-21：同理把误报率接到自身实现上。不接的话 governance_uc.go 的裁决
+	// 永远是 no_false_positive_data —— 所有规则卡在影子期，T-19 的准入闸门
+	// 永远打不开。装配条件只看 Labels（不要求 Alerts）：误报率只读标注表，
+	// 与告警读模型无关，这样只装标注的测试也能走通那条链路。
+	if s.dep.FalsePositive == nil && s.dep.Labels != nil {
+		s.dep.FalsePositive = falsePositiveAdapter{svc: s}
 	}
 	return s
 }

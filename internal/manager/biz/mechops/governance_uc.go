@@ -236,7 +236,12 @@ func NextStage(cur RuleStageState, now time.Time, stats StageStats) StageVerdict
 // 端口：误报率、噪声预算、阶段存储
 // ---------------------------------------------------------------------------
 
-// FalsePositiveRatePort 提供规则的误报率（T-21 的标注闭环完成后接真数据）。
+// FalsePositiveRatePort 提供规则的误报率。
+//
+// T-21 已完成：真数据由 label_uc.go 的 falsePositiveAdapter 提供
+// （service.go 的 newService 在 dep.Labels 已装配时自愈接上，零 bootstrap
+// 改动）。分母 = is_true 里 true + false 的标注数，**unknown 不进分母**；
+// 样本少于 MinFPRSample 时 hasData 仍为 false —— 缺数据和零误报是两件事。
 type FalsePositiveRatePort interface {
 	// FalsePositiveRate returns (rate, hasData). hasData=false 表示"还没有标注
 	// 数据"，与"误报率 0"必须区分：前者要拦住，后者可以放行。

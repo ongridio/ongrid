@@ -45,6 +45,8 @@ type routeOrderRepo struct {
 	biz.OrderRepo
 	orders map[uint64]*mechops.WorkOrder
 	events []*mechops.WorkOrderEvent
+	// updates 记下每一次 UpdateOrder（T-21 关单链路要断言"真的走到了写"）。
+	updates int
 }
 
 func newRouteOrderRepo() *routeOrderRepo {
@@ -60,6 +62,25 @@ func (f *routeOrderRepo) GetOrder(_ context.Context, id uint64) (*mechops.WorkOr
 		return o, nil
 	}
 	return nil, fmt.Errorf("%w: work order", errs.ErrNotFound)
+}
+
+// UpdateOrder / ListOrderEvents 是 T-21 关单链路补的两个方法：关单成功后会走
+// UpdateOrder 落状态、再 GetOrder 读回事件链。嵌入的 nil 接口在这两步只会
+// panic，而用例要的是一条可读的断言失败。
+func (f *routeOrderRepo) UpdateOrder(_ context.Context, o *mechops.WorkOrder, _ *mechops.WorkOrderEvent) error {
+	f.orders[o.ID] = o
+	f.updates++
+	return nil
+}
+
+func (f *routeOrderRepo) ListOrderEvents(_ context.Context, id uint64) ([]*mechops.WorkOrderEvent, error) {
+	out := make([]*mechops.WorkOrderEvent, 0, len(f.events))
+	for _, ev := range f.events {
+		if ev.OrderID == id {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
 }
 
 func (f *routeOrderRepo) AppendOrderEvent(_ context.Context, ev *mechops.WorkOrderEvent) error {

@@ -6,6 +6,8 @@ import (
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 )
 
+// T-21 的标注读写在同包的 alert_label.go（一个文件一个关注点，理由见文件头）。
+//
 // T-18 影子统计的读取侧（降级版）。
 //
 // 三件事在这里定死，改之前先看 biz/mechops/symptom_uc.go 的报表说明：

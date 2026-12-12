@@ -432,3 +432,158 @@ func (f *fakeTypeRepo) GetType(_ context.Context, name string) (*mechops.Resourc
 	}
 	return nil, fmt.Errorf("%w: resource type %s", errs.ErrNotFound, name)
 }
+
+// --- T-21 alert labels -----------------------------------------------------
+
+// fakeLabelRepo 是 mechops_alert_labels 的内存替身。
+//
+// 口径矩阵（label_rate_test.go）直接喂 rateRows，不走 SQL：那 8 条断言要钉的是
+// **biz 层怎么汇总与怎么命名比率**，SQL 的正确性由 store 的集成用例负责。
+// 两层各测自己那一半，缝由 e2e 用例（alert_label_e2e_test.go）穿过一次。
+//
+// err 可注入：门禁的"查不了 ≠ 查不到"必须能被测到 —— 数据库故障时不能变成
+// 一条"请先去标注"的业务拒绝。
+type fakeLabelRepo struct {
+	LabelRepo
+
+	rows     map[uint64]*AlertLabelRow
+	nextID   uint64
+	upserts  int
+	lastUps  *AlertLabelRow
+	rateRows []LabelRateRow
+	rateErr  error
+
+	exportRows  []LabelExportRow
+	exportTotal int64
+	exportErr   error
+	lastExport  LabelExportQuery
+
+	fp       map[string]FPCounts
+	fpErr    error
+	fpWindow struct{ from, to time.Time }
+}
+
+func newFakeLabelRepo() *fakeLabelRepo {
+	return &fakeLabelRepo{rows: map[uint64]*AlertLabelRow{}, nextID: 1, fp: map[string]FPCounts{}}
+}
+
+// newLabelsForTests is the wiring helper tests should use instead of leaving
+// Options.Labels nil: 一个走关单路径的用例在 Labels==nil 时会得到 501
+// not_wired，而那通常不是用例想测的东西。
+func newLabelsForTests() *fakeLabelRepo { return newFakeLabelRepo() }
+
+func (f *fakeLabelRepo) UpsertLabel(_ context.Context, l *AlertLabelRow) error {
+	f.upserts++
+	if existing, ok := f.rows[l.IncidentID]; ok {
+		// 真实语义：覆写答案与 labeled_*，**绝不**改 created_at / id。
+		existing.IsTrue = l.IsTrue
+		existing.RootCauseConfirmed = l.RootCauseConfirmed
+		existing.Rework = l.Rework
+		existing.Note = l.Note
+		existing.LabeledBy = l.LabeledBy
+		existing.LabeledAt = l.LabeledAt
+		existing.UpdatedAt = l.LabeledAt
+		*l = *existing
+		f.lastUps = existing
+		return nil
+	}
+	l.ID = f.nextID
+	f.nextID++
+	if l.CreatedAt.IsZero() {
+		l.CreatedAt = l.LabeledAt
+	}
+	l.UpdatedAt = l.LabeledAt
+	copied := *l
+	f.rows[l.IncidentID] = &copied
+	f.lastUps = &copied
+	return nil
+}
+
+func (f *fakeLabelRepo) GetLabel(_ context.Context, incidentID uint64) (*AlertLabelRow, error) {
+	if f.rateErr != nil {
+		// 借用同一个错误注入点表达"查询失败"（测试只关心 err != nil 的分支）。
+		return nil, f.rateErr
+	}
+	row, ok := f.rows[incidentID]
+	if !ok {
+		return nil, nil // 未标注，不是错误
+	}
+	copied := *row
+	return &copied, nil
+}
+
+func (f *fakeLabelRepo) ScanLabelRate(_ context.Context, _ LabelRateQuery) ([]LabelRateRow, error) {
+	if f.rateErr != nil {
+		return nil, f.rateErr
+	}
+	if f.rateRows == nil {
+		return []LabelRateRow{}, nil
+	}
+	return f.rateRows, nil
+}
+
+func (f *fakeLabelRepo) ListLabelsForExport(_ context.Context, q LabelExportQuery) ([]LabelExportRow, int64, error) {
+	f.lastExport = q
+	if f.exportErr != nil {
+		return nil, 0, f.exportErr
+	}
+	total := f.exportTotal
+	if total == 0 {
+		total = int64(len(f.exportRows))
+	}
+	return f.exportRows, total, nil
+}
+
+func (f *fakeLabelRepo) RuleFalsePositive(_ context.Context, ruleKey string, from, to time.Time) (FPCounts, error) {
+	f.fpWindow.from, f.fpWindow.to = from, to
+	if f.fpErr != nil {
+		return FPCounts{}, f.fpErr
+	}
+	return f.fp[ruleKey], nil
+}
+
+// fakeAlertRepo 只实现 GetIncident：T-21 的域校验（alertWithDomain）要它。
+type fakeAlertRepo struct {
+	AlertRepo
+	byID map[uint64]*IncidentRow
+	err  error
+}
+
+func newFakeAlertRepo() *fakeAlertRepo {
+	return &fakeAlertRepo{byID: map[uint64]*IncidentRow{}}
+}
+
+func (f *fakeAlertRepo) add(id, resourceID uint64) *IncidentRow {
+	row := &IncidentRow{
+		ID: id, Rule: "mechops_server_unreachable", RuleName: "server_unreachable",
+		Severity: "critical", Status: "open",
+		LabelsJSON: fmt.Sprintf(`{"resource_id":"%d"}`, resourceID),
+	}
+	f.byID[id] = row
+	return row
+}
+
+func (f *fakeAlertRepo) GetIncident(_ context.Context, id uint64) (*IncidentRow, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if row, f2 := f.byID[id]; f2 {
+		return row, nil
+	}
+	return nil, fmt.Errorf("%w: incident", errs.ErrNotFound)
+}
+
+// 噪声三方法：newService 在 dep.Alerts != nil 时会自愈接上 budgetExceededAdapter
+// （T-20），而 stageStats 会调它。返回"零条超预算"：本文件只测标注链路，
+// 噪声预算不该成为它的干扰项（嵌入的 nil 接口在这里会 panic）。
+func (f *fakeAlertRepo) NoiseRows(_ context.Context, _, _ time.Time, _ []string) ([]NoiseRow, error) {
+	return nil, nil
+}
+
+func (f *fakeAlertRepo) NoiseRowsByRule(_ context.Context, _ string, _, _ time.Time) ([]NoiseRow, error) {
+	return nil, nil
+}
+
+func (f *fakeAlertRepo) DailyRuleHits(_ context.Context, _ string, _, _ time.Time) (map[string]int, error) {
+	return map[string]int{}, nil
+}

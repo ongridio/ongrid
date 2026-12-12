@@ -359,7 +359,9 @@ func TestSRS81_25_OrderStateMachine(t *testing.T) {
 		t.Fatalf("events after illegal edge = %d, want 1 (no write on 409)", got)
 	}
 
-	// 合法边 4 次
+	// 合法边 4 次。T-21 之后 resolved→closed 要求先标注这条 incident（PRD 5.4），
+	// 标注是"关闭前"的独立动作，所以放在循环之前。
+	h.putAlertLabel(inc.ID, super)
 	path := []string{"assigned", "processing", "resolved", "closed"}
 	var statuses []string
 	for _, to := range path {

@@ -178,6 +178,8 @@ type fakeOrderRepo struct {
 	OrderRepo
 	orders map[uint64]*mechops.WorkOrder
 	nextID uint64
+	// updates 记下每一次 UpdateOrder（T-21 的"已标注 → 放行且真的关单了"靠它）。
+	updates []*mechops.WorkOrder
 }
 
 func newFakeOrderRepo() *fakeOrderRepo {
@@ -189,6 +191,23 @@ func (f *fakeOrderRepo) GetOrder(_ context.Context, id uint64) (*mechops.WorkOrd
 		return o, nil
 	}
 	return nil, fmt.Errorf("%w: order", errs.ErrNotFound)
+}
+
+// UpdateOrder 落状态并记一次调用。不实现它的话，任何走通关单路径的用例都会
+// 在嵌入的 nil 接口上 panic（而不是得到一条可读的断言失败）。
+func (f *fakeOrderRepo) UpdateOrder(_ context.Context, o *mechops.WorkOrder, _ *mechops.WorkOrderEvent) error {
+	if _, ok := f.orders[o.ID]; !ok {
+		return fmt.Errorf("%w: order", errs.ErrNotFound)
+	}
+	f.orders[o.ID] = o
+	f.updates = append(f.updates, o)
+	return nil
+}
+
+// ListOrderEvents 返回空事件链：关单后 GetOrder 会读它，不可用之字形同一个
+// panic 问题。
+func (f *fakeOrderRepo) ListOrderEvents(_ context.Context, _ uint64) ([]*mechops.WorkOrderEvent, error) {
+	return []*mechops.WorkOrderEvent{}, nil
 }
 
 func (f *fakeOrderRepo) CreateOrder(_ context.Context, o *mechops.WorkOrder, _ *mechops.WorkOrderEvent) error {

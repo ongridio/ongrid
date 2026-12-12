@@ -155,7 +155,10 @@ func TestSRS81_27_P1ReviewGuard(t *testing.T) {
 		}
 	}
 
-	// 未复盘直接 close → 409
+	// 未复盘直接 close → 409。**必须先标注**：T-21 的标注门禁排在复盘门禁
+	// 之前（标注是全量条件、复盘是分级条件），不先标注的话这里拿到的是
+	// mechops.label_required 而不是本用例要验的 mechops.conflict。
+	h.putAlertLabel(inc.ID, super)
 	closeAttempt := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
 		map[string]any{"to_status": "closed", "note": "skip review"}, super)
 	if closeAttempt.Status != http.StatusConflict {
