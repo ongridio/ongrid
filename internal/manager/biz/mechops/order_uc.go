@@ -23,6 +23,11 @@ func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, f OrderListF
 	if f.LevelCode != "" && !mechops.IsValidLevelCode(f.LevelCode) {
 		return nil, 0, invalid("invalid level_code")
 	}
+	// T-33：review_state 是四值闭集。非法值 **400**，不静默当"不过滤" ——
+	// 静默会让一个拼错的参数变成"给你看全部单"，而调用方以为在看逾期单。
+	if f.ReviewState != "" && !IsReviewState(f.ReviewState) {
+		return nil, 0, invalid("invalid review_state (want one of %v)", AllReviewStates())
+	}
 	// F 只看到自己的单：谓词在这里生成（AssigneeID），下推到 SQL（field_scope.go）。
 	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, f))
 }
@@ -42,6 +47,9 @@ type OrderDetail struct {
 	// SLA 是按级别派生的达成状态（T-30）。`sla_due_at` 与派生状态都来自行上
 	// 的快照，所以工单关闭后它不再变化。
 	SLA *SLAView `json:"sla,omitempty"`
+	// Review 是复盘段（T-33）。与 Cost / SLA 同形：指针 + omitempty 只为让
+	// 端口没装配的测试替身也能构造合法 OrderDetail；生产路径上一定填满。
+	Review *ReviewView `json:"review,omitempty"`
 }
 
 // GetOrder loads one order with a domain check.
@@ -71,10 +79,16 @@ func (s *Service) buildOrderDetail(o *mechops.WorkOrder, events []*mechops.WorkO
 	if o == nil {
 		return d
 	}
+	// **一个 now**：cost / sla / review 三段必须在同一时刻上求值，否则同一份
+	// 响应里会出现两个基准时刻（T-31 的"同一份响应只有一个 now"是同一纪律）。
+	// 代价是 0：三次纯函数调用。
+	now := time.Now()
 	cost := decorateCost(o, events)
-	sla := decorateSLA(o, time.Now())
+	sla := decorateSLA(o, now)
+	review := BuildReviewView(o, now)
 	d.Cost = &cost
 	d.SLA = &sla
+	d.Review = &review
 	return d
 }
 
@@ -358,6 +372,16 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 		}
 	case mechops.OrderClosed:
 		o.ClosedAt = &now
+		// T-33：关单时**冻结**复盘截止时刻，与 closed_at 用同一个 now。
+		//
+		// 这是全仓**唯一**写 review_due_at 的地方（存量行由 store 的
+		// BackfillReviewDueAt 补齐）。冻结而不是读时算的理由见列注释：
+		// 政策改了不追溯 + 要能索引。
+		//
+		// ⚠️ 这里**不动** ReviewedAt：关单不等于复盘过。已经写过的（关单前
+		// 边干边写的那一版）保持不变 —— 那正是 review_timing=before_close 的由来。
+		due := now.Add(ReviewWindow)
+		o.ReviewDueAt = &due
 	}
 	payload := map[string]string{"note": note}
 	if strings.TrimSpace(o.Resolution) != "" {
@@ -377,15 +401,45 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 }
 
 // ReviewInput is the POST /orders/{id}/review payload (FR-504).
+//
+// T-33 加了两个字段（`parts_used` / `knowledge_candidates`）。**handler 只做
+// 解码、原样透传**，闭集与上限校验都在 biz —— 与 status / level_code 的分层
+// 一致（非法值要给 `mechops.invalid_argument`，那是 biz 的语义）。
 type ReviewInput struct {
 	RootCauseClass string   `json:"root_cause_class"`
 	Timeline       []string `json:"timeline"`
 	Improvements   []string `json:"improvements"`
 	SLAMet         bool     `json:"sla_met"`
+	// PartsUsed 备件使用情况。**缺省（nil）不报错**，由 SubmitReview 补
+	// `unknown` 并让 review_incomplete 为 true —— 前端还没这个字段，硬校验
+	// 等于把现有复盘入口打成 400（设计 §4.4）。
+	PartsUsed *PartsUsed `json:"parts_used,omitempty"`
+	// KnowledgeCandidates 本单投稿的知识候选（≤5 条，title 必填）。
+	KnowledgeCandidates []ReviewKnowledgeCandidate `json:"knowledge_candidates,omitempty"`
 }
 
-// SubmitReview stores the post-incident review. Closing still requires a
-// separate transition so the guard is exercised on the resolved→closed edge.
+// SubmitReview stores the post-incident review.
+//
+// T-33 的三处改动（每一条都对应一个"否则验收不可实现"）：
+//
+//  1. **状态放开到 `closed`**。逾期定义就是"关单后 24h"，不放开则关单那一刻
+//     复盘通道就关了 —— 整条验收在代码上不可实现。保留 `processing`（边修边
+//     写）与 `resolved`（修完等关单）。`cancelled` **不放开**："这件事不做了"，
+//     没有复盘对象，也不进绩效分母；`pending`/`assigned` 不放开（还没干活，
+//     写出来的复盘只能是编的）；`escalated` 不放开（先回 `processing`，
+//     不新增状态机边）。
+//  2. **`reviewed_at` 列 write-once**：只有第一次提交时写。`review_json` 里的
+//     `reviewed_at` 继续保持"最后一次修订"（既有语义不动），两者不互相同步
+//     —— 用 JSON 里那个判逾期会把"按时补了又改一版"判成逾期。
+//  3. **备件只记录不拒绝**：缺键补 `unknown`（review_incomplete 会变 true），
+//     `used` 却说不出换了什么 → 400。
+//
+// `mttr` 的算法**一行没改**：关单后 `resolved_at` 必然非空，所以它自动用真实
+// 恢复时刻，不会把"拖了一周才复盘"算进 MTTR（这正是放开 closed 不需要连带改
+// 算法的原因）。
+//
+// Closing still requires a separate transition so the guard is exercised on the
+// resolved→closed edge.
 func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in ReviewInput) (*mechops.WorkOrder, error) {
 	o, err := s.dep.Orders.GetOrder(ctx, id)
 	if err != nil {
@@ -394,16 +448,57 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 	if err := requireDomain(sc, o.Dom); err != nil {
 		return nil, err
 	}
-	if o.Status != mechops.OrderResolved && o.Status != mechops.OrderProcessing {
-		return nil, conflict("review can only be submitted on processing or resolved orders")
+	switch o.Status {
+	case mechops.OrderProcessing, mechops.OrderResolved, mechops.OrderClosed:
+		// 允许。
+	case mechops.OrderCancelled:
+		return nil, conflict("review cannot be submitted on a cancelled order: nothing was handled to review (the false-positive signal is carried by the alert label, not the work order)")
+	default:
+		// pending / assigned：还没人接单，没有可复盘的过程。
+		// escalated：升级中，先回 processing（既有边）。
+		return nil, conflict("review can only be submitted on processing, resolved or closed orders (got %s)", o.Status)
 	}
+	if err := ValidatePartsUsed(in.PartsUsed); err != nil {
+		return nil, err
+	}
+	if err := ValidateReviewKnowledgeCandidates(in.KnowledgeCandidates); err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	// 备件：缺键补 unknown。**不是拒绝**（见上）。
+	parts := PartsUsed{Status: PartsStatusUnknown}
+	if in.PartsUsed != nil {
+		parts = *in.PartsUsed
+	}
+	// 知识候选：status / submitted_by / submitted_at 由**服务端**写死。
+	// 忽略请求里的值有两个理由：①`pending_review` 是本期唯一值，让客户端
+	// 传等于开一个"传 published 就绕过审核"的口子；②投稿人必须是当前调用者，
+	// 否则可以冒名投稿。
+	candidates := make([]ReviewKnowledgeCandidate, 0, len(in.KnowledgeCandidates))
+	for _, c := range in.KnowledgeCandidates {
+		candidates = append(candidates, ReviewKnowledgeCandidate{
+			Title: c.Title, Body: c.Body, Tags: c.Tags,
+			Status: KnowledgeStatusPendingReview,
+			// 投稿人 = 调用者（不接受客户端指定）。
+			SubmittedBy: sc.UserID,
+			SubmittedAt: now.Format(time.RFC3339),
+		})
+	}
+
 	mttr := 0.0
 	if o.FaultStartedAt != nil {
-		end := time.Now()
+		end := now
 		if o.ResolvedAt != nil {
 			end = *o.ResolvedAt
 		}
 		mttr = end.Sub(*o.FaultStartedAt).Minutes()
+	}
+	// write-once：进来时是 nil 才写。这是逾期判定的**唯一**依据，也是
+	// "补了复盘就自动撤销逾期"的全部实现（没有标记要清）。
+	firstReview := o.ReviewedAt == nil
+	if firstReview {
+		o.ReviewedAt = &now
 	}
 	o.ReviewJSON = marshalJSON(map[string]any{
 		"root_cause_class": in.RootCauseClass,
@@ -412,12 +507,16 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 		"sla_met":          in.SLAMet,
 		"mttr_minutes":     mttr,
 		"reviewed_by":      sc.UserID,
-		"reviewed_at":      time.Now().Format(time.RFC3339),
+		// 这个键是**最后一次修订**的时刻（每次覆写）。要与列
+		// mechops_work_orders.reviewed_at（第一次）区分开 —— 见函数头第 2 条。
+		"reviewed_at":          now.Format(time.RFC3339),
+		"parts_used":           parts,
+		"knowledge_candidates": candidates,
 	})
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventNote, FromStatus: o.Status, ToStatus: o.Status,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
-		PayloadJSON: o.ReviewJSON, Note: "复盘提交",
+		PayloadJSON: o.ReviewJSON, Note: reviewEventNote(firstReview),
 	}
 	if err := s.dep.Orders.UpdateOrder(ctx, o, ev); err != nil {
 		return nil, err

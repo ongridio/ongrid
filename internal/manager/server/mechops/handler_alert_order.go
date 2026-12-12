@@ -489,6 +489,10 @@ func (h *Handler) rootCauses(w http.ResponseWriter, r *http.Request) {
 //	fault_family  与 fa_id 一起构成判重键的读面
 //	incident_id   症状转单的反查：incident_id **就是症状行 id**
 //	              （`GET /orders?incident_id=<symptomID>`，走 idx_order_incident）
+//
+// T-33 加了第四个：`review_state`（not_closed / pending / overdue / done）。
+// 它是**唯一**的新过滤维度，取值范围是闭集，非法值 400 —— handler 只透传，
+// 闭集校验在 biz.ListOrders（与 level_code 的既有分层一致）。
 func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	q := r.URL.Query()
@@ -511,6 +515,7 @@ func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 			FaID:        faID,
 			FaultFamily: strings.TrimSpace(q.Get("fault_family")),
 			IncidentID:  incidentID,
+			ReviewState: strings.TrimSpace(q.Get("review_state")),
 		})
 	if err != nil {
 		writeErr(w, r, err)

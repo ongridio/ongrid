@@ -45,18 +45,47 @@ type WorkOrder struct {
 	// （model/alert/model.go:249）。按 32 建列后 MySQL 严格模式会在 INSERT 时
 	// 报 1406（Data too long），SQLite 则静默截断 —— 两种方言两种表现，是最难
 	// 查的一类不一致。T-29 设计 §2.3① 已登记这条更正。
-	FaultFamily     string     `gorm:"column:fault_family;size:64;not null;default:'';index:idx_order_fa,priority:2" json:"fault_family"`
-	LevelCode       string     `gorm:"column:level_code;size:8;not null;default:P3;index:idx_order_status,priority:2" json:"level_code"`
-	Status          string     `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1;index:idx_order_assignee,priority:2" json:"status"`
-	AssigneeID      *uint64    `gorm:"column:assignee_id;index:idx_order_assignee,priority:1" json:"assignee_id,omitempty"`
-	AssigneeTeam    string     `gorm:"column:assignee_team;size:64;not null;default:''" json:"assignee_team"`
-	SectionCode     string     `gorm:"column:section_code;size:64;not null;default:'';index:idx_order_dom,priority:2" json:"section_code"`
-	SiteCode        string     `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
-	Dom             string     `gorm:"column:dom;size:64;not null;default:'';index:idx_order_dom,priority:1" json:"dom"`
-	FaultStartedAt  *time.Time `gorm:"column:fault_started_at;index:idx_order_fault" json:"fault_started_at,omitempty"`
-	AcknowledgedAt  *time.Time `gorm:"column:acknowledged_at" json:"acknowledged_at,omitempty"`
-	ResolvedAt      *time.Time `gorm:"column:resolved_at" json:"resolved_at,omitempty"`
-	ClosedAt        *time.Time `gorm:"column:closed_at" json:"closed_at,omitempty"`
+	FaultFamily    string     `gorm:"column:fault_family;size:64;not null;default:'';index:idx_order_fa,priority:2" json:"fault_family"`
+	LevelCode      string     `gorm:"column:level_code;size:8;not null;default:P3;index:idx_order_status,priority:2" json:"level_code"`
+	Status         string     `gorm:"column:status;size:24;not null;default:pending;index:idx_order_status,priority:1;index:idx_order_assignee,priority:2" json:"status"`
+	AssigneeID     *uint64    `gorm:"column:assignee_id;index:idx_order_assignee,priority:1" json:"assignee_id,omitempty"`
+	AssigneeTeam   string     `gorm:"column:assignee_team;size:64;not null;default:''" json:"assignee_team"`
+	SectionCode    string     `gorm:"column:section_code;size:64;not null;default:'';index:idx_order_dom,priority:2" json:"section_code"`
+	SiteCode       string     `gorm:"column:site_code;size:64;not null;default:''" json:"site_code"`
+	Dom            string     `gorm:"column:dom;size:64;not null;default:'';index:idx_order_dom,priority:1" json:"dom"`
+	FaultStartedAt *time.Time `gorm:"column:fault_started_at;index:idx_order_fault" json:"fault_started_at,omitempty"`
+	AcknowledgedAt *time.Time `gorm:"column:acknowledged_at" json:"acknowledged_at,omitempty"`
+	ResolvedAt     *time.Time `gorm:"column:resolved_at" json:"resolved_at,omitempty"`
+	ClosedAt       *time.Time `gorm:"column:closed_at" json:"closed_at,omitempty"`
+	// ---- 复盘（T-33 / FR-405）----
+	//
+	// 两列 + 两个**派生**（review_state / review_timing 都不落库）。加列的
+	// 决定性理由不是"要索引"，而是：`review_json.reviewed_at` **每次提交都被
+	// 覆写**、代表"最后一次修订"，用它判逾期会把"按时补了又改一版"和"逾期
+	// 一周才补"混成同一件事 —— 而前者是好的、后者要进 T-49 的考核。
+	//
+	// ReviewDueAt 是这张单的复盘截止时刻 = closed_at + 24h，**关单时冻结一次**。
+	//
+	// 为什么落库而不是读时用 closed_at + 24h 现算：
+	//  1. **政策要能改而不追溯**。若 24h 改成 48h，读时算法会让历史单的"逾期"
+	//     全部消失 —— 与 T-30 的费率快照是同一个坑（政策变一次，去年的考核结论
+	//     跟着变）。
+	//  2. **要能索引**。`closed_at` 没有索引，而"待复盘 / 逾期"是列表的高频过滤
+	//     条件；落一列带索引比给 closed_at 加函数索引更直白（MySQL 8 的函数索引
+	//     SQLite 不支持，两种方言两套写法）。
+	//
+	// NULL = 从未关单（未关单的单没有截止时刻，不是"截止时刻为零"）。
+	// 存量已关单的行由 store.BackfillReviewDueAt 在启动迁移时补齐（幂等）。
+	ReviewDueAt *time.Time `gorm:"column:review_due_at;index:idx_order_review" json:"review_due_at,omitempty"`
+	// ReviewedAt 是**第一次**提交复盘的时刻，write-once。
+	//
+	// 与 review_json 里的 reviewed_at **不是一回事**：JSON 里那个每次提交都被
+	// 覆写（最后一次修订），这一列代表"第一次复盘"。逾期判定要的是后者。
+	//
+	// 为什么不用 `review_json != '{}'` 判"是否已复盘"：那是关单门禁的写法
+	// （order_guards.go），它只需要布尔；而这里要的是**时间**，且要在 SQL 里
+	// 过滤/排序。TEXT 列上做不到（同 T-30 拒绝把成本塞 props_json 的理由）。
+	ReviewedAt      *time.Time `gorm:"column:reviewed_at" json:"reviewed_at,omitempty"`
 	DowntimeMinutes *int       `gorm:"column:downtime_minutes" json:"downtime_minutes,omitempty"`
 	// ---- 四列成本（T-30 / FR-406）----
 	//

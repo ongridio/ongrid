@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -95,6 +96,34 @@ func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mecho
 		q = q.Where("status <> ?", mechops.OrderCancelled).
 			Where("(status <> ? OR closed_at > ?)", mechops.OrderClosed, *in.LiveSince)
 	}
+	// T-33 复盘状态过滤（`GET /orders?review_state=overdue`）。
+	//
+	// 四条谓词与 biz.ReviewStateOf 的判定顺序**逐条对应**，这是刻意的：
+	// 两处实现同一张状态表，一旦有一处多写/少写一个条件，`?review_state=X`
+	// 与详情里的 review.state 就会对不上 —— 而那种不一致最难发现（列表里没有
+	// 这张单，详情里却说它逾期）。用例里做了"每个状态都取列表、再逐行派生
+	// 比对"的交叉断言。
+	//
+	// now 只取一次：pending 与 overdue 是 <= / < 的互补对，两个不同的 now 会让
+	// 边界行同时落进两个查询或都不落（关单那一秒恰好是 due）。
+	if in.ReviewState != "" {
+		now := time.Now()
+		switch in.ReviewState {
+		case string(biz.ReviewStateDone):
+			q = q.Where("reviewed_at IS NOT NULL")
+		case string(biz.ReviewStateNotClosed):
+			q = q.Where("reviewed_at IS NULL AND review_due_at IS NULL")
+		case string(biz.ReviewStatePending):
+			q = q.Where("reviewed_at IS NULL AND review_due_at IS NOT NULL AND review_due_at >= ?", now)
+		case string(biz.ReviewStateOverdue):
+			q = q.Where("reviewed_at IS NULL AND review_due_at IS NOT NULL AND review_due_at < ?", now)
+		default:
+			// 闭集校验在 biz.ListOrders 里（非法值 400，永远走不到这里）。
+			// 走得到说明调用方绕过用例直接用了存储查询 —— 返回空集比忽略过滤
+			// 安全（忽略会把"逾期单"变成"全部单"）。
+			q = q.Where("1 = 0")
+		}
+	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -126,7 +155,15 @@ func (r *Repo) UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechop
 			Select("status", "assignee_id", "assignee_team", "acknowledged_at", "resolved_at",
 				"closed_at", "downtime_minutes", "root_cause", "resolution", "review_json",
 				"impact_scope_json", "attachments_json", "props_json",
-				"sla_minutes", "sla_due_at", "updated_at").
+				"sla_minutes", "sla_due_at",
+				// T-33 两列：review_due_at 由关单那一次写入（之后不再变），
+				// reviewed_at 由 SubmitReview 写入且**只在首次**（biz 侧判 nil）。
+				// 两列都进白名单，理由与 sla_minutes 相同：写回的是同一个值，
+				// 不会覆盖别人的并发修改（真正可能被覆盖的是"别人刚写入的
+				// reviewed_at"，而 UpdateOrder 是"读整行 → 改 → 写回"，这中间
+				// 的窗口由 biz 的 write-once 判据兜住：进来时 nil 才写）。
+				"review_due_at", "reviewed_at",
+				"updated_at").
 			Updates(o).Error; err != nil {
 			return err
 		}
@@ -153,4 +190,90 @@ func (r *Repo) ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.
 		return nil, err
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// T-33 复盘截止时刻的存量回填
+// ---------------------------------------------------------------------------
+
+// backfillReviewBatch 是每批回填的行数。
+//
+// 用"分批读 + 逐行写"而不是一条 SQL：`closed_at + 24h` 没法在 SQL 里表达成
+// 方言无关的形式（SQLite 是 `datetime(closed_at, '+24 hours')`，MySQL 是
+// `DATE_ADD(...)`）—— T-55 已经踩过"SQL 里写日期函数方言不通"这条。而回填
+// 只在启动时跑一次、存量行是千级以内，分批的代价可以忽略。
+//
+// 每批一个事务：中途崩掉已经写好的批次不会回滚，而 `review_due_at IS NULL`
+// 这个谓词让"重跑"天然幂等（写过的行不再入选）。
+const backfillReviewBatch = 500
+
+// BackfillReviewDueAt 给存量**已关单但没有截止时刻**的行补上 `closed_at + window`。
+//
+// 为什么必须回填（而不是让它自然为空）：派生顺序是
+// `reviewed_at → review_due_at → now > due`，而 `review_due_at == nil` 命中
+// 第二档 → 落到 `not_closed`。于是**一张已经关掉的单会显示"还没关单"** ——
+// 一个肉眼可见的错误状态，而且它同时让"待复盘 / 逾期"两个列表都漏掉这些单。
+//
+// 出口条件（写进任务验收，也是测试断言）：跑完之后
+// `status='closed' AND review_due_at IS NULL AND closed_at IS NOT NULL` 的行数
+// 必须是 **0**。
+//
+// 幂等：谓词里带 `review_due_at IS NULL`，跑第二次时第一次的结果不再入选，
+// 返回 0 行。**不要**把它改成"按 closed_at 重算全部" —— 那会把已经按旧政策
+// 冻结的历史行改写成新政策（T-30 费率快照的同一条纪律：政策改了不追溯）。
+func (r *Repo) BackfillReviewDueAt(ctx context.Context, window time.Duration) (int64, error) {
+	if window <= 0 {
+		return 0, fmt.Errorf("mechops store: review window must be positive, got %s", window)
+	}
+	var total int64
+	for {
+		var rows []struct {
+			ID       uint64     `gorm:"column:id"`
+			ClosedAt *time.Time `gorm:"column:closed_at"`
+		}
+		// delete_marker 不过滤：软删的单同样是"已经关掉的单"，留着 due 为空
+		// 会让 T-49 的 SQL（它按 delete_marker = 0 过滤）之外的人看到矛盾数据。
+		// 这一步是**数据修复**，不是业务查询。
+		if err := r.ctx(ctx).Model(&mechops.WorkOrder{}).
+			Select("id", "closed_at").
+			Where("status = ? AND review_due_at IS NULL AND closed_at IS NOT NULL", mechops.OrderClosed).
+			Order("id asc").Limit(backfillReviewBatch).
+			Scan(&rows).Error; err != nil {
+			return total, fmt.Errorf("mechops store: scan review backfill batch: %w", err)
+		}
+		if len(rows) == 0 {
+			return total, nil
+		}
+		err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+			for _, row := range rows {
+				if row.ClosedAt == nil {
+					continue
+				}
+				due := row.ClosedAt.Add(window)
+				if err := tx.Model(&mechops.WorkOrder{}).
+					Where("id = ? AND review_due_at IS NULL", row.ID).
+					UpdateColumn("review_due_at", due).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return total, fmt.Errorf("mechops store: backfill review_due_at: %w", err)
+		}
+		total += int64(len(rows))
+	}
+}
+
+// CountClosedWithoutReviewDue 数"已关单但没有复盘截止时刻"的行（回填的出口条件）。
+//
+// 单独一个方法而不是让测试自己拼 SQL：这条断言要在两个地方成立（迁移出口、
+// 用例层交叉验证），把 SQL 写两遍就有一遍会写错的可能。
+func (r *Repo) CountClosedWithoutReviewDue(ctx context.Context) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.WorkOrder{}).
+		Where("status = ? AND review_due_at IS NULL AND closed_at IS NOT NULL AND delete_marker = 0",
+			mechops.OrderClosed).
+		Count(&n).Error
+	return n, err
 }

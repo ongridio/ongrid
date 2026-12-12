@@ -3,12 +3,15 @@
 package store
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"log/slog"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 
@@ -106,6 +109,26 @@ func Migrate(db *gorm.DB, seed bool) error {
 	}
 	if err := db.AutoMigrate(allModels()...); err != nil {
 		return fmt.Errorf("mechops automigrate: %w", err)
+	}
+	// T-33 存量回填：给"已关单但没有 review_due_at"的行补上 closed_at + 24h。
+	//
+	// **必须在 `if !seed` 之前**：这是数据修复而不是目录种子 —— 生产部署可以用
+	// seed=false 启动（不重置目录），而回填一次都不能省。省掉的后果是一张已经
+	// 关掉的单永远显示"还没关单"（派生链第一步是 review_due_at == nil →
+	// not_closed），同时从"待复盘/逾期"两个列表里消失。
+	//
+	// 幂等：谓词带 `review_due_at IS NULL`，重启多少次都只补缺的那些；已经按
+	// 旧政策冻结的行不会被改写（政策改了不追溯，同 T-30 费率快照）。
+	//
+	// 成本：正常启动 0 行 → 一条 SELECT；只有版本升级后的第一次启动才会写。
+	// 失败即报错上抛：不吞。吞掉会让运维在日志之外看不到"回填没跑"，
+	// 而症状（列表空、详情显示 not_closed）不会指向这里。
+	if n, err := New(db).BackfillReviewDueAt(context.Background(), biz.ReviewWindow); err != nil {
+		return fmt.Errorf("mechops backfill review_due_at: %w", err)
+	} else if n > 0 {
+		// 只在真的补了东西时打一行（用 log 包而不是 slog：Migrate 没有 logger，
+		// 而给一个 3 行的迁移加参数不值得 —— MigrateFromConfig 会把 error 记进 slog）。
+		log.Printf("mechops: backfilled review_due_at for %d closed work orders", n)
 	}
 	if !seed {
 		return nil

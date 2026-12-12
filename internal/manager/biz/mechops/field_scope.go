@@ -83,6 +83,29 @@ type ListOrdersQuery struct {
 	// IncidentID 非空时只返回来源为该 incident / 症状的单（症状转单反查：
 	// `GET /orders?incident_id=<symptomID>`，走 idx_order_incident）。
 	IncidentID uint64
+
+	// ---- T-33 复盘状态 ----
+	//
+	// ReviewState 非空（0 值）时只返回处于该复盘状态的单，四值闭集见
+	// review_state.go。空串 = **不过滤**（列表默认行集合与改动前完全一致）。
+	//
+	// 为什么下推一个闭集字符串而不是四个布尔：四种状态的 SQL 谓词互相排斥且
+	// 必须与 biz 的 ReviewStateOf **逐条对应**；摊成
+	// `ReviewPending / ReviewOverdue / ReviewDone / ReviewNotClosed` 之后，
+	// 调用方就能拼出 "overdue AND done" 这种没有意义的组合，而那种查询返回
+	// 空集 —— 看起来像"没有逾期的单"。
+	//
+	// 谓词形状（与 ReviewStateOf 的判定顺序一一对应）：
+	//
+	//	done        reviewed_at IS NOT NULL
+	//	not_closed  reviewed_at IS NULL AND review_due_at IS NULL
+	//	pending     reviewed_at IS NULL AND review_due_at IS NOT NULL AND review_due_at >= now
+	//	overdue     reviewed_at IS NULL AND review_due_at IS NOT NULL AND review_due_at <  now
+	//
+	// 四者互斥且穷尽。`not_closed` 看似多余（没关单的单本来不该进"待复盘"），
+	// 但少了它 `?review_state=not_closed` 会返回空集，而空集无法与"没有未关单
+	// 的单"区分。
+	ReviewState string
 }
 
 // OrderListFilter 是 GET /orders 的查询维度（T-29 把判重与反查用到的三个
@@ -98,6 +121,10 @@ type OrderListFilter struct {
 	FaID        uint64
 	FaultFamily string
 	IncidentID  uint64
+	// ReviewState 是 T-33 的唯一新过滤维度（四值闭集；空串 = 不过滤）。
+	// 合法性由 ListOrders 校验（非法 → 400），handler 只做透传 ——
+	// 与 status / level_code 的既有分层一致。
+	ReviewState string
 }
 
 // OrderListQuery builds the storage query from the caller's scope.
@@ -108,6 +135,7 @@ func OrderListQuery(sc Scope, p Page, f OrderListFilter) ListOrdersQuery {
 	q := ListOrdersQuery{
 		Page: p, Status: f.Status, LevelCode: f.LevelCode, SectionCode: f.SectionCode,
 		FaID: f.FaID, FaultFamily: f.FaultFamily, IncidentID: f.IncidentID,
+		ReviewState: f.ReviewState,
 	}
 	q.Domains, _ = domFilter(sc)
 	if sc.FieldOnly() {

@@ -55,6 +55,14 @@ var documentedIndexes = []indexSpec{
 	// sla_due_at < now`）。列序同样钉住：等值谓词 sla_escalated_at 在前、
 	// 范围谓词 sla_due_at 在后，反过来会让范围列吃掉索引、等值列退化成过滤。
 	{"mechops_work_orders", "idx_order_sla", []string{"sla_escalated_at", "sla_due_at"}},
+	// T-33 复盘（`WHERE reviewed_at IS NULL AND review_due_at < now`）。
+	//
+	// 单列而不是 (review_due_at, status)：status='closed' 的选择性不足以当
+	// 索引前缀（关单后的行数与全表同量级），而 review_due_at 是范围谓词、
+	// 也是排序键 —— 复合索引反而会让优化器多一次 prefix 判断。
+	// 也**不给 closed_at 加索引**：它只在关单那一刻写一次，之后的查询全部走
+	// review_due_at；两个等价索引会让优化器选错。
+	{"mechops_work_orders", "idx_order_review", []string{"review_due_at"}},
 	// T-55 备件域（§4.2 / §4.4.1）。
 	//
 	// uk_forecast 的四列顺序是全项目最关键的一条断言：业务键
