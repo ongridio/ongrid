@@ -333,6 +333,57 @@ export type ScreenPayload = {
   degraded: boolean;
 };
 
+// ---------------------------------------------------------------------------
+// T-22 一屏统管的 FA 层（/views/screen/fas）
+// ---------------------------------------------------------------------------
+
+export type ScreenFAMember = {
+  resource_id: number;
+  resource_code: string;
+  name: string;
+  resource_type: string;
+  role: string;
+  redundancy_group?: string;
+  status: string;
+  stake_number?: string;
+};
+
+export type ScreenFA = {
+  id: number;
+  fa_code: string;
+  fa_type: string;
+  name_zh: string;
+  name_en: string;
+  pattern: string;
+  fa_level: number;
+  site_id: number;
+  site_code: string;
+  section_code: string;
+  state: string;
+  state_reason?: string;
+  criticality_weight: number;
+  stake_number?: string;
+  members: ScreenFAMember[];
+};
+
+export type ScreenFASite = {
+  site_id: number;
+  site_code: string;
+  name_zh: string;
+  name_en: string;
+  site_type: string;
+  section_code: string;
+};
+
+export type ScreenFAPayload = {
+  items: ScreenFA[];
+  sites: ScreenFASite[];
+  total: number;
+  returned: number;
+  notes?: string[];
+  computed_at: string;
+};
+
 export type PermissionView = {
   doms: string[];
   objs: string[];
@@ -589,6 +640,8 @@ export const updateView = (id: number, body: Partial<ViewTemplate>) =>
   request<ViewTemplate>('PATCH', `${base}/views/templates/${id}`, body);
 export const screenPayload = (section_code?: string) =>
   request<ScreenPayload>('GET', `${base}/views/screen${qs({ section_code })}`);
+export const screenFaPayload = (p: { section_code?: string; site_code?: string } = {}) =>
+  request<ScreenFAPayload>('GET', `${base}/views/screen/fas${qs(p)}`);
 export const viewsOverview = (section_code?: string) =>
   request<{ kpi: Record<string, number>; by_type: Overview['by_type']; alerts: Incident[] }>(
     'GET', `${base}/views/overview${qs({ section_code })}`);

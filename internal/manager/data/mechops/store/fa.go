@@ -202,8 +202,20 @@ func (r *Repo) ListMembers(ctx context.Context, faID uint64) ([]*mechops.FaMembe
 	return out, nil
 }
 
-func (r *Repo) CountMembers(ctx context.Context, faID uint64) (int64, error) {
-	var n int64
+// ListMembersByFAIDs is the batch form (T-22). One IN query instead of N+1.
+func (r *Repo) ListMembersByFAIDs(ctx context.Context, faIDs []uint64) ([]*mechops.FaMember, error) {
+	if len(faIDs) == 0 {
+		return nil, nil
+	}
+	var out []*mechops.FaMember
+	if err := r.ctx(ctx).Where("fa_id IN ? AND delete_marker = 0", faIDs).
+		Order("fa_id asc, id asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *Repo) CountMembers(ctx context.Context, faID uint64) (int64, error) {	var n int64
 	err := r.ctx(ctx).Model(&mechops.FaMember{}).
 		Where("fa_id = ? AND delete_marker = 0", faID).Count(&n).Error
 	return n, err

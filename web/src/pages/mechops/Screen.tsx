@@ -4,7 +4,17 @@ import { AlertTriangle, Radio } from 'lucide-react';
 import { Button } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
-import { screenPayload, RESOURCE_TYPE_LABELS, type ScreenPayload, type ScreenSite } from '@/api/mechops';
+import {
+  screenPayload,
+  screenFaPayload,
+  RESOURCE_TYPE_LABELS,
+  type ScreenFA,
+  type ScreenFAPayload,
+  type ScreenPayload,
+  type ScreenSite,
+} from '@/api/mechops';
+import { FaDetailPanel, ScreenFASection } from './ScreenSchematics';
+import { FaStateLegend } from '@/components/mechops/FaStateBadge';
 import { formatTime, errorText, isForbidden, isInvalidArgument, relativeTime } from './_shared';
 
 // Screen — 全屏监控大屏（/mechops/screen，脱离 Layout）。
@@ -22,6 +32,10 @@ export default function MeChopsScreen() {
   const [data, setData] = useState<ScreenPayload | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [now, setNow] = useState(new Date());
+  // undefined = 首帧未到；null = 这一路失败。FA 层与站点层分开请求，
+  // 一路挂了不能让另一路跟着黑屏。
+  const [faData, setFaData] = useState<ScreenFAPayload | null | undefined>(undefined);
+  const [selectedFA, setSelectedFA] = useState<ScreenFA | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -30,10 +44,16 @@ export default function MeChopsScreen() {
     } catch (err) {
       setError(err);
     }
+    try {
+      setFaData(await screenFaPayload());
+    } catch {
+      setFaData(null);
+    }
   }, []);
 
   useEffect(() => { void load(); }, [load]);
-  usePoll(() => { void load(); setNow(new Date()); }, 15000);
+  // T-23 要求 30s 刷新：FA 状态由推导循环驱动，分钟级，刷太快只是白白拉数据。
+  usePoll(() => { void load(); setNow(new Date()); }, 30000);
 
   const blocked = Boolean(error) && data === null;
   const kpi = data?.kpi ?? {};
@@ -101,6 +121,14 @@ export default function MeChopsScreen() {
               <RouteSchematic nodes={data.topology ?? []} total={data.topology_total ?? 0} />
             </div>
 
+            <div className="rounded-lg border border-zinc-800/60 bg-zinc-900/40 p-4">
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <h2 className="shrink-0 text-sm text-zinc-400">{tr('功能体示意', 'Functional assets')}</h2>
+                <FaStateLegend />
+              </div>
+              <ScreenFASection payload={faData} onSelect={setSelectedFA} />
+            </div>
+
             <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
               {(data?.segments ?? []).map((s) => {
                 const label = RESOURCE_TYPE_LABELS[s.resource_type] ?? [s.resource_type, s.resource_type];
@@ -148,6 +176,8 @@ export default function MeChopsScreen() {
           </section>
         </main>
       )}
+
+      {selectedFA ? <FaDetailPanel fa={selectedFA} onClose={() => setSelectedFA(null)} /> : null}
     </div>
   );
 }

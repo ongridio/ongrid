@@ -12,6 +12,12 @@ import MeChopsScreen from './Screen';
 // copy and button count, never by className.
 
 const SCREEN_URL = '/api/v1/mechops/views/screen';
+const SCREEN_FA_URL = '/api/v1/mechops/views/screen/fas';
+
+const emptyFaPayload = {
+  items: [], sites: [], total: 0, returned: 0,
+  computed_at: '2026-12-06T10:00:00Z',
+};
 
 const payload = {
   computed_at: '2026-12-06T10:00:00Z',
@@ -48,6 +54,9 @@ describe('mechops screen error semantics', () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem('ongrid-locale', 'zh-CN');
+    // FA 层是独立请求：不给默认 handler 会变成 unhandled request，
+    // 而且这一路失败会让页面多出一条"功能体示意加载失败"，干扰本文件的断言。
+    server.use(http.get(SCREEN_FA_URL, () => HttpResponse.json(emptyFaPayload)));
   });
 
   it('renders an error card with one retry button and no zero-value panels on 500', async () => {

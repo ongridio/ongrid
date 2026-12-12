@@ -205,6 +205,10 @@ type FaRepo interface {
 	GetMember(ctx context.Context, faID, resourceID uint64) (*mechops.FaMember, error)
 	DeleteMember(ctx context.Context, faID, resourceID uint64) error
 	ListMembers(ctx context.Context, faID uint64) ([]*mechops.FaMember, error)
+	// ListMembersByFAIDs is the batch form used by the screen (T-22). Calling
+	// ListMembers per FA would be N+1 on a page that must answer in one round
+	// trip — a tunnel alone can carry six FAs with dozens of members each.
+	ListMembersByFAIDs(ctx context.Context, faIDs []uint64) ([]*mechops.FaMember, error)
 	CountMembers(ctx context.Context, faID uint64) (int64, error)
 	// FAsOfResource returns the functional assets one resource is a member of.
 	// The 换机 flow uses it to copy the membership onto the replacement device.

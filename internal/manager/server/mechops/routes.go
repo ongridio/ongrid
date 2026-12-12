@@ -189,6 +189,9 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/views/templates", "mechops:views:write", h.createView)
 	h.r(r, "PATCH", "/views/templates/{id}", "mechops:views:write", h.updateView)
 	h.r(r, "GET", "/views/screen", "mechops:screen:view", h.screen)
+	// T-22 FA 层：三类示意图与下钻的数据源。静态段必须在 /views/screen 之后
+	// 也仍然命中自己，路由库按段匹配，不冲突。
+	h.r(r, "GET", "/views/screen/fas", "mechops:screen:view", h.screenFAs)
 	h.r(r, "GET", "/views/overview", "mechops:views:list", h.viewsOverview)
 	h.r(r, "GET", "/views/panels", "mechops:views:list", h.panels)
 
