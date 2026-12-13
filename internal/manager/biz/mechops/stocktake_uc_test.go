@@ -607,3 +607,69 @@ func TestSurplusLineRequiresAttribution(t *testing.T) {
 		t.Fatalf("闭集外的原因 → %v, want ErrInvalid(400)", err)
 	}
 }
+
+// TestCannotClearReasonWhileDiffRemains 是 P3 的后端一半。
+//
+// 场景（QA 的复现）：一行 book=5 / actual=3 / 原因=领用未登记，调用方把原因
+// 显式传成空串（前端"清空输入框"曾经就是这么发的）。放行的后果不是显示问题：
+// store 会真的把 diff_reason 写成空串（它按 `patch.DiffReason != nil` 落值），
+// 库里留下一行「有差异、无原因」—— 提交时按 −2 调账，而差异台账按原因聚合
+// 永远看不到它。
+//
+// 三条一起验，因为它们是同一处的三个方向：
+//
+//	显式空串 + 仍有差异   → 400（不能把原因清空）
+//	不传原因（nil）+ 仍有差异 → 通过（"先录数、后补原因"，沿用库里已填的原因）
+//	显式空串 + 无差异     → 通过（无差异行本来就不许有原因）
+func TestCannotClearReasonWhileDiffRemains(t *testing.T) {
+	ctx := context.Background()
+
+	// ① 仍有差异 + 显式空原因 → 400，且一次都没碰存储。
+	h := newStocktakeHarness(t)
+	h.stock.addItem(11, 7, 5, intPtr(3))
+	row := h.stock.items[11]
+	row.DiffReason = mechops.DiffReasonIssueUnlogged
+	h.stock.items[11] = row
+
+	_, err := h.svc.PatchStocktakeItems(ctx, spareTestScope, 1, &PatchStocktakeItemsInput{
+		Items: []StocktakeItemPatchInput{{ItemID: 11, DiffReason: strPtr("")}},
+	})
+	if !errors.Is(err, ErrStocktakeReasonRequired) {
+		t.Fatalf("仍有差异却把原因清空 → %v, want ErrStocktakeReasonRequired", err)
+	}
+	if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("必须同时 Is(errs.ErrInvalid)（mapError 才走到 400 的专属分支），got %v", err)
+	}
+	if h.stock.patchCalls != 0 {
+		t.Fatalf("被拒绝的请求仍写了 %d 次存储", h.stock.patchCalls)
+	}
+
+	// ② 不传原因（nil）→ 沿用库里的，照常通过。
+	h2 := newStocktakeHarness(t)
+	h2.stock.addItem(11, 7, 5, intPtr(3))
+	row2 := h2.stock.items[11]
+	row2.DiffReason = mechops.DiffReasonIssueUnlogged
+	h2.stock.items[11] = row2
+	four := 4
+	if _, err := h2.svc.PatchStocktakeItems(ctx, spareTestScope, 1, &PatchStocktakeItemsInput{
+		Items: []StocktakeItemPatchInput{{ItemID: 11, ActualQty: &four}},
+	}); err != nil {
+		t.Fatalf("只改数量、不碰原因应通过（先录数后补原因 / 改数不重填原因），got %v", err)
+	}
+	if h2.stock.lastPatch == nil || h2.stock.lastPatch.Items[0].DiffReason != nil {
+		t.Fatalf("这次 patch 不该带 diff_reason，got %+v", h2.stock.lastPatch)
+	}
+
+	// ③ 无差异 + 空原因 → 通过（那是"收回原因"，服务端自己也会收）。
+	h3 := newStocktakeHarness(t)
+	h3.stock.addItem(11, 7, 5, intPtr(3))
+	row3 := h3.stock.items[11]
+	row3.DiffReason = mechops.DiffReasonIssueUnlogged
+	h3.stock.items[11] = row3
+	five := 5
+	if _, err := h3.svc.PatchStocktakeItems(ctx, spareTestScope, 1, &PatchStocktakeItemsInput{
+		Items: []StocktakeItemPatchInput{{ItemID: 11, ActualQty: &five, DiffReason: strPtr("")}},
+	}); err != nil {
+		t.Fatalf("改回账面数（无差异）应允许清空原因，got %v", err)
+	}
+}

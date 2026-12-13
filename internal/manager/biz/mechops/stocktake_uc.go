@@ -71,10 +71,14 @@ type StocktakeUnenteredLine struct {
 }
 
 // StocktakeUnenteredDetail 是 400 body 的 details 段。
+//
+// **没有 actions 字段**（P2）：能对这个 400 做的动作是"逐行排除"，而每一行的
+// item_id 不同 —— 一个 `actions[].path` 表达不了 N 次排除。强行给一条带
+// `{item_id}` 模板的路径，前端照着点必然打到 `/items/%7Bitem_id%7D/exclude`。
+// 所以这里只给**数据**（每行真实 item_id），动作由前端逐行发起。
 type StocktakeUnenteredDetail struct {
 	UnenteredCount int                      `json:"unentered_count"`
 	Lines          []StocktakeUnenteredLine `json:"lines"`
-	Actions        []ErrorAction            `json:"actions"`
 }
 
 // UnenteredError 是"还有未盘行，不能提交"的 400。
@@ -116,17 +120,23 @@ func (e *UnenteredError) Is(target error) bool {
 }
 
 // ErrorDetail 返回 400 body 的 details 段。
+//
+// ⚠️ **这里刻意不给 actions**（P2）。原先给过一条
+//
+//	POST /v1/mechops/stocktakes/{id}/items/{item_id}/exclude
+//
+// 而 `{item_id}` 是**模板占位符**，不是能展开的值：一张单里有 N 行未盘，就有
+// N 个不同的 item_id，一个动作表达不了 N 次排除。前端照着渲染的结果是请求打到
+// `/items/%7Bitem_id%7D/exclude`，一按必失败 —— 一条点下去必然报错的按钮，
+// 比没有按钮更糟（用户会以为"系统坏了"，而不是"这一步得逐行做"）。
+//
+// 正确做法：details.lines 里每行都带 **真实 item_id**，由前端逐行调
+// `POST .../items/{item_id}/exclude`（它本来就有这个接口）。"整单动作"只有
+// 一个语义上成立的候选 —— 放弃本单（DELETE /stocktakes/{id}）—— 但那是 409
+// 的出口，不是"还有行没盘"的出口：因为还没盘就把整单扔掉，等于把这半天的
+// 录入也扔掉，而用户只差几行。
 func (e *UnenteredError) ErrorDetail() any {
-	detail := StocktakeUnenteredDetail{UnenteredCount: len(e.Lines), Lines: e.Lines}
-	if e.StocktakeID != 0 {
-		detail.Actions = []ErrorAction{{
-			Action: "exclude_remaining",
-			Label:  "把剩下的行标记「未盘并排除」（不计入相符率分母）",
-			Method: "POST",
-			Path:   fmt.Sprintf("/v1/mechops/stocktakes/%d/items/{item_id}/exclude", e.StocktakeID),
-		}}
-	}
-	return detail
+	return StocktakeUnenteredDetail{UnenteredCount: len(e.Lines), Lines: e.Lines}
 }
 
 // BookChangedLine 是一行"账面已变"的事实。
@@ -592,6 +602,25 @@ func validateItemDiff(lineNo int, row StocktakeItemRow, actual *int, reason *str
 				lineNo, row.BookQty)
 		}
 		return nil
+	}
+	// P3：**还有差异却把原因清空** → 400，不落到下面的"沿用库里原因"兜底。
+	//
+	// 兜底那条本来是为了"录数时忘了带原因、但上一次已经填过"（`reason == nil`），
+	// 而显式传空串是另一件事：调用方在说"我要把这条原因去掉"。此时若放行，
+	// store 会真的把 diff_reason 写成空串（它按 `patch.DiffReason != nil` 落值），
+	// 于是库里留下一行「有差异、无原因」—— 提交时会按差额调账，而差异台账按
+	// 原因聚合永远看不到它。前端那一侧的"清空输入框"曾经正是这么触发的。
+	//
+	// 为什么是 400 而不是"顺手补一个默认原因"：补一个默认原因等于替用户编了一个
+	// 解释，而这一行到底为什么少 3 个，只有他知道。撤销整行盘点的正确出口是
+	// 「未盘并排除」，那条路径会连带把 actual 清掉。
+	if reason != nil && *reason == "" && row.DiffReason != "" {
+		return &stocktakeReasonError{
+			sentinel: ErrStocktakeReasonRequired,
+			msg: fmt.Sprintf("第 %d 行仍有差异（实盘 %d / 账面 %d，%s %d 个），不能把差异原因清空 —— "+
+				"要撤销这一行的盘点请用「未盘并排除」，那会连同实盘数一起清掉",
+				lineNo, *effective, row.BookQty, directionLabel(diff), abs(diff)),
+		}
 	}
 	var picked string
 	if reason != nil {

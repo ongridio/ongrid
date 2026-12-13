@@ -395,10 +395,12 @@ func TestSubmitUnenteredHTTP(t *testing.T) {
 	var body struct {
 		UnenteredCount int `json:"unentered_count"`
 		Lines          []struct {
+			ItemID   uint64 `json:"item_id"`
 			PartCode string `json:"part_code"`
 		} `json:"lines"`
 		Actions []struct {
 			Action string `json:"action"`
+			Path   string `json:"path"`
 		} `json:"actions"`
 	}
 	if err := json.Unmarshal(details, &body); err != nil {
@@ -407,8 +409,16 @@ func TestSubmitUnenteredHTTP(t *testing.T) {
 	if body.UnenteredCount != 1 || len(body.Lines) != 1 || body.Lines[0].PartCode != "SP-0007" {
 		t.Fatalf("details = %+v, want 1 行未盘且带件号", body)
 	}
-	if len(body.Actions) != 1 || body.Actions[0].Action != "exclude_remaining" {
-		t.Fatalf("details.actions = %+v, want 一条「排除剩余」（400 的唯一出口）", body.Actions)
+	// 每一行都必须带**真实 item_id**：前端要靠它逐行调 exclude（P2）。
+	if body.Lines[0].ItemID != 11 {
+		t.Fatalf("details.lines[0].item_id = %d, want 11（排除要按行发起，缺 id 就做不到）", body.Lines[0].ItemID)
+	}
+	// 而且**不能**给带模板占位符的动作：`{item_id}` 展开不了，前端照着点必失败。
+	for _, a := range body.Actions {
+		if strings.ContainsAny(a.Path, "{}") {
+			t.Fatalf("details.actions 里出现了模板路径 %q（action=%s）：模板占位符无法展开，"+
+				"点下去会打到 /items/%%7Bitem_id%%7D/exclude", a.Path, a.Action)
+		}
 	}
 }
 
