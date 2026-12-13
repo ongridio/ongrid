@@ -288,7 +288,13 @@ func TestGetOrderCarriesCostAndSLA(t *testing.T) {
 	o.SLAMinutes = intPtrHTTP(15)
 	started := timeNowPlus(-5 * time.Minute)
 	o.FaultStartedAt = &started
-	due := timeNowPlus(15)
+	// 15 分钟，不是 15 纳秒。写成 timeNowPlus(15) 时，到期时刻只比 now 晚
+	// 15ns —— 处理这个请求要花微秒级，`now > due` 立刻成立，于是断言拿到的
+	// 是 breached。这个错误在 Windows 上**看不出来**：那里的时钟粒度是
+	// 0.5–15ms，两次 time.Now() 会落进同一格，now 与 due 相等，`After` 为
+	// false，用例假通过；Linux 的纳秒级时钟一跑就红。本机跑不了 manager，
+	// 所以它一直绿着。
+	due := timeNowPlus(15 * time.Minute)
 	o.SLADueAt = &due
 
 	rec := s.do(t, http.MethodGet, "/v1/mechops/orders/501", "")
