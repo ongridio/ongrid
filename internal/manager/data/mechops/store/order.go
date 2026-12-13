@@ -31,6 +31,19 @@ func (r *Repo) GetOrderByClientOpID(ctx context.Context, opID string) (*mechops.
 	return &out, nil
 }
 
+// GetOrderByInspectionRun resolves the inspection idempotency key (T-35).
+//
+// 与 client_op_id 同一套读法：唯一索引在第一层挡住重复建单，这个方法让第二次
+// 点击能拿到既有单号。`delete_marker = 0` 的条件不能省 —— 被软删的单仍然占着
+// 那个唯一索引值，若不过滤，调用方会拿到一张自己看不见的单。
+func (r *Repo) GetOrderByInspectionRun(ctx context.Context, runID uint64) (*mechops.WorkOrder, error) {
+	var out mechops.WorkOrder
+	if err := r.ctx(ctx).Where("inspection_run_id = ? AND delete_marker = 0", runID).First(&out).Error; err != nil {
+		return nil, notFoundOr(err, "order")
+	}
+	return &out, nil
+}
+
 // AppendOrderEvent appends one event without touching the order row (T-27).
 func (r *Repo) AppendOrderEvent(ctx context.Context, ev *mechops.WorkOrderEvent) error {
 	ev.CreatedAt = time.Now()

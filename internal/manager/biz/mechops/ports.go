@@ -1394,6 +1394,10 @@ type OrderRepo interface {
 	// GetOrderByClientOpID 按现场端幂等键取单（T-27）。找不到返回 not-found，
 	// 调用方据此决定"新建"还是"重放"。
 	GetOrderByClientOpID(ctx context.Context, opID string) (*mechops.WorkOrder, error)
+	// GetOrderByInspectionRun 按来源巡检取单（T-35）。一次巡检最多转出一张单，
+	// 唯一索引 uk_order_inspection_run 是最终保证；这个方法只是"先查"那一层，
+	// 让重复点击拿到既有单号而不是一个 500（并发兜底仍是唯一冲突后再查）。
+	GetOrderByInspectionRun(ctx context.Context, runID uint64) (*mechops.WorkOrder, error)
 	// AppendOrderEvent 只追加一条事件，不碰工单行。离线补传命中一张已关闭的
 	// 单时用它留补充记录——用 UpdateOrder 会把整行重写一遍，可能覆盖别人
 	// 在这期间改过的状态。

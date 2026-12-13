@@ -23,6 +23,22 @@ type WorkOrder struct {
 	PrimaryResourceID uint64  `gorm:"column:primary_resource_id;not null;index:idx_order_res" json:"primary_resource_id"`
 	ResourceIDsJSON   string  `gorm:"column:resource_ids_json;type:text;not null" json:"resource_ids_json"`
 	IncidentID        *uint64 `gorm:"column:incident_id;index:idx_order_incident" json:"incident_id,omitempty"`
+	// InspectionRunID 是这张单由哪一次巡检发现的（mechops_inspection_runs.id，
+	// T-35）。与 IncidentID 并列：告警单从 incident 来，巡检单从 run 来，两者
+	// 都可能为空（手工单、现场报修、台账整改）。
+	//
+	// 为什么落一列而不是写进事件 note：转单要能**反向查**（"这次巡检开了几张
+	// 单、后来处置了多久"），note 是 TEXT，既进不了索引也拼不出 JOIN。写进
+	// props_json 同样不行（T-30 拒绝把成本塞 JSON 的理由相同）。
+	//
+	// 唯一索引是**幂等键**：一次巡检最多转出一张单。连点两次"一键转单"或
+	// 断网重试都只会成功一次 —— 靠唯一约束而不是"先查再建"（后者有并发窗口，
+	// 与 client_op_id 同一套三层做法：先查、建单、冲突再查）。MySQL 与 SQLite
+	// 的唯一索引都允许多个 NULL，所以手工单不受影响。
+	//
+	// **不进 UpdateOrder 的 Select 白名单**（store/order.go）：它是 write-once，
+	// 改它等于改写"这张单当初是被谁发现的"。回滚到旧二进制也不会清空它。
+	InspectionRunID *uint64 `gorm:"column:inspection_run_id;uniqueIndex:uk_order_inspection_run" json:"inspection_run_id,omitempty"`
 	// FaID 是这张单服务的功能体（mechops_functional_assets.id，T-29）。
 	//
 	// **建单时从 incident / 症状继承，之后不可改**：它是 24h 判重键的一半，

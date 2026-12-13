@@ -276,3 +276,55 @@ func (h *Handler) inspectionRunReport(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, report)
 }
+
+// createInspectionRunOrder  POST /v1/mechops/inspection/runs/{id}/orders
+//
+// T-35：把一次巡检的失败项转成一张工单，来源落在 `orders.inspection_run_id`。
+//
+// 请求：`{"resource_id":42,"level_code":"P3","title":"可选","note":"可选",
+// "check_codes":["cam_online"]}`
+//
+//   - `resource_id` **必填**：工单的 dom/section 由设备推导，没有锚点建不出
+//     合法的单（primary_resource_id 是 NOT NULL）。巡检项说的是"查什么"，
+//     不是"查了谁"。
+//   - `check_codes` 缺省 = 全部异常项；给了就只转这几项。
+//
+// 三种拒绝，语义不同，前端要分开提示：
+//
+//	409 `mechops.conflict`  run 还在跑 / 没有异常项可转
+//	400 `mechops.invalid_argument`  缺 resource_id 或级别非法
+//	404                     run 或设备不存在
+//
+// **重复点击不是错误**：一次巡检最多一张单（唯一索引），第二次请求返回既有单
+// 并带 `replayed=true`。把它做成 409 会让"网络超时后再点一次"变成一个死路，
+// 与 H5 补传同一口径。
+func (h *Handler) createInspectionRunOrder(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in biz.InspectionOrderInput
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, replayed, err := h.svc.Domain().CreateOrderFromInspectionRun(r.Context(), sc, id, &in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsOrderCreate, strconv.FormatUint(out.ID, 10), out.OrderNo,
+		map[string]any{
+			"source": biz.OrderSourceInspection, "inspection_run_id": id,
+			"resource_id": in.ResourceID, "level_code": out.LevelCode,
+			"check_codes": in.CheckCodes, "replayed": replayed,
+		})
+	// 200 而不是 201：重放也走这一条，状态码区分不了"新建/既有"，用 replayed 表达。
+	writeJSON(w, http.StatusOK, map[string]any{"order": out, "replayed": replayed})
+}

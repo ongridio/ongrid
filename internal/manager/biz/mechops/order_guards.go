@@ -144,6 +144,11 @@ const (
 	OrderSourceFieldReport      = "field_report"
 	OrderSourceLedgerCheck      = "ledger_check"
 	OrderSourceSystemSuggestion = "system_suggestion"
+	// OrderSourceInspection：巡检失败项转单（T-35）。与其它来源并列，但它
+	// **不写 fault_started_source**：巡检发现的是"此刻不对"，不是"故障从
+	// 什么时候开始"——现场报修（field_report）同理。缺这个键的后果是 SLA
+	// 派生落到 unknown/source_missing，那是正确结果，不是缺陷。
+	OrderSourceInspection = "inspection"
 )
 
 // 故障起点的来源（props_json.fault_started_source）。

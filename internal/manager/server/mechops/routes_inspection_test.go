@@ -487,6 +487,9 @@ func TestInspectionRoutesAreMountedOnThePCRouter(t *testing.T) {
 		"GET /v1/mechops/inspection/runs",
 		"POST /v1/mechops/inspection/runs",
 		"GET /v1/mechops/inspection/runs/{id}/report",
+		// T-35：失败项转单。链在 /inspection 下，但建的是工单，权限键是
+		// orders:write —— 所以它既要在巡检组里出现，也要在 H5 组里**不**出现。
+		"POST /v1/mechops/inspection/runs/{id}/orders",
 	}
 	for _, key := range want {
 		if !routes[key] {

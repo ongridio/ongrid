@@ -364,6 +364,20 @@ func (f *fakeOrderRepo) CreateOrder(_ context.Context, o *mechops.WorkOrder, _ *
 	return nil
 }
 
+// GetOrderByInspectionRun 必须实现（T-35）：转单的幂等是"先查来源巡检"，
+// 嵌入的 nil 接口会让第二次转单直接 panic，而不是得到"返回既有单"这条断言。
+//
+// 这里**按字段扫一遍**而不是维护一张额外索引：fake 的数据量是个位数，
+// 多一张 map 就多一处可能与 orders 不同步的地方。
+func (f *fakeOrderRepo) GetOrderByInspectionRun(_ context.Context, runID uint64) (*mechops.WorkOrder, error) {
+	for _, o := range f.orders {
+		if o.InspectionRunID != nil && *o.InspectionRunID == runID {
+			return o, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: order", errs.ErrNotFound)
+}
+
 // ListOrders 按真实谓词过滤（T-26 的「同设备组 24h 在途单」与 T-29 的判重
 // 都依赖它）。不做成返回全部：那样"提示既有单""命中判重"的用例会在无关数据
 // 上假绿 —— 而这正是 fake 与真实 SQL 之间最容易漂移的地方。

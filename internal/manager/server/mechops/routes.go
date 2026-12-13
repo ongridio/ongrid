@@ -292,6 +292,10 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/inspection/runs", "mechops:inspection:list", h.listInspectionRuns)
 	h.r(r, "POST", "/inspection/runs", "mechops:inspection:write", h.createInspectionRun)
 	h.r(r, "GET", "/inspection/runs/{id}/report", "mechops:inspection:list", h.inspectionRunReport)
+	// T-35 失败项转单。用 **orders:write** 而不是 inspection:write：它建出来的
+	// 是一张工单，能改工单的人才该能造工单。F（现场技师）两个键都有，现场
+	// 也能转；V 两个都没有。
+	h.r(r, "POST", "/inspection/runs/{id}/orders", "mechops:orders:write", h.createInspectionRunOrder)
 
 	// F. audit
 	h.r(r, "GET", "/audit", "mechops:audit:list", h.listAudit)
