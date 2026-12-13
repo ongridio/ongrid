@@ -242,6 +242,15 @@ const (
 	// 领用**不在这里**：它沿用 T-55 已有的 `mechops_part_issue`（一个动作覆盖
 	// 成功与失败两种 status），不新开第二个名字 —— 否则"这张单领了几次件"
 	// 的筛选会漏掉一半。
+	// ActionMechopsPartReplaceBack 是 R-36-4 的"应急替代件已换回原型号"。
+	//
+	// 为什么它**不并进** `mechops_part_issue`（最初就是那么写的）：那两个动作的
+	// 语义是相反的 —— 一个"领出去"、一个"还回来"。并进同一个键之后，"这张单
+	// 领了几次件""换回来了几次"只能靠 payload 反推，而审计的下拉框里永远只有
+	// 一个选项。`resource_id` 仍用**工单 id**（与领用同一命名空间），所以
+	// "按工单查这张单的全部备件动作"照样一次查全 —— 两个目标不冲突。
+	ActionMechopsPartReplaceBack = "mechops_part_replace_back"
+
 	ActionMechopsStockLocationWrite = "mechops_stock_location_write"
 	ActionMechopsStockLevelWrite    = "mechops_stock_level_write"
 	ActionMechopsStockReplenish     = "mechops_stock_replenish"

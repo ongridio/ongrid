@@ -1882,6 +1882,15 @@ type SpareStockRepo interface {
 	// HasUnreplacedEmergency 取这张工单上"领了应急替代件但还没换回"的流水。
 	// 空切片 = 可以关单；非空 = 关单门禁拦下（设计 §9 R-2）。
 	HasUnreplacedEmergency(ctx context.Context, orderID uint64) ([]UnreplacedEmergency, error)
+	// Movement 点查**一条**库存流水（含备件/库位展示列）。不存在 → errs.ErrNotFound。
+	//
+	// 为什么值得为"一次读"开一个端口方法：`replace-back` 必须在**写之前**知道
+	// 这条流水属于哪张工单，才能做 dom 校验（D-6：它是关单门禁的唯一出口，
+	// 不能"任何持 orders:write 的人都能替别的中心销账"）。靠列表接口 + 过滤
+	// 字段去凑这件事，会让"点查一条"变成"取回一页再筛"—— 归属校验的输入
+	// 不该是一条**可能被分页截断**的查询结果。
+	Movement(ctx context.Context, id uint64) (*MovementRow, error)
+
 	// MarkReplacedBack 写 replaced_back_at（"我已经把它换回原型号了"）。
 	//
 	// 为什么必须有这个出口：R-36-4 要求"未换回不允许关单"，而没有写入口的
@@ -1921,13 +1930,19 @@ type LevelQuery struct {
 // 只写一处（LevelRow.Low()），避免列表、详情、看板各写一遍而其中一处漏掉
 // `min_qty > 0`（min_qty=0 表示"没设下限"，不是"下限为 0 所以永远不低"）。
 type LevelRow struct {
-	ID            uint64 `json:"id"`
-	PartID        uint64 `json:"part_id"`
-	PartCode      string `json:"part_code"`
-	PartName      string `json:"part_name"`
-	Unit          string `json:"unit"`
-	PartEnabled   bool   `json:"part_enabled"`
-	Discontinued  bool   `json:"discontinued"`
+	ID           uint64 `json:"id"`
+	PartID       uint64 `json:"part_id"`
+	PartCode     string `json:"part_code"`
+	PartName     string `json:"part_name"`
+	Unit         string `json:"unit"`
+	PartEnabled  bool   `json:"part_enabled"`
+	Discontinued bool   `json:"discontinued"`
+	// PartDeleted = 主数据已被软删/物理删除。它与 Discontinued 是**三件不同的
+	// 事**（R-8 的三态）：停产 = 不再采购、停用 = 不再是有效主数据、删除 =
+	// 不可再被引用。水位行照常返回（它携带的是真实库存，藏起来只会造出无法
+	// 解释的账实差异），但前端要能把"这件备件已经没有了"与"还在、只是停产/
+	// 停用"分开画（D-5：投影不许把缺失的主数据兜成"启用"）。
+	PartDeleted   bool   `json:"part_deleted"`
 	LocationID    uint64 `json:"location_id"`
 	LocationCode  string `json:"location_code"`
 	LocationType  string `json:"location_type"`
@@ -1975,7 +1990,14 @@ type IssueLine struct {
 	Qty                 int
 	SubstituteForPartID uint64
 	ReplaceBackDueAt    *time.Time
-	Note                string
+	// ConfirmAdapted 表示这一行的「需改造」替代件已经过班组长确认（R-36-5）。
+	//
+	// 它必须一路传到存储层，因为 PRD 的验收原文是"工单内须留改造记录"：只有
+	// biz 知道"确认过了"，而**留痕的落点是事件 Note**（不新增列 —— 一列
+	// `confirmed_by` 会造出"谁确认的"的第二份事实，而事件链本来就是这件事的
+	// 唯一时间线）。
+	ConfirmAdapted bool
+	Note           string
 }
 
 // IssueWrite 是一次领用的全部写入参数（一个事务的入参）。
@@ -1998,6 +2020,10 @@ type IssueLineResult struct {
 	QtyAfter   int    `json:"qty_after"`
 	MovementID uint64 `json:"movement_id"`
 	EventID    uint64 `json:"event_id"`
+	// ConfirmAdapted 回显"这一行的改造替代是经确认的"（R-36-5 的留痕要求）。
+	// 回显而不是只写进事件 Note：审计与响应都要能回答"这次领用里哪一行是
+	// 需要改造的替代件、有没有人点头"。
+	ConfirmAdapted bool `json:"confirm_adapted,omitempty"`
 }
 
 // IssueResult 是成功领用的结果。

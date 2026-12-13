@@ -298,6 +298,7 @@ func (f *routeSpareStockRepo) IssueParts(_ context.Context, w biz.IssueWrite) (*
 		res.Lines = append(res.Lines, biz.IssueLineResult{
 			LineNo: line.LineNo, PartID: line.PartID, LocationID: line.LocationID,
 			Qty: line.Qty, QtyAfter: level.Qty, MovementID: mv.ID, EventID: ev.ID,
+			ConfirmAdapted: line.ConfirmAdapted,
 		})
 	}
 	return res, nil
@@ -317,6 +318,27 @@ func (f *routeSpareStockRepo) HasUnreplacedEmergency(_ context.Context, orderID 
 	return out, nil
 }
 
+// Movement 点查一条流水（D-6：换回登记写之前要读它，才能校验归属）。
+func (f *routeSpareStockRepo) Movement(_ context.Context, id uint64) (*biz.MovementRow, error) {
+	for _, m := range f.moves {
+		if m.ID != id {
+			continue
+		}
+		code := ""
+		if p := f.parts.parts[m.PartID]; p != nil {
+			code = p.PartCode
+		}
+		return &biz.MovementRow{
+			ID: m.ID, PartID: m.PartID, PartCode: code, LocationID: m.LocationID,
+			DeltaQty: m.DeltaQty, QtyAfter: m.QtyAfter, MovementType: m.MovementType,
+			SourceType: m.SourceType, SourceID: m.SourceID, SourceNo: m.SourceNo,
+			ReplaceBackDueAt: m.ReplaceBackDueAt, ReplacedBackAt: m.ReplacedBackAt,
+			CreatedAt: m.CreatedAt,
+		}, nil
+	}
+	return nil, fmt.Errorf("%w: stock movement", errs.ErrNotFound)
+}
+
 func (f *routeSpareStockRepo) MarkReplacedBack(_ context.Context, movementID uint64, at time.Time) (*biz.MovementRow, error) {
 	for _, m := range f.moves {
 		if m.ID != movementID {
@@ -331,6 +353,11 @@ func (f *routeSpareStockRepo) MarkReplacedBack(_ context.Context, movementID uin
 		}
 		return &biz.MovementRow{
 			ID: m.ID, PartID: m.PartID, DeltaQty: m.DeltaQty,
+			// SourceType/SourceID/SourceNo 必须与真实现的 `loadMovement` 投影一致：
+			// handler 用它们把 replace-back 的审计锚到**工单 id**（D-6）。
+			// fake 不投影这三列的话，那条修正在测试里永远走 fallback 分支，
+			// 等于没验。
+			SourceType: m.SourceType, SourceID: m.SourceID, SourceNo: m.SourceNo,
 			ReplaceBackDueAt: m.ReplaceBackDueAt, ReplacedBackAt: m.ReplacedBackAt,
 		}, nil
 	}
@@ -578,6 +605,18 @@ func (f *routeStockMasterRepo) GetPart(_ context.Context, id uint64) (*mechops.S
 		return p, nil
 	}
 	return nil, fmt.Errorf("%w: spare part", errs.ErrNotFound)
+}
+
+// GetSubstituteEdge 让"需改造替代件"这条路径可达（D-2 的审计留痕要用它）。
+// 固定返回 (9 → 7, adapted)：领 7 顶 9 时必须带 confirm_adapted。
+func (f *routeStockMasterRepo) GetSubstituteEdge(_ context.Context, partID, altPartID uint64) (*mechops.SpareSubstitute, error) {
+	if partID == 9 && altPartID == 7 {
+		return &mechops.SpareSubstitute{
+			ID: 77, PartID: 9, AltPartID: 7,
+			Compatibility: mechops.CompatibilityAdapted, Remark: "需加装 12V 转接件",
+		}, nil
+	}
+	return nil, fmt.Errorf("%w: spare substitute", errs.ErrNotFound)
 }
 
 func (f *routeStockMasterRepo) GetLocation(_ context.Context, id uint64) (*mechops.StockLocation, error) {
@@ -936,5 +975,123 @@ func TestRecountAuditsOnlyWhenChanged(t *testing.T) {
 	}
 	if len(s.audit.rows) != 1 || s.audit.rows[0].Action != auditmodel.ActionMechopsStockRecount {
 		t.Fatalf("审计行 = %+v, want 1 条 %s", s.audit.rows, auditmodel.ActionMechopsStockRecount)
+	}
+}
+
+// TestReplaceBackHasItsOwnAuditAction：换回登记用**独立动作键**
+// `mechops_part_replace_back`，`resource_id` 仍是工单 id（与领用同锚点），
+// 流水 id 进 payload。
+//
+// 两个目标不冲突：
+//   - 按**工单**查"这张单的备件动作"—— 两条审计同一 resource_id，一次查全；
+//   - 按**动作**筛"这个月换回来了几次"—— 领出去与还回来是两个动词，并进
+//     `mechops_part_issue` 就只能靠 payload 反推。
+func TestReplaceBackHasItsOwnAuditAction(t *testing.T) {
+	s := newStockServerSuper(t, "mechops_field")
+	s.orders.add(&mechops.WorkOrder{
+		ID: 1, OrderNo: "WO-1", Status: mechops.OrderProcessing,
+		SectionCode: "S01", Dom: "dom:1", AssigneeID: uint64PtrForTest(4242),
+	})
+	s.stock.addLevel(7, 3, 5)
+	due := time.Now().AddDate(0, 0, 3)
+	if _, err := s.stock.IssueParts(context.Background(), biz.IssueWrite{
+		OrderID: 1, OrderNo: "WO-1", OrderStatus: mechops.OrderProcessing,
+		Lines: []biz.IssueLine{{LineNo: 1, PartID: 7, LocationID: 3, Qty: 1, ReplaceBackDueAt: &due}},
+	}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+	mvID := s.stock.moves[0].ID
+	s.audit.rows = nil // 只看换回这一条
+
+	rec := s.post(t, fmt.Sprintf("/v1/mechops/stock-movements/%d/replace-back", mvID), `{"note":"已换回"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("replace-back → %d, want 200（body=%s）", rec.Code, rec.Body.String())
+	}
+	if len(s.audit.rows) != 1 {
+		t.Fatalf("审计行 = %d, want 1", len(s.audit.rows))
+	}
+	row := s.audit.rows[0]
+	if row.Action != auditmodel.ActionMechopsPartReplaceBack {
+		t.Fatalf("action = %q, want %q（独立动词：领出去 ≠ 还回来）",
+			row.Action, auditmodel.ActionMechopsPartReplaceBack)
+	}
+	if row.ResourceID != "1" {
+		t.Fatalf("resource_id = %q, want 工单 id \"1\"（与领用审计同锚点）", row.ResourceID)
+	}
+	var payload struct {
+		Verb       string `json:"verb"`
+		MovementID uint64 `json:"movement_id"`
+		SourceNo   string `json:"source_no"`
+	}
+	if err := json.Unmarshal([]byte(row.PayloadJSON), &payload); err != nil {
+		t.Fatalf("payload 解不出来：%v（payload=%s）", err, row.PayloadJSON)
+	}
+	if payload.MovementID != mvID || payload.Verb != "replace_back" || payload.SourceNo != "WO-1" {
+		t.Fatalf("payload = %+v, want movement_id=%d / verb=replace_back / source_no=WO-1",
+			payload, mvID)
+	}
+}
+
+// TestIssueAuditRecordsAdaptedConfirm：D-2 —— `confirm_adapted` 是调用方自报的
+// 布尔，如果只拿来放行、不落任何地方，事后就答不出"这次需要改造的替代是谁点
+// 的头"，而 PRD R-36-5 的验收原文是「工单内须留改造记录」。
+//
+// 两处留痕各有一半，本用例盯**审计那一半**（事件 Note 那一半在 store 的
+// TestIssueEventNoteRecordsAdaptedConfirm 里）。不新增列：留痕落在既有的
+// 审计 payload 与事件 Note 上。
+func TestIssueAuditRecordsAdaptedConfirm(t *testing.T) {
+	s := newStockServerSuper(t, "mechops_field")
+	s.orders.add(&mechops.WorkOrder{
+		ID: 1, OrderNo: "WO-1", Status: mechops.OrderProcessing,
+		SectionCode: "S01", Dom: "dom:1", AssigneeID: uint64PtrForTest(4242),
+	})
+	s.spares.parts[9] = &mechops.SparePart{ID: 9, PartCode: "SP-0009", Name: "通用电源", Unit: "个", Enabled: true}
+	s.stock.addLevel(7, 3, 5)
+
+	rec := s.post(t, "/v1/mechops/orders/1/part-issues",
+		`{"items":[{"spare_part_id":7,"location_id":3,"qty":1,`+
+			`"substitute_for_part_id":9,"confirm_adapted":true,"note":"加装转接件"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（body=%s）", rec.Code, rec.Body.String())
+	}
+	if len(s.audit.rows) != 1 {
+		t.Fatalf("审计行 = %d, want 1", len(s.audit.rows))
+	}
+	var payload struct {
+		Lines []struct {
+			PartID         uint64 `json:"spare_part_id"`
+			ConfirmAdapted bool   `json:"confirm_adapted"`
+		} `json:"lines"`
+	}
+	if err := json.Unmarshal([]byte(s.audit.rows[0].PayloadJSON), &payload); err != nil {
+		t.Fatalf("payload 解不出来：%v（payload=%s）", err, s.audit.rows[0].PayloadJSON)
+	}
+	if len(payload.Lines) != 1 {
+		t.Fatalf("payload.lines = %d 条, want 1", len(payload.Lines))
+	}
+	if !payload.Lines[0].ConfirmAdapted {
+		t.Fatalf("审计 payload 丢了 confirm_adapted：%s（R-36-5「工单内须留改造记录」）",
+			s.audit.rows[0].PayloadJSON)
+	}
+
+	// 反向：没确认的普通领用，审计里那一行必须是 false（不是"恒 true"的假留痕）。
+	s2 := newStockServerSuper(t, "mechops_field")
+	s2.orders.add(&mechops.WorkOrder{
+		ID: 1, OrderNo: "WO-1", Status: mechops.OrderProcessing,
+		SectionCode: "S01", Dom: "dom:1", AssigneeID: uint64PtrForTest(4242),
+	})
+	s2.stock.addLevel(7, 3, 5)
+	if rec := s2.post(t, "/v1/mechops/orders/1/part-issues",
+		`{"items":[{"spare_part_id":7,"location_id":3,"qty":1}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var plain struct {
+		Lines []struct {
+			ConfirmAdapted bool `json:"confirm_adapted"`
+		} `json:"lines"`
+	}
+	_ = json.Unmarshal([]byte(s2.audit.rows[0].PayloadJSON), &plain)
+	if len(plain.Lines) != 1 || plain.Lines[0].ConfirmAdapted {
+		t.Fatalf("普通领用的 confirm_adapted 不该为 true：%s", s2.audit.rows[0].PayloadJSON)
 	}
 }

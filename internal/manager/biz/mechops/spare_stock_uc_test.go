@@ -52,8 +52,14 @@ type spareStockFake struct {
 
 	// 调用计数：用来证"被拒绝的请求一次都没碰存储"。
 	createCalls int
-	issueCalls  int
-	nextID      uint64
+	// lastWrite 是最后一次真正进到存储层的 IssueWrite。
+	//
+	// 为什么 fake 要留它：有些约束（"普通行不许带改造确认"）只体现在**归一后**
+	// 的写入参数上 —— 响应与错误都看不出区别，只有"落库时那一行到底是什么"
+	// 能证伪（QA 的 D-7）。
+	lastWrite  IssueWrite
+	issueCalls int
+	nextID     uint64
 }
 
 func newSpareStockFake(parts map[uint64]*mechops.SparePart, locs map[uint64]*mechops.StockLocation, orders *spareOrderFake) *spareStockFake {
@@ -240,6 +246,7 @@ func (f *spareStockFake) LoadIssueContext(_ context.Context, partIDs, locationID
 // IssueParts 复刻存储层的判定：逐行条件扣减，任一不足整单不生效。
 func (f *spareStockFake) IssueParts(_ context.Context, w IssueWrite) (*IssueResult, error) {
 	f.issueCalls++
+	f.lastWrite = w
 	// 快照：失败时整单不生效（真实实现靠事务回滚，这里连事件与流水一起回滚 ——
 	// 只回滚数量的话，"失败不写事件"这条验收在 biz 层就验不出来）。
 	snapshot := make(map[uint64]int, len(f.levels))
@@ -313,6 +320,7 @@ func (f *spareStockFake) IssueParts(_ context.Context, w IssueWrite) (*IssueResu
 		res.Lines = append(res.Lines, IssueLineResult{
 			LineNo: line.LineNo, PartID: line.PartID, LocationID: line.LocationID,
 			Qty: line.Qty, QtyAfter: level.Qty, MovementID: mv.ID, EventID: ev.ID,
+			ConfirmAdapted: line.ConfirmAdapted,
 		})
 	}
 	return res, nil
@@ -336,6 +344,28 @@ func (f *spareStockFake) HasUnreplacedEmergency(_ context.Context, orderID uint6
 		})
 	}
 	return out, nil
+}
+
+// Movement 点查一条流水（D-6：换回登记写之前要读它，才能校验归属）。
+func (f *spareStockFake) Movement(_ context.Context, id uint64) (*MovementRow, error) {
+	for _, m := range f.moves {
+		if m.ID != id {
+			continue
+		}
+		part := f.parts[m.PartID]
+		code := ""
+		if part != nil {
+			code = part.PartCode
+		}
+		return &MovementRow{
+			ID: m.ID, PartID: m.PartID, PartCode: code, LocationID: m.LocationID,
+			DeltaQty: m.DeltaQty, QtyAfter: m.QtyAfter, MovementType: m.MovementType,
+			SourceType: m.SourceType, SourceID: m.SourceID, SourceNo: m.SourceNo,
+			ReplaceBackDueAt: m.ReplaceBackDueAt, ReplacedBackAt: m.ReplacedBackAt,
+			CreatedAt: m.CreatedAt,
+		}, nil
+	}
+	return nil, notFound("stock movement")
 }
 
 func (f *spareStockFake) MarkReplacedBack(_ context.Context, movementID uint64, at time.Time) (*MovementRow, error) {
@@ -1250,5 +1280,216 @@ func TestLocationTypeClosedSet(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("type=%q 应该合法，got %v", typ, err)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// D-6：换回登记的归属校验（它是关单门禁的唯一出口，不能谁都能点）
+// ---------------------------------------------------------------------------
+
+// TestReplacedBackRejectsForeignDomain：跨中心的调用者不能给别人的工单登记换回。
+//
+// 不校验的后果很直接：任何持 `orders:write` 的人都能把别人中心一张单的"欠账"
+// 抹掉，而 R-36-4 的关单门禁读的正是这一列。
+func TestReplacedBackRejectsForeignDomain(t *testing.T) {
+	h := newStockHarness(t)
+	h.stock.addLevel(7, 3, 5)
+	// 领 7 顶 9：这条边是 (9 → 7)，级别「仅应急」（于是它带换回日期、进门禁）。
+	h.parts.substitutes = append(h.parts.substitutes, &mechops.SpareSubstitute{
+		ID: 4, PartID: 9, AltPartID: 7,
+		Compatibility: mechops.CompatibilityEmergency, Remark: "抢修临时顶",
+	})
+	due := time.Now().AddDate(0, 0, 3)
+	if _, err := h.svc.IssueParts(context.Background(), spareTestScope, h.order.ID, &IssuePartsInput{
+		Items: []IssueLineInput{{
+			SparePartID: 7, LocationID: 3, Qty: 1, SubstituteForPartID: 9, ReplaceBackDueAt: &due,
+		}},
+	}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+	mvID := h.stock.moves[0].ID
+
+	// 工单属 dom:1，调用者只有 dom:2 → 403。
+	foreign := Scope{UserID: 555, UserName: "other@example.test", Domains: []string{"dom:2"}}
+	if _, err := h.svc.MarkReplacedBack(context.Background(), foreign, mvID, nil); !errors.Is(err, errs.ErrForbidden) {
+		t.Fatalf("跨中心登记换回 → %v, want ErrForbidden", err)
+	}
+	if h.stock.moves[0].ReplacedBackAt != nil {
+		t.Fatal("被拒绝的请求仍写上了 replaced_back_at（校验必须在写之前）")
+	}
+
+	// 同中心的调用者放行。
+	same := Scope{UserID: 556, UserName: "peer@example.test", Domains: []string{"dom:1"}}
+	if _, err := h.svc.MarkReplacedBack(context.Background(), same, mvID, nil); err != nil {
+		t.Fatalf("同中心登记换回 → %v, want ok", err)
+	}
+
+	// 不存在的流水 → 404（不是 500，也不是静默成功）。
+	if _, err := h.svc.MarkReplacedBack(context.Background(), same, 999999, nil); !isNotFound(err) {
+		t.Fatalf("不存在的流水 → %v, want ErrNotFound", err)
+	}
+}
+
+// TestShortageDetailAlwaysCarriesActions：明细为空时 409 也必须给两个可执行动作
+// （R-C-3「只报错不给动作不算通过」）。QA 的 D-1 正是"lines 与 actions 同时为空"
+// 那个死路形状 —— 动作与明细解耦之后，最坏情况也还有下一步。
+func TestShortageDetailAlwaysCarriesActions(t *testing.T) {
+	for _, e := range []*ShortageError{
+		{},
+		{Title: "领用失败", Lines: []ShortageLine{}},
+		{Title: "领用失败", Lines: []ShortageLine{{LineNo: 1, QtyRequested: 5, QtyAvailable: 3, QtyShortage: 2}}},
+	} {
+		detail, ok := e.ErrorDetail().(ShortageDetail)
+		if !ok {
+			t.Fatalf("ErrorDetail 类型 = %T", e.ErrorDetail())
+		}
+		if len(detail.Actions) != 2 {
+			t.Fatalf("details.actions = %d 条, want 2（明细为空时更要给下一步）", len(detail.Actions))
+		}
+	}
+}
+
+// TestReplacedBackFailsClosedWhenOrderIsGone：流水指向的工单不存在 → **404**，
+// 不是"查不到归属就放行"（D-6 的口径：这是门禁，不是可选的展示辅助）。
+//
+// fail-open 的后果很难发现：脏数据上这条校验静默失效，而调用方看到的仍是一次
+// 200 —— 于是"任何持 orders:write 的人都能替别人销账"这个洞只在脏数据上敞开，
+// 恰恰是最不容易被复现的那一种。
+func TestReplacedBackFailsClosedWhenOrderIsGone(t *testing.T) {
+	h := newStockHarness(t)
+	h.stock.addLevel(7, 3, 5)
+	due := time.Now().AddDate(0, 0, 3)
+	// 一条挂在**不存在**的工单（999）上的待换回流水。
+	h.stock.moves = append(h.stock.moves, &mechops.StockMovement{
+		ID: 4242, PartID: 7, LocationID: 3, DeltaQty: -1, QtyAfter: 4,
+		MovementType: mechops.MovementTypeIssue,
+		SourceType:   mechops.MovementSourceWorkOrder, SourceID: 999, SourceNo: "WO-999",
+		ReplaceBackDueAt: &due,
+	})
+	if _, err := h.svc.MarkReplacedBack(context.Background(), spareTestScope, 4242, nil); !isNotFound(err) {
+		t.Fatalf("工单不存在 → %v, want ErrNotFound（fail-closed，不许放行）", err)
+	}
+	if h.stock.moves[0].ReplacedBackAt != nil {
+		t.Fatal("被拒绝的登记仍写上了 replaced_back_at")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// D-7：`confirm_adapted` 不许在非「需改造」的行上留下假改造记录
+// ---------------------------------------------------------------------------
+
+// TestConfirmAdaptedRequiresAdaptedSubstitute：`confirm_adapted` 是"这次改造由
+// 班组长点头了"的**声明**。它同时进事件 Note 与审计 payload（两处都是合规记录），
+// 所以只能在"确实有一条「需改造」的替代关系"时被接受。
+//
+// 三类输入，两种处置：
+//
+//	普通领用（无替代件）带它      → 400（分类错误：没有可确认的对象）
+//	完全兼容的替代件带它          → 接受，但**归一成 false**（级别不需要确认，
+//	                                表单原样回传不该被打回）
+//	「需改造」的替代件带它        → 接受并保留（这是唯一有意义的场景）
+//
+// 断言的落点是 `lastWrite`（真正进到存储层的参数）：只看响应/错误看不出来 ——
+// 假的改造记录是"写下去"才成立的。
+func TestConfirmAdaptedRequiresAdaptedSubstitute(t *testing.T) {
+	h := newStockHarness(t)
+	h.stock.addLevel(7, 3, 5)
+	h.stock.addLevel(9, 3, 5)
+	ctx := context.Background()
+
+	// ① 普通领用带 confirm_adapted → 400，且一次都没碰存储。
+	if _, err := h.svc.IssueParts(ctx, spareTestScope, h.order.ID, &IssuePartsInput{
+		Items: []IssueLineInput{{SparePartID: 7, LocationID: 3, Qty: 1, ConfirmAdapted: true}},
+	}); !isErrInvalid(err) {
+		t.Fatalf("普通行带 confirm_adapted → %v, want ErrInvalid（会写下不成立的改造记录）", err)
+	}
+	if h.stock.issueCalls != 0 {
+		t.Fatalf("被拒绝的请求仍调用了存储层 %d 次", h.stock.issueCalls)
+	}
+
+	// ② 完全兼容的替代件带 confirm_adapted → 接受，但落到存储层时必须是 false。
+	h.parts.substitutes = append(h.parts.substitutes, &mechops.SpareSubstitute{
+		ID: 9, PartID: 7, AltPartID: 9,
+		Compatibility: mechops.CompatibilityFull, Remark: "同型号，可直接换",
+	})
+	if _, err := h.svc.IssueParts(ctx, spareTestScope, h.order.ID, &IssuePartsInput{
+		Items: []IssueLineInput{{
+			SparePartID: 9, LocationID: 3, Qty: 1,
+			SubstituteForPartID: 7, ConfirmAdapted: true,
+		}},
+	}); err != nil {
+		t.Fatalf("完全兼容的替代 → %v, want ok（表单回传不该被打回）", err)
+	}
+	if got := h.stock.lastWrite.Lines[0].ConfirmAdapted; got {
+		t.Fatal("完全兼容的行被当成「需改造」确认了：事件 Note 与审计会各写下一句假话")
+	}
+
+	// ③ 「需改造」的替代件带它 → 保留（唯一有意义的场景，不能被上面的归一误伤）。
+	//
+	// 把同一条边 (7→9) 改成 adapted：`GetSubstituteEdge` 按边点查，两条同边记录
+	// 只会命中第一条，所以这里**替换**而不是追加 —— 追加会让上面那条 full 继续
+	// 生效，于是本段测的还是 ② 的分支（一个自己咬自己的测试）。
+	h.parts.substitutes[0] = &mechops.SpareSubstitute{
+		ID: 10, PartID: 7, AltPartID: 9,
+		Compatibility: mechops.CompatibilityAdapted, Remark: "需加装 12V 转接件",
+	}
+	if _, err := h.svc.IssueParts(ctx, spareTestScope, h.order.ID, &IssuePartsInput{
+		Items: []IssueLineInput{{
+			SparePartID: 9, LocationID: 3, Qty: 1,
+			SubstituteForPartID: 7, ConfirmAdapted: true,
+		}},
+	}); err != nil {
+		t.Fatalf("「需改造」的替代 → %v, want ok", err)
+	}
+	if !h.stock.lastWrite.Lines[0].ConfirmAdapted {
+		t.Fatal("「需改造」的确认被归一掉了：R-36-5 的改造记录会丢")
+	}
+}
+
+// TestReplaceBackDateRequiresEmergencySubstitute：`replace_back_due_at` 只在
+// 「仅应急」的替代件上有意义 —— 它是"这个件将来要换回原型号"的声明，会直接
+// 点亮关单门禁（`HasUnreplacedEmergency`）。
+//
+// 与 `confirm_adapted` 同一界线：**分类错误 → 400**（非替代行带日期），
+// **级别不匹配 → 归一**（完全兼容/需改造带日期清 nil，见
+// TestConfirmAdaptedRequiresAdaptedSubstitute 与 QA 的
+// TestReplaceBackDateOnlySurvivesForEmergency）。
+//
+// 为什么这一类必须挡住：一条普通领用带日期之后，流水就有了"待换回"事实，
+// 工单永远关不掉，而门禁文案指着一行根本不是应急件的领用说"没换回" ——
+// 现场既不知道该换回什么，也找不到出口。
+func TestReplaceBackDateRequiresEmergencySubstitute(t *testing.T) {
+	h := newStockHarness(t)
+	h.stock.addLevel(7, 3, 5)
+	h.stock.addLevel(9, 3, 5)
+	ctx := context.Background()
+	due := time.Now().AddDate(0, 0, 7)
+
+	// ① 普通行（无 substitute_for_part_id）带日期 → 400，且一次都没碰存储。
+	if _, err := h.svc.IssueParts(ctx, spareTestScope, h.order.ID, &IssuePartsInput{
+		Items: []IssueLineInput{{SparePartID: 7, LocationID: 3, Qty: 1, ReplaceBackDueAt: &due}},
+	}); !isErrInvalid(err) {
+		t.Fatalf("普通行带 replace_back_due_at → %v, want ErrInvalid（会点亮关单门禁）", err)
+	}
+	if h.stock.issueCalls != 0 {
+		t.Fatalf("被拒绝的请求仍调用了存储层 %d 次", h.stock.issueCalls)
+	}
+
+	// ② 反向：真「仅应急」替代 + 日期 → 200，且日期必须活着落到存储层
+	// （守卫不能把 R-36-4 的事实一起误伤）。
+	h.parts.substitutes = append(h.parts.substitutes, &mechops.SpareSubstitute{
+		ID: 11, PartID: 7, AltPartID: 9,
+		Compatibility: mechops.CompatibilityEmergency, Remark: "抢修临时顶",
+	})
+	if _, err := h.svc.IssueParts(ctx, spareTestScope, h.order.ID, &IssuePartsInput{
+		Items: []IssueLineInput{{
+			SparePartID: 9, LocationID: 3, Qty: 1,
+			SubstituteForPartID: 7, ReplaceBackDueAt: &due,
+		}},
+	}); err != nil {
+		t.Fatalf("「仅应急」替代带日期 → %v, want ok", err)
+	}
+	if h.stock.lastWrite.Lines[0].ReplaceBackDueAt == nil {
+		t.Fatal("「仅应急」的换回日期被守卫误伤成 nil：R-36-4 的待换回事实会丢，关单门禁再也不拦")
 	}
 }

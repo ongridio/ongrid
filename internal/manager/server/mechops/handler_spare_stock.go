@@ -38,6 +38,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
 )
 
@@ -503,12 +504,22 @@ func (h *Handler) markReplacedBack(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	// 动作用 `mechops_part_issue`（不新开一个 ..._replace_back）：它是**那一次
-	// 领用的后续事实**，与领用共享同一条流水。分成两个动作会让"这张单领了什么、
-	// 有没有换回"要在审计下拉框里选两次才看得全；`payload.verb` 已经把它说清。
-	auditSuccess(r, auditmodel.ActionMechopsPartIssue, idString(id), out.PartCode,
+	// 动作用**独立键** `mechops_part_replace_back`：领出去与还回来是两个动词，
+	// 塞进 `mechops_part_issue` 会让"这张单领了几次、换回了几次"只能靠 payload
+	// 反推（auditctx 顶部"动词+资源"的约定正好支持新动词）。
+	//
+	// `resource_id` 仍用**工单 id**（与领用审计同一命名空间），流水 id 进
+	// payload：两个目标不冲突 —— 按工单查"这张单的备件动作"一次查全（两条审计
+	// 同锚点），按动作查"换回了几次"也成立。非工单来源的流水（理论上不会有
+	// 换回）退回流水 id，不让 resource_id 变成空串。
+	resourceID := idString(out.SourceID)
+	if out.SourceType != mechops.MovementSourceWorkOrder || out.SourceID == 0 {
+		resourceID = idString(id)
+	}
+	auditSuccess(r, auditmodel.ActionMechopsPartReplaceBack, resourceID, out.PartCode,
 		map[string]any{
-			"verb": "replace_back", "part_id": out.PartID, "source_no": out.SourceNo,
+			"verb": "replace_back", "movement_id": id, "part_id": out.PartID,
+			"source_no":           out.SourceNo,
 			"replace_back_due_at": formatTimePtr(out.ReplaceBackDueAt),
 			"replaced_back_at":    formatTimePtr(out.ReplacedBackAt),
 			"note":                in.Note,

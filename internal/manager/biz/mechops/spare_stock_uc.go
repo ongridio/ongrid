@@ -157,13 +157,20 @@ func (e *ShortageError) Is(target error) bool {
 
 // ErrorDetail 返回 409 body 的 details 段。
 //
-// 两个可执行动作（R-C-3「只报错不给动作不算通过」）：
-//   - 改数量后重提（同一个端点，quantity 变小）
-//   - 对缺货的那个库位发起补货
+// 两个可执行动作**恒在**（R-C-3「只报错不给动作不算通过」），**不随明细是否为空
+// 变化**：
+//
+//	reduce_qty   改数量后重提
+//	replenish    对缺货的库位发起补货
+//
+// 为什么"即使 lines 为空也要给动作"：明细为空说明实现没能定位到具体行，而那时
+// 用户更需要下一步该干什么 —— 一个 `{"lines":[],"actions":[]}` 的 409 是纯粹
+// 的死路（QA 的 D-1 正是这个形状）。所以动作与明细解耦：明细尽力而为，
+// 动作无条件给出。
 func (e *ShortageError) ErrorDetail() any {
-	detail := ShortageDetail{Lines: e.Lines}
-	if len(e.Lines) > 0 {
-		detail.Actions = []ErrorAction{
+	return ShortageDetail{
+		Lines: e.Lines,
+		Actions: []ErrorAction{
 			{
 				Action: "reduce_qty",
 				Label:  "把数量改成不超过剩余量后重新提交",
@@ -176,9 +183,8 @@ func (e *ShortageError) ErrorDetail() any {
 				Method: "POST",
 				Path:   "/v1/mechops/replenishments",
 			},
-		}
+		},
 	}
-	return detail
 }
 
 // ruleError 是本切片里除 ShortageError 之外所有"带 slug 的 4xx"的统一载体。
@@ -899,10 +905,13 @@ func (s *Service) ScanEmpty(ctx context.Context, sc Scope, levelID uint64) (*Sca
 		return nil, err
 	}
 	if part.DiscontinuedAt != nil {
+		// 数量用**这个水位所在的库位**的 qty，不是编一个 0，也不是跨库位求和：
+		// 这条提示是回给"正在扫这个柜子的人"的，他要判断的是"这个柜子还能顶多久"，
+		// 而跨库位合计会让他以为柜子里还有货（QA 的 P3 观察：早期版本这里写死 0）。
 		return nil, invalidRule(ErrReplenishDirection,
 			"备件 %s 已停产（%s）：停产件不再采购，因此不进补货建议（R-36-1）。"+
-				"在库的 %d 个仍可被领用，用完后请改用替代件或新登记一件备件",
-			part.PartCode, part.DiscontinuedAt.Format("2006-01-02"), 0)
+				"本库位还有 %d 个仍可被领用，用完后请改用替代件或新登记一件备件",
+			part.PartCode, part.DiscontinuedAt.Format("2006-01-02"), level.Qty)
 	}
 	if !part.Enabled {
 		return nil, invalidRule(ErrReplenishDirection,
@@ -1214,7 +1223,59 @@ func (s *Service) MarkReplacedBack(ctx context.Context, sc Scope, movementID uin
 		// 一定是填错了，而它会污染"是否逾期"的判断。
 		return nil, invalid("replaced_back_at 不能是未来时间（%s）：换回是已发生的事", at.Format(time.RFC3339))
 	}
+	// D-6：它是关单门禁的**唯一出口**，所以不能"谁都能点"。
+	//
+	// 写之前先按 id 读回这条流水，拿到它挂的那张工单，再走与领用**同一层**的
+	// requireDomain（跨中心 → 403）。不校验的后果是：任何持 orders:write 的人
+	// 都能把别人中心的一张单的欠账抹掉，而关单门禁读的正是这一列。
+	mv, err := s.movementByID(ctx, movementID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireMovementAccess(ctx, sc, mv); err != nil {
+		return nil, err
+	}
 	return s.dep.SpareStock.MarkReplacedBack(ctx, movementID, at)
+}
+
+// movementByID 点查一条流水（走 `SpareStockRepo.Movement`，一次读就是一次点查）。
+func (s *Service) movementByID(ctx context.Context, id uint64) (*MovementRow, error) {
+	return s.dep.SpareStock.Movement(ctx, id)
+}
+
+// requireMovementAccess 校验调用者对"这条流水所属的那张工单"有没有数据权限。
+//
+// 四条口径（D-6：这是关单门禁的**唯一出口**，一个没有归属校验的出口等于
+// "任何持 orders:write 的人都能替别的中心销账"）：
+//
+//	① 只对**工单来源**的流水校验 —— 调拨/盘点的流水没有所属中心，谈不上 dom。
+//	   （`replace-back` 只可能落在 issue 流水上，这一条是防御性分支。）
+//	② 与领用同一条 `requireDomain`（跨 dom → 403），不另造一套判断。
+//	③ **找不到工单 → 404，不 fail-open**：查不到归属就说明"这条流水指向一张
+//	   不存在的单"，那是数据问题，不能当成"放行"。fail-open 的后果是这条校验
+//	   在脏数据上静默失效，而调用方看不出差别。
+//	④ **不做 F 的 assignee 校验**（领用那边做了）：换回是"件装好了就登记"的
+//	   事后动作，换班之后的接手人、班组长都可以登记。dom 是硬边界，assignee 是
+//	   软归属 —— 后者拿来卡这个动作只会让人去改数据库。
+//
+// 工单端口未装配 → 501：既然这一步是**门禁**（而不是"可选的展示辅助"），
+// 就绝不能因为装配缺失而静默放行（同 requireSpareStock 的口径）。
+func (s *Service) requireMovementAccess(ctx context.Context, sc Scope, mv *MovementRow) error {
+	if mv == nil || mv.SourceType != mechops.MovementSourceWorkOrder {
+		return nil
+	}
+	if s.dep.Orders == nil {
+		return fmt.Errorf("%w: mechops.orders_not_wired", errs.ErrNotWiredYet)
+	}
+	order, err := s.dep.Orders.GetOrder(ctx, mv.SourceID)
+	if err != nil {
+		if errors.Is(err, errs.ErrNotFound) {
+			return notFound(fmt.Sprintf("work order %d（流水 #%d 指向的通单不存在，无法校验归属）",
+				mv.SourceID, mv.ID))
+		}
+		return err
+	}
+	return requireDomain(sc, order.Dom)
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,7 +1396,10 @@ func (s *Service) IssueParts(ctx context.Context, sc Scope, orderID uint64, in *
 			LocationID: l.LocationID, LocationCode: l.LocationCode, Qty: l.Qty,
 			SubstituteForPartID: l.SubstituteForPartID,
 			ReplaceBackDueAt:    l.ReplaceBackDueAt,
-			Note:                l.Note,
+			// ConfirmAdapted 必须传到存储层：只有它知道"确认过了"，而留痕的
+			// 落点是事件 Note（R-36-5「工单内须留改造记录」，不新增列）。
+			ConfirmAdapted: l.ConfirmAdapted,
+			Note:           l.Note,
 		})
 	}
 	out, err := s.dep.SpareStock.IssueParts(ctx, IssueWrite{
@@ -1438,6 +1502,28 @@ func normalizeIssueInput(in *IssuePartsInput) ([]IssueLineInput, error) {
 // 而替代关系的全部价值就在于"谁批准过它可以顶"。
 func (s *Service) checkIssueSubstitute(ctx context.Context, line *IssueLineInput, lineNo int) error {
 	if line.SubstituteForPartID == 0 {
+		// D-7：`confirm_adapted` 是"这次改造由班组长点头了"的**声明**，没有替代
+		// 关系时它没有任何被确认的对象 —— 而它会同时写进事件 Note 与审计
+		// payload，两处都是合规记录。静默丢掉等于让客户端以为自己的声明被记下了；
+		// 静默接受则是更糟的一头：库里留下一句不成立的"改造记录"。
+		// 所以这一类**分类错误**用 400 明确拒绝（同 SparePartPatch 对 `stock`
+		// 的处理：不能靠 PATCH 改的字段一律显式报错，不静默忽略）。
+		if line.ConfirmAdapted {
+			return invalid("第 %d 行：confirm_adapted 只对「需改造」的替代件有意义"+
+				"（这一行不是替代领用，没有可确认的改造）。请去掉该字段，"+
+				"或补上 substitute_for_part_id 指向它本该顶替的那件备件", lineNo)
+		}
+		// 同一个口子的另一半：`replace_back_due_at` 是"这个件将来到期要换回"
+		// 的声明。非替代行带上它之后，流水会挂上一个换回日期 →
+		// `HasUnreplacedEmergency` 命中 → **这张单永远关不掉**，而门禁文案会
+		// 指着一行根本不是应急件的领用说"没换回"。比 confirm_adapted 那半更重：
+		// 那半是假记录，这半是真实的功能死锁。
+		if line.ReplaceBackDueAt != nil {
+			return invalid("第 %d 行：replace_back_due_at 只对「仅应急」的替代件有意义"+
+				"（这一行不是替代领用，没有要换回的东西）。请去掉该字段；"+
+				"若确实领的是应急替代件，请补上 substitute_for_part_id —— "+
+				"否则这条换回日期会点亮关单门禁，而那一行并不是应急件", lineNo)
+		}
 		return nil
 	}
 	if line.SubstituteForPartID == line.SparePartID {
@@ -1457,6 +1543,15 @@ func (s *Service) checkIssueSubstitute(ctx context.Context, line *IssueLineInput
 		}
 		return err
 	}
+	// 下面每个分支都**按关系的级别决定"这一行需要哪一条事实"**，并把不需要的
+	// 那一个字段归一成零值（D-7）。为什么不只是"不写"而要归一：值已经进了
+	// `IssueLine`，存储层会照抄进流水/事件 —— 归一在这里是唯一能保证"记录与
+	// 级别一致"的地方。
+	//
+	// 归一 vs 400 的界线：**分类错误**（普通行带改造确认）→ 400；**级别不匹配**
+	// （完全兼容的替代件顺手带了 confirm_adapted）→ 归一。理由：前者说明客户端
+	// 理解错了这个字段（不让它以为记下了），后者常常是表单原样回传，打回去只会
+	// 逼每个客户端自己剔除字段，而"没有改造要确认"这件事本来就能由级别推出。
 	switch sub.Compatibility {
 	case mechops.CompatibilityAdapted:
 		if !line.ConfirmAdapted {
@@ -1465,7 +1560,11 @@ func (s *Service) checkIssueSubstitute(ctx context.Context, line *IssueLineInput
 					"确认后请在请求里带上 confirm_adapted=true，并在工单里留改造记录",
 				lineNo, sub.Remark)
 		}
+		// 「需改造」不产生"待换回"事实：改造件装上就是长期方案，没有换回一说。
+		line.ReplaceBackDueAt = nil
 	case mechops.CompatibilityEmergency:
+		// 「仅应急」不产生"改造确认"：它要的是换回日期，不是一个点头。
+		line.ConfirmAdapted = false
 		if line.ReplaceBackDueAt == nil {
 			return invalidRule(ErrReplaceBackRequired,
 				"第 %d 行用的是「仅应急」的替代件（%s）：必须同时登记「预计换回日期」（R-36-4）。"+
@@ -1474,10 +1573,17 @@ func (s *Service) checkIssueSubstitute(ctx context.Context, line *IssueLineInput
 				lineNo, sub.Remark, time.Now().AddDate(0, 0, 7).Format(time.RFC3339))
 		}
 	default:
-		// full，以及开关里加不进来的未知值：未知值按 full 放行会让一条脏数据
-		// 变成"随意的替代"；按 emergency 处理会让现场多填一个日期（无害）。
-		// 选后者：多填一个日期比放行一条级别不可信的替代更安全。
-		if sub.Compatibility != mechops.CompatibilityFull && line.ReplaceBackDueAt == nil {
+		// 完全兼容：既不需要确认，也不需要换回 —— 两个字段都归零，否则一行
+		// "完全兼容"的领用会带着 待换回 日期进库，把关单门禁永久点亮（那正是
+		// 一条由客户端自报、却无人能解释的欠账）。
+		line.ConfirmAdapted = false
+		if sub.Compatibility == mechops.CompatibilityFull {
+			line.ReplaceBackDueAt = nil
+			return nil
+		}
+		// 未知级别（开关里加不进来的值）：按「仅应急」处理 —— 按 full 放行会让
+		// 一条脏数据变成"随意的替代"，而多要一个日期只是让现场多填一格。
+		if line.ReplaceBackDueAt == nil {
 			return invalidRule(ErrReplaceBackRequired,
 				"第 %d 行的替代关系兼容级别 %q 不在闭集里（数据可能被改坏）：按「仅应急」处理，"+
 					"必须带 replace_back_due_at。同时请库管修正这条替代关系（PATCH /v1/mechops/spare-parts/%d/substitutes/%d）",

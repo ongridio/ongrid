@@ -293,6 +293,7 @@ type levelRow struct {
 	Unit          string    `gorm:"column:unit"`
 	PartEnabled   bool      `gorm:"column:part_enabled"`
 	Discontinued  bool      `gorm:"column:part_discontinued"`
+	PartDeleted   bool      `gorm:"column:part_deleted"`
 	LocationID    uint64    `gorm:"column:location_id"`
 	LocationCode  string    `gorm:"column:location_code"`
 	LocationType  string    `gorm:"column:location_type"`
@@ -351,8 +352,15 @@ func (r *Repo) ListLevels(ctx context.Context, q biz.LevelQuery) ([]biz.LevelRow
 	if err := base().
 		Select("l.id AS id, l.part_id AS part_id, COALESCE(p.part_code, '') AS part_code, " +
 			"COALESCE(p.name, '') AS part_name, COALESCE(p.unit, '') AS unit, " +
-			"COALESCE(p.enabled, 1) AS part_enabled, " +
+			// enabled / discontinued / deleted 三个标志都 **fail-closed**
+			// （COALESCE 到 0 / 由 p.id IS NULL 判死）：主数据被物理删除时，
+			// LEFT JOIN 不上、所有列都是 NULL，而"NULL 兜底成 1"等于把一件不存在
+			// 的备件投影成"启用在用" —— 与 406fdccd 把绑定/替代投影改成
+			// fail-closed 是同一条口径（D-5）。水位行本身**仍然返回**：它携带的
+			// 数量是真实存在的实物账，藏起来只会造出不可解释的账实差异。
+			"COALESCE(p.enabled, 0) AS part_enabled, " +
 			"(p.discontinued_at IS NOT NULL) AS part_discontinued, " +
+			"(p.id IS NULL OR COALESCE(p.delete_marker, 0) <> 0) AS part_deleted, " +
 			"l.location_id AS location_id, COALESCE(s.location_code, '') AS location_code, " +
 			"COALESCE(s.location_type, '') AS location_type, " +
 			"COALESCE(s.section_code, '') AS section_code, " +
@@ -371,7 +379,8 @@ func (r *Repo) ListLevels(ctx context.Context, q biz.LevelQuery) ([]biz.LevelRow
 			ID: row.ID, PartID: row.PartID, PartCode: row.PartCode,
 			PartName: row.PartName, Unit: row.Unit,
 			PartEnabled: row.PartEnabled, Discontinued: row.Discontinued,
-			LocationID: row.LocationID, LocationCode: row.LocationCode,
+			PartDeleted: row.PartDeleted,
+			LocationID:  row.LocationID, LocationCode: row.LocationCode,
 			LocationType: row.LocationType, SectionCode: row.SectionCode,
 			LocationAlive: row.LocationAlive,
 			Qty:           row.Qty, MinQty: row.MinQty, MaxQty: row.MaxQty,
@@ -414,12 +423,6 @@ func (r *Repo) LoadIssueContext(ctx context.Context, partIDs, locationIDs []uint
 		}
 	}
 	return out, nil
-}
-
-// levelKey 是"某件在某库位"的复合键（回滚明细里要按它查已扣多少）。
-type levelKey struct {
-	PartID     uint64
-	LocationID uint64
 }
 
 // levelQty 读某件在某库位当前的数量（缺行 = 0，不是错误）。
@@ -473,11 +476,9 @@ func (r *Repo) IssueParts(ctx context.Context, w biz.IssueWrite) (*biz.IssueResu
 		// 会再次执行这个闭包，残留的 events 会让响应里出现两倍的条目。
 		out.Events = out.Events[:0]
 		out.Lines = out.Lines[:0]
-		applied := make(map[levelKey]int, len(w.Lines))
 		partDelta := make(map[uint64]int, len(w.Lines))
 
 		for idx, line := range w.Lines {
-			key := levelKey{PartID: line.PartID, LocationID: line.LocationID}
 			upd := tx.Model(&mechops.SpareStockLevel{}).
 				Where("part_id = ? AND location_id = ? AND delete_marker = 0 AND qty >= ?",
 					line.PartID, line.LocationID, line.Qty).
@@ -489,13 +490,12 @@ func (r *Repo) IssueParts(ctx context.Context, w biz.IssueWrite) (*biz.IssueResu
 				return upd.Error
 			}
 			if upd.RowsAffected == 0 {
-				return r.shortageOn(tx, w.Lines, idx, applied)
+				return r.shortageOn(tx, w.Lines, idx)
 			}
 			qtyAfter, err := levelQty(tx, line.PartID, line.LocationID)
 			if err != nil {
 				return err
 			}
-			applied[key] += line.Qty
 			mv := &mechops.StockMovement{
 				PartID: line.PartID, LocationID: line.LocationID,
 				DeltaQty: -line.Qty, QtyAfter: qtyAfter,
@@ -529,7 +529,7 @@ func (r *Repo) IssueParts(ctx context.Context, w biz.IssueWrite) (*biz.IssueResu
 				ActorName:   w.ActorName,
 				Source:      mechops.EventSourceAPI,
 				PayloadJSON: payload,
-				Note:        issueEventNote(w.Note, line.Note),
+				Note:        issueEventNote(w.Note, line.Note, line.ConfirmAdapted, w.ActorName),
 				CreatedAt:   now,
 			}
 			if w.ActorID != 0 {
@@ -551,6 +551,9 @@ func (r *Repo) IssueParts(ctx context.Context, w biz.IssueWrite) (*biz.IssueResu
 			out.Lines = append(out.Lines, biz.IssueLineResult{
 				LineNo: line.LineNo, PartID: line.PartID, LocationID: line.LocationID,
 				Qty: line.Qty, QtyAfter: qtyAfter, MovementID: mv.ID, EventID: ev.ID,
+				// 回显"这一行的改造替代是经确认的"（R-36-5 的留痕要求）：
+				// 审计与响应都要能答"这次领用里哪一行需要改造、有没有人点头"。
+				ConfirmAdapted: line.ConfirmAdapted,
 			})
 			partDelta[line.PartID] += line.Qty
 		}
@@ -605,21 +608,31 @@ func (r *Repo) IssueParts(ctx context.Context, w biz.IssueWrite) (*biz.IssueResu
 
 // shortageOn 在"第 idx 行扣不动"时拼出整单的短缺明细。
 //
-// available 用的是**本事务开始前**的数量：本事务已经扣过的（applied）要加回去，
-// 否则用户会看到"要 2 个、只剩 0 个"，而真实情况是"只剩 2 个，但你同时还要
-// 另一行也拿 2 个"。
-func (r *Repo) shortageOn(tx *gorm.DB, lines []biz.IssueLine, idx int, applied map[levelKey]int) error {
+// **`QtyAvailable` 的唯一定义：此刻该库位还剩多少**（本次请求里排在前面、
+// 已经扣成功的行已经扣掉了）。这正是设计 §5.1 的 `SELECT qty → 填 details`。
+//
+// ⚠️ 这里**不能**把"本事务已扣的量加回去"（把 available 变成"提交前的真值"）：
+// 判定行自己也在这段循环里，加回之后它的 available 会被抬到 `>= line.Qty`，
+// 于是那条**真正扣不动的行**被自己的判定条件跳过 —— 409 的 details 变成空数组，
+// 用户既看不到是哪一行、也看不到差几个（R-37-5 的验收原文要求的正是这三个数）。
+// 同一「件 + 柜」在一次请求里出现两行时会 100% 复现（QA 的 D-1）。
+//
+// 不特殊处理 `i == idx` 也不需要：条件 UPDATE 的 `qty >= ?` 匹配 0 行，等价于
+// `cur < line.Qty`，所以判定行**在数值上必然**落进下面的 append 分支。让它靠
+// 数值而不是靠一个 `if i == idx` 的分支成立 —— 少一个分支就少一处能写反的地方。
+//
+// 后面几行（`i > idx`）沿用同一口径：此刻够的行不列进明细（列出来会让用户以为
+// 它也要改），不够的如实列出。整个 payload 只有一个单位，前端可以直接念
+// 「要 N 个、只剩 M 个」。
+func (r *Repo) shortageOn(tx *gorm.DB, lines []biz.IssueLine, idx int) error {
 	out := &biz.ShortageError{Title: "领用失败：库存不足，整单未生效"}
 	for i := idx; i < len(lines); i++ {
 		line := lines[i]
-		cur, err := levelQty(tx, line.PartID, line.LocationID)
+		available, err := levelQty(tx, line.PartID, line.LocationID)
 		if err != nil {
 			return err
 		}
-		available := cur + applied[levelKey{PartID: line.PartID, LocationID: line.LocationID}]
 		if available >= line.Qty {
-			// 这一行本身是够的，缺的是别的行：不把它列进明细（列出来会让
-			// 用户以为这一行也要改）。
 			continue
 		}
 		out.Lines = append(out.Lines, biz.ShortageLine{
@@ -644,21 +657,43 @@ func issueEventPayload(partID uint64, qty int, locationID uint64) string {
 //
 // 两处都保留：整单备注解释"为什么这次领用"（换整套电源），行备注解释"这一行
 // 为什么是替代件"（原型号无货）。丢任何一处，事后都要靠猜。
-func issueEventNote(orderNote, lineNote string) string {
+func issueEventNote(orderNote, lineNote string, confirmAdapted bool, actorName string) string {
 	orderNote = strings.TrimSpace(orderNote)
 	lineNote = strings.TrimSpace(lineNote)
+	var merged string
 	switch {
 	case orderNote == "" && lineNote == "":
-		return ""
+		merged = ""
 	case orderNote == "":
-		return lineNote
+		merged = lineNote
 	case lineNote == "":
-		return orderNote
+		merged = orderNote
 	case orderNote == lineNote:
-		return orderNote
+		merged = orderNote
 	default:
-		return orderNote + " / " + lineNote
+		merged = orderNote + " / " + lineNote
 	}
+	if !confirmAdapted {
+		return merged
+	}
+	// 「需改造」替代件的确认（R-36-5「工单内须留改造记录」）落在事件 Note 上，
+	// 不新增列：事件链本来就是"这次维修发生了什么"的唯一时间线，而"谁在什么
+	// 时候点了头"正是这条时间线上的一件事。落一列 `confirmed_by` 会造出第二份
+	// 事实，两份迟早在某次改签里对不上。
+	//
+	// 为什么不进 payload：payload 的形状是**对外契约**（T-55 的聚合器在解析
+	// `{spare_part_id, qty, location_id}`），往里加字段会让下游要么忽略、要么
+	// 在下次解析时炸。Note 是自由文本，正是"这件事的补充说明"该待的地方。
+	who := strings.TrimSpace(actorName)
+	if who == "" {
+		// 宁可少一个人名，也不要丢"确认过"这个事实。
+		who = "当班负责人"
+	}
+	suffix := "（「需改造」替代件经 " + who + " 确认）"
+	if merged == "" {
+		return suffix
+	}
+	return merged + " " + suffix
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,6 +1284,14 @@ func (r *Repo) MarkReplacedBack(ctx context.Context, movementID uint64, at time.
 	}
 	// 用统一的投影回读这一行（列表接口带备件/库位展示列，前端渲染用的是它）。
 	return r.loadMovement(ctx, movementID)
+}
+
+// Movement 点查一条流水（D-6：换回登记写之前要先知道它属于哪张工单）。
+func (r *Repo) Movement(ctx context.Context, id uint64) (*biz.MovementRow, error) {
+	if id == 0 {
+		return nil, fmt.Errorf("%w: stock movement id is required", errs.ErrInvalid)
+	}
+	return r.loadMovement(ctx, id)
 }
 
 // loadMovement 读一条流水的展示投影。

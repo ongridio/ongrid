@@ -135,6 +135,10 @@ func (h *Handler) recordPartIssue(w http.ResponseWriter, r *http.Request) {
 			"location_id":   l.LocationID,
 			"qty":           l.Qty,
 			"qty_after":     l.QtyAfter,
+			// D-2：`confirm_adapted` 是调用方自报的布尔，如果不落进审计，
+			// "谁确认了这次需要改造的替代"就无处可查 —— 而 PRD R-36-5 要求
+			// "工单内须留改造记录"。事件 Note 里也有一句，这里给结构化的一份。
+			"confirm_adapted": l.ConfirmAdapted,
 		})
 	}
 	auditSuccess(r, auditmodel.ActionMechopsPartIssue, strconv.FormatUint(orderID, 10), "",

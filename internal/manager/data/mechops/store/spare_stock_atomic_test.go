@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,8 +289,13 @@ func TestIssueShortageReportsEveryShortLine(t *testing.T) {
 	if len(shortage.Lines) != 2 {
 		t.Fatalf("短缺明细 = %d 行, want 2（两行都不足，都要报）", len(shortage.Lines))
 	}
-	// "还剩几个"必须是**本事务开始前**的数量：第一行要 4 个、原样还剩 1 个
-	// （不是 -3，也不是扣完第一行之后的 0）。
+	// "还剩几个"是**此刻该库位还剩多少**（本次请求里前面扣成功的行已经扣掉）。
+	// 本用例两行的「件 + 柜」各不相同，所以此刻 == 提交前；第一行要 4 个、
+	// 还剩 1 个（不是 -3 —— 负数说明把"扣完再算"当成了可用量）。
+	//
+	// ⚠️ 同一「件 + 柜」在一次请求里出现两行的情况见 QA 的
+	// TestIssueShortageNamesTheFailingLineWhenAPartRepeats：那条用例盯的是
+	// "判定自己的那行不能被自己的判定条件吞掉"。
 	if shortage.Lines[0].QtyAvailable != 1 || shortage.Lines[0].QtyShortage != 3 {
 		t.Fatalf("第一行明细 = %+v, want 剩 1 / 差 3（不是「扣完再算」的 -3）", shortage.Lines[0])
 	}
@@ -852,5 +858,127 @@ func TestOpenReplenishmentsExcludeRetiredParts(t *testing.T) {
 	}
 	if total != 2 || len(history) != 2 {
 		t.Fatalf("历史补货单 = %d 条, want 2（停用/停产不该让历史消失）", total)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// D-2：改造确认的留痕（R-36-5"工单内须留改造记录"）
+// ---------------------------------------------------------------------------
+
+// TestIssueEventNoteRecordsAdaptedConfirm：`confirm_adapted` 是调用方自报的
+// 布尔，写路径**不能把它丢掉** —— 否则"这次需要改造的替代是谁点的头"在流水、
+// 事件、审计三处都查不到，而 PRD 的验收原文是"工单内须留改造记录"。
+//
+// 落点是事件 Note（不新增列）：事件链是"这次维修发生了什么"的唯一时间线。
+// payload 一个字节都不动 —— 它是 T-55 聚合器的对外契约。
+func TestIssueEventNoteRecordsAdaptedConfirm(t *testing.T) {
+	f := newStockFixture(t)
+	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 10)
+	f.syncStock(t, f.part.ID)
+
+	due := time.Now().AddDate(0, 0, 7)
+	_, err := f.repo.IssueParts(f.ctx, f.issueWrite(
+		biz.IssueLine{LineNo: 1, PartID: f.part.ID, LocationID: f.柜.ID, Qty: 1,
+			SubstituteForPartID: 999, ConfirmAdapted: true, Note: "加装转接件"},
+		biz.IssueLine{LineNo: 2, PartID: f.part.ID, LocationID: f.柜.ID, Qty: 1,
+			SubstituteForPartID: 999, ReplaceBackDueAt: &due},
+	))
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	events, _, err := f.repo.ListStockMovements(f.ctx, biz.MovementQuery{
+		Page: biz.Page{Page: 1, PageSize: 10}, SourceNo: f.order.OrderNo,
+	})
+	if err != nil || len(events) != 2 {
+		t.Fatalf("流水 = %d 条 (err=%v), want 2", len(events), err)
+	}
+	var confirmed, plain mechops.WorkOrderEvent
+	for _, mv := range events {
+		var ev mechops.WorkOrderEvent
+		if err := f.db.Where("id = ?", *mv.WorkOrderEventID).First(&ev).Error; err != nil {
+			t.Fatalf("read event: %v", err)
+		}
+		// 用 payload 里的数量区分两行（第 1 行是确认过的那条）。
+		if mv.QtyAfter == 4 {
+			confirmed = ev
+		} else {
+			plain = ev
+		}
+	}
+	if !strings.Contains(confirmed.Note, "需改造") || !strings.Contains(confirmed.Note, "确认") {
+		t.Fatalf("确认过的那一行事件 Note = %q, want 含「需改造」+「确认」"+
+			"（R-36-5「工单内须留改造记录」）", confirmed.Note)
+	}
+	if !strings.Contains(confirmed.Note, "张三") {
+		t.Fatalf("事件 Note = %q, want 含确认人姓名（谁点的头要能追）", confirmed.Note)
+	}
+	if !strings.Contains(confirmed.Note, "加装转接件") {
+		t.Fatalf("事件 Note = %q, want 保留行备注（两件事都要在）", confirmed.Note)
+	}
+	if strings.Contains(plain.Note, "确认") {
+		t.Fatalf("没确认的那一行不该出现「确认」：%q（写错行比不写更糟）", plain.Note)
+	}
+	// payload 形状不变：加了字段就会让 T-55 的聚合器炸或静默漏算。
+	if strings.Contains(confirmed.PayloadJSON, "confirm") {
+		t.Fatalf("payload 被加了字段：%s（它是 T-55 的对外契约）", confirmed.PayloadJSON)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// D-5：水位投影 fail-closed（主数据被物理删除时不许兜成"启用"）
+// ---------------------------------------------------------------------------
+
+// TestLevelProjectionFailsClosedWhenPartIsGone：主数据被**物理**删除后，
+// LEFT JOIN 不上、所有列都是 NULL —— 此时 `COALESCE(p.enabled, 1)` 会把一件
+// 不存在的备件投影成"启用在用"（406fdccd 把绑定/替代投影改成 fail-closed，
+// 这里是同一模式的残留）。
+//
+// 水位行本身**仍然返回**：它携带的数量是真实存在的实物账，藏起来只会造出
+// 无法解释的账实差异。三个标志分开说三件事：删除 / 停用 / 停产。
+func TestLevelProjectionFailsClosedWhenPartIsGone(t *testing.T) {
+	f := newStockFixture(t)
+	level := f.addLevel(t, f.part.ID, f.柜.ID, 3, 0, 10)
+
+	// 物理删除（不是软删）：软删时 LEFT JOIN 仍能 join 上，走的是 part_deleted=true。
+	if err := f.db.Exec(`DELETE FROM mechops_spare_parts WHERE id = ?`, f.part.ID).Error; err != nil {
+		t.Fatalf("hard delete part: %v", err)
+	}
+
+	rows, total, err := f.repo.ListLevels(f.ctx, biz.LevelQuery{
+		Page: biz.Page{Page: 1, PageSize: 10}, PartID: f.part.ID,
+	})
+	if err != nil {
+		t.Fatalf("list levels: %v", err)
+	}
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("水位 = %d 行, want 1（数量是真实账，不能因为主数据没了就消失）", total)
+	}
+	row := rows[0]
+	if row.ID != level.ID {
+		t.Fatalf("水位 id = %d, want %d", row.ID, level.ID)
+	}
+	if row.PartEnabled {
+		t.Fatal("主数据已被删除却投影成 part_enabled=true（fail-open）")
+	}
+	if !row.PartDeleted {
+		t.Fatal("part_deleted = false：前端没法区分「备件还在、只是停用」与「备件已经没了」")
+	}
+	if row.Qty != 3 {
+		t.Fatalf("qty = %d, want 3（数量必须照实给）", row.Qty)
+	}
+
+	// 软删是另一条：能 join 上，但 delete_marker 非 0 也要判死。
+	if err := f.db.Model(&mechops.SparePart{}).Where("id = ?", f.part.ID).
+		Update("delete_marker", time.Now().UnixMilli()).Error; err != nil {
+		t.Fatalf("soft delete marker: %v", err)
+	}
+	soft, _, err := f.repo.ListLevels(f.ctx, biz.LevelQuery{
+		Page: biz.Page{Page: 1, PageSize: 10}, PartID: f.part.ID,
+	})
+	if err != nil || len(soft) != 1 {
+		t.Fatalf("软删后水位 = %d 行 (err=%v)", len(soft), err)
+	}
+	if !soft[0].PartDeleted {
+		t.Fatal("软删的备件 part_deleted = false（delete_marker 没被算进去）")
 	}
 }
