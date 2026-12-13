@@ -90,8 +90,15 @@ func TestSubmitReviewOnClosedOrderSucceeds(t *testing.T) {
 	if got := ReviewTimingOf(out); got != ReviewTimingLate {
 		t.Fatalf("review_timing = %q, want late（关单 30h 后才补）", got)
 	}
-	if got := ReviewLateMinutes(out); got != 6*60 {
-		t.Fatalf("late_minutes = %d, want 360（30h - 24h）", got)
+	// 逾期分钟数**向上取整**（ReviewLateMinutes 的 `(d+分钟-1)/分钟`），而
+	// reviewed_at 是 SubmitReview 内部取的 time.Now()，比夹具里的 closed 晚
+	// 几百微秒 —— 6h + 零点几毫秒 取整就是 361，不是 360。
+	//
+	// 这条断言原先写死 360，只在 Windows 上绿：那里的时钟粒度是 0.5–15ms，
+	// 两次 time.Now() 会落进同一格，d 恰好是 6h。Linux 的纳秒时钟一跑就 361。
+	// 所以这里锁的是"约 6 小时"，不是"恰好 360 分钟"。
+	if got := ReviewLateMinutes(out); got < 360 || got > 361 {
+		t.Fatalf("late_minutes = %d, want 360 或 361（30h - 24h，向上取整）", got)
 	}
 	// 事件：类型仍是 note（不扩闭集），文案能区分"首次"。
 	if len(h.orders.events) != 1 {
