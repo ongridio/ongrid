@@ -209,28 +209,40 @@ func (s *Service) DeleteFaultBinding(ctx context.Context, sc Scope, partID, bind
 // 已停用 / 已停产的备件**照常列出**：R-36-1 说的是"不再出现在故障推荐里"
 // （那是 ListBindingsByFault 的过滤），而这一屏是用来维护绑定的，把行藏起来
 // 等于让人无法清理一条指向停用件的绑定。
+//
+// 主数据**已软删**的备件同样列出来（QA 验证发现的缺口）：先 GetPart 再列会让
+// `GET /spare-parts/{id}/bindings` 直接 404，而 store 层的注释承诺的是"让维护
+// 的人看得见、删得掉"—— 孤儿绑定否则既看不见也删不掉，只能改库。
+// 判定顺序是"先列、空才回查主数据"：常见路径仍然只有一次查询。
 func (s *Service) ListBindings(ctx context.Context, sc Scope, partID uint64) ([]BindingRow, error) {
 	if err := s.requireSpareMaster(); err != nil {
 		return nil, err
 	}
-	if _, err := s.dep.SpareMaster.GetPart(ctx, partID); err != nil {
-		return nil, err
+	if partID == 0 {
+		return nil, invalid("spare part id is required")
 	}
 	rows, err := s.dep.SpareMaster.ListBindings(ctx, partID)
 	if err != nil {
 		return nil, err
 	}
-	if rows == nil {
-		rows = []BindingRow{}
+	if len(rows) == 0 {
+		// 没有绑定：要么这件备件真的没有绑定（200 + 空），要么 id 根本不存在
+		// （404）。用一次点查把两者分开 —— 给一个不存在的 id 回空列表，会让
+		// 前端以为"这件备件存在但没配绑定"。
+		if _, perr := s.dep.SpareMaster.GetPart(ctx, partID); perr != nil {
+			return nil, perr
+		}
+		return []BindingRow{}, nil
 	}
 	return rows, nil
 }
 
 // ListBindingsByFault 是工单详情的推荐清单（按故障码反查该换哪些件）。
 //
-// **停用/停产的备件在这里被过滤掉**（R-36-1）：这条路径的唯一用途是"推荐",
-// 而推荐一个不再有效的主数据等于引导现场去领一件已经下线的件。行仍在绑定表里
-// （列表页照常可见），只是不推荐。
+// **停用 / 停产 / 已软删的备件在这里被过滤掉**（R-36-1 + R-8 的三态语义）：
+// 这条路径的唯一用途是"推荐"，而推荐一个不再有效的主数据等于引导现场去领一件
+// 已经下线（甚至按 id 已指认不到）的件。行仍在绑定表里（列表页照常可见），
+// 只是不推荐。
 func (s *Service) ListBindingsByFault(ctx context.Context, sc Scope, q FaultQuery) ([]BindingRow, error) {
 	if err := s.requireSpareMaster(); err != nil {
 		return nil, err
@@ -248,7 +260,10 @@ func (s *Service) ListBindingsByFault(ctx context.Context, sc Scope, q FaultQuer
 	}
 	out := make([]BindingRow, 0, len(rows))
 	for _, row := range rows {
-		if !row.PartEnabled || row.PartDiscontinued {
+		// 三个条件缺一不可：软删 = "不可再被引用"，停用 = "不再是有效主数据"，
+		// 停产 = "不再采购"。三者都不该进推荐，但**只有软删**会让 GetPart 404
+		// —— 另两个仍可被领用（R-36-1"仍可被领用"）。
+		if row.PartDeleted || !row.PartEnabled || row.PartDiscontinued {
 			continue
 		}
 		out = append(out, row)
@@ -461,6 +476,9 @@ func (s *Service) DeleteSubstitute(ctx context.Context, sc Scope, partID, subID 
 //
 // direction 缺省 = out（"这件备件能由谁顶"），因为这是 alternatives 与工单详情
 // 都在用的方向；in 是维护视角的补充（"这件备件能顶哪些件"）。
+//
+// 主数据已软删的备件同样能列出它的关系（与 ListBindings 同一理由：孤儿关系
+// 必须看得见才删得掉，QA 验证发现的缺口）。判定顺序同样是"先列、空才回查"。
 func (s *Service) ListSubstitutes(ctx context.Context, sc Scope, partID uint64, direction string) ([]SubstituteRow, error) {
 	if err := s.requireSpareMaster(); err != nil {
 		return nil, err
@@ -473,15 +491,18 @@ func (s *Service) ListSubstitutes(ctx context.Context, sc Scope, partID uint64, 
 		return nil, invalid("direction %q 不在闭集里（%s / %s）：out = 这件备件能由谁顶，in = 这件备件能顶哪些件",
 			direction, DirectionOut, DirectionIn)
 	}
-	if _, err := s.dep.SpareMaster.GetPart(ctx, partID); err != nil {
-		return nil, err
+	if partID == 0 {
+		return nil, invalid("spare part id is required")
 	}
 	rows, err := s.dep.SpareMaster.ListSubstitutes(ctx, partID, direction)
 	if err != nil {
 		return nil, err
 	}
-	if rows == nil {
-		rows = []SubstituteRow{}
+	if len(rows) == 0 {
+		if _, perr := s.dep.SpareMaster.GetPart(ctx, partID); perr != nil {
+			return nil, perr
+		}
+		return []SubstituteRow{}, nil
 	}
 	return rows, nil
 }
@@ -561,7 +582,20 @@ func (s *Service) ListAlternatives(ctx context.Context, sc Scope, partID, locati
 		return view, nil
 	}
 	enoughAny := false
+	skippedDeleted := 0
 	for _, sub := range subs {
+		// 已**软删**的替代件必须排除（QA 验证发现的缺口）：它的 id 在 GetPart
+		// 上是 404、在领用侧无法指认，推荐它等于把现场送到一个必然报错的路径上。
+		//
+		// 反过来，**停用 / 停产**的替代件**照常推荐** —— 这是刻意的，与绑定推荐
+		// 的处理相反：R-36-1 说的是"不再进补货建议与故障推荐"（这两条都指向
+		// "将来要买什么"），而替代推荐的唯一问题是"这个柜里还有什么能用"。
+		// 停用/停产的件**仍可被领用（消耗存量）**是 R-36-1 的验收原文，把它从
+		// 缺件方案里剔除，会让"库里明明有 5 个能顶的件"变成"无可用替代"。
+		if sub.AltDeleted {
+			skippedDeleted++
+			continue
+		}
 		row := AlternativeRow{
 			AltPartID:     sub.AltPartID,
 			AltPartCode:   sub.AltPartCode,
@@ -598,6 +632,15 @@ func (s *Service) ListAlternatives(ctx context.Context, sc Scope, partID, locati
 	sortAlternatives(view.Groups.Full)
 	sortAlternatives(view.Groups.Adapted)
 	sortAlternatives(view.Groups.Emergency)
+	visible := len(view.Groups.Full) + len(view.Groups.Adapted) + len(view.Groups.Emergency)
+	if visible == 0 && skippedDeleted > 0 {
+		// 登记的替代关系全都指向已软删的备件：这与"没有登记任何替代"是两件事，
+		// 必须分开说 —— 否则运维会去新建一条本来就存在的登记。
+		view.Message = fmt.Sprintf("无可用替代：%s 在该库位只有 %d 个（需要 %d 个）；"+
+			"已登记的 %d 条替代关系指向的备件都已被删除，请先清理这些关系或重新登记（GET /v1/mechops/spare-parts/%d/substitutes）",
+			part.PartCode, view.QtyAtLocation, needQty, skippedDeleted, part.ID)
+		return view, nil
+	}
 	if enoughAny {
 		view.Message = fmt.Sprintf("%s 在该库位只有 %d 个（需要 %d 个）；"+
 			"下方按「完全兼容 → 需改造 → 仅应急」列出可用替代，请优先选同一分组里靠前的那几个",

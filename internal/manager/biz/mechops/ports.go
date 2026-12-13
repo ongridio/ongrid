@@ -1739,9 +1739,15 @@ type FaultQuery struct {
 
 // BindingRow 是一条故障绑定的读投影（含备件的展示列与三层状态）。
 //
-// 为什么要带上备件的 enabled / discontinued：R-36-1 的验收原文是"停用/停产的
-// 备件不再出现在故障推荐里"。过滤在 biz 做（一处），但前端要能解释"为什么这条
-// 备件没推荐出来"，所以这两个标志必须能读出来。
+// 为什么要带上备件的 enabled / discontinued / deleted：R-36-1 的验收原文是
+// "停用/停产的备件不再出现在故障推荐里"，而**软删**是第三种状态（"不可再被
+// 引用"）。过滤在 biz 做（一处），但前端要能解释"为什么这条备件没推荐出来"，
+// 所以三个标志必须都能读出来。
+//
+// PartDeleted 是 QA 验证发现的缺口补上的：投影里的 enabled / discontinued 来自
+// LEFT JOIN 的备件行，而软删的行**仍然 join 得上**（SELECT 不过滤 delete_marker，
+// 为了让维护视图看见孤儿绑定），于是不额外取这个标志时，一件已软删的备件在
+// 投影里长得和"完全在用"一模一样。
 type BindingRow struct {
 	ID               uint64    `json:"id"`
 	SparePartID      uint64    `json:"spare_part_id"`
@@ -1750,6 +1756,7 @@ type BindingRow struct {
 	Unit             string    `json:"unit"`
 	PartEnabled      bool      `json:"part_enabled"`
 	PartDiscontinued bool      `json:"part_discontinued"`
+	PartDeleted      bool      `json:"part_deleted"`
 	ResourceType     string    `json:"resource_type"`
 	Subtype          string    `json:"subtype"`
 	FaultCode        string    `json:"fault_code"`
@@ -1763,6 +1770,8 @@ type BindingRow struct {
 //
 // PartID/AltPartID 是**边的两端**（不是"这件备件"）：DirectionIn 查询时
 // 给定件出现在 AltPartID 上，所以读方不能假设 PartID == 请求的那件备件。
+//
+// AltDeleted 与 BindingRow.PartDeleted 同一理由（QA 验证发现的缺口）。
 type SubstituteRow struct {
 	ID              uint64    `json:"id"`
 	PartID          uint64    `json:"part_id"`
@@ -1772,6 +1781,7 @@ type SubstituteRow struct {
 	AltPartUnit     string    `json:"alt_part_unit"`
 	AltEnabled      bool      `json:"alt_enabled"`
 	AltDiscontinued bool      `json:"alt_discontinued"`
+	AltDeleted      bool      `json:"alt_deleted"`
 	Compatibility   string    `json:"compatibility"`
 	Remark          string    `json:"remark"`
 	CreatedBy       uint64    `json:"created_by"`

@@ -419,10 +419,16 @@ func (r *Repo) DeleteBinding(ctx context.Context, partID, bindingID uint64) erro
 // 备件主数据**不做 delete_marker 过滤**：软删的备件若还留着绑定，读出来的是
 // "一条指向已下线备件的绑定"，让维护的人看得见、删得掉；过滤掉它只会留下一条
 // 谁都看不见的孤儿行。
+//
+// 代价是必须**额外取一个 part_deleted**（QA 验证发现的缺口）：软删的行照样
+// join 得上、enabled 照样是 1，于是"已软删"与"完全在用"在投影里长得一模一样，
+// 推荐侧就会推一件按 id 指认会 404 的备件。`p.id IS NULL` 也算 deleted ——
+// 主数据被物理删除时同样"不可再被引用"，而那种行 join 不上、所有列都是 NULL。
 const bindingSelect = "b.id AS id, b.spare_part_id AS spare_part_id, " +
 	"COALESCE(p.part_code, '') AS part_code, COALESCE(p.name, '') AS part_name, " +
 	"COALESCE(p.unit, '') AS unit, COALESCE(p.enabled, 1) AS part_enabled, " +
 	"(p.discontinued_at IS NOT NULL) AS part_discontinued, " +
+	"(p.id IS NULL OR COALESCE(p.delete_marker, 0) <> 0) AS part_deleted, " +
 	"b.resource_type AS resource_type, b.subtype AS subtype, b.fault_code AS fault_code, " +
 	"b.qty_per_repair AS qty_per_repair, b.note AS note, b.created_by AS created_by, " +
 	"b.created_at AS created_at"
@@ -547,10 +553,15 @@ func (r *Repo) DeleteSubstitute(ctx context.Context, partID, subID uint64) error
 }
 
 // substituteSelect 是替代关系的读投影（JOIN 备件主数据取替代件的展示列）。
+//
+// alt_deleted 与 bindingSelect 的 part_deleted 同一理由：主数据不做 delete_marker
+// 过滤（维护视图要看见孤儿关系），所以"已软删"必须单独取出来，否则替代推荐会
+// 推一个按 id 已经无法指认的备件。`a.id IS NULL` 同样算 deleted。
 const substituteSelect = "s.id AS id, s.part_id AS part_id, s.alt_part_id AS alt_part_id, " +
 	"COALESCE(a.part_code, '') AS alt_part_code, COALESCE(a.name, '') AS alt_part_name, " +
 	"COALESCE(a.unit, '') AS alt_part_unit, COALESCE(a.enabled, 1) AS alt_enabled, " +
 	"(a.discontinued_at IS NOT NULL) AS alt_discontinued, " +
+	"(a.id IS NULL OR COALESCE(a.delete_marker, 0) <> 0) AS alt_deleted, " +
 	"s.compatibility AS compatibility, s.remark AS remark, " +
 	"s.created_by AS created_by, s.created_at AS created_at"
 

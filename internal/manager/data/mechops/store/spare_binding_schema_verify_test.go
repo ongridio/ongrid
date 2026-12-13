@@ -599,3 +599,83 @@ func TestListBindingsSoftDeleteIsInvisible(t *testing.T) {
 		t.Fatalf("软删后同四元组必须能重建：%v", err)
 	}
 }
+
+// TestProjectionExposesSoftDeletedFlag 覆盖 QA 验证发现的缺口在**存储层**的落点：
+// 读投影必须把"主数据已软删"取出来，否则一件已删的备件在投影里长得和"完全
+// 在用"一模一样（enabled 照样是 1、discontinued_at 照样是 NULL）。
+//
+// 为什么只能在真库证：这个标志是一条 SQL 表达式
+// （`p.id IS NULL OR COALESCE(p.delete_marker,0) <> 0`），fake 里没有 SQL。
+func TestProjectionExposesSoftDeletedFlag(t *testing.T) {
+	f := newSpareFixture(t)
+	repo, ctx := f.repo, f.ctx
+	alt := &mechops.SparePart{PartCode: "SP-0008", Name: "备用电源", Unit: "个", Enabled: true}
+	if err := repo.CreatePart(ctx, alt); err != nil {
+		t.Fatalf("seed alt: %v", err)
+	}
+	if err := repo.CreateBinding(ctx, &mechops.SpareFaultBinding{
+		SparePartID: f.part.ID, ResourceType: "camera", Subtype: "dome",
+		FaultCode: "camera_offline", QtyPerRepair: 2,
+	}); err != nil {
+		t.Fatalf("seed binding: %v", err)
+	}
+	if err := repo.CreateSubstitute(ctx, &mechops.SpareSubstitute{
+		PartID: f.part.ID, AltPartID: alt.ID,
+		Compatibility: mechops.CompatibilityFull, Remark: "可直接装",
+	}); err != nil {
+		t.Fatalf("seed substitute: %v", err)
+	}
+
+	// 软删之前：三个状态位都是"在用"。
+	rows, err := repo.ListBindingsByFault(ctx, biz.FaultQuery{
+		ResourceType: "camera", Subtype: "dome", FaultCode: "camera_offline",
+	})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListBindingsByFault = %d 行 err=%v, want 1", len(rows), err)
+	}
+	if rows[0].PartDeleted {
+		t.Fatal("没软删时 part_deleted 必须为 false")
+	}
+
+	// 软删主数据之后：part_deleted 必须翻成 true（其余两列不变 —— 这正是
+	// "已删"与"在用"在旧投影里分不开的原因）。
+	if err := f.db.Delete(&mechops.SparePart{}, f.part.ID).Error; err != nil {
+		t.Fatalf("soft delete part: %v", err)
+	}
+	rows, err = repo.ListBindingsByFault(ctx, biz.FaultQuery{
+		ResourceType: "camera", Subtype: "dome", FaultCode: "camera_offline",
+	})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("store 不做过滤（过滤在 biz），ListBindingsByFault = %d 行 err=%v", len(rows), err)
+	}
+	if !rows[0].PartDeleted {
+		t.Fatalf("软删后 part_deleted 必须为 true：%+v", rows[0])
+	}
+	if !rows[0].PartEnabled || rows[0].PartDiscontinued {
+		t.Fatalf("软删后另两列不该变（enabled=%v discontinued=%v）—— 这正是必须单独取 part_deleted 的理由",
+			rows[0].PartEnabled, rows[0].PartDiscontinued)
+	}
+
+	// 替代投影同理（这里是 alt 端）。
+	subs, err := repo.ListSubstitutes(ctx, f.part.ID, biz.DirectionOut)
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("ListSubstitutes = %d 行 err=%v", len(subs), err)
+	}
+	if subs[0].AltDeleted {
+		t.Fatal("没软删替代件时 alt_deleted 必须为 false")
+	}
+	if err := f.db.Delete(&mechops.SparePart{}, alt.ID).Error; err != nil {
+		t.Fatalf("soft delete alt: %v", err)
+	}
+	subs, err = repo.ListSubstitutes(ctx, f.part.ID, biz.DirectionOut)
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("ListSubstitutes = %d 行 err=%v", len(subs), err)
+	}
+	if !subs[0].AltDeleted {
+		t.Fatalf("软删替代件后 alt_deleted 必须为 true：%+v", subs[0])
+	}
+	// 而且维护视图仍能列出这个已软删备件的关系（孤儿关系要能清理）。
+	if rows, err := repo.ListBindings(ctx, f.part.ID); err != nil || len(rows) != 1 {
+		t.Fatalf("ListBindings(已软删主数据) = %d 行 err=%v, want 1", len(rows), err)
+	}
+}

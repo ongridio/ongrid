@@ -43,6 +43,8 @@ type spareMasterFake struct {
 	// openOrders 是 partID → 在途单数。
 	openOrders map[uint64]int
 	bindingsN  map[uint64]int
+	// deleted 模拟软删：GetPart/GetPartByCode 当 404，读投影带 PartDeleted。
+	deleted map[uint64]bool
 
 	createCalls      int
 	discontinueCalls int
@@ -61,6 +63,7 @@ func newSpareMasterFake() *spareMasterFake {
 		stock:      map[uint64]int{},
 		openOrders: map[uint64]int{},
 		bindingsN:  map[uint64]int{},
+		deleted:    map[uint64]bool{},
 		nextID:     100,
 	}
 }
@@ -82,7 +85,7 @@ func (f *spareMasterFake) addLocation(id uint64, section string) *mechops.StockL
 }
 
 func (f *spareMasterFake) GetPart(_ context.Context, id uint64) (*mechops.SparePart, error) {
-	if p, ok := f.parts[id]; ok {
+	if p, ok := f.parts[id]; ok && !f.deleted[id] {
 		return p, nil
 	}
 	return nil, notFound("spare part")
@@ -229,6 +232,7 @@ func (f *spareMasterFake) bindingRow(b *mechops.SpareFaultBinding) BindingRow {
 		row.PartCode, row.PartName, row.Unit = p.PartCode, p.Name, p.Unit
 		row.PartEnabled = p.Enabled
 		row.PartDiscontinued = p.DiscontinuedAt != nil
+		row.PartDeleted = f.deleted[b.SparePartID]
 	}
 	return row
 }
@@ -290,6 +294,7 @@ func (f *spareMasterFake) ListSubstitutes(_ context.Context, partID uint64, dire
 			row.AltPartCode, row.AltPartName, row.AltPartUnit = p.PartCode, p.Name, p.Unit
 			row.AltEnabled = p.Enabled
 			row.AltDiscontinued = p.DiscontinuedAt != nil
+			row.AltDeleted = f.deleted[s.AltPartID]
 		}
 		out = append(out, row)
 	}
@@ -890,6 +895,110 @@ func TestSparePartStockIsNotWritable(t *testing.T) {
 	}
 	if master.updateCalls != 1 {
 		t.Fatalf("updateCalls = %d, want 1", master.updateCalls)
+	}
+}
+
+// TestSoftDeletedPartsNeverRecommended 覆盖 QA 验证发现的两处缺口（R-8 的
+// 第三态"软删 = 不可再被引用"）：
+//
+//	① 已软删备件的绑定**不进**故障推荐（它的 id 在领用侧已经指认不到）
+//	② 已软删备件的绑定/替代关系**仍能被维护视图列出**（否则孤儿关系只能改库）
+//	③ 已软删的替代件**不进**替代推荐；但**停用/停产**的替代件照常推荐
+//	   —— 后者仍可被领用，剔掉会让"库里有 5 个能顶的件"变成"无可用替代"
+func TestSoftDeletedPartsNeverRecommended(t *testing.T) {
+	master := newSpareMasterFake()
+	gone := master.addPart(&mechops.SparePart{PartCode: "SP-900", Name: "已删除件", Unit: "个", Enabled: true})
+	live := master.addPart(&mechops.SparePart{PartCode: "SP-901", Name: "在用件", Unit: "个", Enabled: true})
+	off := master.addPart(&mechops.SparePart{PartCode: "SP-902", Name: "停用替代件", Unit: "个", Enabled: false})
+	goneAlt := master.addPart(&mechops.SparePart{PartCode: "SP-903", Name: "已删除替代件", Unit: "个", Enabled: true})
+	loc := master.addLocation(5, "S01")
+	master.qtyAt[loc.ID] = map[uint64]int{live.ID: 0, off.ID: 3, goneAlt.ID: 4}
+	types, rules := seedCatalogFake()
+	svc := newSpareMasterService(master, types, rules)
+
+	for _, p := range []*mechops.SparePart{gone, live} {
+		if _, err := svc.CreateFaultBinding(context.Background(), Scope{UserID: 1}, p.ID, &BindingInput{
+			ResourceType: "camera", FaultCode: "camera_offline", QtyPerRepair: 1,
+		}); err != nil {
+			t.Fatalf("seed binding: %v", err)
+		}
+	}
+	// 软删"已删除件"（绑定与替代关系都还留着）。
+	master.deleted[gone.ID] = true
+	master.deleted[goneAlt.ID] = true
+
+	// ① 推荐里只剩在用件。
+	rows, err := svc.ListBindingsByFault(context.Background(), Scope{UserID: 1}, FaultQuery{
+		ResourceType: "camera", FaultCode: "camera_offline",
+	})
+	if err != nil {
+		t.Fatalf("list by fault: %v", err)
+	}
+	if len(rows) != 1 || rows[0].SparePartID != live.ID {
+		t.Fatalf("推荐 = %+v, want 只含在用件（软删件必须被过滤）", rows)
+	}
+
+	// ② 维护视图仍列得出孤儿绑定（否则那条绑定永远删不掉）。
+	orphan, err := svc.ListBindings(context.Background(), Scope{UserID: 1}, gone.ID)
+	if err != nil {
+		t.Fatalf("软删件的绑定必须仍能列出（孤儿关系要能清理），got %v", err)
+	}
+	if len(orphan) != 1 || !orphan[0].PartDeleted {
+		t.Fatalf("孤儿绑定 = %+v, want 1 行且 part_deleted=true", orphan)
+	}
+	// 但一个**根本不存在**的 id 仍然 404（空列表 + 404 必须能区分）。
+	if _, err := svc.ListBindings(context.Background(), Scope{UserID: 1}, 999999); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("不存在的备件必须 404，got %v", err)
+	}
+
+	// ③ 替代推荐：软删的替代件被剔除，停用的照常给出。
+	if err := master.CreateSubstitute(context.Background(), &mechops.SpareSubstitute{
+		PartID: live.ID, AltPartID: off.ID, Compatibility: mechops.CompatibilityFull, Remark: "停用但库里有",
+	}); err != nil {
+		t.Fatalf("seed substitute: %v", err)
+	}
+	if err := master.CreateSubstitute(context.Background(), &mechops.SpareSubstitute{
+		PartID: live.ID, AltPartID: goneAlt.ID, Compatibility: mechops.CompatibilityFull, Remark: "已删件",
+	}); err != nil {
+		t.Fatalf("seed substitute: %v", err)
+	}
+	view, err := svc.ListAlternatives(context.Background(), Scope{UserID: 1}, live.ID, loc.ID, 1)
+	if err != nil {
+		t.Fatalf("alternatives: %v", err)
+	}
+	if len(view.Groups.Full) != 1 {
+		t.Fatalf("full 组 = %+v, want 只含停用的那一个（软删的要被剔除）", view.Groups.Full)
+	}
+	if view.Groups.Full[0].AltPartID != off.ID || !view.Groups.Full[0].Enough {
+		t.Fatalf("停用替代件必须照常推荐且 Enough=true：%+v", view.Groups.Full[0])
+	}
+}
+
+// TestAlternativesAllDeletedSubstitutesAreExplicit 是"登记的替代关系全都指向已
+// 软删备件"时的措辞：它不能与"根本没登记过替代"用同一句话，否则运维会去新建
+// 一条本来就存在的登记。
+func TestAlternativesAllDeletedSubstitutesAreExplicit(t *testing.T) {
+	master := newSpareMasterFake()
+	part := master.addPart(&mechops.SparePart{PartCode: "SP-800", Name: "目标件", Unit: "个", Enabled: true})
+	gone := master.addPart(&mechops.SparePart{PartCode: "SP-801", Name: "已删替代件", Unit: "个", Enabled: true})
+	loc := master.addLocation(5, "S01")
+	master.deleted[gone.ID] = true
+	if err := master.CreateSubstitute(context.Background(), &mechops.SpareSubstitute{
+		PartID: part.ID, AltPartID: gone.ID, Compatibility: mechops.CompatibilityFull, Remark: "已失效",
+	}); err != nil {
+		t.Fatalf("seed substitute: %v", err)
+	}
+	types, rules := seedCatalogFake()
+	svc := newSpareMasterService(master, types, rules)
+	view, err := svc.ListAlternatives(context.Background(), Scope{UserID: 1}, part.ID, loc.ID, 1)
+	if err != nil {
+		t.Fatalf("alternatives: %v", err)
+	}
+	if len(view.Groups.Full)+len(view.Groups.Adapted)+len(view.Groups.Emergency) != 0 {
+		t.Fatalf("软删的替代件不该出现在推荐里：%+v", view.Groups)
+	}
+	if !strings.Contains(view.Message, "都已被删除") || !strings.Contains(view.Message, "清理") {
+		t.Fatalf("文案必须区分「替代件已删除」与「没有登记替代」：%q", view.Message)
 	}
 }
 
