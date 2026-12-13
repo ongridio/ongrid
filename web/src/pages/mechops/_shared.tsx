@@ -316,6 +316,47 @@ export function InTableEmpty({
   );
 }
 
+/**
+ * InCardEmpty keeps the "already inside a Card" state without nesting a second
+ * card inside it.
+ *
+ * `PageEmpty` renders `EmptyStateCard` (its own border + surface). Putting that
+ * inside an existing `Card` produces a card-in-card: two borders, two surfaces,
+ * and the inner one silently re-centres content that the outer card already
+ * frames. The design language is explicit about it — 独立列表用
+ * `EmptyStateCard`，已有容器内用 `EmptyState`. This is the in-container twin of
+ * `InTableEmpty` (which exists for table bodies).
+ */
+export function InCardEmpty({
+  title,
+  hint,
+  action,
+  reason = 'empty',
+  error,
+}: {
+  title?: string;
+  hint?: string;
+  action?: ReactNode;
+  reason?: EmptyReason;
+  error?: unknown;
+}) {
+  const { tr } = useI18n();
+  const meta = emptyReasonMeta[reason];
+  // Same refusal rule as PageEmpty: a deterministic 400 shows the server's own
+  // sentence and gets no retry entry (retrying cannot change the answer).
+  const refused = reason === 'error' && isInvalidArgument(error);
+  return (
+    <EmptyState
+      role={reason === 'error' ? 'alert' : undefined}
+      icon={meta.icon}
+      title={refused ? tr('请求被拒绝', 'Request rejected') : title ?? tr(...meta.title)}
+      hint={refused ? errorText(error) : hint ?? tr(...meta.hint)}
+      action={refused ? undefined : action}
+      className="flex min-h-40 flex-col items-center justify-center gap-2 px-2 py-4 text-center"
+    />
+  );
+}
+
 export function PageEmpty({
   title,
   hint,

@@ -1534,3 +1534,422 @@ export const instantiateFaTemplate = (code: string, body: {
   resource_ids?: number[];
 }) => request<InstantiateFaResult>('POST', `${base}/fa/templates/${code}/instantiate`, body);
 
+
+// ---------------------------------------------------------------------------
+// T-36 / T-37 / T-38 备件线：主数据、两级库存、补货与流水、盘点
+//
+// 三种「不是同义词」的状态标志贯穿这一整段，前端必须分开画：
+//   enabled=false        停用：不再是有效主数据（**仍可领用**，库存是真的）
+//   discontinued_at ≠ null 停产：不再采购（**仍可领用**，只是不再进货）
+//   part_deleted=true    主数据已被软删/物理删除（行还在，因为库存是真的）
+// 把三者合成一个「不可用」会造出「实物在柜子里、系统说这件件不存在」。
+// ---------------------------------------------------------------------------
+
+/** SparePartView 是 `/spare-parts` 的可读形态（三个库存数字同屏给出）。 */
+export type SparePartView = {
+  id: number;
+  part_code: string;
+  name: string;
+  vendor: string;
+  model: string;
+  unit: string;
+  enabled: boolean;
+  discontinued: boolean;
+  discontinued_at?: string;
+  /** 实时合计（事实源） */
+  stock: number;
+  /** 主数据列上的缓存值 */
+  stock_cached: number;
+  /** 两者之差：非 0 = 账已漂，该按明细重算 */
+  stock_mismatch: number;
+  low_stock_locations: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type DiscontinueImpact = {
+  part_id: number;
+  part_code: string;
+  name: string;
+  stock_total: number;
+  bindings: number;
+  open_orders: number;
+  open_orders_truncated: boolean;
+  applied: boolean;
+  already_discontinued: boolean;
+  discontinued_at?: string;
+  message: string;
+  note_field?: string;
+  actions?: ErrAction[];
+};
+
+/** ErrAction 是 400/409 里「下一步能做什么」的一条（后端统一形状）。 */
+export type ErrAction = { action: string; label: string; method: string; path: string };
+
+export type BindingRow = {
+  id: number;
+  spare_part_id: number;
+  part_code: string;
+  part_name: string;
+  unit: string;
+  part_enabled: boolean;
+  part_discontinued: boolean;
+  part_deleted: boolean;
+  resource_type: string;
+  subtype: string;
+  fault_code: string;
+  qty_per_repair: number;
+  note: string;
+  created_by: number;
+  created_at: string;
+};
+
+export type SubstituteRow = {
+  id: number;
+  part_id: number;
+  alt_part_id: number;
+  alt_part_code: string;
+  alt_part_name: string;
+  alt_part_unit: string;
+  alt_enabled: boolean;
+  alt_discontinued: boolean;
+  alt_deleted: boolean;
+  /** full / adapted / emergency */
+  compatibility: string;
+  remark: string;
+  created_by: number;
+  created_at: string;
+};
+
+export const listSpareParts = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<SparePartView>>('GET', `${base}/spare-parts${qs(p)}`);
+export const getSparePart = (id: number) => request<SparePartView>('GET', `${base}/spare-parts/${id}`);
+export const createSparePart = (body: {
+  part_code: string;
+  name: string;
+  unit: string;
+  vendor?: string;
+  model?: string;
+  enabled?: boolean;
+}) => request<SparePartView>('POST', `${base}/spare-parts`, body);
+/** updateSparePart PATCHes only the keys present (缺键 = 不动)。 */
+export const updateSparePart = (id: number, body: {
+  part_code?: string;
+  name?: string;
+  unit?: string;
+  vendor?: string;
+  model?: string;
+  enabled?: boolean;
+}) => request<SparePartView>('PATCH', `${base}/spare-parts/${id}`, body);
+/** discontinueSparePart：confirm=false 只算影响面（R-36-6 的预览）。 */
+export const discontinueSparePart = (id: number, body: { confirm: boolean; due_note?: string }) =>
+  request<DiscontinueImpact>('POST', `${base}/spare-parts/${id}/discontinue`, body);
+export const listSpareBindings = (id: number) =>
+  request<Page<BindingRow>>('GET', `${base}/spare-parts/${id}/bindings`);
+export const listSpareSubstitutes = (id: number) =>
+  request<Page<SubstituteRow>>('GET', `${base}/spare-parts/${id}/substitutes`);
+
+/** StockLocationRow 是库位（`parent_location_id` 由层级推导，不落库）。 */
+export type StockLocationRow = {
+  id: number;
+  location_code: string;
+  /** group / center / station / vehicle */
+  location_type: string;
+  section_code: string;
+  name: string;
+  site_id?: number;
+  enabled: boolean;
+  parent_location_id: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export const listStockLocations = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<StockLocationRow>>('GET', `${base}/stock-locations${qs(p)}`);
+export const createStockLocation = (body: {
+  location_code: string;
+  location_type: string;
+  section_code: string;
+  name?: string;
+  site_id?: number;
+  enabled?: boolean;
+}) => request<StockLocationRow>('POST', `${base}/stock-locations`, body);
+export const updateStockLocation = (id: number, body: {
+  location_code?: string;
+  location_type?: string;
+  section_code?: string;
+  name?: string;
+  site_id?: number;
+  enabled?: boolean;
+}) => request<StockLocationRow>('PATCH', `${base}/stock-locations/${id}`, body);
+
+/** StockLevelRow 是「备件 × 库位」的一条水位（`low` 是服务端派生值）。 */
+export type StockLevelRow = {
+  id: number;
+  part_id: number;
+  part_code: string;
+  part_name: string;
+  unit: string;
+  part_enabled: boolean;
+  discontinued: boolean;
+  /** 主数据已被软删（fail-closed：缺主数据时它一定是 true） */
+  part_deleted: boolean;
+  location_id: number;
+  location_code: string;
+  location_type: string;
+  section_code: string;
+  /** 库位是否仍启用（投影字段名是 location_enabled，不是 location_alive） */
+  location_enabled: boolean;
+  qty: number;
+  min_qty: number;
+  max_qty: number;
+  reorder_point: number;
+  /** full / low / empty */
+  kanban_state: string;
+  low: boolean;
+  updated_at: string;
+};
+
+export const listStockLevels = (p: Record<string, string | number | boolean | undefined> = {}) =>
+  request<Page<StockLevelRow>>('GET', `${base}/stock-levels${qs(p as Record<string, string | number | undefined>)}`);
+export const createStockLevel = (body: {
+  part_id: number;
+  location_id: number;
+  min_qty: number;
+  max_qty: number;
+  reorder_point?: number;
+  kanban_state?: string;
+}) => request<StockLevelRow>('POST', `${base}/stock-levels`, body);
+/**
+ * updateStockLevel PATCHes 下限/上限/看板态。
+ *
+ * **故意没有 qty**：数量只有三条路径能变（领用 / 补货 / 盘点），一条 PATCH
+ * 顺手改数量等于绕过它们的流水与审计 —— 服务端也会对 `qty` 直接 400。
+ */
+export const updateStockLevel = (id: number, body: {
+  min_qty?: number;
+  max_qty?: number;
+  reorder_point?: number;
+  kanban_state?: string;
+}) => request<StockLevelRow>('PATCH', `${base}/stock-levels/${id}`, body);
+
+/** ReplenishmentRow 是补货单（state=open 即「补货建议」）。 */
+export type ReplenishmentRow = {
+  id: number;
+  repl_code: string;
+  part_id: number;
+  part_code: string;
+  part_name: string;
+  unit: string;
+  part_discontinued: boolean;
+  from_location_id: number;
+  from_location_code: string;
+  to_location_id: number;
+  to_location_code: string;
+  requested_qty: number;
+  received_qty: number;
+  /** open / fulfilled / cancelled */
+  state: string;
+  /** kanban_scan / manual */
+  source: string;
+  note: string;
+  created_by: number;
+  created_at: string;
+  fulfilled_at?: string;
+};
+
+/** ScanEmptyResult 是空箱扫码的结果：`existing=true` = 命中既有需求（幂等）。 */
+export type ScanEmptyResult = ReplenishmentRow & { existing: boolean; message: string };
+
+export const listReplenishments = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<ReplenishmentRow>>('GET', `${base}/replenishments${qs(p)}`);
+export const getReplenishment = (id: number) => request<ReplenishmentRow>('GET', `${base}/replenishments/${id}`);
+/** scanEmptyLevel 是扫码空箱（幂等）：200 + 补货单，不动任何库存数字。 */
+export const scanEmptyLevel = (levelId: number) =>
+  request<ScanEmptyResult>('POST', `${base}/stock-levels/${levelId}/empty-scans`);
+/** createReplenishment 是人工调拨/入库登记（一次成交，双向同事务）。 */
+export const createReplenishment = (body: {
+  part_id: number;
+  to_location_id: number;
+  from_location_id?: number;
+  qty: number;
+  note?: string;
+}) => request<ReplenishmentRow>('POST', `${base}/replenishments`, body);
+export const receiveReplenishment = (id: number, body: { qty: number; note?: string }) =>
+  request<ReplenishmentRow>('POST', `${base}/replenishments/${id}/receipts`, body);
+
+/** StockMovementRow 是一条库存流水（append-only）。 */
+export type StockMovementRow = {
+  id: number;
+  part_id: number;
+  part_code: string;
+  part_name: string;
+  location_id: number;
+  location_code: string;
+  delta_qty: number;
+  qty_after: number;
+  /** issue / replenish_in / replenish_out / stocktake_adjust */
+  movement_type: string;
+  /** work_order / replenishment / stocktake */
+  source_type: string;
+  source_id: number;
+  source_no: string;
+  work_order_event_id?: number;
+  substitute_for_part_id?: number;
+  replace_back_due_at?: string;
+  replaced_back_at?: string;
+  actor_id?: number;
+  actor_name: string;
+  created_at: string;
+};
+
+export const listStockMovements = (p: Record<string, string | number | boolean | undefined> = {}) =>
+  request<Page<StockMovementRow>>('GET', `${base}/stock-movements${qs(p as Record<string, string | number | undefined>)}`);
+export const replaceBackMovement = (id: number, body: { replaced_back_at?: string; note?: string } = {}) =>
+  request<StockMovementRow>('POST', `${base}/stock-movements/${id}/replace-back`, body);
+
+// --- T-38 盘点 ---
+
+/** 差异原因的 6 类闭集（PRD §3.3；方向由数字算，不由用户填）。 */
+export type DiffReasonCode =
+  | 'issue_unlogged'
+  | 'logged_not_shipped'
+  | 'wrong_location'
+  | 'lost'
+  | 'damaged'
+  | 'legacy_mismatch';
+
+export type StocktakeRow = {
+  id: number;
+  take_code: string;
+  section_code: string;
+  scope_all: boolean;
+  /** draft / submitted */
+  state: string;
+  line_count: number;
+  counted_count: number;
+  unentered_count: number;
+  excluded_count: number;
+  created_by: number;
+  submitted_by?: number;
+  submitted_at?: string;
+  /** 非空 = 已被某张重开单取代（旧单的账面已过期，不该再挡领用） */
+  superseded_by?: number;
+  elapsed_span_seconds?: number;
+  created_at: string;
+};
+
+/** StocktakeDetail 在单头上加了相符率（分母口径随响应返回，页面照抄）。 */
+export type StocktakeDetail = StocktakeRow & {
+  rate: number;
+  rate_denominator_note: string;
+  diff_lines: number;
+};
+
+export type StocktakeItemRow = {
+  id: number;
+  stocktake_id: number;
+  part_id: number;
+  part_code: string;
+  part_name: string;
+  unit: string;
+  part_enabled: boolean;
+  part_discontinued: boolean;
+  part_deleted: boolean;
+  location_id: number;
+  location_code: string;
+  location_enabled: boolean;
+  location_deleted: boolean;
+  book_qty: number;
+  /** null = 没盘（**不是 0**：0 是「盘出来是 0」） */
+  actual_qty: number | null;
+  /** unentered / counted / excluded */
+  state: string;
+  diff_reason: string;
+  note: string;
+  diff_qty: number | null;
+  /** shortage / surplus / '' */
+  direction: string;
+  updated_at: string;
+};
+
+export type StocktakePreview = {
+  estimated_rows: number;
+  requires_double_confirm: boolean;
+  all_confirm_threshold: number;
+  scope_all: boolean;
+};
+
+export type StocktakeSummaryRow = {
+  stocktake_id: number;
+  take_code: string;
+  section_code: string;
+  submitted_at?: string;
+  created_by: number;
+  submitted_by?: number;
+  submitted_lines: number;
+  no_diff_lines: number;
+  surplus_lines: number;
+  surplus_qty: number;
+  shortage_lines: number;
+  shortage_qty: number;
+  rate: number;
+  elapsed_span_seconds?: number;
+};
+
+export const listStocktakes = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<StocktakeRow>>('GET', `${base}/stocktakes${qs(p)}`);
+/**
+ * previewStocktake 先回答「这个范围会生成多少行」。
+ *
+ * 逗号分隔的 id 列表是服务端的既定写法（`location_ids=1,2&part_ids=7`），
+ * 不能用重复参数。
+ */
+export const previewStocktake = (p: {
+  location_ids?: string;
+  part_ids?: string;
+  all?: boolean;
+  section_code?: string;
+}) => request<StocktakePreview>('GET', `${base}/stocktakes/preview${qs({
+  location_ids: p.location_ids,
+  part_ids: p.part_ids,
+  all: p.all === undefined ? undefined : String(p.all),
+  section_code: p.section_code,
+})}`);
+export const stocktakeSummary = (p: Record<string, string | undefined> = {}) =>
+  request<Page<StocktakeSummaryRow>>('GET', `${base}/stocktakes/summary${qs(p)}`);
+export const createStocktake = (body: {
+  scope: { location_ids?: number[]; part_ids?: number[]; all?: boolean };
+  section_code?: string;
+  confirm_all?: boolean;
+}) => request<StocktakeDetail>('POST', `${base}/stocktakes`, body);
+export const getStocktake = (id: number) => request<StocktakeDetail>('GET', `${base}/stocktakes/${id}`);
+// ⚠️ 这里**故意不提供** deleteStocktake / reopenStocktake（P12）。
+//
+// 它们是 409 `mechops.stocktake_book_changed` 的两个出口，而那两个出口的
+// method + path 由服务端在 `details.actions` 里给全（含已展开的真实单号）。
+// 客户端再造一份"自己拼 /stocktakes/${id}/reopen"的入口，就多了一处"哪个 id"
+// 的判断；它一旦与响应里的单号不一致（重开之后旧单被取代、用户点了另一张单），
+// 就会打到一张不相干的单上。要执行这两个动作，走页面里的 runServerAction。
+export const listStocktakeItems = (id: number, p: Record<string, string | number | undefined> = {}) =>
+  request<Page<StocktakeItemRow>>('GET', `${base}/stocktakes/${id}/items${qs(p)}`);
+export type StocktakeItemPatch = {
+  item_id: number;
+  actual_qty?: number;
+  diff_reason?: string;
+  note?: string;
+};
+export const patchStocktakeItems = (id: number, items: StocktakeItemPatch[]) =>
+  request<StocktakeDetail>('PATCH', `${base}/stocktakes/${id}/items`, { items });
+export const createStocktakeItem = (id: number, body: {
+  part_id: number;
+  location_id: number;
+  actual_qty: number;
+  diff_reason?: string;
+  note?: string;
+}) => request<StocktakeDetail>('POST', `${base}/stocktakes/${id}/items`, body);
+export const excludeStocktakeItem = (id: number, itemId: number) =>
+  request<StocktakeDetail>('POST', `${base}/stocktakes/${id}/items/${itemId}/exclude`);
+/** submitStocktake 是唯一会改库存的盘点端点（409 = 账面已变，整单拒绝）。 */
+export const submitStocktake = (id: number) =>
+  request<StocktakeDetail>('POST', `${base}/stocktakes/${id}/submit`);

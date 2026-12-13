@@ -57,6 +57,7 @@ const MeChOpsRuleTemplatesPage = lazy(() => import('@/pages/mechops/RuleTemplate
 const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
 const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
 const MeChOpsInspectionPage = lazy(() => import('@/pages/mechops/Inspection'));
+const MeChOpsSparePage = lazy(() => import('@/pages/mechops/Spare'));
 const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
 const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
 const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
@@ -215,6 +216,10 @@ export default function App() {
         <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
         {/* 巡检紧挨工单：工单是"坏了之后"，巡检是"没坏之前"。 */}
         <Route path="/mechops/inspection" element={<MeChOpsInspectionPage />} />
+        {/* 备件库存紧挨巡检：巡检与工单都在消耗备件，这一页是「消耗的是什么、
+           还剩多少」的落点。库存只能通过三条路径变（领用/补货/盘点），
+           所以三个 Tab 就是这三条路径的入口。 */}
+        <Route path="/mechops/spare" element={<MeChOpsSparePage />} />
         <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
         <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
         <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
