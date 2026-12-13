@@ -5,6 +5,7 @@ import { Button, Card, Chip, Input, Label, PageHeader, Select, Tabs, TabsContent
 import { useI18n } from '@/i18n/locale';
 import {
   createInspectionPlan,
+  createOrderFromInspectionRun,
   inspectionRunReport,
   listInspectionPlans,
   listInspectionRuns,
@@ -42,18 +43,34 @@ const planReasonLabel: Record<string, [string, string]> = {
   ],
 };
 
+// run state 的闭集是 5 值（model/mechops/inspection.go）：running 是唯一非终态，
+// completed / abnormal / failed / aborted 都是终态。这里**不能**写成
+// passed/failed 两态 —— abnormal 是"巡检做成了，而且发现了问题"，与"这次没做完"
+// 是相反的两件事，混成一个会让巡检失败率变成"设备坏得多不多"。
 const runStateLabel: Record<string, [string, string]> = {
   running: ['进行中', 'Running'],
-  passed: ['通过', 'Passed'],
-  failed: ['有异常', 'Failed'],
-  aborted: ['中止', 'Aborted'],
+  completed: ['已完成', 'Completed'],
+  abnormal: ['发现异常', 'Abnormal'],
+  failed: ['执行失败', 'Failed'],
+  aborted: ['已中止', 'Aborted'],
 };
 
+const runStateTone: Record<string, 'success' | 'danger' | 'warning' | 'info' | 'default'> = {
+  running: 'info',
+  completed: 'success',
+  // abnormal 用 warning 而不是 danger：它是巡检的正常产出，不是巡检自己出错。
+  abnormal: 'warning',
+  failed: 'danger',
+  aborted: 'default',
+};
+
+// 单项结论 5 值。dry_run 是"演练会说将要做什么"，failed 是"这一项没做成"。
 const checkResultLabel: Record<string, [string, string]> = {
   ok: ['正常', 'OK'],
   abnormal: ['异常', 'Abnormal'],
   skipped: ['跳过', 'Skipped'],
-  unknown: ['未知', 'Unknown'],
+  dry_run: ['演练', 'Dry run'],
+  failed: ['执行失败', 'Failed'],
 };
 
 const checkTypes: { value: string; label: [string, string] }[] = [
@@ -80,6 +97,8 @@ export default function MeChOpsInspection() {
   const { tr } = useI18n();
   const perm = useMechopsPermissions();
   const canWrite = hasObjAct(perm.view, 'mechops:inspection:write');
+  // 转单建的是**工单**，所以按 orders:write 判（与服务端路由守卫一致）。
+  const canWriteOrder = hasObjAct(perm.view, 'mechops:orders:write');
 
   const [tab, setTab] = useState('plans');
   const [plans, setPlans] = useState<InspectionPlan[]>([]);
@@ -435,7 +454,7 @@ export default function MeChOpsInspection() {
                       <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.run_code}</td>
                       <td className="whitespace-nowrap px-3 py-2 text-[11px] text-zinc-400">{r.plan_code || `#${r.plan_id}`}</td>
                       <td className="px-3 py-2">
-                        <Chip dense tone={r.state === 'failed' ? 'danger' : r.state === 'passed' ? 'success' : r.state === 'aborted' ? 'warning' : 'info'}>
+                        <Chip dense tone={runStateTone[r.state] ?? 'default'}>
                           {tr(...(runStateLabel[r.state] ?? [r.state, r.state]))}
                         </Chip>
                         {r.dry_run && <span className="ml-1 text-[10px] text-zinc-500">{tr('只读', 'dry-run')}</span>}
@@ -489,13 +508,14 @@ export default function MeChOpsInspection() {
                 <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
                   <span className="font-mono text-zinc-200">{picked.run_code}</span>
                   <span>{picked.plan_code || `#${picked.plan_id}`}</span>
-                  <Chip dense tone={picked.state === 'failed' ? 'danger' : 'default'}>
+                  <Chip dense tone={runStateTone[picked.state] ?? 'default'}>
                     {tr(...(runStateLabel[picked.state] ?? [picked.state, picked.state]))}
                   </Chip>
                   <span className="text-zinc-500">{formatTime(picked.started_at)}</span>
                 </div>
 
                 <FailedItems results={picked.results ?? []} />
+                <TransferPanel run={picked} canWrite={canWriteOrder} />
 
                 {reportLoading ? (
                   <div className="text-xs text-zinc-500">{tr('正在读取正文…', 'Loading the report…')}</div>
@@ -543,9 +563,101 @@ function FailedItems({ results }: { results: InspectionRun['results'] }) {
         ))}
       </ul>
       <div className="mt-1 text-[10px] text-zinc-500">
-        {tr('转单需要带 inspection_run_id（T-35 端点未落地），本期只能看不能转',
-          'Transfer needs inspection_run_id (the T-35 endpoint is not landed yet), so this round is read-only')}
+        {tr('转单需要指定故障设备（工单的 dom / 路段由设备推导），在下方选择',
+          'Transfer needs the faulty device: the order dom and section come from it')}
       </div>
+    </div>
+  );
+}
+
+/**
+ * TransferPanel turns the run's abnormal items into a work order (T-35).
+ *
+ * 两个必须解释清楚的约束，都直接来自服务端：
+ *   - **必须给设备**。巡检项说的是"查什么"，不是"查了谁"；工单的 dom / 路段
+ *     由设备推导，没有设备建不出合法的单。
+ *   - **一次巡检最多一张单**。重复点击返回既有单（replayed=true），所以这里
+ *     不把"已存在"做成错误，而是直说"这张单已经建过了"。
+ */
+function TransferPanel({ run, canWrite }: { run: InspectionRun; canWrite: boolean }) {
+  const { tr } = useI18n();
+  const [resourceID, setResourceID] = useState('');
+  const [level, setLevel] = useState('P3');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  const [done, setDone] = useState<{ order_no: string; replayed: boolean } | null>(null);
+
+  const abnormal = (run.results ?? []).filter((r) => r.state === 'abnormal');
+  if (abnormal.length === 0) return null;
+
+  async function submit() {
+    const id = Number(resourceID);
+    if (!Number.isFinite(id) || id <= 0) {
+      setErr(new Error(tr('请填写故障设备的资产 ID', 'Enter the faulty asset id')));
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await createOrderFromInspectionRun(run.id, {
+        resource_id: id,
+        level_code: level,
+        check_codes: abnormal.map((r) => r.code),
+      });
+      setDone({ order_no: res.order.order_no, replayed: res.replayed });
+    } catch (e) {
+      setErr(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!canWrite) {
+    return (
+      <div className="text-[11px] text-zinc-500">
+        {tr('当前账号没有建单权限（需要 mechops:orders:write），可把失败项转给有权限的同事',
+          'No permission to create work orders (mechops:orders:write is required)')}
+      </div>
+    );
+  }
+
+  if (done) {
+    return (
+      <div className="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[11px] text-emerald-200">
+        {done.replayed
+          ? tr(`这次巡检已经有工单了：${done.order_no}（未重复建单）`, `This run already has ${done.order_no}; nothing was created twice`)
+          : tr(`已转单：${done.order_no}`, `Work order created: ${done.order_no}`)}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2 rounded border border-zinc-800/60 bg-zinc-900/40 px-2 py-2">
+      <div className="text-[11px] text-zinc-400">
+        {tr(`把 ${abnormal.length} 个异常项转成一张工单`, `Transfer ${abnormal.length} abnormal item(s) into one work order`)}
+      </div>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="w-40">
+          <Label htmlFor="transfer-resource">{tr('故障设备 ID', 'Faulty asset id')}</Label>
+          <Input id="transfer-resource" type="number" min={1} value={resourceID}
+            onChange={(e) => setResourceID(e.target.value)} />
+        </div>
+        <Select label={tr('级别', 'Priority')} value={level} onValueChange={setLevel} className="w-28"
+          options={[
+            { value: 'P1', label: 'P1' }, { value: 'P2', label: 'P2' },
+            { value: 'P3', label: 'P3' }, { value: 'P4', label: 'P4' },
+          ]} />
+        <Button size="sm" disabled={busy} onClick={() => void submit()}>
+          {busy ? tr('提交中…', 'Submitting…') : tr('转单', 'Create work order')}
+        </Button>
+      </div>
+      {err != null && (
+        <div role="alert" className="text-[11px] text-red-300">
+          {isConflict(err)
+            ? tr('这次巡检没有可转的异常项（或还有一张在途单）', 'Nothing to transfer, or the run still has an open order')
+            : isInvalidArgument(err) ? errorText(err) : errorText(err)}
+        </div>
+      )}
     </div>
   );
 }

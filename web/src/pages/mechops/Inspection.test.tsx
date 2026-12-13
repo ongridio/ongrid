@@ -47,7 +47,9 @@ const run = {
   plan_id: 3,
   plan_code: 'TUN-A-DAILY',
   source: 'scheduler',
-  state: 'failed',
+  // 真实闭集是 running / completed / abnormal / failed / aborted：
+  // abnormal = 巡检做成了且发现了问题，与"没做完"是两件事。
+  state: 'abnormal',
   dry_run: true,
   started_at: '2026-12-13T01:00:00Z',
   duration_seconds: 42,
@@ -107,11 +109,48 @@ describe('MeChOpsInspection', () => {
     await user.click(screen.getByRole('button', { name: '看报告' }));
     expect(await screen.findByText(/巡检报告/)).toBeInTheDocument();
     await waitFor(() => expect(reportCalls).toBe(1));
-    // 失败项在正文之前先列出来，且明确写着本期不能转单。
+    // 失败项在正文之前先列出来。
     // 同一句话在失败项清单和正文里各出现一次 —— 两处都在是对的（清单给
     // 结构化视图，正文给人读的版本），所以这里数个数而不是要求唯一。
     expect(screen.getAllByText(/3 号机离线/).length).toBe(2);
-    expect(screen.getByText(/T-35 端点未落地/)).toBeInTheDocument();
+  });
+
+  it('失败项可以转成工单，重复转单说的是"已经有单了"', async () => {
+    const user = userEvent.setup();
+    servePlans([badPlan]);
+    server.use(http.get(RUNS_URL, () => HttpResponse.json({ items: [run], total: 1 })));
+    server.use(
+      http.get(`${RUNS_URL}/9/report`, () =>
+        HttpResponse.json({ id: 9, run_code: 'RUN-20261213-0001', plan_id: 3, state: 'abnormal', report_md: '# 报告' })),
+    );
+
+    const bodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(`${RUNS_URL}/9/orders`, async ({ request }) => {
+        bodies.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({
+          order: { id: 77, order_no: 'WO-20261213-0009', level_code: 'P3', status: 'pending' },
+          replayed: bodies.length > 1,
+        });
+      }),
+    );
+
+    render(<MeChOpsInspection />);
+    await screen.findByText('不会触发');
+    await user.click(screen.getByRole('tab', { name: '执行' }));
+    await user.click(await screen.findByRole('button', { name: '看报告' }));
+
+    // 不给设备就先点转单 → 拦住，且不发请求。
+    await user.click(await screen.findByRole('button', { name: '转单' }));
+    expect(await screen.findByText(/请填写故障设备的资产 ID/)).toBeInTheDocument();
+    expect(bodies).toHaveLength(0);
+
+    await user.type(screen.getByLabelText('故障设备 ID'), '42');
+    await user.click(screen.getByRole('button', { name: '转单' }));
+
+    expect(await screen.findByText(/已转单：WO-20261213-0009/)).toBeInTheDocument();
+    // 只带真正异常的项；resource_id 与级别照填。
+    expect(bodies[0]).toEqual({ resource_id: 42, level_code: 'P3', check_codes: ['cam_online'] });
   });
 
   it('首次没有计划时给的是"新建计划"这一步', async () => {

@@ -211,7 +211,14 @@ export default function MeChOpsOrders() {
                   <OrderStatusChip status={selected.order.status} />
                   <span className="text-sm text-zinc-200">{selected.order.title}</span>
                 </div>
-                <div className="mt-1 font-mono text-[11px] text-zinc-500">{selected.order.order_no} · {selected.order.section_code} · {selected.order.level_code}</div>
+                <div className="mt-1 font-mono text-[11px] text-zinc-500">
+                  {selected.order.order_no} · {selected.order.section_code} · {selected.order.level_code}
+                  {/* 巡检来源单独标出来：这张单是"被谁发现的"，与告警单/现场报修
+                      是同一层级的信息，藏在 props 里就没人会去查。 */}
+                  {selected.order.inspection_run_id != null && (
+                    <> · {tr(`巡检 #${selected.order.inspection_run_id}`, `inspection #${selected.order.inspection_run_id}`)}</>
+                  )}
+                </div>
               </div>
               <div className="flex flex-wrap gap-2">
                 {(nextStates[selected.order.status] ?? []).map((n) => (

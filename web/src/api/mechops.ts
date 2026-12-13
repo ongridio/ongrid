@@ -239,6 +239,8 @@ export type WorkOrder = {
   primary_resource_id: number;
   resource_ids_json: string;
   incident_id?: number;
+  /** Set when the order came from a failed inspection item (T-35). Unique per run. */
+  inspection_run_id?: number;
   level_code: string;
   status: string;
   assignee_id?: number;
@@ -823,6 +825,20 @@ export const submitInspectionRun = (body: {
 }) => request<InspectionRun>('POST', `${base}/inspection/runs`, body);
 export const inspectionRunReport = (id: number) =>
   request<InspectionReport>('GET', `${base}/inspection/runs/${id}/report`);
+
+/**
+ * createOrderFromInspectionRun transfers a run's failed items into a work order
+ * (T-35). `resource_id` is required: the order's dom/section come from a device,
+ * and an inspection item only says what to check.
+ *
+ * Repeating the request is not an error -- the server returns the existing order
+ * with `replayed=true`, because a run produces at most one order (unique index on
+ * `orders.inspection_run_id`).
+ */
+export const createOrderFromInspectionRun = (
+  id: number,
+  body: { resource_id: number; level_code?: string; title?: string; note?: string; check_codes?: string[] },
+) => request<{ order: WorkOrder; replayed: boolean }>('POST', `${base}/inspection/runs/${id}/orders`, body);
 
 // --- audit & permissions ---
 export const listAudit = (p: Record<string, string | number | undefined> = {}) =>
