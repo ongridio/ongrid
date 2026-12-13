@@ -156,7 +156,30 @@ func (s *Service) scheduleInspectionRun(ctx context.Context, plan *mechops.Inspe
 		res.Invalid++
 		return false
 	}
+	if inspectionBaselineInFuture(plan, now) {
+		// 第四种"永不触发"的形状，与上面三种（坏 cron / 坏 scope / 坏 items）同形：
+		// 每拍一条 Warn。
+		//
+		// ⚠️ 这条 Warn 曾经**不存在**：当时判定"基线在未来属数据损坏态、每拍 Warn
+		// 会日志洪水、列表的 reason 已能看到"，所以让它静默混进 Skipped。这个判定
+		// 被推翻了 —— 同一个函数里另外三种"永不触发"**都是每拍每条 Warn**，所以
+		// "会洪水"不是本代码库的约束，只是一个不成立的类比（设计 §3.3.2）。
+		//
+		// 行为**一个字节都不变**：仍然跳过、仍然 Skipped++、仍然不建 run。
+		// 这里加的不是判定，是可见性 —— 判据来自 inspectionBaselineInFuture，
+		// 与列表 reason 同源，不存在第二份。
+		s.log.Warn("mechops: inspection plan will not fire, schedule baseline is in the future",
+			"plan", plan.ID, "plan_code", plan.PlanCode,
+			"last_scheduled_at", plan.LastScheduledAt.Format(time.RFC3339),
+			"now", now.Format(time.RFC3339),
+			"reason", "last_scheduled_at_in_future",
+			"hint", "clock rollback or manual DB edit; this plan will not fire until the baseline is corrected")
+		res.Skipped++
+		return false
+	}
 	if next.After(now) {
+		// 未到点：**唯一合法的静默分支**。这里不 Warn 是对的 —— 正常运行的计划
+		// 每拍都会走到这里，Warn 会把它变成噪声。
 		res.Skipped++
 		return false
 	}

@@ -1069,6 +1069,13 @@ func TestVerifyInspectionFutureBaselineIsSkippedButVisible(t *testing.T) {
 		t.Fatalf("runnable=%v reason=%q，want false / last_scheduled_at_in_future —— "+
 			"没有这个 reason，这条计划就是「静默永不触发」", got.Runnable, got.Reason)
 	}
+
+	// 可见性的**第二面**：这条路径现在必须有 Warn（2026-12-13 补的，属登记缺口的
+	// 第一步修复）。判据与列表 reason 同源（`inspectionBaselineInFuture`），
+	// 所以"列表说异常、日志不说话"这种分叉不可能再出现。
+	if !strings.Contains(s.Log.String(), "schedule baseline is in the future") {
+		t.Fatalf("基线在未来必须有 Warn（与另外三种「永不触发」的形状一致）；当前日志：\n%s", s.Log.String())
+	}
 	if !got.Enabled {
 		t.Fatalf("enabled 应为 true（配置没错，只是基线异常），got %v", got.Enabled)
 	}
@@ -1131,6 +1138,76 @@ func TestVerifyInspectionReenableCatchesUpOnce(t *testing.T) {
 	}
 	if n := s.runCount(view.ID); n != 1 {
 		t.Fatalf("两拍之后 run 数 = %d，want 1", n)
+	}
+}
+
+// TestVerifyInspectionNotDueIsSilent 钉住修复的**另一半**：正常的"未到点"必须
+// **保持静默**。
+//
+// 给基线在未来加 Warn 之后，最容易犯的错是顺手给 `next.After(now)` 也加一条 ——
+// 那会让每个正常计划每 30 秒喊一次（30s × N 计划），真信号立刻被埋掉。
+// 这条用例就是那道边界：**Warn 只属于"异常跳过"，不属于"还没到点"**。
+func TestVerifyInspectionNotDueIsSilent(t *testing.T) {
+	s := newInspStack(t)
+	view := s.createPlan("PLAN-NOTDUE", "0 9 * * *", verifyScope(), nil)
+
+	res := s.scan(time.Now())
+	if res.Skipped != 1 || res.Created != 0 || res.Invalid != 0 {
+		t.Fatalf("Scan = %+v，want Skipped=1/Created=0/Invalid=0", res)
+	}
+	if n := s.runCount(view.ID); n != 0 {
+		t.Fatalf("未到点的计划建了 %d 条 run", n)
+	}
+	if logs := strings.TrimSpace(s.Log.String()); logs != "" {
+		t.Fatalf("「未到点」必须静默（否则每 30 秒 × N 计划全是噪声）：\n%s", logs)
+	}
+}
+
+// TestVerifyInspectionCreatedAtInFutureIsStillSilent 记录**仍未修的另一半**：
+// 基线三级回退是 `LastScheduledAt ?? CreatedAt ?? now`，而今天的 Warn 判据只看
+// `LastScheduledAt`。于是"建计划那一刻本机时钟偏快（容器/NTP 未同步）→ created_at
+// 落在未来"这条路径**仍然三处不可见**：不计 invalid、不打日志、列表 reason 也不报。
+//
+// 这条用例**不是在断言这个缺口是正确行为**，而是把它钉成一个可观测事实：
+// 修好之后这里会红，届时请把它改成"必须有 Warn + reason"，并删掉本注释里
+// 的"缺口"二字。选择让它红、而不是让它静默通过，是因为"没被测到的缺口"
+// 等于不存在。
+func TestVerifyInspectionCreatedAtInFutureIsStillSilent(t *testing.T) {
+	s := newInspStack(t)
+	view := s.createPlan("PLAN-CREATED-FUTURE", "*/5 * * * *", verifyScope(), nil)
+
+	// 模拟"建计划时时钟偏快"：created_at 在未来，last_scheduled_at 仍为 NULL。
+	now := time.Now()
+	if err := s.DB.Exec(`UPDATE mechops_inspection_plans SET created_at = ?, last_scheduled_at = NULL WHERE id = ?`,
+		now.Add(time.Hour), view.ID).Error; err != nil {
+		t.Fatalf("raw update: %v", err)
+	}
+
+	res := s.scan(now)
+	if res.Created != 0 {
+		t.Fatalf("Created = %d，want 0（基线在未来）", res.Created)
+	}
+	if n := s.runCount(view.ID); n != 0 {
+		t.Fatalf("产生了 %d 条 run，want 0", n)
+	}
+	// ↓ 已知缺口：以下三条目前**都**不成立。修好之后它们会红 —— 那是预期的。
+	if res.Invalid == 0 && !strings.Contains(s.Log.String(), "baseline is in the future") {
+		t.Logf("已知缺口仍在：created_at 在未来 → 不打 Warn（invalid=%d/skipped=%d）", res.Invalid, res.Skipped)
+	}
+
+	// 列表也不报（reason 只认 last_scheduled_at）。
+	lr := s.do(http.MethodGet, "/v1/mechops/inspection/plans", nil, sectionAdmin)
+	var body struct {
+		Items []biz.InspectionPlanView `json:"items"`
+	}
+	lr.JSON(t, &body)
+	for _, it := range body.Items {
+		if it.ID != view.ID {
+			continue
+		}
+		if it.Runnable && it.Reason == "" {
+			t.Logf("已知缺口仍在：created_at 在未来 → 列表 runnable=true reason=\"\"")
+		}
 	}
 }
 

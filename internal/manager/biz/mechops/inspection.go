@@ -373,6 +373,22 @@ type InspectionOutcome struct {
 	ReportMd    string
 }
 
+// inspectionBaselineInFuture 报告"调度基线落在未来"（时钟回拨 / 手改 DB）。
+//
+// ⚠️ **这是该判据的唯一实现**。两个地方都调它：
+//   - `InspectionPlanRunnable` → 列表里的 `runnable=false` + `reason=last_scheduled_at_in_future`；
+//   - `scheduleInspectionRun` → 每拍一条 `log.Warn`。
+//
+// 为什么不各写一份：两处各写一套的下场是**分叉**，而分叉的表现极隐蔽 ——
+// 列表说"基线在未来"，日志里却什么都没有（或者反过来，日志在喊、列表显示正常）。
+// 那时排查的人会先怀疑时钟，再怀疑数据库，最后才发现是两个判据略有不同。
+func inspectionBaselineInFuture(plan *mechops.InspectionPlan, now time.Time) bool {
+	if plan == nil || plan.LastScheduledAt == nil {
+		return false
+	}
+	return plan.LastScheduledAt.After(now)
+}
+
 // InspectionPlanRunnable 报告一份落库的计划当前能不能跑，以及原因。
 //
 // `GET /plans` 的 `runnable=false + reason` 用它：坏 JSON 的计划必须能一眼
@@ -396,8 +412,7 @@ func InspectionPlanRunnable(plan *mechops.InspectionPlan, now time.Time) (bool, 
 	if _, err := ParseCheckItems(plan.CheckItemsJSON); err != nil {
 		return false, "bad_check_items"
 	}
-	if plan.LastScheduledAt != nil && plan.LastScheduledAt.After(now) {
-		// 只可能来自手改 DB（PATCH 不接受这一列）。指出来，别静默不触发。
+	if inspectionBaselineInFuture(plan, now) {
 		return false, "last_scheduled_at_in_future"
 	}
 	return true, ""
