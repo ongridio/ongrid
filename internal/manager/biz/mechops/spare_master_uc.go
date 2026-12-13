@@ -519,6 +519,14 @@ func (s *Service) UpdateSparePart(ctx context.Context, sc Scope, id uint64, patc
 // 还有 40 个、被 6 个故障绑定、3 张在途单正要用它"这件事如果不先说出来，运维
 // 会在下一次补货会上才发现。预览与执行返回同一个结构，前端只需要把
 // applied=false 的那次渲染成确认框。
+//
+// ⚠️ **R-36-6 的"批量"停产（多选一次标记、一次给出总影响面）本期不做**。
+// 这是设计 §9 风险表 ①的**预授权降级**（P2 项，砍在四条降级清单的第一位），
+// 不是遗漏：单条预览 + 单条生效已经覆盖了"给一个件标停产"的全部后果，而批量
+// 只省点击次数、不产生新的业务事实。要补的时候落点在这里（新用例
+// `DiscontinueSpareParts(ctx, sc, ids []uint64, in)`，复用同一个
+// spareDiscontinueImpact，把每个件的 stock/bindings/open_orders 求和后返回）。
+// 前面那句"先给影响面"就是批量版也必须遵守的顺序。
 func (s *Service) DiscontinueSparePart(ctx context.Context, sc Scope, id uint64, in *DiscontinueInput) (*DiscontinueImpact, error) {
 	if err := s.requireSpareMaster(); err != nil {
 		return nil, err

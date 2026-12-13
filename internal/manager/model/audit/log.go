@@ -147,19 +147,25 @@ const (
 	ActionMechopsSparePartCreate = auditctx.ActionMechopsSparePartCreate
 	ActionMechopsSparePartUpdate = auditctx.ActionMechopsSparePartUpdate
 	ActionMechopsSpareRelation   = auditctx.ActionMechopsSpareRelation
-	ResourceUser                 = auditctx.ResourceUser
-	ResourceDevice               = auditctx.ResourceDevice
-	ResourceIncident             = auditctx.ResourceIncident
-	ResourceSetting              = auditctx.ResourceSetting
-	ResourceRule                 = auditctx.ResourceRule
-	ResourceChannel              = auditctx.ResourceChannel
-	ResourceRepo                 = auditctx.ResourceRepo
-	ResourceSkill                = auditctx.ResourceSkill
-	ResourceLLM                  = auditctx.ResourceLLM
-	ResourceGitKey               = auditctx.ResourceGitKey
-	ResourceGrafana              = auditctx.ResourceGrafana
-	ResourceRAG                  = auditctx.ResourceRAG
-	ResourceAudit                = auditctx.ResourceAudit
-	ResourceAuth                 = auditctx.ResourceAuth
-	ResourceMechops              = auditctx.ResourceMechops
+	// T-37 库存实物账（4 个动作覆盖 12 个写端点，折叠规则见
+	// auditctx/event.go 的说明）。领用沿用上面的 ActionMechopsPartIssue。
+	ActionMechopsStockLocationWrite = auditctx.ActionMechopsStockLocationWrite
+	ActionMechopsStockLevelWrite    = auditctx.ActionMechopsStockLevelWrite
+	ActionMechopsStockReplenish     = auditctx.ActionMechopsStockReplenish
+	ActionMechopsStockRecount       = auditctx.ActionMechopsStockRecount
+	ResourceUser                    = auditctx.ResourceUser
+	ResourceDevice                  = auditctx.ResourceDevice
+	ResourceIncident                = auditctx.ResourceIncident
+	ResourceSetting                 = auditctx.ResourceSetting
+	ResourceRule                    = auditctx.ResourceRule
+	ResourceChannel                 = auditctx.ResourceChannel
+	ResourceRepo                    = auditctx.ResourceRepo
+	ResourceSkill                   = auditctx.ResourceSkill
+	ResourceLLM                     = auditctx.ResourceLLM
+	ResourceGitKey                  = auditctx.ResourceGitKey
+	ResourceGrafana                 = auditctx.ResourceGrafana
+	ResourceRAG                     = auditctx.ResourceRAG
+	ResourceAudit                   = auditctx.ResourceAudit
+	ResourceAuth                    = auditctx.ResourceAuth
+	ResourceMechops                 = auditctx.ResourceMechops
 )

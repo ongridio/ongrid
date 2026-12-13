@@ -108,6 +108,33 @@ var documentedIndexes = []indexSpec{
 	// idx_sl_section 用 (section_code, location_type)：库位树/领用下拉的
 	// 真实谓词是 `section_code=? AND location_type IN (...)`。
 	{"mechops_stock_locations", "idx_sl_section", []string{"section_code", "location_type"}},
+	// ---- T-37：库存流水与补货单（FR-504）----
+	//
+	// uk_repl_open 是本切片最容易做错的一条索引，列序与末列都必须钉住：
+	// (part_id, to_location_id, open_key, delete_marker)
+	//
+	//   - open_key 必须是**第三列**：前两列是"同件同柜"，第三列承载"未完成"
+	//     的开区间语义（open → 常量 "open"，关闭 → NULL）。把它挪到前面会让
+	//     `WHERE part_id=? AND to_location_id=?` 用不上索引前缀。
+	//   - 它必须是**指针列**：MySQL/SQLite 的唯一索引允许多个 NULL，这正是
+	//     "同件同柜最多一条未完成需求 + 多条已完成单共存"的实现方式。改成
+	//     not null（关闭时写 "closed"）会让第二次补货永久建不出来。
+	//   - delete_marker 在末列是项目铁律（作废的补货单要能重新建回来）。
+	{"mechops_replenishments", "uk_repl_open", []string{"part_id", "to_location_id", "open_key", "delete_marker"}},
+	{"mechops_replenishments", "uk_repl_code", []string{"repl_code", "delete_marker"}},
+	// idx_repl_to 是补货建议列表的形状（part + 去向库位 + 状态）。
+	{"mechops_replenishments", "idx_repl_to", []string{"part_id", "to_location_id", "state"}},
+	// idx_mv_part_loc_time 是 R-37-10 的主查询（备件 + 库位 + 时间段）：
+	// 两个等值列在前、时间范围列在后 —— 列序反过来会让范围列吃掉索引。
+	{"mechops_stock_movements", "idx_mv_part_loc_time", []string{"part_id", "location_id", "created_at"}},
+	// idx_mv_worep 是 Q-9「未扣减」标注的承重点（`WHERE work_order_event_id = ?`）。
+	// 没有它，工单详情每显示一条领件记录都要全表扫流水。
+	{"mechops_stock_movements", "idx_mv_worep", []string{"work_order_event_id"}},
+	// idx_mv_source 是"追来源单据"（`source_type=? AND source_id=?`）。
+	{"mechops_stock_movements", "idx_mv_source", []string{"source_type", "source_id"}},
+	// idx_mv_replace 是"待换回"扫描（`replace_back_due_at IS NOT NULL AND
+	// replaced_back_at IS NULL`）。单列：范围谓词 + 排序键都在这一列上。
+	{"mechops_stock_movements", "idx_mv_replace", []string{"replace_back_due_at"}},
 	// ---- T-31 依赖的两条**既有**索引（不新增、不加列，只把"依赖"变成断言）----
 	//
 	// 为什么要把它们登记进来：根因候选的两条读路径（FaultHistoryByResources /

@@ -1,12 +1,12 @@
 package mechops
 
 // ---------------------------------------------------------------------------
-// T-55 备件消耗基线（FR-606 的数据侧）
+// T-55 备件消耗基线（FR-606 的数据侧）+ T-37 领用扣减（FR-504）
 //
 // 两个端点，一读一写：
 //
 //	GET  /v1/mechops/spare-forecasts           消耗基线报表
-//	POST /v1/mechops/orders/{id}/part-issues   登记一次备件领用
+//	POST /v1/mechops/orders/{id}/part-issues   领用（多行 + 原子扣减）
 //
 // 读端点的响应**不是** {items,total} 而是报表结构（accumulation / rows /
 // totals / truncated / notes），与 GET /collect/quality 的 QualityReport 同形：
@@ -14,8 +14,8 @@ package mechops
 // 而 0 行的原因可能是"还没积累"也可能是"筛选没命中"。
 //
 // 写端点挂在工单下面（而不是 T-37 的 POST /spare-issues）：领用必须关联工单，
-// 路径本身就把这条约束说清楚了。T-37 落地"扣库存 + 写事件"时复用同一个
-// biz 用例，本端点保留为"仅登记"的轻量形态。
+// 路径本身就把这条约束说清楚了。**T-37 起它真的扣库存了**（一个事务里扣减 +
+// 写流水 + 写事件 + 同步汇总），不再是 T-55 那个"仅登记"的形态。
 // ---------------------------------------------------------------------------
 
 import (
@@ -24,7 +24,9 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	auditmw "github.com/ongridio/ongrid/internal/manager/server/middleware"
 	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 )
 
 // spareForecasts  GET /v1/mechops/spare-forecasts?section_code=&part_id=&from_period=&to_period=
@@ -81,12 +83,25 @@ func (h *Handler) spareForecasts(w http.ResponseWriter, r *http.Request) {
 // 权限：mechops:orders:write（A / S / mechops_operator / F 持有，V 没有 ——
 // 与"V 不能改工单"的既有语义一致）。领用必须关联工单，所以写在工单下。
 //
-// 请求：{"spare_part_id": 7, "qty": 2, "location_id": 3, "note": "..."}
-// 响应：{"event": <WorkOrderEvent>}（200）；qty<=0 / 缺 spare_part_id → 400，
-// 工单或备件不存在 → 404，工单已取消 → 409，跨 dom → 403。
+// 请求（两套字段二选一，同时出现 → 400）：
 //
-// 本期不扣库存（T-37 负责）。审计动作 mechops_part_issue 记一条，
-// payload 带 part/qty/location —— 事后要回答的就是"谁在哪张单上领了什么、几个"。
+//	{"items":[{"spare_part_id":7,"location_id":3,"qty":2,
+//	           "substitute_for_part_id":9,"replace_back_due_at":"...",
+//	           "confirm_adapted":true,"note":"..."}],"note":"换整套电源"}
+//	{"spare_part_id":7,"qty":2,"location_id":3,"note":"..."}   ← T-55 旧形态
+//
+// 响应：`{events,[event],lines,stock_mismatch}`（200）。`event` 只在恰好 1 行时
+// 给，供 T-55 的旧客户端继续读（设计 §8 第 7 条：响应结构只增字段）。
+//
+// # 失败时为什么必须记一条审计
+//
+// 审计在 `auditmw` 里、**事务外**，所以事务回滚不影响它 —— 这是五维回滚里
+// 唯一"必须有记录"的一维（设计 §5.1）。"事务回滚 = 审计也回滚"是错的：领用
+// 失败恰恰是最需要留痕的一刻（事后要判断是"填错了数量"还是"真的缺货"，
+// 而 409 的 details 只活在响应里，日志里查不到）。
+//
+// 审计的 `status` 由 middleware 按响应码落（4xx → failure），这里只需把
+// **失败明细**放进 payload。
 func (h *Handler) recordPartIssue(w http.ResponseWriter, r *http.Request) {
 	sc, err := h.svc.Scope(r.Context())
 	if err != nil {
@@ -98,26 +113,78 @@ func (h *Handler) recordPartIssue(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	var in biz.RecordPartIssueInput
+	var in biz.IssuePartsInput
 	if err := decode(r, &in); err != nil {
 		writeErr(w, r, err)
 		return
 	}
-	ev, err := h.svc.Domain().RecordPartIssue(r.Context(), sc, orderID, &in)
+	out, err := h.svc.Domain().IssueParts(r.Context(), sc, orderID, &in)
 	if err != nil {
+		h.auditPartIssueFailure(r, orderID, &in, err)
 		writeErr(w, r, err)
 		return
 	}
-	payload := map[string]any{
-		"order_id":      orderID,
-		"spare_part_id": in.SparePartID,
-		"qty":           in.Qty,
+	// 审计里记**实际扣减的每一行**（来自 out.Lines），不是请求体：请求体可能
+	// 是旧单行形态（`spare_part_id/qty` 在外面），直接抄过去会让审计里
+	// `lines` 为空 —— 而"这张单领了什么、几个、扣完还剩几个"正是审计要回答的。
+	lines := make([]map[string]any, 0, len(out.Lines))
+	for _, l := range out.Lines {
+		lines = append(lines, map[string]any{
+			"line_no":       l.LineNo,
+			"spare_part_id": l.PartID,
+			"location_id":   l.LocationID,
+			"qty":           l.Qty,
+			"qty_after":     l.QtyAfter,
+		})
 	}
-	if in.LocationID != nil && *in.LocationID != 0 {
-		payload["location_id"] = *in.LocationID
+	auditSuccess(r, auditmodel.ActionMechopsPartIssue, strconv.FormatUint(orderID, 10), "",
+		map[string]any{
+			"order_id": orderID,
+			"lines":    lines,
+			"note":     in.Note,
+			"events":   len(out.Events),
+		})
+	writeJSON(w, http.StatusOK, out)
+}
+
+// auditPartIssueFailure 记一条"领用失败"（五维回滚的第四维）。
+//
+// payload 带**用户提交了什么** + **错误说了什么**，不带库存快照：错误文本里
+// 已经有逐行短缺（"要 3 个、只剩 1 个"），再抄一份进审计会让两处数字有机会
+// 不一致。status 显式写 failure（middleware 也会按 4xx 落成 failure，但显式写
+// 能保证 409 之外的 4xx 也标对）。
+func (h *Handler) auditPartIssueFailure(r *http.Request, orderID uint64, in *biz.IssuePartsInput, err error) {
+	lines := in.Items
+	if len(lines) == 0 && in.SparePartID != 0 {
+		// 旧单行形态：把外面那三个字段补成一行，否则失败审计里 `lines` 是空的，
+		// 而"他到底想领什么"正是要查的第一个问题。
+		line := biz.IssueLineInput{SparePartID: in.SparePartID, Qty: in.Qty}
+		if in.LocationID != nil {
+			line.LocationID = *in.LocationID
+		}
+		lines = []biz.IssueLineInput{line}
 	}
-	// ResourceID 用工单 ID：本用例只回事件（设计 §3.3 的签名），工单号在
-	// 事件里没有，而工单 ID 是这条审计最自然的锚点（order_id 也在 payload 里）。
-	auditSuccess(r, auditmodel.ActionMechopsPartIssue, strconv.FormatUint(orderID, 10), "", payload)
-	writeJSON(w, http.StatusOK, map[string]any{"event": ev})
+	auditmw.SetAuditEvent(r, auditctx.Event{
+		Action:       auditmodel.ActionMechopsPartIssue,
+		ResourceType: auditctx.ResourceMechops,
+		ResourceID:   strconv.FormatUint(orderID, 10),
+		Status:       auditctx.StatusFailure,
+		ErrorCode:    errorCodeOf(err),
+		ErrorMessage: err.Error(),
+		Payload: map[string]any{
+			"order_id": orderID,
+			"lines":    lines,
+			"note":     in.Note,
+			"ok":       false,
+		},
+	})
+}
+
+// errorCodeOf 把错误映射成与响应体一致的 code（审计里也要能按 code 筛）。
+func errorCodeOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	_, code := mapError(err)
+	return code
 }

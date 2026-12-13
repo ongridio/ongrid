@@ -1,12 +1,14 @@
 package store
 
 // ---------------------------------------------------------------------------
-// QA 独立验证（T-21 / T-01）：mechops_alert_labels 落地与 30 表断言
+// QA 独立验证（T-21 / T-01）：mechops_alert_labels 落地与表数断言
 //
 // 这个文件刻意**不复用** migrate_test.go 的手写清单，而是从另一侧取证据：
 //
-//	① 表数量：allModels() == 30（T-34 之后），且与 SQLite 里真实存在的 mechops_* 表做
-//	   **双向集合比对** —— 少一张、多一张、建了却没登记都会红；
+//	① 表数量：allModels() == mechopsTableCount（**常量，不写字面量**：
+//	   T-36 之前这个数字被抄在 15 处，每加一张表都要改 15 遍，而漏改的那一处
+//	   会在下一次加表时给出与当次改动无关的红），且与 SQLite 里真实存在的
+//	   mechops_* 表做**双向集合比对** —— 少一张、多一张、建了却没登记都会红；
 //	② 列与可空性读 PRAGMA table_info：三列答案是 NOT NULL（+ 长度上限由 biz
 //	   的闭集校验兜住，SQLite 把 VARCHAR(16) 折成 TEXT，DDL 层断言不了长度）；
 //	③ uk_al_incident 必须是**单列 UNIQUE**，挂在这张表上：它是"一 incident

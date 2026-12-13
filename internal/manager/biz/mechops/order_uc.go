@@ -338,6 +338,16 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	// **force 不在这里**：force 只放宽建单判重，关单门禁一律不放宽（半年后
 	// 有人问"为什么这张单没写处置措施就关了"，不能有一个"他按了强制"的答案）。
 	if toStatus == mechops.OrderClosed {
+		// T-37 的第四道门禁（R-36-4「仅应急」替代件未换回不允许关单）排在
+		// 前面：它要人去现场换件，而另外三道填几行字就过了 —— 先报耗时最长
+		// 的那一条，用户可以在安排换件的同时把表单填掉（见 order_guards.go
+		// checkEmergencyReplaceBack 的说明）。
+		//
+		// ⚠️ 这一处**触碰了 order_guards.go / order_uc.go**（T-21/T-33 的地盘），
+		// 属设计 §9 R-2 的预授权改动，改动量约 20 行、不改 CloseGateError 结构。
+		if err := s.checkEmergencyReplaceBack(ctx, o); err != nil {
+			return nil, err
+		}
 		if err := s.checkCloseGates(ctx, o); err != nil {
 			return nil, err
 		}

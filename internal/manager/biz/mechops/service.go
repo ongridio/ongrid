@@ -139,14 +139,24 @@ type Options struct {
 	// nil = T-36 的全部端点报 not-wired（501），**不返回空列表**：空列表长得像
 	// "主数据还没录"，而真正的装配缺陷会被当成"运维还没开始用"。
 	SpareMaster SpareMasterRepo
-	Ledger      LedgerRepo
-	Audit       AuditPort
-	IAM         IAMDomainPort
-	Metrics     MetricPort
-	Notify      NotifyPort
-	EdgeConfig  EdgeConfigPort
-	Topology    TopologyPort
-	Skills      SkillPort
+	// SpareStock 拥有 T-37 的物账：库位 / 水位 / 领用扣减 / 补货出入 / 流水 /
+	// 待换回（FR-504，第 33/34 张表）。
+	//
+	// 与 SpareMaster 分开：前者管"这是什么件、能顶谁"（台账），后者管"某件在
+	// 某库位有多少、被谁拿走"（物账）。T-51 要做 44 键行级过滤时必须能把两者
+	// 分开授，合并之后"只让他管台账、不让他动库存"就表达不出来了。
+	//
+	// nil = T-37 的库存端点报 not-wired（501）；工单关单路径上的「待换回」
+	// 门禁**跳过**（不是 501）—— 见 order_guards.go 的说明。
+	SpareStock SpareStockRepo
+	Ledger     LedgerRepo
+	Audit      AuditPort
+	IAM        IAMDomainPort
+	Metrics    MetricPort
+	Notify     NotifyPort
+	EdgeConfig EdgeConfigPort
+	Topology   TopologyPort
+	Skills     SkillPort
 	// Symptoms 是 T-18 症状聚合的存储端口（影子扫描 / 存量补写 / 症状行写入与
 	// 状态收敛 / 正式收敛比）。
 	//

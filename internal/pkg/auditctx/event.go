@@ -224,6 +224,28 @@ const (
 	ActionMechopsSparePartCreate = "mechops_spare_part_create"
 	ActionMechopsSparePartUpdate = "mechops_spare_part_update"
 	ActionMechopsSpareRelation   = "mechops_spare_relation"
+
+	// T-37 库存实物账（FR-504）：4 个动作覆盖 12 个写端点，折叠规则同 T-36。
+	//
+	// 为什么是"库位 / 水位 / 补货 / 重算"四个而不是每端点一个：
+	//
+	//	stock_location_write  库位树的建与改（含停用）。改层级与改编码是同一个
+	//	                      动作 —— 它们都改变"货在哪"这个问题。
+	//	stock_level_write     水位的建与改 + 看板三态 + 扫码空箱。四件事的共同点
+	//	                      是"只改配置或只发信号，不动数量"，所以它们能共用
+	//	                      一个动作；`kind` 把它们分开（见 payload）。
+	//	stock_replenish       补货单的建 / 到货登记。R-37-8 的出入库在这里，它是
+	//	                      **唯一会改两个库位数量**的动作。
+	//	stock_recount         按明细重算汇总（R-37-11）。它不改明细、只改缓存，
+	//	                      但"汇总数为什么变了"必须可追，所以单独一个动作。
+	//
+	// 领用**不在这里**：它沿用 T-55 已有的 `mechops_part_issue`（一个动作覆盖
+	// 成功与失败两种 status），不新开第二个名字 —— 否则"这张单领了几次件"
+	// 的筛选会漏掉一半。
+	ActionMechopsStockLocationWrite = "mechops_stock_location_write"
+	ActionMechopsStockLevelWrite    = "mechops_stock_level_write"
+	ActionMechopsStockReplenish     = "mechops_stock_replenish"
+	ActionMechopsStockRecount       = "mechops_stock_recount"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

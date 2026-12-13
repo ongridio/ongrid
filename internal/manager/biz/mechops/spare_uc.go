@@ -3,7 +3,6 @@ package mechops
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -451,6 +450,10 @@ func (s *Service) SpareConsumptionReport(ctx context.Context, _ Scope, q SpareCo
 // ---------------------------------------------------------------------------
 
 // RecordPartIssueInput is the POST /orders/{id}/part-issues body.
+//
+// T-37 起这个结构体只是**旧单行形态的形参**：请求体由 IssuePartsInput 接，
+// 处理走 IssueParts（扣库存 + 写事件一个事务）。保留它是为了让 T-55 的
+// 调用方与用例签名继续成立（设计 §7.2：`RecordPartIssue` → 薄包装）。
 type RecordPartIssueInput struct {
 	SparePartID uint64  `json:"spare_part_id"`
 	Qty         int     `json:"qty"`
@@ -458,82 +461,37 @@ type RecordPartIssueInput struct {
 	Note        string  `json:"note,omitempty"`
 }
 
-// RecordPartIssue 登记一次备件领用（写一条 part_issued 工单事件）。
+// RecordPartIssue 登记一次备件领用（T-55 的单行形态）。
 //
-// 本期**不扣库存**：库存的原子扣减与"不足整单回滚"属 T-37。这个端点是
-// "仅登记"的轻量形态，T-37 落地时把本用例扩成"扣库存 + 写事件"一个事务，
-// 端点保留，不再重复实现第二条写入口。
+// **T-37 起它是 IssueParts 的薄包装**：扣库存、写流水、写 part_issued 事件、
+// 同步汇总列都在 store 的一个事务里完成。为什么保留这个入口而不是删掉：
 //
-// 校验顺序有意为之（每一步都对应一个明确的 HTTP 状态）：
+//   - 端点仍是 `POST /orders/{id}/part-issues`（T-55 已发布，路径不能变）；
+//   - 单行调用方（老客户端、H5 补录）不该被迫先学会 `items[]` 的形状；
+//   - 两条入口各写一遍扣减逻辑的时代必须结束 —— 那份"只写事件不扣库存"的
+//     实现正是本任务要消灭的东西（PRD §四：表在、约定在、业务不在）。
 //
-//	工单存在 → 404；工单已取消 → 409；跨 dom → 403；
-//	备件不存在 → 404；库位不存在 → 400（库位是入参的一部分，不是资源路径）
+// 单行形态**同样要求 location_id**：领用扣减是按库位记账的，没有库位就不知道
+// 该扣哪个柜子（R-37-4）。这是 T-37 对 T-55 的唯一行为变更。
 func (s *Service) RecordPartIssue(ctx context.Context, sc Scope, orderID uint64, in *RecordPartIssueInput) (*mechops.WorkOrderEvent, error) {
-	if s.dep.Spares == nil || s.dep.Orders == nil {
-		return nil, fmt.Errorf("%w: mechops.spare_not_wired", errs.ErrNotWiredYet)
-	}
 	if in == nil {
 		return nil, invalid("request body is required")
 	}
-	if orderID == 0 {
-		return nil, invalid("order id is required")
+	line := IssueLineInput{SparePartID: in.SparePartID, Qty: in.Qty, Note: in.Note}
+	if in.LocationID != nil {
+		line.LocationID = *in.LocationID
 	}
-	if in.SparePartID == 0 {
-		return nil, invalid("spare_part_id is required")
-	}
-	if in.Qty <= 0 {
-		return nil, invalid("qty must be greater than 0")
-	}
-	if len([]rune(in.Note)) > spareNoteMaxRunes {
-		return nil, invalid("note must be at most %d characters", spareNoteMaxRunes)
-	}
-
-	order, err := s.dep.Orders.GetOrder(ctx, orderID)
+	res, err := s.IssueParts(ctx, sc, orderID, &IssuePartsInput{
+		Items: []IssueLineInput{line},
+		Note:  in.Note,
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := requireDomain(sc, order.Dom); err != nil {
-		return nil, err
+	if len(res.Events) == 0 {
+		// 不可能发生（IssueParts 成功必至少一条事件），但返回 nil 会让调用方
+		// 拿到一个 nil 事件并渲染成"领用成功"，所以宁可报错。
+		return nil, fmt.Errorf("%w: mechops.part_issue_no_event", errs.ErrNotWiredYet)
 	}
-	// 已取消的单不能再领件：取消的含义是"这件事不做了"，允许继续领用会让
-	// 库存和成本挂到一张永远不会被结算的工单上。
-	if order.Status == mechops.OrderCancelled {
-		return nil, conflict("order %s is cancelled", order.OrderNo)
-	}
-
-	if _, err := s.dep.Spares.GetPart(ctx, in.SparePartID); err != nil {
-		return nil, err
-	}
-	if in.LocationID != nil && *in.LocationID != 0 {
-		if _, err := s.dep.Spares.GetLocation(ctx, *in.LocationID); err != nil {
-			// 库位是请求体的一部分，不是被寻址的资源：它的"不存在"是参数
-			// 错误（400），不是 404。否则前端会把"库位填错了"当成"工单没了"。
-			if errors.Is(err, errs.ErrNotFound) {
-				return nil, invalid("location_id %d does not exist", *in.LocationID)
-			}
-			return nil, err
-		}
-	}
-
-	payload := partIssuePayload{SparePartID: in.SparePartID, Qty: in.Qty}
-	if in.LocationID != nil && *in.LocationID != 0 {
-		payload.LocationID = in.LocationID
-	}
-	ev := &mechops.WorkOrderEvent{
-		OrderID:     order.ID,
-		EventType:   mechops.WOEventPartIssued,
-		FromStatus:  order.Status,
-		ToStatus:    order.Status, // 领用不是状态流转
-		ActorName:   sc.UserName,
-		Source:      mechops.EventSourceAPI,
-		PayloadJSON: marshalJSON(payload),
-		Note:        in.Note,
-	}
-	if sc.UserID != 0 {
-		ev.ActorID = uint64Ptr(sc.UserID)
-	}
-	if err := s.dep.Orders.AppendOrderEvent(ctx, ev); err != nil {
-		return nil, fmt.Errorf("mechops: append part_issued event: %w", err)
-	}
-	return ev, nil
+	return res.Events[0], nil
 }

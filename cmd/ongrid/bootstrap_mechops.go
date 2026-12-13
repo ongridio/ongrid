@@ -138,6 +138,14 @@ func bootstrapMechOps(
 		// "T-55 的读路径只读"在类型上成立；漏了这一行会让 T-36 的 14 个端点
 		// 全部 501 mechops.not_wired（而不是静默返回空列表）。
 		SpareMaster: repo,
+		// T-37：两级库存、看板、领用扣减、补货与流水（FR-504，第 33/34 张表）。
+		//
+		// 第三个备件端口、同一个 *store.Repo。漏了这一行的后果是：
+		//   - 14 个库存端点全部 501 mechops.not_wired；
+		//   - **关单的「待换回」门禁被跳过**（它 nil 时按设计跳过，避免让
+		//     "库存端口没接"变成"所有单关不掉"）—— 于是"应急替代件没换回也能
+		//     关单"这条 P0 规则会静默失效。所以这一行必须与 T-37 的代码同批上线。
+		SpareStock: repo,
 		// T-18：影子统计 + 症状落库的存储方法（ScanShadow / ListFaIDMissing /
 		// SetIncidentFaIDs / ListUnboundEvidence / UpsertSymptoms / Reconcile /
 		// 正式收敛比）。同样是同一个 *store.Repo；不接会让

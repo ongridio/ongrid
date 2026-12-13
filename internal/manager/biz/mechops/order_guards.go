@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -75,7 +76,82 @@ const (
 	CloseBlockerLabel = "label_missing"
 	// CloseBlockerReview：P1/P2 未复盘（本地字段，**仅 P1/P2**）。
 	CloseBlockerReview = "review_missing"
+	// CloseBlockerEmergencyUnreplaced：领了「仅应急」的替代件还没换回（T-37）。
+	//
+	// 它是四条门禁里**唯一不能靠改表单解决**的一条：其余三条填几行字就过了，
+	// 这一条要人真的走到设备旁把件换回原型号。所以它在 TransitionOrder 里
+	// 单独判定、单独报错（不走 checkCloseGates 的 blockers 集合）—— 设计 §9
+	// R-2 明确要求"不改 CloseGateError 结构"。
+	CloseBlockerEmergencyUnreplaced = "emergency_unreplaced"
 )
+
+// ErrEmergencyUnreplaced 是"应急替代件未换回，不允许关单"的哨兵。
+//
+// 它与 errs.ErrConflict 一起被 Is 命中（同 labelRequiredError 的双 %w 手法），
+// 所以 mapError 里这条分支**必须排在 errs.ErrConflict 之前**，否则前端只看到
+// mechops.conflict，无法把它与"非法流转"分开。
+var ErrEmergencyUnreplaced = errors.New("mechops.emergency_unreplaced")
+
+// EmergencyUnreplacedDetail 是 409 body 的 details 段。
+//
+// 带逐条待换回事实而不是只报一个数量：用户要知道"哪一次领用的哪个件、什么时候
+// 该换回、是不是已经逾期"，而一条汇总数字回答不了其中任何一个。
+type EmergencyUnreplacedDetail struct {
+	Lines   []UnreplacedEmergency `json:"lines"`
+	Actions []ErrorAction         `json:"actions"`
+}
+
+// EmergencyUnreplacedError 是 R-36-4「未换回不允许关单」的 409。
+//
+// 为什么不用 CloseGateError 承载它：那个结构体的 Primary 是三条记录类 blocker
+// 之一，而这一条是**实物欠账**，它的 details 形状也不同（逐条流水 + 换回入口）。
+// 硬塞进 CloseGateError 会让两个不同的 payload 共用一个类型，前端只能靠
+// primary 的值去猜要不要读 lines。
+type EmergencyUnreplacedError struct {
+	OrderID uint64
+	Lines   []UnreplacedEmergency
+}
+
+// Error 输出"哪张单、欠哪几个件、各几个、什么时候该还"。
+func (e *EmergencyUnreplacedError) Error() string {
+	if e == nil {
+		return ErrEmergencyUnreplaced.Error()
+	}
+	parts := make([]string, 0, len(e.Lines))
+	for _, l := range e.Lines {
+		ref := l.PartCode
+		if ref == "" {
+			ref = fmt.Sprintf("#%d", l.PartID)
+		}
+		state := "应于 " + l.DueAt.Format("2006-01-02") + " 前换回"
+		if l.Overdue {
+			state += "（已逾期）"
+		}
+		parts = append(parts, fmt.Sprintf("%s × %d（%s）", ref, l.Qty, state))
+	}
+	return fmt.Sprintf("%s: work order %d 有 %d 条「仅应急」替代领用还没换回：%s。"+
+		"下一步：换回原型号后调用 POST /v1/mechops/stock-movements/{id}/replace-back 登记，然后再关单",
+		ErrEmergencyUnreplaced.Error(), e.OrderID, len(e.Lines), strings.Join(parts, "、"))
+}
+
+// Is 同时命中 ErrEmergencyUnreplaced（可区分 code）与 errs.ErrConflict（409 兜底）。
+func (e *EmergencyUnreplacedError) Is(target error) bool {
+	return target == ErrEmergencyUnreplaced || target == errs.ErrConflict
+}
+
+// ErrorDetail 返回 409 body 的 details 段（逐条事实 + 换回入口）。
+func (e *EmergencyUnreplacedError) ErrorDetail() any {
+	detail := EmergencyUnreplacedDetail{Lines: e.Lines}
+	if len(e.Lines) > 0 {
+		detail.Actions = []ErrorAction{{
+			Action: "mark_replaced_back",
+			Label:  "登记某条应急替代已换回原型号",
+			Method: "POST",
+			Path:   "/v1/mechops/stock-movements/" + strconv.FormatUint(e.Lines[0].MovementID, 10) + "/replace-back",
+		}}
+	}
+	return detail
+}
 
 // orderDedupeWindowStart 是"关闭冷却"窗口的唯一实现。
 //
@@ -553,4 +629,34 @@ func (s *Service) checkCloseGates(ctx context.Context, o *mechops.WorkOrder) err
 		Primary:    blockers[0],
 		Blockers:   blockers,
 	}
+}
+
+// checkEmergencyReplaceBack 是关单的**第四道门禁**（T-37 / R-36-4）：领了
+// 「仅应急」的替代件却没换回原型号，不允许关单。
+//
+// 为什么它不在 checkCloseGates 里（设计 §9 R-2 的裁定）：那三道是"记录是否
+// 完整"，而这一道是"实物还欠着"。两者的 details 形状不同（这边要给逐条流水 +
+// 换回入口），塞进 CloseGateError 会让前端靠 primary 猜 payload。
+//
+// 为什么它排在 checkCloseGates **之前**：另外三道填几行字就过了，这一道要人
+// 走到设备旁换件（可能几小时到几天）。先报它，用户可以在安排换件的同时把处置
+// 措施与三问一起填掉；反过来先报"没写处置措施"，用户改完再撞上这一道，会以为
+// 系统在刁难他。
+//
+// **端口未装配时跳过**（不是 501）：这道门禁依赖库存在端口，而工单流转是核心
+// 链路 —— 让"库存端口没接"变成"所有单关不掉"代价过大（同 Edges 端口的既定
+// 做法：nil = gate skipped，生产恒装配）。查不了（DB 故障）**上抛**：吞成
+// "没有待换回"会让一次 DB 抖动把全部欠账放过去（同 labelMissing 的口径）。
+func (s *Service) checkEmergencyReplaceBack(ctx context.Context, o *mechops.WorkOrder) error {
+	if o == nil || s.dep.SpareStock == nil {
+		return nil
+	}
+	lines, err := s.dep.SpareStock.HasUnreplacedEmergency(ctx, o.ID)
+	if err != nil {
+		return fmt.Errorf("mechops: check unreplaced emergency substitutes: %w", err)
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	return &EmergencyUnreplacedError{OrderID: o.ID, Lines: lines}
 }

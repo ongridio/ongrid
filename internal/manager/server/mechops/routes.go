@@ -157,6 +157,34 @@ func (h *Handler) Register(r chi.Router) {
 	// 算出来 —— 而现场技师（F）恰恰是最需要看这一屏的人，他没有 stock:write。
 	h.r(r, "GET", "/spare-parts/{id}/alternatives", "mechops:resources:list", h.spareAlternatives)
 
+	// A7. 两级库存、看板、补货与领用（T-37 / FR-504）。十四条路由。
+	//
+	// 四条规矩：
+	//   ① 读用 `resources:list`、写用 `stock:write`（与 T-36 同一对键）。
+	//      **唯一例外是 replace-back**：它用 `orders:write`，因为写它的人是
+	//      现场把件换回去的技师（F 有 orders:write，刻意没有 stock:write）。
+	//      用错键的后果是"件换回来了但标记不了 → 这张单永远关不掉"（门禁死锁）。
+	//   ② `/stock-levels/{id}/empty-scans` 是**动作型子资源**（4 段），与
+	//      `/stock-levels/{id}`（3 段）不同段数，不存在被通配段吃掉的问题。
+	//   ③ `/stock-movements/{id}/replace-back` 同理。
+	//   ④ 扫码空箱返回 **200**（不是 201）：幂等接口的两种结果（新建 / 命中既有）
+	//      用同一个状态码 + 一个 `existing` 布尔位，前端不必按两个分支渲染。
+	h.r(r, "GET", "/stock-locations", "mechops:resources:list", h.listStockLocations)
+	h.r(r, "POST", "/stock-locations", "mechops:stock:write", h.createStockLocation)
+	h.r(r, "PATCH", "/stock-locations/{id}", "mechops:stock:write", h.updateStockLocation)
+	h.r(r, "GET", "/stock-levels", "mechops:resources:list", h.listStockLevels)
+	h.r(r, "POST", "/stock-levels", "mechops:stock:write", h.createStockLevel)
+	h.r(r, "PATCH", "/stock-levels/{id}", "mechops:stock:write", h.updateStockLevel)
+	h.r(r, "POST", "/stock-levels/{id}/empty-scans", "mechops:stock:write", h.scanEmptyLevel)
+	h.r(r, "GET", "/replenishments", "mechops:resources:list", h.listReplenishments)
+	h.r(r, "POST", "/replenishments", "mechops:stock:write", h.createReplenishment)
+	h.r(r, "GET", "/replenishments/{id}", "mechops:resources:list", h.getReplenishment)
+	h.r(r, "POST", "/replenishments/{id}/receipts", "mechops:stock:write", h.receiveReplenishment)
+	h.r(r, "GET", "/stock-movements", "mechops:resources:list", h.listStockMovements)
+	h.r(r, "POST", "/stock-movements/{id}/replace-back", "mechops:orders:write", h.markReplacedBack)
+	// 汇总重算（R-37-11）。端点属 T-37、存储方法由 T-36 交付 —— 这里只是挂路由。
+	h.r(r, "POST", "/spare-parts/{id}/stock-recount", "mechops:stock:write", h.recountPartStock)
+
 	// B. collection
 	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
 	h.r(r, "POST", "/collect/profiles", "mechops:collect:write", h.createProfile)
@@ -446,8 +474,12 @@ type errorBody struct {
 
 // detailedError 是"这个错误要在 409 body 里带 details"的契约。
 //
-// 只有 order_guards.go 的 OrderConflictError / CloseGateError 实现它。
-// 400、403、404、500 一律不带 —— 前端已按"400 只有 error+code"写了通用提示。
+// 实现它的有：order_guards.go 的 OrderConflictError / CloseGateError /
+// EmergencyUnreplacedError（T-37 的未换回门禁）、spare_master_uc.go 的
+// partCodeConflictError（T-36 的编码冲突）与 spare_stock_uc.go 的
+// ShortageError / ruleError（T-37 的库存不足 / 跨中心 / 方向 / 点位冲突）。
+// 400、403、404、500 里只有 ruleError 走 400 时**可能**带 details（方向类的
+// 400 会带上"按哪条规则判的"），前端已按"400 可能没有 details"写了通用提示。
 type detailedError interface{ ErrorDetail() any }
 
 func writeJSON(w http.ResponseWriter, code int, body any) {
@@ -567,6 +599,27 @@ func mapError(err error) (int, string) {
 		// 「占用者名称 + 状态 + 两个可执行动作」，而 R-36-1 的验收原文就是
 		// 「不能只说重复」。
 		return http.StatusConflict, "mechops.part_code_conflict"
+	case errors.Is(err, biz.ErrEmergencyUnreplaced):
+		// T-37 关单第四道门禁：领了「仅应急」的替代件还没换回（R-36-4）。
+		// **必须排在 errs.ErrConflict 之前**（EmergencyUnreplacedError.Is 同时
+		// 命中两个哨兵）：写反了前端只看到 mechops.conflict，就没法把"去登记
+		// 换回"这个动作与"非法流转"分开，而 details 里正是待换回的逐条清单。
+		return http.StatusConflict, "mechops.emergency_unreplaced"
+	case errors.Is(err, biz.ErrStockShortage):
+		// T-37 库存不足（整单未生效）。同上必须排在 errs.ErrConflict 之前：
+		// 前端要靠这个 code 弹"逐行短缺"的表，而 mechops.conflict 是通用提示。
+		return http.StatusConflict, "mechops.stock_shortage"
+	case errors.Is(err, biz.ErrStockCrossSection):
+		// T-37 跨中心（领用库位与工单不同中心 / 跨中心横向调拨）。409 而不是
+		// 403：调用方明明有权限，能改的是请求本身（同 T-32 dispatch 的裁定）。
+		return http.StatusConflict, "mechops.stock_cross_section"
+	case errors.Is(err, biz.ErrLocationSiteConflict):
+		// T-37 同一点位已有在用的站级柜（R-37-1）。它也不是"操作非法"，而是
+		// "这个点位已经有一个柜子了，去用它"。
+		return http.StatusConflict, "mechops.location_site_conflict"
+	case errors.Is(err, biz.ErrReplenishmentClosed):
+		// T-37 补货单已关闭（只有 open 的单能登记到货）。
+		return http.StatusConflict, "mechops.replenishment_closed"
 	case errors.Is(err, biz.ErrUnknownUser):
 		// T-32 登记一个不存在的账号（目录可用时才判）。400 而不是 404：
 		// 被引用的账号不存在，但**请求内容**写错了。
@@ -579,6 +632,17 @@ func mapError(err error) (int, string) {
 		// mapError 是顺序 switch —— 写反了前端永远只看到公共码
 		// mechops.invalid_argument，拿不到"去改 cron_spec"这条可操作的提示。
 		return http.StatusBadRequest, "mechops.invalid_cron"
+	case errors.Is(err, biz.ErrReplenishDirection):
+		// T-37 补货方向非法（跨级 / 逆向 / 去向是集团库 / 停用件不进补货建议）。
+		// **必须排在 errs.ErrInvalid 之前**（ruleError.Is 同时命中两个哨兵）。
+		// 400 而不是 409：用户有权限，改的是请求本身（换成合法的上级库位）。
+		return http.StatusBadRequest, "mechops.replenish_direction"
+	case errors.Is(err, biz.ErrAdaptedConfirmRequired):
+		// T-37 「需改造」的替代件缺班组长确认（R-36-5）。
+		return http.StatusBadRequest, "mechops.adapted_confirm_required"
+	case errors.Is(err, biz.ErrReplaceBackRequired):
+		// T-37 「仅应急」的替代件缺预计换回日期（R-36-4）。
+		return http.StatusBadRequest, "mechops.replace_back_required"
 	case errors.Is(err, errs.ErrInvalid):
 		return http.StatusBadRequest, "mechops.invalid_argument"
 	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):

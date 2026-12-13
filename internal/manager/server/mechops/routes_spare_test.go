@@ -105,10 +105,12 @@ type routeSpareRepo struct {
 func newRouteSpareRepo(orders *routeOrderRepo) *routeSpareRepo {
 	return &routeSpareRepo{
 		parts: map[uint64]*mechops.SparePart{
-			7: {ID: 7, PartCode: "SP-0007", Name: "摄像机电源", Unit: "个"},
+			// Enabled: T-37 起"停用件不进补货建议"（D-3），而这条夹具同时服务
+			// 领用与补货两条路；显式写 true 而不是靠零值，免得读者以为它停用了。
+			7: {ID: 7, PartCode: "SP-0007", Name: "摄像机电源", Unit: "个", Enabled: true},
 		},
 		locations: map[uint64]*mechops.StockLocation{
-			3: {ID: 3, LocationCode: "LOC-S01-C", SectionCode: "S01", LocationType: mechops.LocationTypeCenter},
+			3: {ID: 3, LocationCode: "LOC-S01-C", SectionCode: "S01", LocationType: mechops.LocationTypeCenter, Enabled: true},
 		},
 		orders: orders,
 	}
@@ -280,7 +282,12 @@ func newSpareServer(t *testing.T, role string) *spareServer {
 	t.Helper()
 	orders := newRouteOrderRepo()
 	spares := newRouteSpareRepo(orders)
-	domain := biz.New(biz.Options{Spares: spares, Orders: orders})
+	// T-37 起领用走 IssueParts（扣库存 + 写事件一个事务），所以这个 T-55 的
+	// 装置也必须装库存端口：少装一个端口的后果不是"用例变红"，而是"领用不扣
+	// 库存"这个缺陷会以 501 的形式被当成装配问题。
+	stock := newRouteSpareStockRepo(spares, orders)
+	stock.addLevel(7, 3, 10)
+	domain := biz.New(biz.Options{Spares: spares, Orders: orders, SpareStock: stock})
 	handler := New(svc.New(domain, nil))
 	recorder := &auditRowRecorder{}
 

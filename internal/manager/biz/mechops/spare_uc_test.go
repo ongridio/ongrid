@@ -252,6 +252,8 @@ type spareHarness struct {
 	svc    *Service
 	spares *spareRepoFake
 	orders *spareOrderFake
+	// stock 是 T-37 的库存端口（T-55 的 RecordPartIssue 现在走它扣减）。
+	stock *spareStockFake
 }
 
 func newSpareHarness(t *testing.T) *spareHarness {
@@ -259,12 +261,17 @@ func newSpareHarness(t *testing.T) *spareHarness {
 	spares := newSpareRepoFake()
 	orders := newSpareOrderFake()
 	spares.orders = orders
+	// T-37 起 RecordPartIssue 是 IssueParts 的薄包装（扣库存 + 写事件一个事务），
+	// 所以这个 T-55 的装置也必须装库存端口 —— 少装一个端口的后果不是"用例变红"，
+	// 而是"领用不扣库存"这个缺陷会以 501 的形式被当成装配问题。
+	stock := newSpareStockFake(spares.parts, spares.locations, orders)
 	svc := New(Options{
-		Spares: spares,
-		Orders: orders,
-		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Spares:     spares,
+		Orders:     orders,
+		SpareStock: stock,
+		Log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
-	return &spareHarness{svc: svc, spares: spares, orders: orders}
+	return &spareHarness{svc: svc, spares: spares, orders: orders, stock: stock}
 }
 
 func (h *spareHarness) addPart(id uint64, code, name, unit string) {
@@ -594,7 +601,10 @@ func TestSpareConsumptionReportRejectsBadPeriod(t *testing.T) {
 func TestRecordPartIssueWritesEventPickedUpByAggregation(t *testing.T) {
 	h := newSpareHarness(t)
 	h.addPart(7, "SP-0007", "摄像机电源", "个")
-	h.spares.locations[3] = &mechops.StockLocation{ID: 3, LocationCode: "LOC-1", SectionCode: "S01"}
+	h.spares.locations[3] = &mechops.StockLocation{ID: 3, LocationCode: "LOC-1", SectionCode: "S01", Enabled: true}
+	// T-37 起领用是真扣库存（R-37-5）：先给这个库位放 5 个，否则本条会以
+	// "库存不足 409"失败 —— 而那正是"扣减生效了"的反向证据。
+	h.stock.addLevel(7, 3, 5)
 	order := h.addOrder(1, mechops.OrderProcessing, "S01", "dom:1")
 
 	ctx := context.Background()

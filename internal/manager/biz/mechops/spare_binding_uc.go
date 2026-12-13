@@ -105,6 +105,17 @@ type AlternativeRow struct {
 	// 日期（R-36-4）。字段在这里出现是为了让前端**在选件之前**就知道要填日期，
 	// 而不是提交后被 400 弹回来。
 	RequiresReplaceBackDate bool `json:"requires_replace_back_date,omitempty"`
+	// PartEnabled / PartDiscontinued 是**替代件自己的状态**（QA 提出的观察项）。
+	//
+	// 它们**不参与过滤**：停用 / 停产的替代件照常推荐 —— R-36-1 的验收原文是
+	// "停用/停产的备件**仍可被领用**（消耗存量）"，而替代推荐回答的唯一问题是
+	// "这个柜里还有什么能顶"。把它们剔掉会让"库里明明有 5 个能顶的件"变成
+	// "无可用替代"。
+	//
+	// 但前端必须能提示"这个替代件也已停产"（运维据此决定是先顶着用、还是催
+	// 采购），所以状态要如实带出来，而不是让前端自己再去查一次主数据。
+	PartEnabled      bool `json:"alt_enabled"`
+	PartDiscontinued bool `json:"alt_discontinued"`
 }
 
 // AlternativeGroups 是三级分组的替代候选。
@@ -604,6 +615,9 @@ func (s *Service) ListAlternatives(ctx context.Context, sc Scope, partID, locati
 			Compatibility: sub.Compatibility,
 			Remark:        sub.Remark,
 			QtyAtLocation: qty[sub.AltPartID],
+			// 只带状态、不参与过滤（见 AlternativeRow 的字段说明）。
+			PartEnabled:      sub.AltEnabled,
+			PartDiscontinued: sub.AltDiscontinued,
 		}
 		row.Enough = row.QtyAtLocation >= needQty
 		if row.Enough {

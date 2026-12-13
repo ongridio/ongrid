@@ -10,6 +10,7 @@ package mechops
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
@@ -1684,6 +1685,15 @@ type SpareMasterRepo interface {
 	CreateSubstitute(ctx context.Context, s *mechops.SpareSubstitute) error
 	// GetSubstitute 点查（带 part_id 归属）。不存在 / 不属于该备件 → errs.ErrNotFound。
 	GetSubstitute(ctx context.Context, partID, subID uint64) (*mechops.SpareSubstitute, error)
+	// GetSubstituteEdge 按**边的两端**点查"partID 缺件时能不能用 altPartID 顶"。
+	//
+	// 领用路径要它（T-37）：`spare_part_id` 是实际拿走的件，`substitute_for_part_id`
+	// 是本该用的件，于是这条边是 (本该用的 → 实际拿的)。按边点查而不是按 id：
+	// 领用请求里只有两个备件 id，没有替代关系自己的 id。
+	//
+	// 不存在 → errs.ErrNotFound。领用侧把它翻成 400（"这两个件之间没有登记替代
+	// 关系"）—— 不允许"自称替代"，否则任何件都能被声明成任何件的替代。
+	GetSubstituteEdge(ctx context.Context, partID, altPartID uint64) (*mechops.SpareSubstitute, error)
 	// UpdateSubstitute 改 compatibility / remark 两列（方向不可改）。
 	UpdateSubstitute(ctx context.Context, s *mechops.SpareSubstitute) error
 	// DeleteSubstitute 软删（带 part_id 归属校验，理由同 DeleteBinding）。
@@ -1786,6 +1796,358 @@ type SubstituteRow struct {
 	Remark          string    `json:"remark"`
 	CreatedBy       uint64    `json:"created_by"`
 	CreatedAt       time.Time `json:"created_at"`
+}
+
+// ---------------------------------------------------------------------------
+// T-37 / FR-504 两级库存、看板与领用（mechops_stock_movements /
+// mechops_replenishments，第 33、34 张表）
+// ---------------------------------------------------------------------------
+
+// SpareStockRepo 是 T-37 的库存写入面 + 库位/水位/补货/流水的读面。
+//
+// 为什么又开一个端口（而不是并进 SpareMasterRepo 或 SpareRepo）：
+//
+//	SpareRepo（T-55）  只读取数：报表与月度聚合。它必须看不见任何写方法，
+//	                   否则"T-55 的读路径一行不改"在类型系统里就没有保证了。
+//	SpareMaster（T-36） 主数据与两张关系表：它管"这是什么件、能顶谁"。
+//	SpareStock（T-37）  物账：某件在某库位有多少、被谁拿走、还欠多少。
+//
+// 三者的授权面也不同（T-51 要做 44 键行级过滤）：台账 / 物账 / 报表必须能
+// 分开授，合并之后"只让他管台账、不让他动库存"这件事就表达不出来。
+//
+// **所有事务在本端口的实现里**（store 层），biz 只做校验与组装 —— 本接口
+// 没有一处会暴露 gorm 或 Transaction，这也是分层的可检查之处。
+type SpareStockRepo interface {
+	// ---- 库位（R-37-1） ----
+	//
+	// CreateLocation 插入一个库位。**enabled=false 必须真的落库为 false**
+	// （走 createHonoringEnabled，见 store/write_guards.go）：
+	// location_code 撞 uk_sl_code（命中活行）→ errs.ErrConflict。
+	CreateLocation(ctx context.Context, l *mechops.StockLocation) error
+	// UpdateLocation 改白名单列（location_code / name / section_code /
+	// location_type / site_id / enabled）。行不存在 → errs.ErrNotFound。
+	UpdateLocation(ctx context.Context, l *mechops.StockLocation) error
+	// ListLocations 是 GET /stock-locations 的分页读。
+	ListLocations(ctx context.Context, q LocationQuery) ([]*mechops.StockLocation, int64, error)
+	// ActiveStationAtSite 数"同一点位上还有几个在用的站级柜"（excludeID 排除
+	// 自己，供 PATCH 用）。R-37-1 的"同一点位只能有一个在用的站级柜"本期**只有
+	// biz 校验**（site_id 上没有唯一索引：存量可能已重复，加唯一索引会让滚动
+	// 发布失败）。并发窗口的后果是歧义而不是错账，登记为设计 R-3。
+	ActiveStationAtSite(ctx context.Context, siteID, excludeID uint64) (int, error)
+	// UpstreamLocation 按 R-37-2 的边表取**一个**上级库位：
+	//
+	//	station / vehicle → 同中心的 center
+	//	center            → group（集团库是全域的，不受 section 限制）
+	//	group             → 没有上级（返回 errs.ErrNotFound）
+	//
+	// 多个候选时按 id ASC 取第一个（可复现），并把选中的库位原样返回 ——
+	// 响应里带 from_location_id，选了哪一个用户看得见，不是隐式推断。
+	UpstreamLocation(ctx context.Context, sectionCode, parentType string) (*mechops.StockLocation, error)
+
+	// ---- 分地点水位（R-37-3） ----
+	CreateLevel(ctx context.Context, l *mechops.SpareStockLevel) error
+	UpdateLevel(ctx context.Context, l *mechops.SpareStockLevel) error
+	GetLevel(ctx context.Context, id uint64) (*mechops.SpareStockLevel, error)
+	ListLevels(ctx context.Context, q LevelQuery) ([]LevelRow, int64, error)
+	SetKanban(ctx context.Context, id uint64, state string) error
+
+	// ---- 领用（R-37-4 / R-37-5 / R-37-6） ----
+	//
+	// LoadIssueContext 一次取回一批备件与库位（两条 IN 查询，不是每行两次
+	// 点查）：≤20 行 × 2 次往返在领用这条热路径上是 40 次 RTT，而领用的
+	// 验收要求是"3 秒内知道扣成功了没有"。
+	LoadIssueContext(ctx context.Context, partIDs, locationIDs []uint64) (*IssueContext, error)
+	// IssueParts 是**唯一的事务复合方法**：一个事务里逐行条件扣减 → 写流水
+	// → 写 part_issued 事件 → 回填 event_id → 同步汇总列。任一库位不足即整单
+	// 失败（返回 *ShortageError，五维回滚见设计 §5.1）。
+	IssueParts(ctx context.Context, w IssueWrite) (*IssueResult, error)
+
+	// ---- 补货（R-37-7 / R-37-8） ----
+	//
+	// OpenReplenishment 是扫码空箱：已有未完成需求时**返回既有那一条**
+	// （existing=true，200 幂等），否则建一条并把 kanban 置 empty。
+	// 一个事务：`uk_repl_open` 兜并发，冲突后回查既有行。
+	OpenReplenishment(ctx context.Context, w OpenReplenishmentWrite) (*ReplenishmentRow, bool, error)
+	// CreateTransfer 是人工调拨/入库登记：一次成交（state=fulfilled），
+	// 出库侧扣减与入库侧增加在**同一事务**内，任一侧不足整单失败。
+	CreateTransfer(ctx context.Context, w TransferWrite) (*ReplenishmentRow, error)
+	// ReceiveReplenishment 登记到货：received_qty 累加，达到需求量即
+	// state=fulfilled + open_key=NULL + fulfilled_at；部分入库保留 open。
+	ReceiveReplenishment(ctx context.Context, w ReceiveWrite) (*ReplenishmentRow, error)
+	GetReplenishment(ctx context.Context, id uint64) (*ReplenishmentRow, error)
+	ListReplenishments(ctx context.Context, q ReplenishmentQuery) ([]ReplenishmentRow, int64, error)
+
+	// ---- 流水（R-37-10）与待换回（R-36-4） ----
+	ListStockMovements(ctx context.Context, q MovementQuery) ([]MovementRow, int64, error)
+	// HasUnreplacedEmergency 取这张工单上"领了应急替代件但还没换回"的流水。
+	// 空切片 = 可以关单；非空 = 关单门禁拦下（设计 §9 R-2）。
+	HasUnreplacedEmergency(ctx context.Context, orderID uint64) ([]UnreplacedEmergency, error)
+	// MarkReplacedBack 写 replaced_back_at（"我已经把它换回原型号了"）。
+	//
+	// 为什么必须有这个出口：R-36-4 要求"未换回不允许关单"，而没有写入口的
+	// 门禁等于把工单永久锁死 —— 那是比不做门禁更糟的结果（既有代码在
+	// DedupeBypass 的注释里已经裁定过同一条：无出口的硬拒绝会把用户卡死）。
+	//
+	// 幂等：已经换回过的再调一次返回现状（不是 409），见实现注释。
+	MarkReplacedBack(ctx context.Context, movementID uint64, at time.Time) (*MovementRow, error)
+}
+
+// LocationQuery 是 GET /stock-locations 的过滤集。
+//
+// Enabled 用指针：false 是**有意义的过滤值**（"只看停用的"），零值表达不了
+// "不过滤"（同 SparePartQuery 的既定做法）。
+type LocationQuery struct {
+	Page
+	SectionCode string
+	Type        string
+	Enabled     *bool
+}
+
+// LevelQuery 是 GET /stock-levels 的过滤集。
+//
+// BelowMin 也是指针：`below_min=false` 是"只看不缺的"，与"不过滤"不同。
+type LevelQuery struct {
+	Page
+	PartID      uint64
+	LocationID  uint64
+	SectionCode string
+	BelowMin    *bool
+}
+
+// LevelRow 是一条分地点水位的读投影（含备件与库位的展示列）。
+//
+// Low 在 SQL 里算不出来（要 `min_qty > 0 AND qty < min_qty` 两个条件，
+// 而 Go 侧反正要渲染这一行），所以由 biz 用 Qty/MinQty 派生 —— 派生规则
+// 只写一处（LevelRow.Low()），避免列表、详情、看板各写一遍而其中一处漏掉
+// `min_qty > 0`（min_qty=0 表示"没设下限"，不是"下限为 0 所以永远不低"）。
+type LevelRow struct {
+	ID            uint64 `json:"id"`
+	PartID        uint64 `json:"part_id"`
+	PartCode      string `json:"part_code"`
+	PartName      string `json:"part_name"`
+	Unit          string `json:"unit"`
+	PartEnabled   bool   `json:"part_enabled"`
+	Discontinued  bool   `json:"discontinued"`
+	LocationID    uint64 `json:"location_id"`
+	LocationCode  string `json:"location_code"`
+	LocationType  string `json:"location_type"`
+	SectionCode   string `json:"section_code"`
+	LocationAlive bool   `json:"location_enabled"`
+	Qty           int    `json:"qty"`
+	MinQty        int    `json:"min_qty"`
+	MaxQty        int    `json:"max_qty"`
+	ReorderPoint  int    `json:"reorder_point"`
+	KanbanState   string `json:"kanban_state"`
+	// Low 是 R-37-3 的"低于下限"标志（页面上的黄标）。派生值、不落库：
+	// 落一列的话它与 qty/min_qty 就有机会不一致，而不一致时没人知道该信哪个。
+	Low       bool      `json:"low"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ComputeLow 是 Low 的**唯一**判定：`min_qty > 0 && qty < min_qty`。
+//
+// `MinQty > 0` 是必要条件：min_qty=0 表示"这个库位没设下限"，不是"下限是 0
+// 所以永远不低"。不排除它的后果是每个没配水位的库位都进告警，于是这个数字
+// 在页面上一律等于"库位数"，没人会再看它。
+func (r LevelRow) ComputeLow() bool { return r.MinQty > 0 && r.Qty < r.MinQty }
+
+// IssueContext 是领用前置校验用的一次性取数（备件 + 库位）。
+//
+// 缺键 = 不存在（或已软删）。**不用 ErrNotFound 表达**：调用方要一次性把
+// "哪几行的备件不存在、哪几行的库位不存在"一起报出来 —— 一行一个 404 会让
+// 用户改一条提交一次，而 20 行的单子最坏要来回 20 趟。
+type IssueContext struct {
+	Parts     map[uint64]*mechops.SparePart
+	Locations map[uint64]*mechops.StockLocation
+}
+
+// IssueLine 是一条已经过 biz 校验、可以交给存储层的领用行。
+//
+// PartCode / LocationCode / SectionCode 在这里冗余带上：不足时拼 409 的
+// details 要用它们，而那时事务已经在回滚路径上 —— 再回查一次主数据既慢
+// 又可能查不到（并发软删）。
+type IssueLine struct {
+	LineNo              int
+	PartID              uint64
+	PartCode            string
+	LocationID          uint64
+	LocationCode        string
+	Qty                 int
+	SubstituteForPartID uint64
+	ReplaceBackDueAt    *time.Time
+	Note                string
+}
+
+// IssueWrite 是一次领用的全部写入参数（一个事务的入参）。
+type IssueWrite struct {
+	OrderID     uint64
+	OrderNo     string
+	OrderStatus string
+	ActorID     uint64
+	ActorName   string
+	Note        string
+	Lines       []IssueLine
+}
+
+// IssueLineResult 是一行领用的结果（扣减后的库位数量 + 落下的流水 id）。
+type IssueLineResult struct {
+	LineNo     int    `json:"line_no"`
+	PartID     uint64 `json:"spare_part_id"`
+	LocationID uint64 `json:"location_id"`
+	Qty        int    `json:"qty"`
+	QtyAfter   int    `json:"qty_after"`
+	MovementID uint64 `json:"movement_id"`
+	EventID    uint64 `json:"event_id"`
+}
+
+// IssueResult 是成功领用的结果。
+//
+// Events 与 Lines 一一对应且**顺序即请求序**：每行一条 part_issued 事件是
+// R-37-6 的硬要求（T-55 的月度聚合按事件累加，多行合并成一条会少算消耗）。
+type IssueResult struct {
+	Events []*mechops.WorkOrderEvent `json:"-"`
+	Lines  []IssueLineResult         `json:"lines"`
+	// StockMismatch 是本次涉及的各备件"汇总列 − 明细之和"，在同一事务内算出。
+	// 成功路径上它必须恒为 0（R-37-6 的可断言项）；非 0 说明有人绕过写路径
+	// 改过 stock（诊断信息，不是本次领用失败的原因）。
+	StockMismatch map[uint64]int `json:"stock_mismatch,omitempty"`
+}
+
+// OpenReplenishmentWrite 是扫码空箱的入参。
+type OpenReplenishmentWrite struct {
+	// ReplCode 由 biz 生成（调用方给不出唯一单号）。
+	ReplCode       string
+	PartID         uint64
+	PartCode       string
+	ToLocationID   uint64
+	FromLocationID uint64
+	RequestedQty   int
+	LevelID        uint64
+	Source         string
+	Note           string
+	CreatedBy      uint64
+	ActorName      string
+}
+
+// TransferWrite 是人工调拨/入库登记的入参（一次成交）。
+type TransferWrite struct {
+	PartID         uint64
+	PartCode       string
+	FromLocationID uint64
+	FromCode       string
+	ToLocationID   uint64
+	ToCode         string
+	Qty            int
+	Note           string
+	CreatedBy      uint64
+	ActorName      string
+	// ReplCode 由 biz 生成（调用方给不出唯一单号），store 原样写库。
+	ReplCode string
+}
+
+// ReceiveWrite 是到货登记的入参。
+type ReceiveWrite struct {
+	ReplenishmentID uint64
+	Qty             int
+	ActorName       string
+	Note            string
+}
+
+// ReplenishmentQuery 是 GET /replenishments 的过滤集。
+//
+// ExcludeRetiredParts 由 biz 在"只看 open"时置位（D-3 口径）：补货**建议**里
+// 不能出现停用 / 停产的件（那两类的语义都是"不再是有效主数据 / 不再采购"），
+// 但历史单据必须照常可见 —— 所以它不是无条件过滤，而是"看建议时"才过滤。
+type ReplenishmentQuery struct {
+	Page
+	State               string
+	PartID              uint64
+	ToLocationID        uint64
+	ExcludeRetiredParts bool
+}
+
+// ReplenishmentRow 是补货单的读投影。
+type ReplenishmentRow struct {
+	ID               uint64     `json:"id"`
+	ReplCode         string     `json:"repl_code"`
+	PartID           uint64     `json:"part_id"`
+	PartCode         string     `json:"part_code"`
+	PartName         string     `json:"part_name"`
+	Unit             string     `json:"unit"`
+	PartDiscontinued bool       `json:"part_discontinued"`
+	FromLocationID   uint64     `json:"from_location_id"`
+	FromLocationCode string     `json:"from_location_code"`
+	ToLocationID     uint64     `json:"to_location_id"`
+	ToLocationCode   string     `json:"to_location_code"`
+	RequestedQty     int        `json:"requested_qty"`
+	ReceivedQty      int        `json:"received_qty"`
+	State            string     `json:"state"`
+	Source           string     `json:"source"`
+	Note             string     `json:"note"`
+	CreatedBy        uint64     `json:"created_by"`
+	CreatedAt        time.Time  `json:"created_at"`
+	FulfilledAt      *time.Time `json:"fulfilled_at,omitempty"`
+}
+
+// Progress 是 R-37-8 的"已到 N/M"（部分入库时需求保留并显示进度）。
+func (r ReplenishmentRow) Progress() string {
+	return strconv.Itoa(r.ReceivedQty) + "/" + strconv.Itoa(r.RequestedQty)
+}
+
+// MovementQuery 是 GET /stock-movements 的过滤集。
+//
+// Unreplaced 也是指针：`unreplaced=true` 就是"待换回清单"（R-36-4 的待办），
+// 而 false 是"只看已换回的"，与"不过滤"三者互不相同。
+type MovementQuery struct {
+	Page
+	PartID       uint64
+	LocationID   uint64
+	MovementType string
+	SourceNo     string
+	Unreplaced   *bool
+	From         *time.Time
+	To           *time.Time
+}
+
+// MovementRow 是一条库存流水的读投影（含备件与库位的展示列）。
+type MovementRow struct {
+	ID                  uint64     `json:"id"`
+	PartID              uint64     `json:"part_id"`
+	PartCode            string     `json:"part_code"`
+	PartName            string     `json:"part_name"`
+	LocationID          uint64     `json:"location_id"`
+	LocationCode        string     `json:"location_code"`
+	DeltaQty            int        `json:"delta_qty"`
+	QtyAfter            int        `json:"qty_after"`
+	MovementType        string     `json:"movement_type"`
+	SourceType          string     `json:"source_type"`
+	SourceID            uint64     `json:"source_id"`
+	SourceNo            string     `json:"source_no"`
+	WorkOrderEventID    *uint64    `json:"work_order_event_id,omitempty"`
+	SubstituteForPartID *uint64    `json:"substitute_for_part_id,omitempty"`
+	ReplaceBackDueAt    *time.Time `json:"replace_back_due_at,omitempty"`
+	ReplacedBackAt      *time.Time `json:"replaced_back_at,omitempty"`
+	ActorID             *uint64    `json:"actor_id,omitempty"`
+	ActorName           string     `json:"actor_name"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+// Unreplaced 报告这一行是否仍是一条未换回的应急替代领用。
+func (r MovementRow) Unreplaced() bool {
+	return r.ReplaceBackDueAt != nil && r.ReplacedBackAt == nil
+}
+
+// UnreplacedEmergency 是一条"待换回"事实（关单门禁与待办列表共用）。
+type UnreplacedEmergency struct {
+	MovementID uint64    `json:"movement_id"`
+	OrderID    uint64    `json:"order_id"`
+	PartID     uint64    `json:"spare_part_id"`
+	PartCode   string    `json:"part_code"`
+	PartName   string    `json:"part_name"`
+	Qty        int       `json:"qty"`
+	LocationID uint64    `json:"location_id"`
+	DueAt      time.Time `json:"replace_back_due_at"`
+	Overdue    bool      `json:"overdue"`
 }
 
 // ViewRepo owns mechops_view_templates.

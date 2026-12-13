@@ -504,6 +504,21 @@ func (r *Repo) GetSubstitute(ctx context.Context, partID, subID uint64) (*mechop
 	return &out, nil
 }
 
+// GetSubstituteEdge 按边的两端点查"partID 缺件时能不能用 altPartID 顶"。
+//
+// 领用路径专用（T-37）：请求里只有"本该用的件"与"实际拿走的件"两个 id，
+// 没有替代关系自己的 id，所以只能按 (part_id, alt_part_id) 点查 —— 这正是
+// uk_spare_sub 的前两列。软删的关系查不到：撤销过的替代不该还能按替代件领用。
+func (r *Repo) GetSubstituteEdge(ctx context.Context, partID, altPartID uint64) (*mechops.SpareSubstitute, error) {
+	var out mechops.SpareSubstitute
+	if err := r.ctx(ctx).
+		Where("part_id = ? AND alt_part_id = ? AND delete_marker = 0", partID, altPartID).
+		First(&out).Error; err != nil {
+		return nil, notFoundOr(err, "spare substitute")
+	}
+	return &out, nil
+}
+
 // UpdateSubstitute 只改 compatibility / remark。
 //
 // 方向（part_id / alt_part_id）**不在白名单**：改方向等于换了一条记录，
