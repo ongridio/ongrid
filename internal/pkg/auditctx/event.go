@@ -251,6 +251,20 @@ const (
 	// "按工单查这张单的全部备件动作"照样一次查全 —— 两个目标不冲突。
 	ActionMechopsPartReplaceBack = "mechops_part_replace_back"
 
+	// T-38 盘点（FR-505）：2 个动作覆盖 12 个写端点，折叠规则同前两个切片。
+	//
+	//	stocktake_create  建单 / 录入 / 盘盈行 / 排除 / 重开 —— 它们的共同点是
+	//	                  "只动单据、不动库存"，`kind` 分开（create/patch/surplus/
+	//	                  exclude/reopen）。
+	//	stocktake_submit  提交。它是**唯一会改库存**的盘点动作（R-38-7），也是
+	//	                  唯一需要回答"谁在什么时候把账面改成了实盘"的动作。
+	//
+	// 为什么"重开"归 create 而不是独立键：重开的产物是一张新单（与建单同一个
+	// 产物、同一批明细、同样冻结账面），而它的**因**（账面变了）已经由
+	// stocktake_submit 那条失败的请求在日志里说清楚了。
+	ActionMechopsStocktakeCreate = "mechops_stocktake_create"
+	ActionMechopsStocktakeSubmit = "mechops_stocktake_submit"
+
 	ActionMechopsStockLocationWrite = "mechops_stock_location_write"
 	ActionMechopsStockLevelWrite    = "mechops_stock_level_write"
 	ActionMechopsStockReplenish     = "mechops_stock_replenish"

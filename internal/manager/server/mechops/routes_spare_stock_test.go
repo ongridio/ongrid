@@ -55,7 +55,9 @@ type routeSpareStockRepo struct {
 
 	issueCalls  int
 	createCalls int
-	nextID      uint64
+	// openStocktake 非 nil = 模拟"有一张进行中的全库盘点"（领用门禁）。
+	openStocktake *biz.OpenStocktakeRef
+	nextID        uint64
 }
 
 func newRouteSpareStockRepo(parts *routeSpareRepo, orders *routeOrderRepo) *routeSpareStockRepo {
@@ -316,6 +318,14 @@ func (f *routeSpareStockRepo) HasUnreplacedEmergency(_ context.Context, orderID 
 		})
 	}
 	return out, nil
+}
+
+// HasOpenStocktake 报告"有没有进行中的盘点"（领用门禁 §5.4④）。
+//
+// 收下 sectionCodes 但不用它：本层验的是 HTTP 形状（409 + 错误码 + 两个动作），
+// 门禁的**作用域收窄**（G-1）在 store 与 biz 两层各有用例。
+func (f *routeSpareStockRepo) HasOpenStocktake(_ context.Context, _ []string) (*biz.OpenStocktakeRef, error) {
+	return f.openStocktake, nil
 }
 
 // Movement 点查一条流水（D-6：换回登记写之前要读它，才能校验归属）。

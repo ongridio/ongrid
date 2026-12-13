@@ -149,6 +149,9 @@ const (
 	ActionMechopsSpareRelation   = auditctx.ActionMechopsSpareRelation
 	// T-37 库存实物账（4 个动作覆盖 12 个写端点，折叠规则见
 	// auditctx/event.go 的说明）。领用沿用上面的 ActionMechopsPartIssue。
+	// T-38 盘点（建单/录入/重开 与 提交，2 个动作；见 auditctx 的折叠说明）。
+	ActionMechopsStocktakeCreate = auditctx.ActionMechopsStocktakeCreate
+	ActionMechopsStocktakeSubmit = auditctx.ActionMechopsStocktakeSubmit
 	// R-36-4 的换回登记（独立动作：领出去 vs 还回来是两个动词）。
 	ActionMechopsPartReplaceBack    = auditctx.ActionMechopsPartReplaceBack
 	ActionMechopsStockLocationWrite = auditctx.ActionMechopsStockLocationWrite

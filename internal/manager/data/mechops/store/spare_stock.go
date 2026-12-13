@@ -17,9 +17,13 @@ package store
 //     逐字段一致"。
 //  4. **流水 append-only**：没有 delete_marker、没有 UPDATE（除了回填
 //     work_order_event_id 那一列 —— 它是同一笔事实的第二个键，不是内容变更）。
-//  5. **open_key 的两处 state 变更都要写 NULL**（fulfilled / cancelled）：
-//     漏一处，该库位就**永久**不能再建补货单（唯一索引里那条旧的 "open" 还在），
-//     而症状是"扫码没反应"，没人会想到是唯一索引。
+//  5. **open_key 在关闭时必须写 NULL**：目前只有 `fulfilled` 一条关闭路径
+//     （`ReceiveReplenishment` 的达标分支与 `CreateTransfer` 的"建单即完成"），
+//     漏写那一处，该库位就**永久**不能再建补货单（唯一索引里那条旧的 "open"
+//     还在），而症状是"扫码没反应"，没人会想到是唯一索引。
+//     `cancelled` 是闭集里预留的取值、**本期没有作废入口** —— 将来加作废端点时
+//     必须同样置 NULL；这条注释原本写成"两处"（把它当成了已实现），会误导后来者
+//     以为已经有第二条关闭路径。
 //  6. **跨方言**：不用 JSON 函数、不用 DATE_FORMAT/strftime、不用
 //     CAST(... AS DECIMAL)。所有派生值（low / unreplaced / progress）都在 Go 侧算。
 

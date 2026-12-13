@@ -146,6 +146,12 @@ func bootstrapMechOps(
 		//     "库存端口没接"变成"所有单关不掉"）—— 于是"应急替代件没换回也能
 		//     关单"这条 P0 规则会静默失效。所以这一行必须与 T-37 的代码同批上线。
 		SpareStock: repo,
+		// T-38：盘点两表（FR-505，第 35/36 张表）。同一个 *store.Repo。
+		//
+		// 漏了这一行的后果是 12 个盘点端点全部 501；而**领用的"盘点进行中
+		// 不可领件"门禁不受影响**（它走 SpareStock.HasOpenStocktake）——
+		// 所以这个装配缺陷不会伪装成"盘点功能没上线"，它只会让盘点做不了。
+		Stocktakes: repo,
 		// T-18：影子统计 + 症状落库的存储方法（ScanShadow / ListFaIDMissing /
 		// SetIncidentFaIDs / ListUnboundEvidence / UpsertSymptoms / Reconcile /
 		// 正式收敛比）。同样是同一个 *store.Repo；不接会让

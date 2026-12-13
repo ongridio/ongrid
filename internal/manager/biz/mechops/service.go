@@ -149,6 +149,15 @@ type Options struct {
 	// nil = T-37 的库存端点报 not-wired（501）；工单关单路径上的「待换回」
 	// 门禁**跳过**（不是 501）—— 见 order_guards.go 的说明。
 	SpareStock SpareStockRepo
+	// Stocktakes 拥有 T-38 的盘点两表（FR-505，第 35/36 张表）。
+	//
+	// 与 SpareStock 分开：盘点的**写权限面**与日常领用/补货不同（R-38-10 只有
+	// 库管角色能建单与提交），而 T-51 的 44 键要能把两者分开授 —— 合并之后
+	// "只让他盘、不让他领"这件事就表达不出来了。
+	//
+	// nil = 盘点端点报 not-wired（501）。**领用不受影响**：领用的"盘点进行中
+	// 不可领件"门禁走 SpareStockRepo.HasOpenStocktake（理由见那条的注释）。
+	Stocktakes StocktakeRepo
 	Ledger     LedgerRepo
 	Audit      AuditPort
 	IAM        IAMDomainPort

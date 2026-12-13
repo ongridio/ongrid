@@ -18,10 +18,11 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **34 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **36 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
 // alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34,
-// the 2 spare-relation tables of T-36 and the 2 stock tables of T-37:
+// the 2 spare-relation tables of T-36, the 2 stock tables of T-37 and the
+// 2 stocktake tables of T-38:
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -63,6 +64,12 @@ import (
 //
 //	stock_movements       库存变动事实行（append-only，**没有 delete_marker**）
 //	replenishments        补货需求 / 调拨登记（open_key 做"同件同柜最多一条未完成"）
+//
+// T-38 的第 35、36 张表（盘点与账面变动 409，FR-505）：
+//
+//	stocktakes            盘点单（book_qty 在建单时**冻结**；scope_all 是 scope.all
+//	                      的落库副本，因为 SQL 里不解析 JSON）
+//	stocktake_items       盘点明细（actual_qty 可空：NULL=没盘、0=盘出来是 0）
 //
 // ⚠️ 加表只改三处：本切片在 allModels() 里加一行、把 mechopsTableCount +1、
 // 在注释里写清"第 N 张、属哪个任务"。表数量的断言全部引用
@@ -149,6 +156,13 @@ func allModels() []any {
 		// 可以被作废，所以它带软删，两个唯一键都收尾 delete_marker。
 		&mechops.StockMovement{},
 		&mechops.Replenishment{},
+		// T-38 的第 35、36 张表：盘点单与盘点明细（FR-505）。
+		//
+		// stocktake_items 的 `actual_qty` **必须可空**：NULL 表示"这一行还没盘"，
+		// 而 0 表示"盘出来是 0"。合成一个值会让每一张草稿单在提交时凭空多出
+		// 一批盘亏行 —— 而盘亏是要追责的（R-38-2）。
+		&mechops.Stocktake{},
+		&mechops.StocktakeItem{},
 	}
 }
 
@@ -162,9 +176,10 @@ func allModels() []any {
 //
 // 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
 // 任务"。**三个切片（T-36/T-37/T-38）必须按序合并**，因为它们都在改这一行。
-const mechopsTableCount = 34
+// 现状：36（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36），三个切片已全部合入。
+const mechopsTableCount = 36
 
-// Migrate creates / patches the 34 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 36 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

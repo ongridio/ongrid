@@ -135,6 +135,27 @@ var documentedIndexes = []indexSpec{
 	// idx_mv_replace 是"待换回"扫描（`replace_back_due_at IS NOT NULL AND
 	// replaced_back_at IS NULL`）。单列：范围谓词 + 排序键都在这一列上。
 	{"mechops_stock_movements", "idx_mv_replace", []string{"replace_back_due_at"}},
+	// ---- T-38：盘点单与盘点明细（FR-505）----
+	//
+	// uk_take_item 的四列顺序钉住：(stocktake_id, part_id, location_id,
+	// delete_marker)。前三列是"一张单内同一 (件, 库位) 只能一行"的业务键 ——
+	// 盘盈行的 book_qty=0 也走同一键，所以"同件同柜盘两次"会被它挡住；末列是
+	// 项目铁律（作废过的行要能重新建回来）。
+	{"mechops_stocktake_items", "uk_take_item", []string{"stocktake_id", "part_id", "location_id", "delete_marker"}},
+	// idx_ti_take_state 是明细列表的形状（按单 + 状态筛"还有哪些没盘"）。
+	{"mechops_stocktake_items", "idx_ti_take_state", []string{"stocktake_id", "state"}},
+	{"mechops_stocktakes", "uk_take_code", []string{"take_code", "delete_marker"}},
+	// idx_take_section 是列表与台账的形状（按中心 + 状态）。
+	{"mechops_stocktakes", "idx_take_section", []string{"section_code", "state"}},
+	// idx_take_open 是**领用门禁**的形状（G-1）：
+	// `WHERE state='draft' AND superseded_by IS NULL AND delete_marker=0
+	//   AND (scope_all=1 OR section_code IN (...))`。
+	//
+	// 列序钉住 state 在前、scope_all 在后：state 是唯一的高选择性等值谓词
+	// （draft 的行永远只有个位数），scope_all 是布尔（选择性≈1），反过来的话
+	// 索引前缀会退化成"扫全部全库单再过滤 state"。领用是每次扫码都走的热路径，
+	// 而它会在**每个**中心、**每一件**的扣减前跑一次。
+	{"mechops_stocktakes", "idx_take_open", []string{"state", "scope_all"}},
 	// ---- T-31 依赖的两条**既有**索引（不新增、不加列，只把"依赖"变成断言）----
 	//
 	// 为什么要把它们登记进来：根因候选的两条读路径（FaultHistoryByResources /

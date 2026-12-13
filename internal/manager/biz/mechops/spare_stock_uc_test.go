@@ -52,6 +52,14 @@ type spareStockFake struct {
 
 	// 调用计数：用来证"被拒绝的请求一次都没碰存储"。
 	createCalls int
+	// openStocktake 非 nil = 模拟"有一张进行中的盘点"（领用门禁）。
+	openStocktake *OpenStocktakeRef
+	// gateSections 记录门禁被问到时收到的中心清单（G-1 收窄的证据）。
+	//
+	// 为什么不只用返回值的差别来验：门禁返回 nil 时，"传了空清单"与
+	// "传了正确的中心清单"在响应上完全一样 —— 只有记下入参才能证伪
+	// "IssueParts 根本没把 section_code 传下去"。
+	gateSections []string
 	// lastWrite 是最后一次真正进到存储层的 IssueWrite。
 	//
 	// 为什么 fake 要留它：有些约束（"普通行不许带改造确认"）只体现在**归一后**
@@ -344,6 +352,15 @@ func (f *spareStockFake) HasUnreplacedEmergency(_ context.Context, orderID uint6
 		})
 	}
 	return out, nil
+}
+
+// HasOpenStocktake 报告"有没有进行中的盘点"（领用门禁 §5.4④）。
+//
+// 默认 nil（没有）。测试要验门禁时给 openStocktake 赋值即可；gateSections
+// 记下调用方传来的中心清单（G-1）。
+func (f *spareStockFake) HasOpenStocktake(_ context.Context, sectionCodes []string) (*OpenStocktakeRef, error) {
+	f.gateSections = append([]string(nil), sectionCodes...)
+	return f.openStocktake, nil
 }
 
 // Movement 点查一条流水（D-6：换回登记写之前要读它，才能校验归属）。

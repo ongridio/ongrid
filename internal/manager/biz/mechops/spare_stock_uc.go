@@ -1343,6 +1343,16 @@ func (s *Service) IssueParts(ctx context.Context, sc Scope, orderID uint64, in *
 	if err != nil {
 		return nil, err
 	}
+	// gateSections 是本次领用涉及的**中心**集合（去重），喂给 ⑧ 的盘点门禁。
+	//
+	// 为什么按 section_code 而不是 location_id 收窄（G-1）：门禁的作用域必须
+	// 与"盘点单能表达的作用域"对齐，而盘点单的 section_code 是它唯一能在 SQL
+	// 里被等值过滤的维度。按库位收窄会漏掉 `part_ids=[某件]` 这种"不指定库位、
+	// 覆盖全库"的单；按中心收窄只会多封（同中心别的柜），不会漏封。
+	// 空串（库位未指派中心）剔除：`IN ('')` 会命中全部"跨中心"盘点单，把无关的
+	// 领用一起封掉，而空中心库位本来就游离在中心账之外（见 store 側的长注释）。
+	gateSections := make([]string, 0, len(lines))
+	gateSeen := make(map[string]struct{}, len(lines))
 	for i := range lines {
 		line := &lines[i]
 		no := i + 1
@@ -1367,6 +1377,14 @@ func (s *Service) IssueParts(ctx context.Context, sc Scope, orderID uint64, in *
 				no, line.LocationID)
 		}
 		line.LocationCode = loc.LocationCode
+		// 收集本行库位所属中心（供 ⑧ 的盘点门禁做 IN 过滤）。放在这里而不是
+		// 循环外：loc 是本轮刚解析出来的，再查一次就是多一批点查。
+		if code := strings.TrimSpace(loc.SectionCode); code != "" {
+			if _, dup := gateSeen[code]; !dup {
+				gateSeen[code] = struct{}{}
+				gateSections = append(gateSections, code)
+			}
+		}
 		if order.SectionCode != "" && loc.SectionCode != "" && loc.SectionCode != order.SectionCode {
 			return nil, conflictRule(ErrStockCrossSection, map[string]any{
 				"line_no": no, "location_id": loc.ID, "location_section": loc.SectionCode,
@@ -1389,6 +1407,13 @@ func (s *Service) IssueParts(ctx context.Context, sc Scope, orderID uint64, in *
 		}
 	}
 
+	// ⑧ 盘点进行中不可领件（设计 §5.4④，G-1 收窄到"本中心"）。放在逐行校验
+	// 之后、写库之前：前面的校验是"你填的东西对不对"（用户能就地改），这一条
+	// 是"现在这个时刻能不能领"（用户改不了，只能等）—— 让前者先报，别让人
+	// 改完库位才发现整件事此刻做不了。
+	if err := s.checkNoOpenStocktake(ctx, gateSections); err != nil {
+		return nil, err
+	}
 	written := make([]IssueLine, 0, len(lines))
 	for i, l := range lines {
 		written = append(written, IssueLine{

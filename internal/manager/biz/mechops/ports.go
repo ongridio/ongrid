@@ -1891,6 +1891,27 @@ type SpareStockRepo interface {
 	// 不该是一条**可能被分页截断**的查询结果。
 	Movement(ctx context.Context, id uint64) (*MovementRow, error)
 
+	// HasOpenStocktake 报告"这次领用会不会撞上一张进行中的盘点"（设计 §5.4④）。
+	//
+	// 为什么这件事必须由库存端口回答（而不是 StocktakeRepo）：问它的人是
+	// `IssueParts` —— 领用路径。给领用再挂第二个端口，会让"库存端口装了、
+	// 盘点端口没装"的部署在领用上前提校验静默缺失。返回 nil = 没有。
+	//
+	// `sectionCodes` 是本次领用**所有明细行库位**所属的中心（去重、已剔除空串）。
+	// 判据是
+	//
+	//	state=draft AND superseded_by IS NULL AND delete_marker=0
+	//	AND (scope_all=1 OR section_code IN (?))
+	//
+	// **这是对设计 §5.4④ 的一次刻意收窄（G-1）**：设计只写了"全库盘点期间禁止
+	// 领件"，字面实现成 `scope_all=1` 会漏掉两种真实损失 —— ①局部盘点冻结的
+	// book_qty 在录入期间被领用，提交必然 409，用户白盘一遍；②`excluded` 行与
+	// 盘盈行的库存变动连 409 都发现不了（它们不参与对账），盘点结论会与实物不符
+	// 且无任何告警。收窄的方向是"同中心内可能多封一点"，代价明确（等人提交或
+	// 让库管放弃那张单，错误里给了两个动作），而漏封的代价是一次静默的错账。
+	// 完整推理见 store 側的实现注释。
+	HasOpenStocktake(ctx context.Context, sectionCodes []string) (*OpenStocktakeRef, error)
+
 	// MarkReplacedBack 写 replaced_back_at（"我已经把它换回原型号了"）。
 	//
 	// 为什么必须有这个出口：R-36-4 要求"未换回不允许关单"，而没有写入口的
@@ -2174,6 +2195,271 @@ type UnreplacedEmergency struct {
 	LocationID uint64    `json:"location_id"`
 	DueAt      time.Time `json:"replace_back_due_at"`
 	Overdue    bool      `json:"overdue"`
+}
+
+// ---------------------------------------------------------------------------
+// T-38 / FR-505 盘点与账面变动 409（mechops_stocktakes /
+// mechops_stocktake_items，第 35、36 张表）
+// ---------------------------------------------------------------------------
+
+// StocktakeRepo 是 T-38 的盘点面：建单冻结、分批录入、提交对账、重开、台账。
+//
+// 与 SpareStockRepo 分开的理由同前两个端口：盘点的**写权限面**与日常领用/补货
+// 不同（R-38-10 只有库管角色能建单与提交），而 T-51 的 44 键要能把它们分开授。
+//
+// **事务只在本端口的实现里**（store 层）：建单（建单 + 冻结明细）、提交
+// （对账 + 调库存 + 置状态）、重开（建新单 + 标记旧单）各是一个复合方法。
+type StocktakeRepo interface {
+	// CountStocktakeRows 数"这个范围会生成多少行"（R-6 的规模闸）。
+	//
+	// 只读、与 CreateStocktakeTx 用**同一条**范围解析（同一个函数），否则
+	// 预览说 120 行、建单选 1200 行，而用户正是靠那个数字决定要不要二次确认。
+	CountStocktakeRows(ctx context.Context, spec StocktakeScope) (int, error)
+
+	// CreateStocktakeTx 建单并**冻结**每一个 (件, 库位) 的账面数（R-38-1）。
+	//
+	// 一个事务：建单头 + 分批插入明细（单批 stocktakeInsertBatch 行，仍在同一
+	// 事务内）。范围解析出 0 行 → errs.ErrInvalid（一张空单没有任何意义，而
+	// "建成功但没行"会让人以为盘完了）。
+	CreateStocktakeTx(ctx context.Context, w CreateStocktakeWrite) (*StocktakeDetail, error)
+
+	ListStocktakes(ctx context.Context, q StocktakeQuery) ([]StocktakeRow, int64, error)
+	GetStocktake(ctx context.Context, id uint64) (*StocktakeDetail, error)
+	// ListStocktakeItems 是明细列表（带备件/库位的**fail-closed** 三态投影）。
+	ListStocktakeItems(ctx context.Context, q StocktakeItemQuery) ([]StocktakeItemRow, int64, error)
+
+	// PatchItems 批量保存草稿（R-38-2 的"可反复保存"）。
+	//
+	// **不动任何库存数字**（R-38-7 的可断言项）：只有 actual_qty / state /
+	// diff_reason / note 四列会变。
+	PatchItems(ctx context.Context, w PatchItemsWrite) (*StocktakeDetail, error)
+	// CreateItem 建盘盈行（R-38-3：账面 0、实盘 > 0）。
+	//
+	// 它是"历史账实不符"与"退料无门"的**唯一纠正入口**，不许删掉。
+	CreateItem(ctx context.Context, w CreateItemWrite) (*StocktakeDetail, error)
+	// SetItemState 把一行置为 excluded（R-38-4 的"标记未盘并排除"）。
+	SetItemState(ctx context.Context, w ItemStateWrite) (*StocktakeDetail, error)
+
+	// SubmitStocktakeTx 是提交：对账 + 调库存，一个事务（设计 §5.2）。
+	//
+	// 两条拒绝语义由返回的错误类型区分：
+	//	*UnenteredError   有未盘行       → 400 mechops.stocktake_unentered
+	//	*BookChangedError 账面已变动     → 409 mechops.stocktake_book_changed
+	// 后者必须**整单**失败（不是逐行接受），且原单一个字段都不改。
+	SubmitStocktakeTx(ctx context.Context, w SubmitStocktakeWrite) (*StocktakeDetail, error)
+
+	// ReopenStocktakeTx 是 409 之后的动作①：按当前账面重开一张新单，
+	// **继承原单已录的实盘数**（R-38-6），并把原单标记 superseded_by。
+	//
+	// 保留实盘数是这个动作存在的全部意义 —— 不保留就退化成"重新盘一次"，
+	// 用户半天的录入白做。
+	ReopenStocktakeTx(ctx context.Context, w ReopenStocktakeWrite) (*StocktakeDetail, error)
+
+	// DeleteStocktake 软删一张草稿（409 之后的动作②）。已提交 → errs.ErrConflict。
+	DeleteStocktake(ctx context.Context, id uint64) error
+
+	// StocktakeSummary 是差异台账（R-38-9）：按中心 + 时间段 + 原因聚合。
+	StocktakeSummary(ctx context.Context, q StocktakeSummaryQuery) ([]StocktakeSummaryRow, error)
+}
+
+// StocktakeScope 是盘点范围（Q-6 的三选一，本期"库位 + 备件分类"降级为
+// part_ids 显式清单 —— mechops_spare_parts 没有 category 列，登记 R-8）。
+//
+// 四个字段是**与**关系：同时给 location_ids 与 part_ids 就是"这些库位里的这些件"。
+// All=true 时忽略其余三个（全库），并要求 confirm_all。
+type StocktakeScope struct {
+	LocationIDs []uint64
+	PartIDs     []uint64
+	All         bool
+	// SectionCode 是额外的中心过滤（空串 = 不限）。它不进 scope_json 的语义
+	// 定义，但落在 stocktakes.section_code 列上供列表/台账按中心筛。
+	SectionCode string
+}
+
+// IsEmpty 报告范围是否为空（全空 → 400：一张什么都不盘的单没有意义）。
+func (s StocktakeScope) IsEmpty() bool {
+	return !s.All && len(s.LocationIDs) == 0 && len(s.PartIDs) == 0 && s.SectionCode == ""
+}
+
+// CreateStocktakeWrite 是建单的入参（事务内完成"建单 + 冻结明细"）。
+type CreateStocktakeWrite struct {
+	TakeCode  string
+	Scope     StocktakeScope
+	ScopeJSON string
+	CreatedBy uint64
+}
+
+// StocktakeQuery 是 GET /stocktakes 的过滤集。
+type StocktakeQuery struct {
+	Page
+	SectionCode string
+	State       string
+	From        *time.Time
+	To          *time.Time
+}
+
+// StocktakeRow 是盘点单的列表投影。
+type StocktakeRow struct {
+	ID             uint64     `json:"id"`
+	TakeCode       string     `json:"take_code"`
+	SectionCode    string     `json:"section_code"`
+	ScopeAll       bool       `json:"scope_all"`
+	State          string     `json:"state"`
+	LineCount      int        `json:"line_count"`
+	CountedCount   int        `json:"counted_count"`
+	UnenteredCount int        `json:"unentered_count"`
+	ExcludedCount  int        `json:"excluded_count"`
+	CreatedBy      uint64     `json:"created_by"`
+	SubmittedBy    *uint64    `json:"submitted_by,omitempty"`
+	SubmittedAt    *time.Time `json:"submitted_at,omitempty"`
+	SupersededBy   *uint64    `json:"superseded_by,omitempty"`
+	// ElapsedSpan 是"建单到提交的跨度"，**不是人工工时**（R-10 的产品口径）。
+	// 字段名刻意不叫 duration：它含分批录入的自然间隔，读成工时会低估效率。
+	ElapsedSpanSeconds *int64    `json:"elapsed_span_seconds,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
+// StocktakeDetail 是单据详情（头 + 统计 + 相符率）。
+//
+// 相符率**不落库**、每次由明细现算（R-38-8）：同一张已提交单据任何时候重算都
+// 得同一数字。DenominatorNote 随响应返回，页面照抄，避免两端各写一遍口径。
+type StocktakeDetail struct {
+	StocktakeRow
+	// Rate 是百分比（保留 1 位小数）。分母 = counted 行数（含盘盈行），
+	// 不含 excluded —— 见 StocktakeRateDenominatorNote。
+	Rate            float64 `json:"rate"`
+	DenominatorNote string  `json:"rate_denominator_note"`
+	// DiffLines 是"有差异的行数"（counted 且 actual != book），供页面直接显示。
+	DiffLines int `json:"diff_lines"`
+}
+
+// StocktakeItemQuery 是 GET /stocktakes/{id}/items 的过滤集。
+type StocktakeItemQuery struct {
+	Page
+	StocktakeID uint64
+	State       string
+}
+
+// StocktakeItemRow 是明细的读投影。
+//
+// 备件与库位的三个状态标志**全部 fail-closed**（D-5 的口径）：主数据缺失时
+// `part_enabled=false` / `part_deleted=true`，绝不把一件查不到的件投影成"在用在
+// 启用"。盘点明细尤其不能藏行 —— 它携带的是实物账，藏起来会让"账上有、系统
+// 没有这一行"变成不可解释的差异。
+type StocktakeItemRow struct {
+	ID               uint64 `json:"id"`
+	StocktakeID      uint64 `json:"stocktake_id"`
+	PartID           uint64 `json:"part_id"`
+	PartCode         string `json:"part_code"`
+	PartName         string `json:"part_name"`
+	Unit             string `json:"unit"`
+	PartEnabled      bool   `json:"part_enabled"`
+	PartDiscontinued bool   `json:"part_discontinued"`
+	PartDeleted      bool   `json:"part_deleted"`
+	LocationID       uint64 `json:"location_id"`
+	LocationCode     string `json:"location_code"`
+	LocationEnabled  bool   `json:"location_enabled"`
+	LocationDeleted  bool   `json:"location_deleted"`
+	BookQty          int    `json:"book_qty"`
+	ActualQty        *int   `json:"actual_qty"`
+	State            string `json:"state"`
+	DiffReason       string `json:"diff_reason"`
+	Note             string `json:"note"`
+	// DiffQty 只在 counted 行上有意义（未录入与排除行都是 nil）。
+	DiffQty *int `json:"diff_qty"`
+	// Direction 是 shortage / surplus / ""（无差异）。
+	Direction string    `json:"direction"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// PatchItemsWrite 是批量保存草稿的入参。
+type PatchItemsWrite struct {
+	StocktakeID uint64
+	Items       []StocktakeItemPatch
+	ActorID     uint64
+}
+
+// StocktakeItemPatch 是一行的草稿修改（指针语义：nil = 不动）。
+type StocktakeItemPatch struct {
+	ItemID     uint64
+	ActualQty  *int
+	DiffReason *string
+	Note       *string
+}
+
+// CreateItemWrite 是建盘盈行的入参（book_qty 取当下真实账面，通常是 0）。
+//
+// DiffReason 与 Note **至少一个非空**（ISSUE-T38-04 的规则在 biz 里判）：
+// 盘盈行凭空给账面加量，一行没有归因的加量事后无法解释。这里不重复校验 ——
+// store 只负责落库，规则只有一处实现才不会两边打架。
+type CreateItemWrite struct {
+	StocktakeID uint64
+	PartID      uint64
+	LocationID  uint64
+	ActualQty   int
+	DiffReason  string
+	Note        string
+}
+
+// ItemStateWrite 是"标记未盘并排除"的入参。
+type ItemStateWrite struct {
+	StocktakeID uint64
+	ItemID      uint64
+	State       string
+}
+
+// SubmitStocktakeWrite 是提交的入参。
+type SubmitStocktakeWrite struct {
+	StocktakeID uint64
+	SubmittedBy uint64
+	Now         time.Time
+}
+
+// ReopenStocktakeWrite 是重开的入参（原单 + 新单号 + 操作人）。
+type ReopenStocktakeWrite struct {
+	StocktakeID uint64
+	TakeCode    string
+	CreatedBy   uint64
+	Now         time.Time
+}
+
+// StocktakeSummaryQuery 是差异台账的过滤集。
+type StocktakeSummaryQuery struct {
+	SectionCode string
+	From        *time.Time
+	To          *time.Time
+	Reason      string
+}
+
+// StocktakeSummaryRow 是一行台账（按盘点单聚合，附差异原因分布）。
+type StocktakeSummaryRow struct {
+	StocktakeID        uint64     `json:"stocktake_id"`
+	TakeCode           string     `json:"take_code"`
+	SectionCode        string     `json:"section_code"`
+	SubmittedAt        *time.Time `json:"submitted_at,omitempty"`
+	CreatedBy          uint64     `json:"created_by"`
+	SubmittedBy        *uint64    `json:"submitted_by,omitempty"`
+	SubmittedLines     int        `json:"submitted_lines"`
+	NoDiffLines        int        `json:"no_diff_lines"`
+	SurplusLines       int        `json:"surplus_lines"`
+	SurplusQty         int        `json:"surplus_qty"`
+	ShortageLines      int        `json:"shortage_lines"`
+	ShortageQty        int        `json:"shortage_qty"`
+	Rate               float64    `json:"rate"`
+	ElapsedSpanSeconds *int64     `json:"elapsed_span_seconds,omitempty"`
+}
+
+// OpenStocktakeRef 是"有一张进行中的盘点"的最小投影（领用门禁 §5.4④）。
+//
+// 只带 id / take_code / created_at 三列：409 的文案要说清"哪张单在盘、谁什么时候
+// 发起的"，用户才知道该找谁。多带范围或行数没有用 —— 他改不了那张单。
+//
+// 只要 take_code 与 id：门禁的 409 文案要说出"哪张单在盘"，否则用户只知道
+// "暂不可领件"，不知道该去找谁。
+type OpenStocktakeRef struct {
+	ID        uint64    `json:"id"`
+	TakeCode  string    `json:"take_code"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ViewRepo owns mechops_view_templates.

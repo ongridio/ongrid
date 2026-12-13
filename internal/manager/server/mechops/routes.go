@@ -185,6 +185,30 @@ func (h *Handler) Register(r chi.Router) {
 	// 汇总重算（R-37-11）。端点属 T-37、存储方法由 T-36 交付 —— 这里只是挂路由。
 	h.r(r, "POST", "/spare-parts/{id}/stock-recount", "mechops:stock:write", h.recountPartStock)
 
+	// A8. 盘点与账面变动 409（T-38 / FR-505）。十二条路由。
+	//
+	// 三条规矩：
+	//   ① **两个静态段必须排在 `/stocktakes/{id}` 之前**：`preview` 与 `summary`
+	//      都是 2 段静态路径，而 chi 按整段字面匹配 —— 放后面会被 `{id}` 吃掉，
+	//      表现为"预览接口报 404 说找不到 id=preview 的盘点单"。
+	//   ② 读用 `resources:list`、写用 `stock:write`（与前两片同一对键）。
+	//      建单/提交按 R-38-10 只该给库管角色，而 `stock:write` 正是 A/S 持有、
+	//      O/V/F 没有的那个键 —— 不需要新的权限键。
+	//   ③ `POST /{id}/items/{itemId}/exclude` 是 5 段动作型子资源，与
+	//      `/{id}/items`（4 段）不同段数，不存在被通配段吃掉的问题。
+	h.r(r, "GET", "/stocktakes", "mechops:resources:list", h.listStocktakes)
+	h.r(r, "GET", "/stocktakes/preview", "mechops:resources:list", h.previewStocktake)
+	h.r(r, "GET", "/stocktakes/summary", "mechops:resources:list", h.stocktakeSummary)
+	h.r(r, "POST", "/stocktakes", "mechops:stock:write", h.createStocktake)
+	h.r(r, "GET", "/stocktakes/{id}", "mechops:resources:list", h.getStocktake)
+	h.r(r, "DELETE", "/stocktakes/{id}", "mechops:stock:write", h.deleteStocktake)
+	h.r(r, "GET", "/stocktakes/{id}/items", "mechops:resources:list", h.listStocktakeItems)
+	h.r(r, "PATCH", "/stocktakes/{id}/items", "mechops:stock:write", h.patchStocktakeItems)
+	h.r(r, "POST", "/stocktakes/{id}/items", "mechops:stock:write", h.createStocktakeItem)
+	h.r(r, "POST", "/stocktakes/{id}/items/{itemId}/exclude", "mechops:stock:write", h.excludeStocktakeItem)
+	h.r(r, "POST", "/stocktakes/{id}/submit", "mechops:stock:write", h.submitStocktake)
+	h.r(r, "POST", "/stocktakes/{id}/reopen", "mechops:stock:write", h.reopenStocktake)
+
 	// B. collection
 	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
 	h.r(r, "POST", "/collect/profiles", "mechops:collect:write", h.createProfile)
@@ -458,6 +482,27 @@ func auditSuccess(r *http.Request, action, resourceID, resourceName string, payl
 	})
 }
 
+// auditFailure 记一条"动作失败"的审计（与 auditSuccess 对称）。
+//
+// 为什么失败也要留痕：审计在 auditmw、事务之外，事务回滚带不走它。而 409/400
+// 的 details 只活在响应里 —— 没有这一条，"这张单在什么时候提交失败过、为什么"
+// 在日志里毫无痕迹（T-37 的领用失败审计是同一理由，这里抽成共享助手）。
+func auditFailure(r *http.Request, action, resourceID string, err error, payload map[string]any) {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	payload["ok"] = false
+	auditmw.SetAuditEvent(r, auditctx.Event{
+		Action:       action,
+		ResourceType: auditctx.ResourceMechops,
+		ResourceID:   resourceID,
+		Status:       auditctx.StatusFailure,
+		ErrorCode:    errorCodeOf(err),
+		ErrorMessage: err.Error(),
+		Payload:      payload,
+	})
+}
+
 // --- shared responses ---
 
 // errorBody is the error envelope shared by every mechops endpoint (HLD 6.5).
@@ -617,6 +662,16 @@ func mapError(err error) (int, string) {
 		// T-37 同一点位已有在用的站级柜（R-37-1）。它也不是"操作非法"，而是
 		// "这个点位已经有一个柜子了，去用它"。
 		return http.StatusConflict, "mechops.location_site_conflict"
+	case errors.Is(err, biz.ErrStocktakeInProgress):
+		// T-38 盘点进行中不可领件（设计 §5.4④）。**必须排在 errs.ErrConflict
+		// 之前**（双哨兵）：写反了前端只看到通用冲突，拿不到"哪张单在盘、
+		// 该找谁提交或放弃"。
+		return http.StatusConflict, "mechops.stocktake_in_progress"
+	case errors.Is(err, biz.ErrStocktakeBookChanged):
+		// T-38 账面已变动（R-38-6）：整单拒绝 + reopen/abandon 两个动作。
+		// 同样必须排在 errs.ErrConflict 之前 —— details 里的两个动作是这条
+		// 错误唯一的出口（"只报错不给动作不算通过"）。
+		return http.StatusConflict, "mechops.stocktake_book_changed"
 	case errors.Is(err, biz.ErrReplenishmentClosed):
 		// T-37 补货单已关闭（只有 open 的单能登记到货）。
 		return http.StatusConflict, "mechops.replenishment_closed"
@@ -632,6 +687,16 @@ func mapError(err error) (int, string) {
 		// mapError 是顺序 switch —— 写反了前端永远只看到公共码
 		// mechops.invalid_argument，拿不到"去改 cron_spec"这条可操作的提示。
 		return http.StatusBadRequest, "mechops.invalid_cron"
+	case errors.Is(err, biz.ErrStocktakeUnentered):
+		// T-38 还有未盘行（R-38-4）。**必须排在 errs.ErrInvalid 之前**：
+		// 前端要靠它弹"还剩 N 行 + 一键排除"的清单。
+		return http.StatusBadRequest, "mechops.stocktake_unentered"
+	case errors.Is(err, biz.ErrStocktakeReasonRequired):
+		// T-38 有差异未填原因（R-38-5）。
+		return http.StatusBadRequest, "mechops.stocktake_reason_required"
+	case errors.Is(err, biz.ErrStocktakeReasonDirection):
+		// T-38 原因与方向不符（R-38-5）：details 带 {reason, allowed, actual}。
+		return http.StatusBadRequest, "mechops.stocktake_reason_direction"
 	case errors.Is(err, biz.ErrReplenishDirection):
 		// T-37 补货方向非法（跨级 / 逆向 / 去向是集团库 / 停用件不进补货建议）。
 		// **必须排在 errs.ErrInvalid 之前**（ruleError.Is 同时命中两个哨兵）。
