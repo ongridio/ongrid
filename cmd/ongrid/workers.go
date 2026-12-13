@@ -7,6 +7,7 @@ import (
 	"time"
 
 	managerbizalert "github.com/ongridio/ongrid/internal/manager/biz/alert"
+	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	managersvcaiops "github.com/ongridio/ongrid/internal/manager/service/aiops"
 	managersvcalert "github.com/ongridio/ongrid/internal/manager/service/alert"
 	managersvcedge "github.com/ongridio/ongrid/internal/manager/service/edge"
@@ -149,7 +150,12 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			wg.Go(func() error { return mechops.domainSvc.RunStatusLoop(wctx) })
 			// T-13：功能体状态推导。同样是有状态 worker（要维护抖动抑制的
 			// pending），所以和状态机一组，靠 advisory lock 保证单实例。
-			wg.Go(func() error { return mechops.domainSvc.RunFAStateLoop(wctx, mechops.FAStateLoopDefaults()) })
+			//
+			// 调的是 biz 包的纯函数，不是 mechopsModule 上的方法：调优参数属于
+			// 业务层，装配层只负责把它传进去。（这里一度写成
+			// `mechops.FAStateLoopDefaults()`，而 `mechops` 在这个函数里是
+			// *mechopsModule —— 编译期就挂，`go build ./...` 直接红。）
+			wg.Go(func() error { return mechops.domainSvc.RunFAStateLoop(wctx, bizmechops.FAStateLoopDefaults()) })
 			wg.Go(func() error { return mechops.domainSvc.RunSummaryLoop(wctx, 30*time.Second) })
 			wg.Go(func() error { return mechops.domainSvc.RunCleanupLoop(wctx) })
 			wg.Go(func() error { return mechops.domainSvc.RunEvaluatorLoop(wctx) })
