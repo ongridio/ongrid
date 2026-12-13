@@ -56,6 +56,7 @@ const ROUTE_DEFS: RouteDef[] = [
   { path: '/mechops/rules', zh: '机电运维 / 告警规则', en: 'MechOps / Alert rules', keywords: ['mechops', 'rules', 'alert', '规则', '模板'], group: '机电运维' },
   { path: '/mechops/diagnosis', zh: '机电运维 / 故障定位', en: 'MechOps / Diagnosis', keywords: ['mechops', 'diagnosis', '定位'], group: '机电运维' },
   { path: '/mechops/orders', zh: '机电运维 / 处置工单', en: 'MechOps / Work orders', keywords: ['mechops', 'orders', '工单'], group: '机电运维' },
+  { path: '/mechops/inspection', zh: '机电运维 / 巡检计划', en: 'MechOps / Inspection', keywords: ['mechops', 'inspection', '巡检', '计划'], group: '机电运维' },
   { path: '/mechops/audit', zh: '机电运维 / 日志留痕', en: 'MechOps / Audit', keywords: ['mechops', 'audit', '审计'], group: '机电运维' },
   { path: '/mechops/views', zh: '机电运维 / 视图模板', en: 'MechOps / Views', keywords: ['mechops', 'views', '模板'], group: '机电运维' },
 

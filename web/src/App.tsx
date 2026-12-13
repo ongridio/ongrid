@@ -56,6 +56,7 @@ const MeChOpsAlertsPage = lazy(() => import('@/pages/mechops/Alerts'));
 const MeChOpsRuleTemplatesPage = lazy(() => import('@/pages/mechops/RuleTemplates'));
 const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
 const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
+const MeChOpsInspectionPage = lazy(() => import('@/pages/mechops/Inspection'));
 const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
 const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
 const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
@@ -212,6 +213,8 @@ export default function App() {
         <Route path="/mechops/rules" element={<MeChOpsRuleTemplatesPage />} />
         <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
         <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
+        {/* 巡检紧挨工单：工单是"坏了之后"，巡检是"没坏之前"。 */}
+        <Route path="/mechops/inspection" element={<MeChOpsInspectionPage />} />
         <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
         <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
         <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />

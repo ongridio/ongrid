@@ -316,6 +316,10 @@ export function Sidebar() {
     { key: 'mechops-rules', to: '/mechops/rules', icon: ListChecks, label: tr('告警规则', 'Alert rules') },
     { key: 'mechops-diagnosis', to: '/mechops/diagnosis', icon: Share2, label: tr('故障定位', 'Diagnosis') },
     { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
+    // 巡检紧挨工单：工单是「坏了之后」，巡检是「没坏之前」。菜单可读性由
+    // mechops:inspection:list 决定（该页的读取端点用的就是它），建计划的按钮
+    // 另由 inspection:write 控制 —— 入口可见与能写是两件事。
+    { key: 'mechops-inspection', to: '/mechops/inspection', icon: ClipboardCheck, label: tr('巡检计划', 'Inspection') },
     { key: 'mechops-ledger-checks', to: '/mechops/ledger-checks', icon: ClipboardCheck, label: tr('台账抽检', 'Ledger checks') },
     { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
     { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },

@@ -122,7 +122,13 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// T-24：现场端（F）的两个入口。h5 是设备卡/扫码，inspection 是巡检执行；
 		// 普通角色没有 h5:use / inspection:write，CanRead 自然是 false。
 		{Key: "h5", Path: "/mechops/h5", ObjAct: "mechops:h5:use"},
-		{Key: "inspection", Path: "/mechops/inspection", ObjAct: "mechops:inspection:write"},
+		// T-41：管理端的巡检页（计划 / 执行 / 报告）。门禁用 **list** 而不是
+		// T-24 时的 write：这一页的主调用是 GET /inspection/plans（守卫
+		// inspection:list），按 write 门禁会让「能看不能建」的 O / V 两个角色
+		// 连入口都看不见，而"入口可见 == 它的读取端点会接受你"才是诚实的答案。
+		// 建计划/启停按钮在页内另按 write 隐藏；F 仍持有 write，所以现场端入口
+		// 不受影响。
+		{Key: "inspection", Path: "/mechops/inspection", ObjAct: "mechops:inspection:list"},
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)

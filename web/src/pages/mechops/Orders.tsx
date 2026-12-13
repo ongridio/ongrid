@@ -3,9 +3,11 @@ import { RefreshCw } from 'lucide-react';
 import { Button, Card, PageHeader, PaginationFooter, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import {
-  createOrder, getOrder, listOrders, reviewOrder, transitionOrder,
-  type WorkOrder, type WorkOrderEvent,
+  createOrder, getOrder, listOrders, orderCostSummary, reviewOrder, transitionOrder,
+  type CostSummary, type OrderDetail, type WorkOrder, type WorkOrderEvent,
 } from '@/api/mechops';
+import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
+import { CostPanel, CostSummaryStrip } from './CostPanel';
 import { LevelChip, MeTable, OrderStatusChip, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
 
 // 工单状态机的可选后继边（与 HLD 7.4 一致；reopened 是事件不是状态）。
@@ -35,14 +37,18 @@ const nextStates: Record<string, { value: string; label: [string, string] }[]> =
 // Orders — 处置工单闭环。工单一律人工创建且必须关联告警（S-13）。
 export default function MeChOpsOrders() {
   const { tr } = useI18n();
+  const perm = useMechopsPermissions();
+  const canWrite = hasObjAct(perm.view, 'mechops:orders:write');
   const [rows, setRows] = useState<WorkOrder[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [selected, setSelected] = useState<WorkOrder | null>(null);
+  const [selected, setSelected] = useState<OrderDetail | null>(null);
   const [events, setEvents] = useState<WorkOrderEvent[]>([]);
+  const [summary, setSummary] = useState<CostSummary | null>(null);
+  const [summaryError, setSummaryError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<Partial<WorkOrder>>({ level_code: 'P3', title: '' });
 
@@ -60,24 +66,42 @@ export default function MeChOpsOrders() {
     }
   }, [page, status]);
 
+  // 单均成本与列表分开取：它失败不该把工单列表变成错误态（反过来也一样）。
+  const loadSummary = useCallback(async () => {
+    try {
+      setSummary(await orderCostSummary());
+      setSummaryError(null);
+    } catch (err) {
+      setSummaryError(err);
+    }
+  }, []);
+
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void loadSummary(); }, [loadSummary]);
 
   async function open(o: WorkOrder) {
-    setSelected(o);
     try {
       const detail = await getOrder(o.id);
       setEvents(detail.events ?? []);
-      setSelected(detail.order);
+      setSelected(detail);
     } catch (err) {
       setError(err);
     }
   }
 
+  async function reloadSelected() {
+    if (!selected) return;
+    const detail = await getOrder(selected.order.id);
+    setEvents(detail.events ?? []);
+    setSelected(detail);
+    await loadSummary();
+  }
+
   async function move(o: WorkOrder, to: string) {
     try {
       const detail = await transitionOrder(o.id, to, '');
-      setSelected(detail.order);
       setEvents(detail.events ?? []);
+      setSelected(detail.order ? { ...detail, cost: selected?.cost, sla: selected?.sla } : null);
       await load();
     } catch (err) {
       setError(err);
@@ -87,13 +111,13 @@ export default function MeChOpsOrders() {
   async function submitReview() {
     if (!selected) return;
     try {
-      await reviewOrder(selected.id, {
+      await reviewOrder(selected.order.id, {
         root_cause_class: window.prompt(tr('根因分类', 'Root cause class')) ?? 'unknown',
         timeline: [],
         improvements: [],
         sla_met: window.confirm(tr('是否达成 SLA？', 'Was the SLA met?')),
       });
-      await open(selected);
+      await reloadSelected();
     } catch (err) {
       setError(err);
     }
@@ -129,6 +153,7 @@ export default function MeChOpsOrders() {
       <div className="grid gap-4 px-6 py-4 lg:grid-cols-[minmax(0,1fr)_400px]">
         <div className="min-w-0 space-y-3">
           {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
+          <CostSummaryStrip summary={summary} error={summaryError} />
           {creating && (
             <Card className="space-y-2 p-4">
               <div className="text-xs text-zinc-400">{tr('建单必须关联告警 ID，主责资源由告警推导', 'An order must reference an incident id; the resource is derived from it')}</div>
@@ -149,7 +174,7 @@ export default function MeChOpsOrders() {
             <MeTable head={[tr('工单号', 'Order'), tr('标题', 'Title'), tr('级别', 'Level'), tr('状态', 'Status'), tr('创建时间', 'Created')]}>
               {rows.map((o) => (
                 <tr key={o.id} onClick={() => void open(o)}
-                  className={`cursor-pointer border-b border-zinc-800/40 last:border-0 hover:bg-zinc-800/30 ${selected?.id === o.id ? 'bg-zinc-800/40' : ''}`}>
+                  className={`cursor-pointer border-b border-zinc-800/40 last:border-0 hover:bg-zinc-800/30 ${selected?.order.id === o.id ? 'bg-zinc-800/40' : ''}`}>
                   <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{o.order_no}</td>
                   <td className="max-w-[260px] truncate px-3 py-2 text-zinc-200">{o.title}</td>
                   <td className="px-3 py-2"><LevelChip level={o.level_code} /></td>
@@ -183,17 +208,23 @@ export default function MeChOpsOrders() {
             <Card className="space-y-3 p-4">
               <div>
                 <div className="flex items-center gap-2">
-                  <OrderStatusChip status={selected.status} />
-                  <span className="text-sm text-zinc-200">{selected.title}</span>
+                  <OrderStatusChip status={selected.order.status} />
+                  <span className="text-sm text-zinc-200">{selected.order.title}</span>
                 </div>
-                <div className="mt-1 font-mono text-[11px] text-zinc-500">{selected.order_no} · {selected.section_code} · {selected.level_code}</div>
+                <div className="mt-1 font-mono text-[11px] text-zinc-500">{selected.order.order_no} · {selected.order.section_code} · {selected.order.level_code}</div>
               </div>
               <div className="flex flex-wrap gap-2">
-                {(nextStates[selected.status] ?? []).map((n) => (
-                  <Button key={n.value} size="sm" onClick={() => void move(selected, n.value)}>{tr(n.label[0], n.label[1])}</Button>
+                {(nextStates[selected.order.status] ?? []).map((n) => (
+                  <Button key={n.value} size="sm" onClick={() => void move(selected.order, n.value)}>{tr(n.label[0], n.label[1])}</Button>
                 ))}
                 <Button size="sm" variant="ghost" onClick={() => void submitReview()}>{tr('提交复盘', 'Submit review')}</Button>
               </div>
+              <CostPanel
+                detail={selected}
+                events={events}
+                canWrite={canWrite}
+                onSaved={reloadSelected}
+              />
               <div>
                 <div className="mb-1 text-xs text-zinc-500">{tr('事件流', 'Event stream')}</div>
                 <ul className="max-h-64 space-y-1 overflow-auto text-[11px] text-zinc-400">
@@ -207,8 +238,16 @@ export default function MeChOpsOrders() {
                   ))}
                 </ul>
               </div>
-              {selected.review_json && selected.review_json !== '{}' && (
-                <pre className="max-h-40 overflow-auto rounded bg-zinc-950/60 p-2 text-[11px] text-zinc-400">{selected.review_json}</pre>
+              {selected.review && selected.review.state !== 'not_closed' && (
+                <div className="text-[11px] text-zinc-400">
+                  {tr('复盘', 'Review')}：{selected.review.state}
+                  {selected.review.due_at ? ` · ${tr('截止', 'due')} ${formatTime(selected.review.due_at)}` : ''}
+                  {selected.review.late_minutes > 0 ? ` · ${tr(`逾期 ${selected.review.late_minutes} 分钟`, `${selected.review.late_minutes} min late`)}` : ''}
+                  {selected.review.incomplete ? ` · ${tr('信息不全', 'incomplete')}` : ''}
+                </div>
+              )}
+              {selected.order.review_json && selected.order.review_json !== '{}' && (
+                <pre className="max-h-40 overflow-auto rounded bg-zinc-950/60 p-2 text-[11px] text-zinc-400">{selected.order.review_json}</pre>
               )}
             </Card>
           )}

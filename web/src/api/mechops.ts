@@ -596,17 +596,233 @@ export const investigation = (incidentId: number) =>
   request<{ code_findings: Record<string, unknown>[]; root_cause_hypothesis: string; field_evidence: string[]; status: string }>(
     'GET', `${base}/diagnosis/investigation/${incidentId}`);
 
+// --- T-30 成本与 SLA（工单详情的 cost / sla / review 三段） ---
+
+/**
+ * CostView is the `cost` section of GET /orders/{id} (and the whole body of
+ * GET /orders/{id}/cost -- the two are field-identical by construction).
+ *
+ * `cost_known_cent` and `cost_total_cent` are deliberately different numbers:
+ * the first is "the money we know about" (always computable, may be 0), the
+ * second is "the total once all four columns are known" (null while any column
+ * is missing). Rendering 0 where the server sent null turns "not costed yet"
+ * into "this repair was free".
+ */
+export type CostView = {
+  labor_minutes: number | null;
+  labor_rate_cent: number | null;
+  labor_cost_cent: number | null;
+  parts_cost_cent: number | null;
+  contractor_cost_cent: number | null;
+  downtime_minutes: number | null;
+  downtime_loss_rate_cent: number | null;
+  downtime_loss_cent: number | null;
+  cost_known_cent: number;
+  cost_total_cent: number | null;
+  cost_complete: boolean;
+  rate_missing: boolean;
+  /** Closed set: labor_minutes_missing / labor_rate_missing / parts_cost_missing /
+   *  parts_cost_pending / contractor_cost_missing / downtime_minutes_missing /
+   *  downtime_rate_missing. Always present (may be []). */
+  blockers: string[];
+};
+
+export type SLAState = 'met' | 'breached' | 'running' | 'unknown';
+
+/** SLAView is the `sla` section of GET /orders/{id}; every value is derived. */
+export type SLAView = {
+  state: SLAState;
+  unknown_reason?: string;
+  sla_minutes: number | null;
+  sla_due_at: string | null;
+  elapsed_minutes: number | null;
+  remaining_minutes: number | null;
+  escalated: boolean;
+  sla_escalated_at: string | null;
+  /** True when the human `review_json.sla_met` disagrees with the derived state. */
+  disagreement: boolean;
+};
+
+export type ReviewView = {
+  state: 'not_closed' | 'pending' | 'overdue' | 'done' | string;
+  timing?: string;
+  due_at: string | null;
+  reviewed_at: string | null;
+  late_minutes: number;
+  incomplete: boolean;
+  review: Record<string, unknown>;
+};
+
+export type OrderDetail = {
+  order: WorkOrder;
+  events: WorkOrderEvent[];
+  cost?: CostView;
+  sla?: SLAView;
+  review?: ReviewView;
+};
+
+export type CostSummaryRow = {
+  scope: string;
+  orders_total: number;
+  orders_closed: number;
+  orders_cost_complete: number;
+  orders_cost_pending: number;
+  avg_cost_cent: number | null;
+  avg_cost_lower_bound_cent: number | null;
+  labor_cost_cent: number;
+  parts_cost_cent: number;
+  contractor_cost_cent: number;
+  downtime_loss_cent: number;
+};
+
+export type CostSummary = {
+  from: string;
+  to: string;
+  rate_configured: boolean;
+  orders_rate_missing: number;
+  overall: CostSummaryRow;
+  by_level: CostSummaryRow[];
+};
+
 export const listOrders = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<WorkOrder>>('GET', `${base}/orders${qs(p)}`);
 export const createOrder = (body: Partial<WorkOrder>) => request<WorkOrder>('POST', `${base}/orders`, body);
-export const getOrder = (id: number) =>
-  request<{ order: WorkOrder; events: WorkOrderEvent[] }>('GET', `${base}/orders/${id}`);
+export const getOrder = (id: number) => request<OrderDetail>('GET', `${base}/orders/${id}`);
 export const transitionOrder = (id: number, to_status: string, note = '') =>
   request<{ order: WorkOrder; events: WorkOrderEvent[] }>('POST', `${base}/orders/${id}/events`, { to_status, note });
 export const reviewOrder = (id: number, body: Record<string, unknown>) =>
   request<{ ok: boolean; review_json: string }>('POST', `${base}/orders/${id}/review`, body);
 export const orderAction = (id: number, skill_key: string, params: Record<string, unknown> = {}) =>
   request<{ result: Record<string, unknown> }>('POST', `${base}/orders/${id}/actions`, { skill_key, params });
+
+/**
+ * updateOrderCost PATCHes the three input columns. **Missing keys are left
+ * untouched**, which is why every field is optional here: sending
+ * `{labor_minutes: 0}` records "no labour was spent", while omitting it keeps
+ * the previous value. `null` is not accepted by the server (it reads as
+ * "missing"), so the panel never sends it.
+ */
+export const updateOrderCost = (
+  id: number,
+  body: { labor_minutes?: number; parts_cost_cent?: number; contractor_cost_cent?: number },
+) => request<CostView>('PATCH', `${base}/orders/${id}/cost`, body);
+export const getOrderCost = (id: number) => request<CostView>('GET', `${base}/orders/${id}/cost`);
+export const orderCostSummary = (p: Record<string, string | number | undefined> = {}) =>
+  request<CostSummary>('GET', `${base}/orders/cost-summary${qs(p)}`);
+export const recordPartIssue = (
+  id: number,
+  body: { spare_part_id: number; qty: number; location_id?: number; note?: string },
+) => request<{ event: WorkOrderEvent }>('POST', `${base}/orders/${id}/part-issues`, body);
+
+// --- T-34 / FR-501 巡检计划与执行 ---
+
+export type InspectionScope = {
+  section_code?: string;
+  resource_ids?: number[];
+  resource_types?: string[];
+  site_ids?: number[];
+  fa_ids?: number[];
+};
+
+export type CheckItemType = 'metric' | 'visual' | 'script';
+
+export type InspectionCheckItem = {
+  code: string;
+  title?: string;
+  /** Closed set: metric / visual / script. */
+  type: CheckItemType | string;
+  target?: { resource_type?: string; metric_name?: string };
+  expect?: string;
+  required: boolean;
+};
+
+export type InspectionCheckResult = {
+  code: string;
+  /** Closed set: ok / abnormal / skipped / unknown. */
+  state: string;
+  detail?: string;
+  attachment_ref?: string;
+  unknown_item?: boolean;
+};
+
+export type InspectionPlan = {
+  id: number;
+  plan_code: string;
+  name: string;
+  cron_spec: string;
+  scope: InspectionScope;
+  check_items: InspectionCheckItem[];
+  enabled: boolean;
+  write_verify_enabled: boolean;
+  last_scheduled_at?: string;
+  next_fire_at?: string;
+  /** False means the plan is configured but will never fire -- `reason` says why. */
+  runnable: boolean;
+  /** invalid_cron / bad_scope / bad_check_items / last_scheduled_at_in_future. */
+  reason?: string;
+  section_code?: string;
+  created_by: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type InspectionRun = {
+  id: number;
+  run_code: string;
+  plan_id: number;
+  plan_code?: string;
+  executor_id?: number;
+  source: string;
+  /** Closed set: running / passed / failed / aborted. */
+  state: string;
+  state_reason?: string;
+  dry_run: boolean;
+  client_op_id?: string;
+  started_at: string;
+  finished_at?: string;
+  duration_seconds?: number;
+  results: InspectionCheckResult[];
+  degraded?: string[];
+  abort_reason: string;
+};
+
+/** The list endpoint deliberately omits report_md; only this shape carries it. */
+export type InspectionReport = {
+  id: number;
+  run_code: string;
+  plan_id: number;
+  state: string;
+  report_md: string;
+};
+
+export const listInspectionPlans = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<InspectionPlan>>('GET', `${base}/inspection/plans${qs(p)}`);
+export const createInspectionPlan = (body: {
+  plan_code: string;
+  name: string;
+  cron_spec: string;
+  scope: InspectionScope;
+  check_items: InspectionCheckItem[];
+  enabled?: boolean;
+  write_verify_enabled?: boolean;
+}) => request<InspectionPlan>('POST', `${base}/inspection/plans`, body);
+export const updateInspectionPlan = (
+  id: number,
+  body: Partial<Pick<InspectionPlan, 'name' | 'cron_spec' | 'scope' | 'check_items' | 'enabled' | 'write_verify_enabled'>>,
+) => request<InspectionPlan>('PATCH', `${base}/inspection/plans/${id}`, body);
+export const listInspectionRuns = (p: Record<string, string | number | undefined> = {}) =>
+  request<Page<InspectionRun>>('GET', `${base}/inspection/runs${qs(p)}`);
+export const submitInspectionRun = (body: {
+  plan_id: number;
+  source: string;
+  dry_run?: boolean;
+  client_op_id?: string;
+  started_at?: string;
+  finished_at?: string;
+  results: InspectionCheckResult[];
+}) => request<InspectionRun>('POST', `${base}/inspection/runs`, body);
+export const inspectionRunReport = (id: number) =>
+  request<InspectionReport>('GET', `${base}/inspection/runs/${id}/report`);
 
 // --- audit & permissions ---
 export const listAudit = (p: Record<string, string | number | undefined> = {}) =>

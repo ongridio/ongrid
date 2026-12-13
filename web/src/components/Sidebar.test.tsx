@@ -164,13 +164,13 @@ describe('Sidebar mechops menu gating', () => {
    * 就会对那条 fail-open（不在 payload 里的路径一律可见），于是「只显示三项」
    * 会多出几个入口、「全部不可读」也不再全隐 —— 这个用例从 T-09 起就是这样
    * 红着的（当时新增了数据契约与台账抽检两条却没人更新清单），T-10 又加了
-   * 功能体建模，一并补齐：15 条。
+   * 功能体建模，一并补齐：15 条。T-41 加了巡检计划，共 16 条。
    */
   const MENU_PATHS = [
     '/mechops/screen', '/mechops/overview', '/mechops/sites', '/mechops/resources',
     '/mechops/functional-assets', '/mechops/types', '/mechops/contracts', '/mechops/collect',
     '/mechops/alerts', '/mechops/rules', '/mechops/diagnosis', '/mechops/orders',
-    '/mechops/ledger-checks', '/mechops/audit', '/mechops/views',
+    '/mechops/inspection', '/mechops/ledger-checks', '/mechops/audit', '/mechops/views',
   ];
 
   /** payloadFor builds a /permissions/me body where exactly `readable` is readable. */
