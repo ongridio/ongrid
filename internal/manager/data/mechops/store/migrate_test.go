@@ -92,6 +92,11 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 		"mechops_inspection_plans", "mechops_inspection_runs",
 		// 2 T-36 tables (故障绑定 / 替代关系). 第 31、32 张。
 		"mechops_spare_fault_bindings", "mechops_spare_substitutes",
+		// 2 T-37 tables (库存流水 / 补货单). 第 33、34 张。
+		// 补这两行的是 QA 复验：T-37 提交只改了 mechopsTableCount（32→34），
+		// 名单里没加，于是"数量对、名字缺"这件事只有靠 ② 的集合相等兜着 ——
+		// 而这份名单是绝大多数人读"现在有哪些表"的第一处。
+		"mechops_stock_movements", "mechops_replenishments",
 	} {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("missing table %s", table)
