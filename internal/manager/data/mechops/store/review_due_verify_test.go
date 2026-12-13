@@ -329,9 +329,11 @@ func TestVerifyReviewStateBucketsPartition(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyModelCountStillTwentyEight(t *testing.T) {
-	// 30 = 28（T-33 时的锁）+ 2（T-34 的 inspection_plans / inspection_runs）。
-	if n := len(allModels()); n != 30 {
-		t.Fatalf("allModels() = %d, want 30（T-33 只加两列不建表；T-34 加了第 29/30 张巡检表）", n)
+	// 数字一律取 mechopsTableCount，不再抄一份：T-36 之前这条断言里的 28/30
+	// 是手写维护的，每加一张表都要回来改，而它守的不变量其实是"T-33 只加列
+	// 不建表"，与具体表数无关。
+	if n := len(allModels()); n != mechopsTableCount {
+		t.Fatalf("allModels() = %d, want %d（migrate.go 的 mechopsTableCount）", n, mechopsTableCount)
 	}
 }
 

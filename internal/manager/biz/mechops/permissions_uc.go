@@ -53,6 +53,20 @@ var allObjActs = []string{
 	//   ② 菜单项（下方 PermissionsMe）仍挂在 `write` 上，所以 O/S/V 拿到 list
 	//      也看不到巡检菜单。归 T-43 一起修。
 	"mechops:inspection:list",
+	// T-36：备件**物账**的写键（备件主数据 / 库位 / 水位 / 绑定 / 替代 /
+	// 补货入库 / 盘点）。
+	//
+	// 为什么不给 O（operator / D 值班员）：D 的写面是工单与告警（19 键），
+	// 库存实物账在「中心库管」= S 手上。给了 D 会让"谁动了柜子"出现两个角色，
+	// 而盘点差异的追责链正建立在"只有一个角色能改账"上。
+	//
+	// 为什么不复用 `resources:write`：备件主数据属**台账**，库存属**物账**。
+	// T-51 要做 44 键的行级过滤时必须能把两者分开授 —— 一旦合并，"只让他维护
+	// 备件目录、不让他改库存数字"这件事就再也表达不出来。
+	//
+	// **不进 Menu**：本期无前端页面（T-42 承接），加一条挂不上页面的菜单会让
+	// /permissions/me 出现死入口（permissions_uc.go:32 的既有教训）。
+	"mechops:stock:write",
 }
 
 // AllObjActs returns the permission keys (read-only copy).
@@ -277,6 +291,12 @@ var roleFallback = map[string][]string{
 		// T-34：**计划的下发者是 S** —— 不给 S 就没人能建计划（只给 F 会让计划
 		// 只能由现场编，那不是分工）。write 与 list 都要。
 		"mechops:inspection:list", "mechops:inspection:write",
+		// T-36：库存实物账的写键只给 S（中心库管）。读用 resources:list（S 已有）。
+		//
+		// O / V / F 刻意不给：D（值班员）的写面是工单与告警，V 只读，F 只执行。
+		// 三者都能**读**备件目录与绑定（台账读键），但改数量、改用量、补货入库
+		// 这些动作必须只有一个角色能做 —— 否则盘点差异无法归因到人。
+		"mechops:stock:write",
 	},
 	RoleViewer: {
 		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",

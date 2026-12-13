@@ -5,7 +5,7 @@ package store
 //
 // 只验三件能在这里一眼看穿的事：
 //
-//	① allModels() 恰好 30 张，且 SQLite 里真的建了 30 张 mechops_ 表
+//	① allModels() 恰好 mechopsTableCount 张，且 SQLite 里建的表数一致
 //	② `enabled` 列的 DDL 默认值确实是 true（坑的前提），而 CreatePlan(false)
 //	   落库后真的是 false（补写那一条是 load-bearing 的，不是防御性冗余）
 //	③ `dry_run` 同理：DDL 默认 true，但 CreateRun(dry_run=false) 落库是 false
@@ -30,8 +30,8 @@ func TestVerifyInspectionTableCountIs30(t *testing.T) {
 		t.Fatalf("Migrate: %v", err)
 	}
 
-	if n := len(allModels()); n != 30 {
-		t.Fatalf("allModels() = %d，want 30（设计 §9.1：T-32 的 28 + 巡检两张表）", n)
+	if n := len(allModels()); n != mechopsTableCount {
+		t.Fatalf("allModels() = %d，want %d（migrate.go 的 mechopsTableCount）", n, mechopsTableCount)
 	}
 
 	var tables []string
@@ -39,8 +39,8 @@ func TestVerifyInspectionTableCountIs30(t *testing.T) {
 		Scan(&tables).Error; err != nil {
 		t.Fatalf("read sqlite_master: %v", err)
 	}
-	if len(tables) != 30 {
-		t.Fatalf("SQLite 里实际建了 %d 张 mechops_ 表，want 30：%v", len(tables), tables)
+	if len(tables) != mechopsTableCount {
+		t.Fatalf("SQLite 里实际建了 %d 张 mechops_ 表，want %d：%v", len(tables), mechopsTableCount, tables)
 	}
 	for _, want := range []string{"mechops_inspection_plans", "mechops_inspection_runs"} {
 		found := false

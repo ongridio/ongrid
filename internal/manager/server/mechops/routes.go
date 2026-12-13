@@ -123,6 +123,40 @@ func (h *Handler) Register(r chi.Router) {
 	// 不是 {items,total}（见 handler_spare.go）。
 	h.r(r, "GET", "/spare-forecasts", "mechops:resources:list", h.spareForecasts)
 
+	// A6. 备件主数据、故障绑定与替代（T-36 / FR-503）。
+	//
+	// 十四条路由，**新增一个权限键** `mechops:stock:write`（A/S 持有）。
+	//
+	// 三条规矩：
+	//   ① 读用 `resources:list`（A/O/S/V/F 五角色都有）、写用 `stock:write`。
+	//      为什么不复用 `resources:write`：备件主数据是**台账**，库存是**物账**，
+	//      T-51 要做 44 键的行级过滤时必须能把两者分开授 —— 合并之后"只让他管
+	//      台账、不让他动库存"这件事就再也表达不出来。
+	//   ② `/fault-bindings` 是**顶层段**，不在 `/spare-parts` 下面：工单详情手里
+	//      只有「设备类型 + 故障码」，没有备件 id。段数（1 段）与 `/spare-parts`
+	//      （1 段）同级但字面不同，chi 按整段字面匹配，不冲突。
+	//   ③ 全部子资源路径都 ≥3 段（`/spare-parts/{id}/bindings`），与
+	//      `/spare-parts/{id}`（2 段）不同段数，不存在"被通配段吃掉"的问题。
+	h.r(r, "GET", "/spare-parts", "mechops:resources:list", h.listSpareParts)
+	h.r(r, "POST", "/spare-parts", "mechops:stock:write", h.createSparePart)
+	h.r(r, "GET", "/spare-parts/{id}", "mechops:resources:list", h.getSparePart)
+	h.r(r, "PATCH", "/spare-parts/{id}", "mechops:stock:write", h.updateSparePart)
+	// 停产的两步（先预览影响面、再确认）共用这一个端点：`confirm` 是请求体里
+	// 的一个布尔值，而不是两条路由。两条路由会让"预览"与"执行"变成两个不同的
+	// 权限面，而它们要表达的是同一件事的两个阶段。
+	h.r(r, "POST", "/spare-parts/{id}/discontinue", "mechops:stock:write", h.discontinueSparePart)
+	h.r(r, "GET", "/spare-parts/{id}/bindings", "mechops:resources:list", h.listSpareBindings)
+	h.r(r, "POST", "/spare-parts/{id}/bindings", "mechops:stock:write", h.createSpareBinding)
+	h.r(r, "DELETE", "/spare-parts/{id}/bindings/{bid}", "mechops:stock:write", h.deleteSpareBinding)
+	h.r(r, "GET", "/fault-bindings", "mechops:resources:list", h.listFaultBindings)
+	h.r(r, "GET", "/spare-parts/{id}/substitutes", "mechops:resources:list", h.listSpareSubstitutes)
+	h.r(r, "POST", "/spare-parts/{id}/substitutes", "mechops:stock:write", h.createSpareSubstitute)
+	h.r(r, "PATCH", "/spare-parts/{id}/substitutes/{sid}", "mechops:stock:write", h.updateSpareSubstitute)
+	h.r(r, "DELETE", "/spare-parts/{id}/substitutes/{sid}", "mechops:stock:write", h.deleteSpareSubstitute)
+	// 缺件替代推荐（R-36-5）。读键：它不改任何东西，只是把"还有没有别的选择"
+	// 算出来 —— 而现场技师（F）恰恰是最需要看这一屏的人，他没有 stock:write。
+	h.r(r, "GET", "/spare-parts/{id}/alternatives", "mechops:resources:list", h.spareAlternatives)
+
 	// B. collection
 	h.r(r, "GET", "/collect/profiles", "mechops:collect:list", h.listProfiles)
 	h.r(r, "POST", "/collect/profiles", "mechops:collect:write", h.createProfile)
@@ -526,6 +560,13 @@ func mapError(err error) (int, string) {
 	case errors.Is(err, biz.ErrDispatchNotAllowed):
 		// T-32 该状态不允许派单（processing 及之后：人已在干，改派等于抢活）。
 		return http.StatusConflict, "mechops.dispatch_not_allowed"
+	case errors.Is(err, biz.ErrPartCodeConflict):
+		// T-36 备件编码重复（uk_part_code 命中活行）。**必须排在 errs.ErrConflict
+		// 之前**（partCodeConflictError.Is 同时命中两个哨兵，mapError 是顺序
+		// switch）：写反了前端只看到 mechops.conflict，拿不到 details 里的
+		// 「占用者名称 + 状态 + 两个可执行动作」，而 R-36-1 的验收原文就是
+		// 「不能只说重复」。
+		return http.StatusConflict, "mechops.part_code_conflict"
 	case errors.Is(err, biz.ErrUnknownUser):
 		// T-32 登记一个不存在的账号（目录可用时才判）。400 而不是 404：
 		// 被引用的账号不存在，但**请求内容**写错了。

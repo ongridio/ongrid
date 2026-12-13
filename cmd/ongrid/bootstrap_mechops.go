@@ -132,6 +132,12 @@ func bootstrapMechOps(
 		// T-55：备件四表（主数据 / 库位 / 分地点库存 / 消耗基线）。
 		// 同一个 *store.Repo 实现，一次交付即可。
 		Spares: repo,
+		// T-36：备件关系两表 + 主数据写入面（FR-503）。
+		//
+		// 与 Spares 是两个不同的**接口**、同一个 *store.Repo 实现。分开接是为了让
+		// "T-55 的读路径只读"在类型上成立；漏了这一行会让 T-36 的 14 个端点
+		// 全部 501 mechops.not_wired（而不是静默返回空列表）。
+		SpareMaster: repo,
 		// T-18：影子统计 + 症状落库的存储方法（ScanShadow / ListFaIDMissing /
 		// SetIncidentFaIDs / ListUnboundEvidence / UpsertSymptoms / Reconcile /
 		// 正式收敛比）。同样是同一个 *store.Repo；不接会让

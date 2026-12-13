@@ -18,9 +18,10 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **30 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **32 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
-// alert_labels (T-21), technicians (T-32) and the 2 inspection tables of T-34:
+// alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34 and
+// the 2 spare-relation tables of T-36:
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -50,6 +51,19 @@ import (
 //	inspection_plans      一份计划 = cron + scope + check_items（**无 dom / 无
 //	                      section_code 列**：计划由它的选择器定义）
 //	inspection_runs       一次执行的事实行（append-only，**没有 delete_marker**）
+//
+// T-36 的第 31、32 张表（备件关系，FR-503）：
+//
+//	spare_fault_bindings  备件 × (设备类型, 子类型, 故障码) 的单次用量（**四元组
+//	                      唯一**，末列 delete_marker）
+//	spare_substitutes     有向替代关系 part→alt（**A→B 不自动产生 B→A**；
+//	                      同向重复是 409 而不是覆盖）
+//
+// ⚠️ 加表只改三处：本切片在 allModels() 里加一行、把 mechopsTableCount +1、
+// 在注释里写清"第 N 张、属哪个任务"。表数量的断言全部引用
+// mechopsTableCount（见本文件底部），**不要再在测试里写数字**：T-36 之前有
+// 11 处硬编码的 30 散落在 6 个测试文件里，每加一张表都要改 11 个地方，
+// 而漏改的那一处会在下一次加表时给出与本次改动无关的红。
 //
 // fa_state_history is deliberately kept here (T-13 owns the writes): the FA
 // status pipeline cannot run without it, so it is part of the schema the
@@ -106,10 +120,33 @@ func allModels() []any {
 		// 所以别"顺手"给它补上 delete_marker。
 		&mechops.InspectionPlan{},
 		&mechops.InspectionRun{},
+		// T-36 的第 31、32 张表：备件关系（FR-503）。
+		//
+		// 这两张是**纯关系表**（备件 → 故障码、备件 → 备件），不携带任何库存
+		// 数字，也不参与取数报表。它们存在只是为了让"该换什么件"和"没货时能
+		// 拿什么顶"变成可查的数据，而不是现场的记忆。
+		//
+		// 两个唯一键都必须收尾 delete_marker（spare.go:152 的既有裁定）：
+		// 撤销过的绑定/替代关系要能重新登记回来，否则"解绑后又想绑回去"只能
+		// 改库。
+		&mechops.SpareFaultBinding{},
+		&mechops.SpareSubstitute{},
 	}
 }
 
-// Migrate creates / patches the 30 mechops_ tables and (when seed is true)
+// mechopsTableCount 是本域 AutoMigrate 的表数（= len(allModels())）。
+//
+// 为什么要有这个常量：表数量的语义门禁其实由
+// TestVerifyAllModelsMatchesRealSchema 承担（allModels() ↔ SQLite 真实表
+// **双向集合比对**）—— 它比一个数字强得多。这个常量解决的是另一半问题：
+// 数字被抄在 11 处断言里，每加一张表就要改 11 遍，而漏改的那一处会在**下一次**
+// 加表时变红，报出一个与当次改动无关的错。
+//
+// 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
+// 任务"。**三个切片（T-36/T-37/T-38）必须按序合并**，因为它们都在改这一行。
+const mechopsTableCount = 32
+
+// Migrate creates / patches the 32 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

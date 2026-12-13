@@ -53,9 +53,10 @@ func labelColumns(t *testing.T, db *gorm.DB, table string) map[string]labelColum
 	return out
 }
 
-// TestAlertLabelTableIsRegisteredAndBuilt 覆盖 ①②：30/30 双向比对。
+// TestAlertLabelTableIsRegisteredAndBuilt 覆盖 ①②：表数双向比对
+// （mechopsTableCount 张）。
 func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
-	// ① 模型列表里必须有它，且总数是 30（T-34 之后；它是第 27 张）。
+	// ① 模型列表里必须有它，且总数是 mechopsTableCount（它是第 27 张）。
 	declared := make([]string, 0, len(allModels()))
 	for _, m := range allModels() {
 		namer, ok := m.(tableNamer)
@@ -64,8 +65,8 @@ func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
 		}
 		declared = append(declared, namer.TableName())
 	}
-	if len(declared) != 30 {
-		t.Fatalf("allModels() = %d 项, want 30（T-21 第 27 张 mechops_alert_labels；T-32 第 28 张 mechops_technicians；T-34 第 29/30 张巡检两张表）", len(declared))
+	if len(declared) != mechopsTableCount {
+		t.Fatalf("allModels() = %d 项, want %d（见 migrate.go 的 mechopsTableCount；本表是第 27 张 mechops_alert_labels）", len(declared), mechopsTableCount)
 	}
 	found := false
 	for _, n := range declared {
@@ -77,14 +78,14 @@ func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
 		t.Fatalf("allModels() 里没有 mechops_alert_labels（当前清单：%v）", declared)
 	}
 
-	// ② 真实 schema 必须是 30 张，且集合与模型列表完全相等。
+	// ② 真实 schema 必须是 mechopsTableCount 张，且集合与模型列表完全相等。
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	real := realMechopsTables(t, db)
-	if len(real) != 30 {
-		t.Fatalf("SQLite 实际 mechops_* 表 = %d 张, want 30（%v）", len(real), real)
+	if len(real) != mechopsTableCount {
+		t.Fatalf("SQLite 实际 mechops_* 表 = %d 张, want %d（%v）", len(real), mechopsTableCount, real)
 	}
 	declaredSet := declaredSetOf(declared)
 	realSet := map[string]struct{}{}

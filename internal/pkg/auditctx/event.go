@@ -198,6 +198,32 @@ const (
 	ActionMechopsInspectionPlanCreate = "mechops_inspection_plan_create"
 	ActionMechopsInspectionPlanUpdate = "mechops_inspection_plan_update"
 	ActionMechopsInspectionRunSubmit  = "mechops_inspection_run_submit"
+
+	// T-36：备件主数据与两张关系表（FR-503）。
+	//
+	// **只开三个动作**，而本切片的写端点有 9 个 —— 这不是漏，是本文件顶部那条
+	// 既定约定：「动词 + 资源，子品类进 payload」（enable vs disable、单条 vs
+	// 批量都收在 update 里）。折叠的对应关系：
+	//
+	//	_action=create   POST   /spare-parts
+	//	_action=update   PATCH  /spare-parts/{id}（含 enabled 翻转）
+	//	                 POST   /spare-parts/{id}/discontinue（payload {discontinued:true}）
+	//	_action=relation POST   /spare-parts/{id}/bindings
+	//	                 DELETE /spare-parts/{id}/bindings/{bid}
+	//	                 POST·PATCH·DELETE /spare-parts/{id}/substitutes[/{sid}]
+	//	                 （payload {kind:"fault_binding"|"substitute", verb:"create"|...}）
+	//
+	// 为什么绑定与替代能共用一个动作名：它们是同一类操作 —— "把两个东西关联
+	// 起来/解除关联"，而审计要看的是"谁在什么时候动了哪条关联"。`kind` 把两者
+	// 分开，筛选时按 action + payload.kind 两级就够，不需要在动作下拉框里多出
+	// 六个几乎同名的选项。
+	//
+	// 为什么这三个必须留痕：故障绑定决定"现场该拿几个件"，替代关系决定"能不能
+	// 用别的件顶"。两者都是事故复盘时被质疑的第一批数据（"为什么让我领 4 个"、
+	// "谁批的用替代件"），而它们的改动在业务上**不留版本**。
+	ActionMechopsSparePartCreate = "mechops_spare_part_create"
+	ActionMechopsSparePartUpdate = "mechops_spare_part_update"
+	ActionMechopsSpareRelation   = "mechops_spare_relation"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

@@ -1598,6 +1598,186 @@ type ForecastQuery struct {
 	Limit       int    // 0 → 2000
 }
 
+// ---------------------------------------------------------------------------
+// T-36 / FR-503 备件主数据、故障绑定与替代（mechops_spare_fault_bindings /
+// mechops_spare_substitutes，第 31、32 张表）
+// ---------------------------------------------------------------------------
+
+// SpareMasterRepo 拥有 T-36 的两张关系表，以及主数据的写入面（R-36 的全部用例）。
+//
+// 为什么不并进 SpareRepo：SpareRepo 是 T-55 的**只读**取数端口（报表 + 月度
+// 聚合 + 两个"存在性校验"）。把写方法塞进去会让 T-55 的 fake 必须实现一堆它
+// 永远不调用的方法（见 routes_spare_test.go 里那些嵌入 nil 接口的 fake），
+// 而"T-55 的读路径一行不改"这条约束在类型系统里就看不见了。
+//
+// 为什么 GetPart / GetLocation 在这里重复声明一次：T-36 的每个用例都要"先确认
+// 这件备件/库位存在"。重复声明让 T-36 的用例只依赖**一个**端口，装配时少一个
+// "忘了接 Spares"的陷阱；*store.Repo 同时实现两个接口，重复声明不产生第二份实现。
+type SpareMasterRepo interface {
+	// GetPart 按主键点查（只取未软删的行）。不存在 → errs.ErrNotFound。
+	GetPart(ctx context.Context, id uint64) (*mechops.SparePart, error)
+	// GetLocation 按主键点查（只取未软删的行）。不存在 → errs.ErrNotFound。
+	GetLocation(ctx context.Context, id uint64) (*mechops.StockLocation, error)
+
+	// CreatePart 插入主数据。**enabled=false 必须真的落库为 false**
+	// （走 createHonoringEnabled，见 store/write_guards.go）。
+	//
+	// part_code 撞 uk_part_code（且命中的是活行）→ errs.ErrConflict；调用方据此
+	// 回查既有行，拼出带"名称 + 状态"的 409。**绝不 upsert**：静默覆盖别人的
+	// 名称与单位，会让历史领用记录指向一件"名字对不上的"备件。
+	CreatePart(ctx context.Context, p *mechops.SparePart) error
+	// UpdatePart 改白名单列（part_code / name / vendor / model / unit / enabled）。
+	//
+	// **不带 stock**：汇总列只读（R-37-9），它只能由"按明细重算"改变。
+	// 行不存在 → errs.ErrNotFound；改了 part_code 且撞活行 → errs.ErrConflict。
+	UpdatePart(ctx context.Context, p *mechops.SparePart) error
+	// GetPartByCode 按业务键取**活行**（未软删）。不存在 → errs.ErrNotFound。
+	//
+	// 只返回活行是有意的：软删的行在 409 文案里没有意义（R-36-1 允许同编码
+	// 重建），而把它一起返回会让调用方不得不自己判 delete_marker。
+	GetPartByCode(ctx context.Context, code string) (*mechops.SparePart, error)
+	// ListParts 是 GET /spare-parts 的分页读。
+	ListParts(ctx context.Context, q SparePartQuery) ([]*mechops.SparePart, int64, error)
+
+	// DiscontinuePart 写 discontinued_at（**幂等**：已停产的返回 false 且不改行）。
+	// 第一返回值 = 本次是否真的写了。
+	DiscontinuePart(ctx context.Context, id uint64, at time.Time) (bool, error)
+
+	// StockTotal 返回每个备件的**实时**库存合计（SUM 分地点明细，不含软删行）。
+	// 缺键 = 该备件在所有库位都没有行（= 0），不是错误。
+	StockTotal(ctx context.Context, partIDs []uint64) (map[uint64]int, error)
+	// LowStockLocations 数"低于下限的库位数"（min_qty > 0 且 qty < min_qty）。
+	//
+	// min_qty=0 的行不计入：0 表示"这个库位没设下限"，不是"下限为 0 所以永远
+	// 不低"。把它算进去会让每个没配水位的库位都变成告警。
+	LowStockLocations(ctx context.Context, partIDs []uint64) (map[uint64]int, error)
+	// CountBindings 数一件备件绑了多少个故障（停产影响面用）。
+	CountBindings(ctx context.Context, partID uint64) (int, error)
+	// OpenOrderRefs 数"被多少**未完成**工单引用过"（停产影响面用）。
+	//
+	// 第二返回值 truncated：实现按 limit 扫描事件，扫满即无法给出准确数 ——
+	// 这时必须如实上报而不是报一个偏小的数字（"被 3 张在途单引用"和"至少 3 张"
+	// 是两句不同的话）。
+	OpenOrderRefs(ctx context.Context, partID uint64, limit int) (int, bool, error)
+	// RecountPartStock 按明细重算汇总列，返回 (before, after)。
+	//
+	// 端点属 T-37（设计 §3.2 的 RecountStock），但**存储方法属本切片**（§7.1
+	// T36-2 的文件清单）：事务只在 store 层，而"读汇总 + 算明细 + 写汇总"必须
+	// 是一个复合方法，否则两条语句之间会被别人的领用插进来。
+	RecountPartStock(ctx context.Context, id uint64) (int, int, error)
+
+	// CreateBinding 插入一条故障绑定。撞 uk_spare_binding → errs.ErrConflict。
+	CreateBinding(ctx context.Context, b *mechops.SpareFaultBinding) error
+	// DeleteBinding 软删一条绑定，**WHERE 带 spare_part_id**：归属校验与删除是
+	// 同一条语句（分成"先查归属再删"会多一个 TOCTOU 窗口，而 404 与 204 的
+	// 区别正是靠 RowsAffected）。不属于该备件 / 不存在 → errs.ErrNotFound。
+	DeleteBinding(ctx context.Context, partID, bindingID uint64) error
+	// ListBindings 是 GET /spare-parts/{id}/bindings（一场件备件的全部绑定）。
+	ListBindings(ctx context.Context, partID uint64) ([]BindingRow, error)
+	// ListBindingsByFault 是工单详情的反查：按 (类型, 子类型, 故障码) 取该换的件
+	// 与单次用量（走 idx_fb_lookup）。Subtype 为空 = 只取"通用绑定"，不取所有
+	// 子类型 —— 见 FaultQuery 的说明。
+	ListBindingsByFault(ctx context.Context, q FaultQuery) ([]BindingRow, error)
+
+	// CreateSubstitute 插入一条**有向**替代关系。撞 uk_spare_sub → errs.ErrConflict。
+	// 实现**不**自动补反向关系（R-36-3）。
+	CreateSubstitute(ctx context.Context, s *mechops.SpareSubstitute) error
+	// GetSubstitute 点查（带 part_id 归属）。不存在 / 不属于该备件 → errs.ErrNotFound。
+	GetSubstitute(ctx context.Context, partID, subID uint64) (*mechops.SpareSubstitute, error)
+	// UpdateSubstitute 改 compatibility / remark 两列（方向不可改）。
+	UpdateSubstitute(ctx context.Context, s *mechops.SpareSubstitute) error
+	// DeleteSubstitute 软删（带 part_id 归属校验，理由同 DeleteBinding）。
+	DeleteSubstitute(ctx context.Context, partID, subID uint64) error
+	// ListSubstitutes 按方向取关系：DirectionOut → part_id = 给定件；
+	// DirectionIn → alt_part_id = 给定件。行里带替代件的展示列与状态。
+	ListSubstitutes(ctx context.Context, partID uint64, direction string) ([]SubstituteRow, error)
+	// PartQtyAt 返回一批备件在**某个库位**的数量（缺键 = 该库位没有这一行 = 0）。
+	//
+	// 不是 StockTotal 的变体：替代推荐问的是"这个柜还有没有"，跨库位求和会把
+	// 另一个站点的库存算成本站有货，于是"缺件建议"给出一个走过去也拿不到的答案。
+	PartQtyAt(ctx context.Context, locationID uint64, partIDs []uint64) (map[uint64]int, error)
+}
+
+// 替代关系的查询方向（GET /spare-parts/{id}/substitutes?direction=）。
+//
+// 两条边各有自己的索引：out 走 uk_spare_sub 的首列 part_id，in 走 idx_sub_alt。
+// 用字符串而不是 bool：URL 上 ?direction=in 比 ?incoming=1 好读，而闭集校验
+// 必须显式拒绝第三种取值（拼错的 "incoming" 若被当成 out，答案正好是反的）。
+const (
+	DirectionOut = "out"
+	DirectionIn  = "in"
+)
+
+// IsValidDirection reports whether v is one of the 2 substitute query directions.
+func IsValidDirection(v string) bool {
+	return v == DirectionOut || v == DirectionIn
+}
+
+// SparePartQuery is the whitelisted filter set of GET /spare-parts.
+//
+// Q 同时匹配 part_code 与 name（含子串）：运维手上有的是"某个编码"或"某个
+// 叫法"，让他先猜字段会多一次往返。Discontinued / Enabled 用指针：
+// false 是**有意义的过滤值**（"只看停用的"），不能用零值表达"不过滤"。
+type SparePartQuery struct {
+	Page         Page
+	Q            string
+	Discontinued *bool
+	Enabled      *bool
+}
+
+// FaultQuery 是 GET /fault-bindings 的过滤集。
+//
+// Subtype 空串的含义与存储层一致：**只匹配"通用绑定"（subtype=”）**，不是
+// "匹配所有子类型"。原因是绑定表里 subtype=” 是一个显式的登记（该类型通用），
+// 而"匹配所有"需要一个 OR 展开；本期的用法（工单详情带 subtype 参数）两条路
+// 都能用，选语义更窄的那条 —— 宽匹配会把只有球机才用的件推荐给枪机工单。
+type FaultQuery struct {
+	ResourceType string
+	Subtype      string
+	FaultCode    string
+}
+
+// BindingRow 是一条故障绑定的读投影（含备件的展示列与三层状态）。
+//
+// 为什么要带上备件的 enabled / discontinued：R-36-1 的验收原文是"停用/停产的
+// 备件不再出现在故障推荐里"。过滤在 biz 做（一处），但前端要能解释"为什么这条
+// 备件没推荐出来"，所以这两个标志必须能读出来。
+type BindingRow struct {
+	ID               uint64    `json:"id"`
+	SparePartID      uint64    `json:"spare_part_id"`
+	PartCode         string    `json:"part_code"`
+	PartName         string    `json:"part_name"`
+	Unit             string    `json:"unit"`
+	PartEnabled      bool      `json:"part_enabled"`
+	PartDiscontinued bool      `json:"part_discontinued"`
+	ResourceType     string    `json:"resource_type"`
+	Subtype          string    `json:"subtype"`
+	FaultCode        string    `json:"fault_code"`
+	QtyPerRepair     int       `json:"qty_per_repair"`
+	Note             string    `json:"note"`
+	CreatedBy        uint64    `json:"created_by"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// SubstituteRow 是一条替代关系的读投影。
+//
+// PartID/AltPartID 是**边的两端**（不是"这件备件"）：DirectionIn 查询时
+// 给定件出现在 AltPartID 上，所以读方不能假设 PartID == 请求的那件备件。
+type SubstituteRow struct {
+	ID              uint64    `json:"id"`
+	PartID          uint64    `json:"part_id"`
+	AltPartID       uint64    `json:"alt_part_id"`
+	AltPartCode     string    `json:"alt_part_code"`
+	AltPartName     string    `json:"alt_part_name"`
+	AltPartUnit     string    `json:"alt_part_unit"`
+	AltEnabled      bool      `json:"alt_enabled"`
+	AltDiscontinued bool      `json:"alt_discontinued"`
+	Compatibility   string    `json:"compatibility"`
+	Remark          string    `json:"remark"`
+	CreatedBy       uint64    `json:"created_by"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
 // ViewRepo owns mechops_view_templates.
 type ViewRepo interface {
 	CreateView(ctx context.Context, v *mechops.ViewTemplate) error

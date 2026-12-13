@@ -91,8 +91,8 @@ func verifyMechopsTableNames(t *testing.T, db *gorm.DB) []string {
 func TestVerifyTableCountMatchesModels(t *testing.T) {
 	// ① 模型列表：T-34 之后是 30（第 27 张 alert_labels，第 28 张 technicians，
 	//    第 29/30 张巡检 plans/runs）。
-	if got := len(allModels()); got != 30 {
-		t.Fatalf("len(allModels()) = %d, want 30（T-18 只加列；T-21 第 27 张 alert_labels；T-32 第 28 张 technicians；T-34 第 29/30 张巡检两张表）", got)
+	if got := len(allModels()); got != mechopsTableCount {
+		t.Fatalf("len(allModels()) = %d, want %d（migrate.go 的 mechopsTableCount：T-18 只加列；T-21 第 27 张 alert_labels；T-32 第 28 张 technicians；T-34 第 29/30 张巡检两张表；T-36 第 31/32 张备件关系表）", got, mechopsTableCount)
 	}
 
 	db := newIsolatedDB(t)
@@ -101,8 +101,8 @@ func TestVerifyTableCountMatchesModels(t *testing.T) {
 	}
 	// ② 真实库里建出来的表：与模型列表逐条比对，而不是只数个数。
 	names := verifyMechopsTableNames(t, db)
-	if len(names) != 30 {
-		t.Fatalf("库里 mechops_* 表 = %d 张, want 30\n实际：%v", len(names), names)
+	if len(names) != mechopsTableCount {
+		t.Fatalf("库里 mechops_* 表 = %d 张, want %d\n实际：%v", len(names), mechopsTableCount, names)
 	}
 	// 不允许出现任何症状相关的表（T-18 的"不落库、不加症状表"仍是硬约束；
 	// T-21 加的是 alert_labels，与症状无关）。
@@ -205,8 +205,8 @@ func TestVerifyTableCountMatchesModels(t *testing.T) {
 	if before != after {
 		t.Fatalf("第二次 Migrate 改变了 schema：\n--- before ---\n%s\n--- after ---\n%s", before, after)
 	}
-	if got := len(verifyMechopsTableNames(t, db)); got != 30 {
-		t.Fatalf("二次迁移后 mechops_* 表 = %d 张, want 30", got)
+	if got := len(verifyMechopsTableNames(t, db)); got != mechopsTableCount {
+		t.Fatalf("二次迁移后 mechops_* 表 = %d 张, want %d", got, mechopsTableCount)
 	}
 }
 

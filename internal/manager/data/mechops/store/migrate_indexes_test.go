@@ -84,6 +84,27 @@ var documentedIndexes = []indexSpec{
 	{"mechops_spare_forecasts", "uk_forecast", []string{"spare_part_id", "section_code", "period_month", "delete_marker"}},
 	// uk_ssl 同理：§4.2 原文只有 (part_id, location_id)，按项目铁律补 delete_marker。
 	{"mechops_spare_stock_levels", "uk_ssl", []string{"part_id", "location_id", "delete_marker"}},
+	// ---- T-36 的两条关系表唯一键（设计 §2.2 的第 31、32 张）----
+	//
+	// uk_spare_binding 的五列顺序就是 R-36-2 的重复判定键：四元组 + delete_marker。
+	// 列序钉住的理由是"重复登记必须 409"这条验收：谓词恒为四列等值，列序写反
+	// 仍然是同一个唯一约束，功能上看不出差别 —— 但 delete_marker 一旦不落在末列
+	// （比如被挪到 spare_part_id 后面），"软删一条绑定后同一四元组建不回来"这条
+	// 缺陷就会以 409 的形式出现，而错误信息只会说"重复"。
+	//
+	// 顺带钉住 subtype 的 not-null-default-''：**空串是合法值**（该类型所有
+	// 子类型通用），它进唯一索引意味着"通用绑定"也只能有一条。
+	{"mechops_spare_fault_bindings", "uk_spare_binding", []string{"spare_part_id", "resource_type", "subtype", "fault_code", "delete_marker"}},
+	// uk_spare_sub 是**有向**边 (part_id → alt_part_id) + delete_marker。
+	// 断言它而不是 (alt_part_id, part_id)：列序反过来等于把边当成无向，
+	// 于是 A→B 与 B→A 会互撞 —— R-36-3 明确要求它们各自独立。
+	{"mechops_spare_substitutes", "uk_spare_sub", []string{"part_id", "alt_part_id", "delete_marker"}},
+	// idx_sub_alt 是**反向**查询的那条（`WHERE alt_part_id = ?`：这件备件能顶
+	// 哪些件的缺）。唯一键首列是 part_id，反向用不上它。
+	{"mechops_spare_substitutes", "idx_sub_alt", []string{"alt_part_id"}},
+	// idx_fb_lookup 是工单详情的反查方向（类型 + 子类型 + 故障码 → 该换哪些件）。
+	// 列序与谓词顺序一致：三个等值条件，选择性从低到高（类型 → 子类型 → 故障码）。
+	{"mechops_spare_fault_bindings", "idx_fb_lookup", []string{"resource_type", "subtype", "fault_code"}},
 	// idx_sl_section 用 (section_code, location_type)：库位树/领用下拉的
 	// 真实谓词是 `section_code=? AND location_type IN (...)`。
 	{"mechops_stock_locations", "idx_sl_section", []string{"section_code", "location_type"}},

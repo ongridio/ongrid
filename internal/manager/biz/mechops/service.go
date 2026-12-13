@@ -129,15 +129,24 @@ type Options struct {
 	// Spares owns the four spare-part tables (T-55). nil = the spare use cases
 	// (report / monthly compute / part issue) report not-wired instead of
 	// returning an empty report that looks like "nothing was ever consumed".
-	Spares     SpareRepo
-	Ledger     LedgerRepo
-	Audit      AuditPort
-	IAM        IAMDomainPort
-	Metrics    MetricPort
-	Notify     NotifyPort
-	EdgeConfig EdgeConfigPort
-	Topology   TopologyPort
-	Skills     SkillPort
+	Spares SpareRepo
+	// SpareMaster 拥有 T-36 的两张关系表 + 备件主数据的写入面（FR-503）。
+	//
+	// 与 Spares 分开而不是合并：Spares 是 T-55 的**只读**取数端口，而 T-36 要写
+	// 主数据、要维护绑定与替代关系。分开之后"T-55 的读路径一行不改"这条约束在
+	// 类型系统里看得见 —— 谁想在 Spares 上找到写方法，会立刻发现那里没有。
+	//
+	// nil = T-36 的全部端点报 not-wired（501），**不返回空列表**：空列表长得像
+	// "主数据还没录"，而真正的装配缺陷会被当成"运维还没开始用"。
+	SpareMaster SpareMasterRepo
+	Ledger      LedgerRepo
+	Audit       AuditPort
+	IAM         IAMDomainPort
+	Metrics     MetricPort
+	Notify      NotifyPort
+	EdgeConfig  EdgeConfigPort
+	Topology    TopologyPort
+	Skills      SkillPort
 	// Symptoms 是 T-18 症状聚合的存储端口（影子扫描 / 存量补写 / 症状行写入与
 	// 状态收敛 / 正式收敛比）。
 	//

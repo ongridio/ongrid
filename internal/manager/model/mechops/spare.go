@@ -85,12 +85,83 @@ const (
 	ForecastMethodNone = "none"
 )
 
+// 替代关系的兼容级别闭集（R-36-4，产品定义的三值，不是技术枚举）。
+//
+//	完全兼容 full      可直接替换，无需改造，性能与保修不受影响
+//	需改造   adapted   需加装转接件 / 改接线 / 改参数才能用
+//	仅应急   emergency 只用于抢修恢复，性能或寿命不达原型号
+//
+// 闭集常量放在本文件而不是 spare_binding.go：备件域的**词表**一直集中在
+// spare.go（库位类型、看板状态、预测方法都在这里），而表结构按表分文件。
+// 两套东西分开的好处是"备件域一共只有几个闭集"能一屏看完 —— 关系表里再放
+// 一份闭集，下次加级别就会漏改其中一处。
+//
+// 级别的**业务后果不在 T-36 落地**：emergency 的"预计换回日期"挂在 T-37 的
+// 领用行上，adapted 的"班组长确认"同理。T-36 只保证这个值在闭集内并被存下来，
+// 以及在对外的 alternatives 视图里把它翻译成 need_confirm / 换回日期要求 ——
+// 否则前端要靠自己 switch 字符串，而"漏了 emergency 那一支"在界面上表现为
+// "没有提示"，正是这条规则要防的。
+const (
+	CompatibilityFull      = "full"
+	CompatibilityAdapted   = "adapted"
+	CompatibilityEmergency = "emergency"
+)
+
+// allCompatibilities 的顺序即**推荐顺序**：完全兼容 → 需改造 → 仅应急。
+// 前端与 biz 的 alternatives 分组都按这个顺序输出，别按字母序重排。
+var allCompatibilities = []string{
+	CompatibilityFull, CompatibilityAdapted, CompatibilityEmergency,
+}
+
+// AllCompatibilities returns a copy of the closed 3-value set (in rank order).
+func AllCompatibilities() []string {
+	out := make([]string, len(allCompatibilities))
+	copy(out, allCompatibilities)
+	return out
+}
+
+// IsValidCompatibility reports whether v is one of the 3 compatibility levels.
+func IsValidCompatibility(v string) bool {
+	for _, c := range allCompatibilities {
+		if v == c {
+			return true
+		}
+	}
+	return false
+}
+
+// CompatibilityRank 把级别映射成排序位（full=0 / adapted=1 / emergency=2）。
+//
+// 未知值返回 3 而不是 0：把不认识的值排到最前面等于"最可疑的替代最先推荐"，
+// 而这正是读路径唯一不能犯的错。未知值只可能来自脏数据（写路径已校验闭集），
+// 排到最后既不影响正常路径，也不会把它藏起来。
+func CompatibilityRank(v string) int {
+	for i, c := range allCompatibilities {
+		if v == c {
+			return i
+		}
+	}
+	return len(allCompatibilities)
+}
+
 // SparePart is the spare-part master record (FR-601 主数据).
 //
 // T-55 读：part_code / name / unit / discontinued_at（报表列 + 停产标记）；
-// 写：无（主数据由 T-36 维护）。stock 是**汇总值**，由 T-37 的分地点库存
-// 扣减路径维护，T-55 不读也不写它——报表上的数量一律来自
-// mechops_spare_forecasts.actual_qty，不来自主数据。
+// T-36 写：全部列（enabled / discontinued_at 各有自己的端点）。
+// stock 是**汇总值**，由 T-37 的分地点库存扣减路径维护，主数据写路径
+// **不含**它（R-37-9：汇总不可写，只能按明细重算）。
+//
+// 三种"这件备件不能用了"的语义必须分清 —— 混成一个的后果是 UI 上一句
+// "已停用"背后有六种不同的业务状态（设计 R-8）：
+//
+//	enabled=false        不再是有效主数据：不进补货建议、不进故障推荐，
+//	                     **仍可被领用**（消耗现有库存）
+//	discontinued_at≠NULL 不再采购：红标签、不进补货建议，**仍可被领用**
+//	软删（delete_marker）编码可复用、不可再被引用，历史领用靠内部 id 仍指旧件
+//
+// 为什么"停用"不复用软删：R-36-1 的验收原文要求停用/停产的备件**仍可被领用**，
+// 而软删之后 GetPart 返回 404，领用侧连"这是什么件"都读不到 —— 两条要求
+// 直接矛盾，只能各给一个字段。
 type SparePart struct {
 	ID       uint64 `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
 	PartCode string `gorm:"column:part_code;size:64;not null;uniqueIndex:uk_part_code,priority:1" json:"part_code"`
@@ -102,11 +173,21 @@ type SparePart struct {
 	// 既在汇总列又在明细列，运维一旦发现两者不一致就不知道该信哪个。
 	Stock int `gorm:"column:stock;not null;default:0" json:"stock"`
 	// DiscontinuedAt 非空 = 备件已停产，只能消耗库存，不再采购。
-	DiscontinuedAt *time.Time            `gorm:"column:discontinued_at;index:idx_part_discontinued" json:"discontinued_at,omitempty"`
-	CreatedAt      time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
-	UpdatedAt      time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
-	DeletedAt      *time.Time            `gorm:"column:deleted_at" json:"-"`
-	DeleteMarker   soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_part_code,priority:2" json:"-"`
+	DiscontinuedAt *time.Time `gorm:"column:discontinued_at;index:idx_part_discontinued" json:"discontinued_at,omitempty"`
+	// Enabled 是 T-36 的"停用"（设计 §2.3 加的唯一一列）。
+	//
+	// ⚠️ **写路径必须走 store.createHonoringEnabled**（write_guards.go:38）：
+	// GORM 会把 bool 零值从 INSERT 列表里省略，于是 DDL 的 DEFAULT true 盖掉
+	// 调用方要的 false —— "新建一件停用的备件"会静默变成"新建一件启用的"，
+	// 而且没有任何报错。Update 路径用 map 语义（不含此坑）。
+	//
+	// 列级 `not null;default:true` 是为了滚动发布安全：旧进程不认识这一列，
+	// INSERT 时省略它 → 落库为 true，正是旧代码眼里的"正常主数据"。
+	Enabled      bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	CreatedAt    time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt    time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt    *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_part_code,priority:2" json:"-"`
 }
 
 func (SparePart) TableName() string { return "mechops_spare_parts" }
