@@ -44,9 +44,20 @@ type Log struct {
 	Status       string    `gorm:"size:16;not null;index:idx_audit_status,priority:1"`
 	ErrorCode    string    `gorm:"size:64;not null"`
 	ErrorMessage string    `gorm:"size:512;not null"`
-	PayloadJSON  string    `gorm:"type:text"`
-	RequestID    string    `gorm:"size:64;not null"`
-	CreatedAt    time.Time `gorm:"autoCreateTime"`
+	// Center 是被拒绝对象所属中心（"dom:7"）。T-51 §4.4 加的列之一。
+	//
+	// 为什么必须成列：P2-1 要「按中心查越界」，而 SQL 里解析 payload_json 是
+	// 跨方言禁令。键级拒绝没有对象 → 空串（NOT NULL DEFAULT '' → 滚动发布
+	// 安全，老行自动为空串）；行级拒绝必填。
+	Center string `gorm:"size:64;not null;default:'';index:idx_audit_center"`
+	// DenyCode 是越界原因码闭集（5 值）。T-51 §4.4 加的列之二。
+	//
+	// 只在 status=denied 时有值且**不得为空**（空串与"没有这一行"无法区分）。
+	// 非 denied 的行是空串 —— 与加列之前逐字节等价。
+	DenyCode    string    `gorm:"size:32;not null;default:'';index:idx_audit_deny"`
+	PayloadJSON string    `gorm:"type:text"`
+	RequestID   string    `gorm:"size:64;not null"`
+	CreatedAt   time.Time `gorm:"autoCreateTime"`
 }
 
 // TableName pins the table so a package rename doesn't silently create a

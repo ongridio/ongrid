@@ -22,6 +22,23 @@ type Event struct {
 	ErrorCode    string
 	ErrorMessage string
 
+	// Center is the dom of the object a DENIED request was after ("dom:7").
+	//
+	// T-51 §4.4: it needs to be a column, not payload, because P2-1 asks "count
+	// the cross-centre attempts per centre" and parsing JSON in SQL is banned
+	// across dialects (T-36-38 §八.2). Empty is legal for a KEY-level refusal
+	// (there is no object, so there is no centre); the row-level refusals always
+	// fill it.
+	Center string
+	// DenyCode is the closed-set reason of a denial (no_key / out_of_center /
+	// out_of_assignee / out_of_scan_scope / role_unresolved).
+	//
+	// Only meaningful when Status == StatusDenied, and then it must NOT be
+	// empty (P0-6.3: a blank reason is indistinguishable from a missing row).
+	// Every other BC leaves both new fields at their zero value, so their rows
+	// are byte-identical to before (NOT NULL DEFAULT '').
+	DenyCode string
+
 	// Free-form structured detail. Caller is responsible for redacting
 	// secrets BEFORE passing in (LLM keys, passwords, tokens). Pass a
 	// map or struct; the usecase JSON-encodes.

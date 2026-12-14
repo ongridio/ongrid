@@ -34,22 +34,27 @@ func (h *Handler) Register(r chi.Router) {
 }
 
 type wireLog struct {
-	ID            uint64     `json:"id"`
-	OccurredAt    time.Time  `json:"occurred_at"`
-	UserID        *uint64    `json:"user_id,omitempty"`
-	UserEmail     string     `json:"user_email"`
-	Role          string     `json:"role"`
-	IP            string     `json:"ip"`
-	UserAgent     string     `json:"user_agent"`
-	Action        string     `json:"action"`
-	ResourceType  string     `json:"resource_type"`
-	ResourceID    string     `json:"resource_id"`
-	ResourceName  string     `json:"resource_name"`
-	Status        string     `json:"status"`
-	ErrorCode     string     `json:"error_code,omitempty"`
-	ErrorMessage  string     `json:"error_message,omitempty"`
-	PayloadJSON   string     `json:"payload_json,omitempty"`
-	RequestID     string     `json:"request_id,omitempty"`
+	ID           uint64    `json:"id"`
+	OccurredAt   time.Time `json:"occurred_at"`
+	UserID       *uint64   `json:"user_id,omitempty"`
+	UserEmail    string    `json:"user_email"`
+	Role         string    `json:"role"`
+	IP           string    `json:"ip"`
+	UserAgent    string    `json:"user_agent"`
+	Action       string    `json:"action"`
+	ResourceType string    `json:"resource_type"`
+	ResourceID   string    `json:"resource_id"`
+	ResourceName string    `json:"resource_name"`
+	Status       string    `json:"status"`
+	// Center / DenyCode：T-51 §4.4 的两个新列。omitempty 让非 denied 的行
+	// （以及所有其它 BC 的行）的 JSON 与加列之前**逐字节相同** —— 这是
+	// "只增字段、旧客户端忽略即兼容"的同一条做法。
+	Center       string `json:"center,omitempty"`
+	DenyCode     string `json:"deny_code,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	PayloadJSON  string `json:"payload_json,omitempty"`
+	RequestID    string `json:"request_id,omitempty"`
 }
 
 type listResp struct {
@@ -78,8 +83,11 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		Action:       q.Get("action"),
 		ResourceType: q.Get("resource_type"),
 		Status:       q.Get("status"),
-		Limit:        parseInt(q.Get("limit"), 50),
-		Offset:       parseInt(q.Get("offset"), 0),
+		// T-51 §4.4：两个新列的筛选（只增参数；不传 = 不过滤，与改动前同集合）。
+		Center:   q.Get("center"),
+		DenyCode: q.Get("deny_code"),
+		Limit:    parseInt(q.Get("limit"), 50),
+		Offset:   parseInt(q.Get("offset"), 0),
 	}
 	if from := q.Get("from"); from != "" {
 		if ts, err := time.Parse(time.RFC3339, from); err == nil {
@@ -123,6 +131,8 @@ func toWire(r auditmodel.Log) wireLog {
 		ResourceID:   r.ResourceID,
 		ResourceName: r.ResourceName,
 		Status:       r.Status,
+		Center:       r.Center,
+		DenyCode:     r.DenyCode,
 		ErrorCode:    r.ErrorCode,
 		ErrorMessage: r.ErrorMessage,
 		PayloadJSON:  r.PayloadJSON,

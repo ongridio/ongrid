@@ -55,6 +55,14 @@ func (r *Repo) List(ctx context.Context, f ListFilters) ([]model.Log, int64, err
 	if f.Status != "" {
 		q = q.Where("status = ?", f.Status)
 	}
+	// T-51 §4.4：两个新列各一个筛选（只增参数；零值 = 不过滤，于是既有调用方
+	// 的行集合与改动前逐字节相同）。
+	if f.Center != "" {
+		q = q.Where("center = ?", f.Center)
+	}
+	if f.DenyCode != "" {
+		q = q.Where("deny_code = ?", f.DenyCode)
+	}
 	if !f.From.IsZero() {
 		q = q.Where("occurred_at >= ?", f.From)
 	}
