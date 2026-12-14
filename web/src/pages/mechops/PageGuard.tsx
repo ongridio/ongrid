@@ -30,8 +30,7 @@ import { useMechopsPermissions, mechopsRoleSummary } from '@/store/mechopsPermis
 //     这种自相矛盾做实。
 //  3. **加载中不画骨架**（设计语言禁止占位形状）：视图还没到就先渲染空白，
 //     否则会先闪一页内容再被 403 顶掉。请求失败则 fail-open（与 `menuCanRead`
-//     同一条理由：权限接口抖一下不该让整个模块消失）。
-//
+//     同一条理由：权限接口抖一下不该让整个模块消失）。//
 // ⚠️ `objs` 不是授权凭据（设计 §4.5 强注）。它是"按中心取并集"，只用来决定
 // 按钮显不显示；真正的裁决永远在服务端的 403。本文件的判断也只影响"要不要画
 // 这一页"，不构成任何安全边界 —— 它拦不住任何直接调用 API 的请求。
@@ -167,8 +166,14 @@ export function MechopsPageGuard() {
   const location = useLocation();
   const perm = useMechopsPermissions();
 
+  // 视图还没到：**什么都不画**（设计语言禁止占位骨架），而不是先把页面渲染出来
+  // 再被 403 顶掉 —— 那会闪一帧"看起来正常"的页面，比空白更容易误导。
+  // 只有"确实读失败了"才 fail-open 放行（与 menuCanRead 同一条理由：权限接口
+  // 抖一下不该让整个模块消失，服务端的 403 仍是最后一道）。
+  if (!perm.view) return perm.error ? <Outlet /> : null;
+
   // 精确匹配：`/mechops/functional-assets/42` 不命中 `/mechops/functional-assets`。
-  const entry = (perm.view?.menu ?? []).find((item) => item.path === location.pathname);
+  const entry = (perm.view.menu ?? []).find((item) => item.path === location.pathname);
 
   // 没有对应菜单项（详情页 / 后端还没收录的新页）→ 放行，见口径 ②。
   if (!entry) return <Outlet />;
