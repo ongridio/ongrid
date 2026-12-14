@@ -77,7 +77,11 @@ func newStack(t *testing.T) *stack {
 	domain := biz.New(biz.Options{
 		Spares: repo,
 		Orders: repo, // 同一个真仓储：AppendOrderEvent / GetOrder 都走真 SQL
-		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// SpareStock 是 RecordPartIssue 的必填端口（T-37 起领用要扣库存/写流水）。
+		// 漏装时 requireSpareStock 返回 501 mechops.spare_stock_not_wired，
+		// 而本用例要验证的正是「真扣减 → 真事件 → 真聚合」这条链。
+		SpareStock: repo, // *store.Repo 已实现 SpareStockRepo（包内有编译期断言）
+		Log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	h := server.New(svc.New(domain, nil))
 
@@ -103,6 +107,15 @@ func newStack(t *testing.T) *stack {
 		t.Fatalf("seed location: %v", err)
 	}
 	s.locID = loc.ID
+	// 库位上有货，RecordPartIssue 才扣得动（T-37 起领用必须真扣库存；
+	// 水位为 0 时 store 返回 mechops.stock_shortage，而不是写一条假事件）。
+	lvl := &mechops.SpareStockLevel{
+		PartID: s.partA, LocationID: loc.ID, Qty: 10, MinQty: 0, MaxQty: 100,
+		KanbanState: mechops.KanbanStateFull,
+	}
+	if err := db.Create(lvl).Error; err != nil {
+		t.Fatalf("seed stock level: %v", err)
+	}
 	s.orderS = s.seedOrder("WO-S01", "S01")
 	s.orderT = s.seedOrder("WO-S02", "S02")
 	s.orderN = s.seedOrder("WO-NONE", "")
