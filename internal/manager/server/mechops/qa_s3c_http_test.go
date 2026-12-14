@@ -620,11 +620,17 @@ func TestQAS3cAdHocIdempotentWithinCellButNewAcrossCells(t *testing.T) {
 // 生成端失败时**不能**留一条空白：run 必须落成 failed 并带 error_msg（可查），
 // 而且不能因为失败就多出第二行（唯一索引仍然是裁判）。
 //
-// 观测到的行为（登记给产品，不在本次验收字面内）：同一 `(type, period, scope)`
-// 的生成失败之后，再次触发会走幂等分支返回 existing=true 的那条 failed 行，
-// 而 redeliver 要求 status=ready —— 也就是"同一周期的生成失败没有重试入口"，
-// 只能等下一个周期，或临时改 scope 绕过。这不是缺陷，是 D-3（只重发不重算）
-// 的直接推论；要不要给一条"失败重跑"的路径，归产品决定。
+// ⚠️ 语义已按产品裁定更新（T-50 修正 2c643726）：原来"失败后再触发 = 幂等命中
+// 那条 failed 行"把这一期**永久封死**（redeliver 要求 status=ready，它是"投递
+// 重试"不是"生成重试"）。现在的裁定是「failed 可以在**同一行上**重跑」：
+//
+//	existing  retried   含义
+//	false     false     首次触发
+//	true      false     幂等命中（ready / pending / generating，一次都不生成）
+//	false     true      failed 之后的重跑（同一行，这次确实又生成了一次）
+//
+// 本用例钉新语义，并保留旧断言里仍然成立的那一半（失败留 1 行 / failed /
+// error_msg 带原因 / report_id 空 / 全程只有 1 行）。
 func TestQAS3cTriggerFailureLeavesVisibleFailedRun(t *testing.T) {
 	stack := newQAS3cStack(t, biz.RoleAdmin, true)
 	stack.port.mu.Lock()
@@ -664,24 +670,89 @@ func TestQAS3cTriggerFailureLeavesVisibleFailedRun(t *testing.T) {
 	var again struct {
 		ID       uint64 `json:"id"`
 		Existing bool   `json:"existing"`
+		Retried  bool   `json:"retried"`
 		Status   string `json:"status"`
 		ReportID string `json:"report_id"`
+		ErrorMsg string `json:"error_msg"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &again); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if !again.Existing || again.ID != runs[0].ID {
-		t.Fatalf("重触发应当幂等命中同一条 failed 行：%+v", again)
+	// 重跑**仍然是同一行**：连 INSERT 都没有发生过（"同周期不产生第二行"没松）。
+	if again.ID != runs[0].ID {
+		t.Fatalf("failed 之后的重跑必须落在同一行：got id=%d want %d", again.ID, runs[0].ID)
 	}
-	if again.Status != mechops.ReportRunFailed {
-		t.Fatalf("重触发之后 status = %q（幂等分支不改历史），want failed", again.Status)
+	// existing 与 retried 必须成对读：existing=true 承诺"什么都没发生"，而这次
+	// 确实又生成了一次 —— 所以 existing=false + retried=true。
+	if again.Existing || !again.Retried {
+		t.Fatalf("failed 之后的重触发应当重跑：existing 必须 false 且 retried 必须 true，"+
+			"得到 existing=%v retried=%v", again.Existing, again.Retried)
 	}
+	if again.Status != mechops.ReportRunPending {
+		t.Fatalf("重跑成功应当把 status 转成 pending（让生成器回头翻 ready），得到 %q", again.Status)
+	}
+	if again.ReportID == "" {
+		t.Fatal("重跑成功应当绑上新的 report_id，得到空串")
+	}
+	if again.ErrorMsg != "" {
+		t.Fatalf("重跑成功必须清掉上一次的失败原因，得到 %q（不清会读成「这次也失败了同一句」）",
+			again.ErrorMsg)
+	}
+
+	// 库里那一行：仍然只有 1 行，且状态/产物 id/失败原因都已按重跑更新。
 	var n int64
 	if err := stack.db.Model(&mechops.ReportRun{}).Count(&n).Error; err != nil {
 		t.Fatalf("count runs: %v", err)
 	}
 	if n != 1 {
-		t.Fatalf("跑批行 = %d，want 1", n)
+		t.Fatalf("跑批行 = %d，want 1（重跑不许产生第二行）", n)
+	}
+	var after mechops.ReportRun
+	if err := stack.db.Where("id = ?", runs[0].ID).Take(&after).Error; err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	if after.Status != mechops.ReportRunPending || after.ReportID == "" || after.ErrorMsg != "" {
+		t.Fatalf("库里的行没跟着重跑更新：status=%q report_id=%q error_msg=%q",
+			after.Status, after.ReportID, after.ErrorMsg)
+	}
+
+	// 失败那一次 + 重跑那一次，各一条 mechops_report_trigger 审计；重跑那条带
+	// retry_of_failed（**不新增 action**：同一件事，子品类进 payload）。
+	if got := stack.auditCount(auditmodel.ActionMechopsReportTrigger); got != 2 {
+		t.Fatalf("触发审计 = %d 条，want 2（失败 1 条 + 重跑 1 条）", got)
+	}
+	if got := stack.auditCountWithPayload("mechops_report_trigger", `"retry_of_failed":true`); got != 1 {
+		t.Fatalf("带 retry_of_failed 的审计 = %d 条，want 1（恰好一条，且不新增第二个 action）", got)
+	}
+
+	// 第三次触发：这次 status=pending（不是 failed）→ 幂等命中，**不再生成**。
+	// 这一条正是"修重试没有把幂等修松"的反向闸门。
+	before := stack.base.triggers
+	rec = stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("第三次触发 = %d：%s", rec.Code, rec.Body.String())
+	}
+	var third struct {
+		ID       uint64 `json:"id"`
+		Existing bool   `json:"existing"`
+		Retried  bool   `json:"retried"`
+		Status   string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &third); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !third.Existing || third.Retried || third.ID != runs[0].ID {
+		t.Fatalf("pending 状态的幂等命中必须 existing=true / retried=false：%+v", third)
+	}
+	if stack.base.triggers != before {
+		t.Fatalf("pending 的幂等命中又调了生成（%d → %d）—— 幂等被修松了",
+			before, stack.base.triggers)
+	}
+	if err := stack.db.Model(&mechops.ReportRun{}).Count(&n).Error; err != nil {
+		t.Fatalf("count runs: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("三次触发之后跑批行 = %d，want 1", n)
 	}
 }
 
@@ -1258,5 +1329,314 @@ func TestQAS3cLockedSnapshotUnchangedButDriftVisible(t *testing.T) {
 		`{"period":"2026-12","scope":"all"}`)
 	if rec.Code == http.StatusConflict {
 		t.Fatalf("另一个周期被挡成 409：%s", rec.Body.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ⑩ 「failed 可重跑」的边界：只有 failed 放行，其它状态一律不重生成
+// ---------------------------------------------------------------------------
+
+// auditCountWithPayload 数某个 action 里 payload 含指定片段的审计行。
+func (s *qaS3cStack) auditCountWithPayload(action, substr string) int {
+	n := 0
+	for _, row := range s.audits.rows {
+		if row.Action == action && strings.Contains(row.PayloadJSON, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestQAS3cRetryOnlyUnlocksFailedRuns
+//
+// 裁定是「**failed** 可以在同一行上重跑」。这条放行的边界必须和它的理由一样窄，
+// 否则"修重试"就会把幂等修松成"每次触发都重生成一遍"：
+//
+//	ready      —— 已经发布的结论，重算会让同一期出现两个不同的数
+//	pending    —— 正在生成，再来一次就是真的"第二份工作"
+//	generating —— 同上（这个状态在跑批闭集里，也必须不放行）
+//
+// 三种状态必须全部 existing=true / retried=false / **平台生成器一次都不被调**。
+// 同时验 redeliver 的语义没有被串：它对 failed 仍然 409 report_not_ready（它是
+// 投递重试，不是生成重试 —— 两种语义不能混，混了就会"重发一份没有内容的报表"）。
+func TestQAS3cRetryOnlyUnlocksFailedRuns(t *testing.T) {
+	stack := newQAS3cStack(t, biz.RoleAdmin, true)
+
+	type window struct {
+		from, to time.Time
+		status   string
+		reportID string
+	}
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	windows := []window{
+		{base, base.Add(24 * time.Hour), mechops.ReportRunReady, "rpt-ready-1"},
+		{base.AddDate(0, 0, 2), base.AddDate(0, 0, 3), mechops.ReportRunPending, ""},
+		{base.AddDate(0, 0, 4), base.AddDate(0, 0, 5), mechops.ReportRunGenerating, ""},
+	}
+	for _, w := range windows {
+		periodKey := mechops.PeriodKeyFor(mechops.ReportTypeAdHoc, w.from, w.to)
+		run := &mechops.ReportRun{
+			ReportType: mechops.ReportTypeAdHoc,
+			PeriodKey:  periodKey,
+			PeriodFrom: w.from, PeriodTo: w.to,
+			ScopeKey:  mechops.PerfScopeAll,
+			ReportID:  w.reportID,
+			Status:    w.status,
+			CreatedBy: 7001,
+		}
+		if err := stack.db.Create(run).Error; err != nil {
+			t.Fatalf("seed run(%s): %v", w.status, err)
+		}
+	}
+
+	for _, w := range windows {
+		body := fmt.Sprintf(`{"type":"ad_hoc","from":"%s","to":"%s","scope":"all"}`,
+			w.from.Format(time.RFC3339), w.to.Format(time.RFC3339))
+		rec := stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 的重复触发 = %d：%s", w.status, rec.Code, rec.Body.String())
+		}
+		var got struct {
+			ID       uint64 `json:"id"`
+			Existing bool   `json:"existing"`
+			Retried  bool   `json:"retried"`
+			Status   string `json:"status"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !got.Existing || got.Retried {
+			t.Fatalf("status=%s 的幂等命中必须 existing=true / retried=false，得到 %+v", w.status, got)
+		}
+		if got.Status != w.status {
+			t.Fatalf("status=%s 被改成了 %q —— 非 failed 的状态一个都不该动", w.status, got.Status)
+		}
+		if stack.base.triggers != 0 {
+			t.Fatalf("status=%s 的幂等命中调了平台生成（累计 %d 次）—— 只有 failed 才放行重跑",
+				w.status, stack.base.triggers)
+		}
+	}
+	if stack.base.triggers != 0 {
+		t.Fatalf("ready/pending/generating 三种状态加起来调了 %d 次平台生成，want 0", stack.base.triggers)
+	}
+
+	// redeliver 的语义没被串：failed 的跑批没有内容可发 → 409 report_not_ready。
+	stack.port.mu.Lock()
+	stack.port.triggerErr = errors.New("platform generator is down")
+	stack.port.mu.Unlock()
+	failFrom := base.AddDate(0, 0, 6)
+	failTo := failFrom.Add(24 * time.Hour)
+	rec := stack.do(t, "POST", "/v1/mechops/reports/runs",
+		fmt.Sprintf(`{"type":"ad_hoc","from":"%s","to":"%s","scope":"all"}`,
+			failFrom.Format(time.RFC3339), failTo.Format(time.RFC3339)))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("生成失败却返回 200：%s", rec.Body.String())
+	}
+	var failed mechops.ReportRun
+	if err := stack.db.Where("status = ?", mechops.ReportRunFailed).Take(&failed).Error; err != nil {
+		t.Fatalf("找不到 failed 的跑批行：%v", err)
+	}
+	rec = stack.do(t, "POST", fmt.Sprintf("/v1/mechops/reports/runs/%d/redeliver", failed.ID), "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("对 failed 的跑批 redeliver = %d，want 409：%s", rec.Code, rec.Body.String())
+	}
+	var errBody struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &errBody)
+	if errBody.Code != "mechops.report_not_ready" {
+		t.Fatalf("code = %q，want mechops.report_not_ready（重发 ≠ 生成重试）", errBody.Code)
+	}
+	// redeliver 失败之后那一行仍然是 failed（没有被顺手改成别的状态）。
+	var still mechops.ReportRun
+	if err := stack.db.Where("id = ?", failed.ID).Take(&still).Error; err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	if still.Status != mechops.ReportRunFailed || still.RedeliverCount != 0 {
+		t.Fatalf("redeliver 之后 run = (status %q, count %d)，want (failed, 0)",
+			still.Status, still.RedeliverCount)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ⑪ 快照维度不齐：不是"数对不上"，是"缺了一维"
+// ---------------------------------------------------------------------------
+
+// TestQAS3cSnapshotMissingDimIsRefusedWithDimMissing
+//
+// QA 上一轮指出的"注释里的假护栏"已被改成真断言（2c643726）：`dimsFromSnapshot`
+// 按 `PerfDims()` 逐个校验。
+//
+// 这条用例独立构造两种坏快照，断言读路径 500 且 **details.field 是 dim_missing /
+// dim_unknown 而不是 received** —— 后者会把人引去查 SQL 的 WHERE，而真相是
+// "锁的那次写入少写了一维"（或快照来自不认识的版本），排查方向完全不同。
+func TestQAS3cSnapshotMissingDimIsRefusedWithDimMissing(t *testing.T) {
+	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	to := from.AddDate(0, 1, 0)
+
+	seed := func(t *testing.T, dims []string) *qaS3cStack {
+		t.Helper()
+		stack := newQAS3cStack(t, biz.RoleAdmin, true)
+		now := time.Now().UTC()
+		for _, dim := range dims {
+			// 数值完全一致（4）—— 所以"数对不上"这条路一定不成立，
+			// 能不能红只取决于维度齐备性这一条。
+			if err := stack.db.Create(&mechops.PerformanceSnapshot{
+				PeriodKey: "2026-11", PeriodFrom: from, PeriodTo: to,
+				ScopeKey: "all", Dim: dim, Bucket: "b1", BucketLabel: "b1",
+				Received: 4, LockedAt: now, LockedBy: 7001, AsOf: now,
+			}).Error; err != nil {
+				t.Fatalf("seed snapshot(%s): %v", dim, err)
+			}
+		}
+		return stack
+	}
+
+	type errBody struct {
+		Code    string         `json:"code"`
+		Details map[string]any `json:"details"`
+	}
+	do := func(t *testing.T, stack *qaS3cStack) errBody {
+		t.Helper()
+		rec := stack.do(t, "GET", "/v1/mechops/performance?period=2026-11&scope=all", "")
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("读一组长不齐的快照 = %d，want 500：%s", rec.Code, rec.Body.String())
+		}
+		var body errBody
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode 500: %v", err)
+		}
+		if body.Code != "mechops.performance_invariant_broken" {
+			t.Fatalf("code = %q，want mechops.performance_invariant_broken", body.Code)
+		}
+		return body
+	}
+
+	// ① 少一维：四维齐全、数值一致，缺 manufacturer。
+	all := mechops.PerfDims()
+	missing := all[len(all)-1]
+	body := do(t, seed(t, all[:len(all)-1]))
+	if got := fmt.Sprint(body.Details["field"]); got != "dim_missing" {
+		t.Fatalf("details.field = %q，want dim_missing（不是 received：这不是数对不上）：%v",
+			got, body.Details)
+	}
+	if got := fmt.Sprint(body.Details["dim"]); got != missing {
+		t.Fatalf("details.dim = %q，want %q（缺的是哪一维必须直说）", got, missing)
+	}
+
+	// ② 多一维：五维齐全 + 一个闭集外的维度（只可能来自不认识的版本）。
+	extra := append(append([]string{}, all...), "region")
+	body = do(t, seed(t, extra))
+	if got := fmt.Sprint(body.Details["field"]); got != "dim_unknown" {
+		t.Fatalf("details.field = %q，want dim_unknown：%v", got, body.Details)
+	}
+	if got := fmt.Sprint(body.Details["dim"]); got != "region" {
+		t.Fatalf("details.dim = %q，want region", got)
+	}
+}
+
+// TestQAS3cRetryFailureAgainKeepsFailedWithLatestReason
+//
+// 重跑**再失败**时必须满足三件事（否则"重试"会把失败信息弄丢）：
+//
+//	① 行还是那一行（表里 1 行、id 不变）—— 重试不等于"再来一份"
+//	② status 仍是 failed、report_id 仍为空（没有内容就没有产物 id）
+//	③ error_msg 覆盖成**最近一次**的原因：留着第一次的原因，会被读成
+//	   "这一次也失败了同样的原因"，把排查方向带偏
+//
+// 之后再成功一次 → 仍同一行 → status=pending、error_msg 清空、report_id 非空。
+func TestQAS3cRetryFailureAgainKeepsFailedWithLatestReason(t *testing.T) {
+	stack := newQAS3cStack(t, biz.RoleAdmin, true)
+	body := `{"type":"ad_hoc","from":"2026-11-01T00:00:00Z","to":"2026-11-30T23:59:00Z","scope":"all"}`
+
+	setErr := func(msg string) {
+		stack.port.mu.Lock()
+		if msg == "" {
+			stack.port.triggerErr = nil
+		} else {
+			stack.port.triggerErr = errors.New(msg)
+		}
+		stack.port.mu.Unlock()
+	}
+
+	setErr("first failure: db is restarting")
+	if rec := stack.do(t, "POST", "/v1/mechops/reports/runs", body); rec.Code == http.StatusOK {
+		t.Fatalf("第一次生成失败却返回 200：%s", rec.Body.String())
+	}
+	var first mechops.ReportRun
+	if err := stack.db.Take(&first).Error; err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	if first.Status != mechops.ReportRunFailed || !strings.Contains(first.ErrorMsg, "first failure") {
+		t.Fatalf("第一次失败的落库 = %+v", first)
+	}
+
+	// 重跑，但生成端仍然挂着（换成另一个原因）。
+	setErr("second failure: platform rejected the request")
+	rec := stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("重跑仍然失败却返回 200：%s", rec.Body.String())
+	}
+	var second mechops.ReportRun
+	if err := stack.db.Where("id = ?", first.ID).Take(&second).Error; err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	if second.Status != mechops.ReportRunFailed {
+		t.Fatalf("重跑失败之后 status = %q，want failed", second.Status)
+	}
+	if second.ReportID != "" {
+		t.Fatalf("重跑失败不该留下 report_id，得到 %q", second.ReportID)
+	}
+	if !strings.Contains(second.ErrorMsg, "second failure") {
+		t.Fatalf("error_msg 没有覆盖成最近一次的原因：%q", second.ErrorMsg)
+	}
+	if strings.Contains(second.ErrorMsg, "first failure") {
+		t.Fatalf("error_msg 里还留着第一次的原因：%q（会被读成「这次也失败在同一句」）", second.ErrorMsg)
+	}
+	var n int64
+	if err := stack.db.Model(&mechops.ReportRun{}).Count(&n).Error; err != nil {
+		t.Fatalf("count runs: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("两次失败之后跑批行 = %d，want 1", n)
+	}
+
+	// 第三次：生成端恢复 → 同一行重跑成功。
+	setErr("")
+	rec = stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("恢复后重跑 = %d：%s", rec.Code, rec.Body.String())
+	}
+	var third struct {
+		ID       uint64 `json:"id"`
+		Existing bool   `json:"existing"`
+		Retried  bool   `json:"retried"`
+		Status   string `json:"status"`
+		ReportID string `json:"report_id"`
+		ErrorMsg string `json:"error_msg"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &third); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if third.ID != first.ID || third.Existing || !third.Retried {
+		t.Fatalf("恢复后的重跑应当在同一行上重跑（existing=false / retried=true）：%+v", third)
+	}
+	if third.Status != mechops.ReportRunPending || third.ReportID == "" || third.ErrorMsg != "" {
+		t.Fatalf("恢复后的重跑结果 = %+v，want pending + report_id + 空 error_msg", third)
+	}
+	// 审计：三次触发三条 mechops_report_trigger（**不新增 action**）。
+	if got := stack.auditCount(auditmodel.ActionMechopsReportTrigger); got != 3 {
+		t.Fatalf("触发审计合计 = %d 条，want 3（1 次首次 + 2 次重跑）", got)
+	}
+	// 但 `retry_of_failed` 只出现在**成功**的那次重跑上（= 1 条）：
+	// 失败路径根本走不到那段 payload 填充 —— 服务在失败时返回零值 view + error，
+	// handler 只能写出 {type, scope, from, to}。所以"数 retry_of_failed"数的是
+	// **成功的重跑次数**，不是尝试次数；尝试次数要数同一窗口的 trigger 行总数。
+	//
+	// 这条断言把现状钉住（而不是假装它已覆盖）：要数"这一期试过几次"，读的是
+	// `mechops_report_trigger` 的总行数（失败的也算），不是 `retry_of_failed` 的行数。
+	// 纯属可观测性缺口（尝试本身有痕迹：status=failure + from/to），已作为观察项上报。
+	if got := stack.auditCountWithPayload("mechops_report_trigger", `"retry_of_failed":true`); got != 1 {
+		t.Fatalf("带 retry_of_failed 的审计 = %d 条，want 1（只有成功的重跑才带得到这个标记）", got)
 	}
 }
