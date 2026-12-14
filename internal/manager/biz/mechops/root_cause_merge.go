@@ -380,3 +380,53 @@ func assertNoHistoryEvidence(list []*RootCauseCandidate) {
 		}
 	}
 }
+
+// assertEveryCandidateHasEvidence 是 T-47 的「不生成无出处结论」断言（panic）。
+//
+// 缺口是这样的：`root_cause_uc.go` 有一句 "if Evidence == nil → 空数组"，也就是
+// **一条 0 出处的候选是被允许的**。于是一条"AI 说可能是 X"的行可以不带任何可
+// 点开核查的引用进榜，而"无出处结论 = 0"这条验收没有任何机读判据。
+//
+// 三条不许违反的理由：
+//
+//  1. 与 assertNoHistoryEvidence **必须住在同一个文件**：断言与它守的不变式
+//     分居两个文件时，下一个人只改一半（把候选构造改了、把断言留在原地）。
+//  2. 是 panic 而不是 error：今天恒真（5 条候选构造路径都会 append >=1 条），
+//     违反只能是编码缺陷。软断言一定会被绕过 —— 那条生成"没有依据的结论"的
+//     新路径会先在测试里绿，然后上生产。
+//  3. 上线顺序（写在这里，因为**没有灰度环境时它被压缩成一次合入**）：
+//     设计 §13.2 要求先合"不含本断言、不含 knowledgeHits 重算"的版本 → 在
+//     目标环境跑一次 GET /ai-eval/root-cause/quality 确认
+//     `evidence.missing_evidence_rows == 0` 且 `recompute.mismatched == 0` →
+//     再合这两行。本期（S3）没有灰度环境，所以**一次合入**，风险由上面那次
+//     读数的等价物承担：`root_cause_recompute_test.go` 对全部 5 条候选构造路径
+//     各造一条候选、并断言 Evidence 非空（构造保证的机读化）。
+//
+// panic 的代价（设计 R-5）：理论上会把一次响应变成 500。方向是"宁可 500 也不
+// 发一条没有依据的结论"，而那正是 T-47 的验收原文。
+func assertEveryCandidateHasEvidence(list []*RootCauseCandidate) {
+	for _, c := range list {
+		if len(c.Evidence) > 0 {
+			continue
+		}
+		panic(fmt.Sprintf("mechops: candidate resource=%d basis=%s has no evidence (mode=%s) — refusing to emit a conclusion without a source",
+			c.ResourceID, c.Basis, c.Axis))
+	}
+}
+
+// countBasis 数榜上 basis == 给定值的候选条数。
+//
+// 它存在的唯一理由：`decideMode` 需要"截断**之后**榜上还剩几条知识候选"
+// （见 root_cause_uc.go 的那一行）。`mergeKnowledge` 返回的是**截断前**的命中
+// 数，用它定级会造出"声称有知识依据、却没有任何一行带知识出处"的响应 ——
+// 那正是 T-47「不生成无出处结论」要防的形状，而方向是收紧（分数从 100 降到
+// <= 80），不会让任何数字变好看。
+func countBasis(list []*RootCauseCandidate, basis string) int {
+	n := 0
+	for _, c := range list {
+		if c.Basis == basis {
+			n++
+		}
+	}
+	return n
+}

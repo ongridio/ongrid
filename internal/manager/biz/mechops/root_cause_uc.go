@@ -289,6 +289,15 @@ func (s *Service) RootCauses(ctx context.Context, sc Scope, incidentID uint64, l
 	sortRootCauseCandidates(candidates)
 	candidates = truncateRootCauseCandidates(candidates, limit)
 
+	// T-47（§3.5-② 的第 3 条）：**截断之后**按榜单重算知识命中数再定级。
+	//
+	// 为什么必须改（这是一个**可达缺陷**，不是记性问题）：mergeKnowledge 返回的
+	// 是截断**前**的命中数。一条 Score=1 的知识候选 → raw = 25*1/100 = 0 → 排在
+	// 最后 → **被 Top-5 截掉**，但 mode 已经是 knowledge（score=100）。结果是
+	// "声称有知识依据，却没有任何一行带知识出处"，而且预算给的是 100 分档。
+	// 方向是收紧（score 从 100 降到 <= 80），不会让任何数字变好看。
+	knowledgeHits = countBasis(candidates, BasisKnowledge)
+
 	// ---- 定级（七级阶梯，命中即止）----
 	mode := decideMode(rootCauseFlags{
 		knowledgeHits:    knowledgeHits,
@@ -337,6 +346,9 @@ func (s *Service) RootCauses(ctx context.Context, sc Scope, incidentID uint64, l
 	}
 	// 兜底候选禁止带历史出处（设计 §6.2 的机读约束）。
 	assertNoHistoryEvidence(candidates)
+	// T-47：「不生成无出处结论」—— 每条候选至少一条出处（与上面那条断言并列，
+	// 同一个文件，理由见 assertEveryCandidateHasEvidence 的注释）。
+	assertEveryCandidateHasEvidence(candidates)
 
 	if !sameAxisEvidence {
 		degraded = append(degraded, DegradedNoHistory)
