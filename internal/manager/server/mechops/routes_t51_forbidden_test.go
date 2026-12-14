@@ -415,7 +415,56 @@ func TestCrossCenter403UsesOutOfCenter(t *testing.T) {
 	}
 }
 
-// --- ⑤ 闭集 + 单槽 ----------------------------------------------------------
+// --- ⑥ 键面重挂的两条方向性断言 ---------------------------------------------
+
+// TestFieldCrewCannotWriteInspectionPlans 是 T51-07 / P0-1.2 的后端一半。
+//
+// 重挂之前 `inspection:write` 同时管"执行"与"编计划"，而 F 持有 write —— 于是
+// 现场技师能改巡检范围。重挂之后编计划归 `inspection:plan`（A/S 持有），
+// 执行仍归 `inspection:write`（F 持有）。两条方向都必须断言：
+// 只测"F 编计划 403"很容易顺手把"F 执行"也一起锁死（那会让现场端全黑）。
+func TestFieldCrewCannotWriteInspectionPlans(t *testing.T) {
+	s := newT51Server(t, "mechops_field")
+	rec := s.do(t, http.MethodPost, "/v1/mechops/inspection/plans", `{}`)
+	assertForbiddenContract(t, rec)
+	row := s.oneDeniedRow(t)
+	if row.DenyCode != string(biz.DenyNoKey) {
+		t.Fatalf("deny_code = %q, want %q（F 有角色、矩阵里没有 plan 键）", row.DenyCode, biz.DenyNoKey)
+	}
+	if row.Action != "mechops:inspection:plan" {
+		t.Fatalf("action = %q, want mechops:inspection:plan（重挂后的自有键）", row.Action)
+	}
+}
+
+// TestFieldCrewKeepsExecution 是上面那条的反方向：执行不许被一起锁死。
+//
+// 断言方式：守卫必须**放行**（于是请求进到 handler，拿到与权限无关的错/成功）。
+// 用一个必然不是 403 的结果来表达"键面没被收错"。
+func TestFieldCrewKeepsExecution(t *testing.T) {
+	s := newT51Server(t, "mechops_field")
+	rec := s.do(t, http.MethodPost, "/v1/mechops/inspection/runs", `{"plan_id":1}`)
+	if rec.Code == http.StatusForbidden {
+		t.Fatalf("F 执行巡检被 403 拦住了：inspection:write 必须留给现场端（body=%s）", rec.Body.String())
+	}
+	if len(s.audit.rows) != 0 {
+		t.Fatalf("放行的请求不该留 denied 行，rows = %d", len(s.audit.rows))
+	}
+}
+
+// TestSpareReadsOpenForEveryRole 守重挂的另一个方向：18 条备件读换成 spare:list
+// 之后不能把任何内置角色锁在门外（五角色都持该键）。
+func TestSpareReadsOpenForEveryRole(t *testing.T) {
+	for _, role := range []string{"mechops_admin", "mechops_operator", "mechops_section", "mechops_viewer", "mechops_field"} {
+		s := newT51Server(t, role)
+		rec := s.do(t, http.MethodGet, "/v1/mechops/spare-parts", "")
+		if rec.Code == http.StatusForbidden {
+			t.Fatalf("%s 读备件列表被 403 拦住了：spare:list 五个角色都持有，重挂不该收窄读面（body=%s）",
+				role, rec.Body.String())
+		}
+	}
+}
+
+// --- ⑦ 闭集 + 单槽 ----------------------------------------------------------
 
 // TestEveryDenyCodeIsInTheClosedSet 扫一遍上面所有 403 的导出集。
 func TestEveryDenyCodeIsInTheClosedSet(t *testing.T) {
