@@ -2331,6 +2331,16 @@ export type KnowledgeCandidateGroup = {
   blocked_reason: string;
 };
 
+/**
+ * ⚠️ 两个拼写都要吃下（PascalCase **和** snake_case）。
+ *
+ * Go 侧 `CandidateGroup` / `CandidateItem`（`biz/mechops/ports.go:3345/3366`）
+ * 今天**没有 json tag**，线上字段名是 `OrderID` / `Candidates` 这一套。但"没有 tag"
+ * 是一个会被顺手补上的细节：只要有人在那边加上 `json:"order_id"`，只读 PascalCase
+ * 的 normalizer 就会把每个字段读成 undefined —— 队列变成 N 组
+ * `{order_id: 0, candidates: []}` 的空组，页面看着"正常"而工作单号全空。
+ * 那正是这一层存在的理由（静默的类型漂移），所以这里两种写法都接受。
+ */
 type RawCandidateGroup = Partial<{
   OrderID: number;
   OrderNo: string;
@@ -2340,6 +2350,14 @@ type RawCandidateGroup = Partial<{
   PromotedEntryCode: string;
   PromotedEntryTitle: string;
   BlockedReason: string;
+  order_id: number;
+  order_no: string;
+  order_title: string;
+  reviewed_at: string | null;
+  candidates: RawCandidateItem[];
+  promoted_entry_code: string;
+  promoted_entry_title: string;
+  blocked_reason: string;
 }>;
 
 type RawCandidateItem = Partial<{
@@ -2349,25 +2367,31 @@ type RawCandidateItem = Partial<{
   Tags: string[];
   SubmittedBy: number;
   SubmittedAt: string;
+  index: number;
+  title: string;
+  body: string;
+  tags: string[];
+  submitted_by: number;
+  submitted_at: string;
 }>;
 
 function normalizeCandidateGroup(raw: RawCandidateGroup): KnowledgeCandidateGroup {
   return {
-    order_id: Number(raw.OrderID ?? 0),
-    order_no: raw.OrderNo ?? '',
-    order_title: raw.OrderTitle ?? '',
-    reviewed_at: raw.ReviewedAt ?? null,
-    candidates: (raw.Candidates ?? []).map((c) => ({
-      index: Number(c.Index ?? 0),
-      title: c.Title ?? '',
-      body: c.Body ?? '',
-      tags: c.Tags ?? [],
-      submitted_by: Number(c.SubmittedBy ?? 0),
-      submitted_at: c.SubmittedAt ?? '',
+    order_id: Number(raw.OrderID ?? raw.order_id ?? 0),
+    order_no: raw.OrderNo ?? raw.order_no ?? '',
+    order_title: raw.OrderTitle ?? raw.order_title ?? '',
+    reviewed_at: raw.ReviewedAt ?? raw.reviewed_at ?? null,
+    candidates: (raw.Candidates ?? raw.candidates ?? []).map((c) => ({
+      index: Number(c.Index ?? c.index ?? 0),
+      title: c.Title ?? c.title ?? '',
+      body: c.Body ?? c.body ?? '',
+      tags: c.Tags ?? c.tags ?? [],
+      submitted_by: Number(c.SubmittedBy ?? c.submitted_by ?? 0),
+      submitted_at: c.SubmittedAt ?? c.submitted_at ?? '',
     })),
-    promoted_entry_code: raw.PromotedEntryCode ?? '',
-    promoted_entry_title: raw.PromotedEntryTitle ?? '',
-    blocked_reason: raw.BlockedReason ?? '',
+    promoted_entry_code: raw.PromotedEntryCode ?? raw.promoted_entry_code ?? '',
+    promoted_entry_title: raw.PromotedEntryTitle ?? raw.promoted_entry_title ?? '',
+    blocked_reason: raw.BlockedReason ?? raw.blocked_reason ?? '',
   };
 }
 

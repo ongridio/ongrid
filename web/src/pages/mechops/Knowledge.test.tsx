@@ -307,6 +307,49 @@ describe('机电运维知识页（T-54 条目 / 审核 / 候选）', () => {
     expect(await screen.findByText(/已发布 KB-202612-0007 v2（自审，已留痕）/)).toBeInTheDocument();
   });
 
+  it('候选队列：两种字段拼写都认（后端补上 json tag 也不会变成空组）', async () => {
+    /*
+      后端 `CandidateGroup` / `CandidateItem`（ports.go:3345/3366）**今天没有
+      json tag**，线上是 `OrderID` / `Candidates` 这一套。但"没有 tag"会被顺手
+      补上：只读 PascalCase 的 normalizer 那天会把每个字段读成 undefined，队列
+      变成 N 组 `{order_id: 0, candidates: []}` —— 页面看着正常，工单号全空。
+      这条用例喂的就是**snake_case 的那一份**，钉住"两种拼写都吃"。
+    */
+    server.use(
+      http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionWithWrite())),
+      http.get(CANDIDATES_URL, () =>
+        HttpResponse.json({
+          items: [
+            {
+              order_id: 8899, order_no: 'WO-202612-8899', order_title: '车道指示器不亮',
+              reviewed_at: '2026-12-05T00:00:00Z',
+              candidates: [
+                { index: 1, title: '指示器电源板失效', body: '量 24V 无输出则换板', tags: ['指示器'], submitted_by: 7, submitted_at: '2026-12-05T00:00:00Z' },
+              ],
+              promoted_entry_code: 'KB-202612-8899', promoted_entry_title: '指示器电源板失效',
+              blocked_reason: '',
+            },
+          ],
+          total: 1,
+        }),
+      ),
+    );
+    renderPage();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: /候选队列/ }));
+
+    // 三处各自的来源不同：组头（OrderNo/OrderTitle）、候选（Title/Body）、已采纳标记。
+    expect(await screen.findByText('WO-202612-8899')).toBeInTheDocument();
+    expect(screen.getByText('车道指示器不亮')).toBeInTheDocument();
+    expect(screen.getByText('指示器电源板失效')).toBeInTheDocument();
+    expect(screen.getByText('量 24V 无输出则换板')).toBeInTheDocument();
+    expect(screen.getByText(/这张单已经产出过条目 KB-202612-8899/)).toBeInTheDocument();
+    // 不是"一组空组"：候选确实渲染出来了，采纳按钮因已采纳而禁用。
+    expect(screen.getAllByRole('button', { name: /采纳为条目/ })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: /采纳为条目/ })[0]).toBeDisabled();
+  });
+
   it('候选队列：已采纳的行不给采纳动作，未采纳的能带着来源工单建条目', async () => {
     let created: Record<string, unknown> | null = null;
     server.use(
