@@ -122,7 +122,15 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:status:list"},
 		{Key: "sites", Path: "/mechops/sites", ObjAct: "mechops:sites:list"},
 		{Key: "resources", Path: "/mechops/resources", ObjAct: "mechops:resources:list"},
+		// T-43：功能体建模（FR-104）。读端点 GET /fa 的守卫是 mechops:fa:list
+		// （routes.go:95）—— 与 A/S/V/F 都持有该键的现状一致：入口可见 == 页面打得开。
+		{Key: "functional-assets", Path: "/mechops/functional-assets", ObjAct: "mechops:fa:list"},
 		{Key: "types", Path: "/mechops/types", ObjAct: "mechops:types:list"},
+		// T-43：数据契约（FR-101）。契约是类型目录的延伸，**读**端点
+		// GET /data-contracts 用的是 mechops:types:list（routes.go:88），只有写才是
+		// contracts:write（A 独有）。按 write 门禁会把"能看契约、不能改"的 S/V
+		// 整页藏掉，而他们本来就能读。
+		{Key: "contracts", Path: "/mechops/contracts", ObjAct: "mechops:types:list"},
 		{Key: "collect", Path: "/mechops/collect", ObjAct: "mechops:collect:list"},
 		{Key: "alerts", Path: "/mechops/alerts", ObjAct: "mechops:alerts:list"},
 		// The rule-template page is the alerting console's second tab and its
@@ -131,6 +139,14 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		{Key: "rules", Path: "/mechops/rules", ObjAct: "mechops:alerts:list"},
 		{Key: "diagnosis", Path: "/mechops/diagnosis", ObjAct: "mechops:diagnosis:list"},
 		{Key: "orders", Path: "/mechops/orders", ObjAct: "mechops:orders:list"},
+		// T-43：备件库存（T-36/37/38 三片的前端落点）。这一页的读端点全部用
+		// `mechops:resources:list`（routes.go 的 /spare-parts、/stock-levels、
+		// /replenishments、/stocktakes 同键），写另按 stock:write 在页内隐藏。
+		{Key: "spare", Path: "/mechops/spare", ObjAct: "mechops:resources:list"},
+		// T-43：台账质量抽检（FR-107）。读端点 GET /ledger-checks 的守卫是
+		// mechops:resources:list（routes.go:114，那里的原文是"抽检读的是台账"），
+		// 写是 ledger:write。
+		{Key: "ledger-checks", Path: "/mechops/ledger-checks", ObjAct: "mechops:resources:list"},
 		{Key: "audit", Path: "/mechops/audit", ObjAct: "mechops:audit:list"},
 		{Key: "views", Path: "/mechops/views", ObjAct: "mechops:views:list"},
 		// T-24：现场端（F）的两个入口。h5 是设备卡/扫码，inspection 是巡检执行；

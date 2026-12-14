@@ -661,18 +661,28 @@ export default function MeChOpsSpare() {
       // R4：清空计数并进同一条提示 —— 两句话分开写时，后一句会盖掉前一句，
       // 用户会以为被清空的那几行也一起保存了。
       //
-      // ⚠️ R7（未修，已知问题）：saveItems 只遍历当前页的 items，跨页的草稿不在载荷里，
-      // 而这句话没说是"本页"。两页各录一行、点一次保存只落一行时，读起来像全都存了。
-      // 修法是一句话（"已保存本页 N 行" + 有跨页草稿时补一句），但会改到验证者已签字的
-      // 两条文案断言，所以留给下一片做（改文案时同步改那两条断言）。
+      // R7：**必须说"本页"**。saveItems 只遍历当前页的 `items`，两页各录一行、
+      // 点一次保存只会落一行；原来那句"已保存 N 行"读起来像全都存了，而用户翻到
+      // 第二页看到输入框还在时，会怀疑自己到底有没有点保存。
+      // 跨页草稿数 = 草稿里有、既不在本页、也不在本次载荷里的条数 —— 那些确实还
+      // 没保存，得一并说出来（它们不会被这次保存带走，也不会被静默丢弃）。
+      const pageIDs = new Set(items.map((it) => it.id));
+      const savedIDs = new Set(payload.map((p) => p.item_id));
+      const otherPage = Object.keys(drafts).filter((k) => {
+        const id = Number(k);
+        return !pageIDs.has(id) && !savedIDs.has(id);
+      }).length;
       const saved = itemsState === 'unentered'
-        ? tr(`已保存 ${payload.length} 行（当前只看「未盘」，已录的行已移出本页）`,
-          `Saved ${payload.length} row(s); rows you counted leave this "not counted" view`)
-        : tr(`已保存 ${payload.length} 行`, `Saved ${payload.length} row(s)`);
+        ? tr(`已保存本页 ${payload.length} 行（当前只看「未盘」，已录的行已移出本页）`,
+          `Saved ${payload.length} row(s) on this page; rows you counted leave this "not counted" view`)
+        : tr(`已保存本页 ${payload.length} 行`, `Saved ${payload.length} row(s) on this page`);
+      const crossPage = otherPage > 0
+        ? tr(`；另有 ${otherPage} 行在其它页未保存`, `; ${otherPage} more row(s) on other pages are still unsaved`)
+        : '';
       setNotice(cleared > 0
-        ? tr(`${saved}；另有 ${cleared} 行的实盘数被清空，**没有提交**（已录的实盘数不能改回「未盘」，要撤销请用「未盘并排除」）`,
-          `${saved}. ${cleared} row(s) with an empty count were NOT submitted — a recorded count cannot be reset; use Exclude to undo.`)
-        : saved);
+        ? tr(`${saved}${crossPage}；另有 ${cleared} 行的实盘数被清空，**没有提交**（已录的实盘数不能改回「未盘」，要撤销请用「未盘并排除」）`,
+          `${saved}${crossPage}. ${cleared} row(s) with an empty count were NOT submitted — a recorded count cannot be reset; use Exclude to undo.`)
+        : `${saved}${crossPage}`);
     } catch (err) {
       setPageError(err);
     } finally {

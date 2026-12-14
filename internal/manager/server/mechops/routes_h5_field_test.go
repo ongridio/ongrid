@@ -119,6 +119,14 @@ func newH5FieldServer(
 	return &h5FieldServer{router: all, pc: pc, insp: insp, orders: orders, stock: stock}
 }
 
+// sendOn 往指定路由组发请求（pc = 只有 PC 组，router = 两组都挂）。
+func (s *h5FieldServer) sendOn(r chi.Router, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
 func (s *h5FieldServer) send(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -438,5 +446,39 @@ func TestH5OrdersIsFieldScopedAndCarriesThePreconditions(t *testing.T) {
 		if _, ok := item[key]; !ok {
 			t.Fatalf("响应缺 %q：领件页靠它判断「能不能领」与「库位是否同中心」", key)
 		}
+	}
+}
+
+// R4（T-43）：PC 入口的 source 由**路由组**决定，客户端传什么都不看。
+//
+// 一个调用方可以在 PC 上自称 `h5_offline` —— 那会让"只交一部分、保持 running"
+// 变成 PC 也能用的语义，而报表从此分不清"计划巡检"与"现场自主"。收口在 handler：
+// PC 组强制 manual，H5 组强制 h5_offline（后者有 TestH5CreateRunForcesOfflineSource）。
+func TestPCCreateForcesManualSource(t *testing.T) {
+	s := newH5FieldServer(t, "mechops_field", true, nil)
+	p := s.seedRunningRun(t, []biz.CheckItem{
+		{Code: "cam_online", Type: mechops.InspectionItemManual, Required: true},
+	})
+
+	rec := s.sendOn(s.pc, http.MethodPost, "/v1/mechops/inspection/runs",
+		`{"plan_id":`+strconv.FormatUint(p.ID, 10)+`,"source":"h5_offline","results":[{"code":"cam_online","state":"ok"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PC 建 run 返回 %d, want 200（body=%s）", rec.Code, rec.Body.String())
+	}
+	// 种子里那条是 scheduler；本次建出来的那条必须是 manual（不是请求体里的 h5_offline）。
+	var created *mechops.InspectionRun
+	for _, r := range s.insp.runs {
+		if r.PlanID != p.ID {
+			continue
+		}
+		if r.Source == mechops.InspectionSourceH5Offline {
+			t.Fatalf("PC 入口把 h5_offline 落库了：客户端不该能选 source（run=%s）", r.RunCode)
+		}
+		if r.Source == mechops.InspectionSourceManual && (created == nil || r.ID > created.ID) {
+			created = r
+		}
+	}
+	if created == nil {
+		t.Fatalf("没有建出 manual 的 run：runs=%d", len(s.insp.runs))
 	}
 }

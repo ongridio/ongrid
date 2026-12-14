@@ -408,7 +408,10 @@ describe('MeChOpsSpare 复核 · 第二轮', () => {
     await waitFor(() => expect(asked.filter((s) => s === 'unentered').length).toBeGreaterThanOrEqual(2));
     // 录完的行移出本页，并且文案说清了"移出"，不是让用户以为行丢了。
     await waitFor(() => expect(screen.queryByLabelText(/实盘数 SP-0007@LOC-S01-01/)).not.toBeInTheDocument());
-    expect(await screen.findByText(/已保存 1 行（当前只看「未盘」，已录的行已移出本页）/)).toBeInTheDocument();
+    // R7：提示点明「本页」——保存只提交当前页的行，跨页草稿另算。
+    // 断言的意图不变（仍是同一视图重取、已录行移出本页、文案说清"移出"），
+    // 改的只是被断言那句提示的字面量。
+    expect(await screen.findByText(/已保存本页 1 行（当前只看「未盘」，已录的行已移出本页）/)).toBeInTheDocument();
   });
 
   // ---- P2：模板路径 + 逐行排除 ----

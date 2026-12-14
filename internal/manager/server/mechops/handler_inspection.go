@@ -26,6 +26,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
 )
 
@@ -219,8 +220,21 @@ func (h *Handler) listInspectionRuns(w http.ResponseWriter, r *http.Request) {
 //   - `dry_run=false` → **400 `mechops.write_verify_locked`**（本期唯一的第二道锁
 //     在装配层：InspectionActionPort 恒为 nil）
 //   - `client_op_id` 命中既有 run → **200 且返回既有 run**（不是 409）
-//   - `source=scheduler` → 400（调度产生的 run 只由 RunInspectionLoop 建）
+//   - `source` 由**路由组**决定，客户端传什么都不看：PC 组强制 `manual`，
+//     H5 组强制 `h5_offline`（见 h5CreateInspectionRun）。用例内部仍只拒
+//     `scheduler`（调度产生的 run 只由 RunInspectionLoop 建）
 //   - `state` 由服务端派生，客户端传了也不看
+//
+// # 为什么在这里强制 source（T-43 收口 R4）
+//
+// `source` 是报表区分"计划巡检 vs 现场自主"的**唯一依据**，而两者的 `finish`
+// 语义不同：`h5_offline` 允许"只交一部分、保持 running"（现场走一段交一段），
+// `manual` 缺必填项就是 failed（一次交完）。如果允许客户端自己声明，PC 上一个
+// 调用方就能自称 h5_offline，把一张没交完的单变成"进行中"—— 报表从此分不清。
+//
+// 收口放在**路由组**而不是 `CreateInspectionRun` 内部：一个 biz 用例被两个入口
+// 共用时，"这个入口属于哪种会话形态"是**入口**的属性，不是用例的属性。写成路由
+// 组白名单之后，答案只有一处，用例里那条 h5_offline 分支一个字符都不用改。
 func (h *Handler) createInspectionRun(w http.ResponseWriter, r *http.Request) {
 	sc, err := h.svc.Scope(r.Context())
 	if err != nil {
@@ -232,6 +246,9 @@ func (h *Handler) createInspectionRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	// 路由组白名单：PC 入口只可能是手工录入。客户端传的 `h5_offline` / `manual`
+	// 一律被改写成 manual（见上面的注释）。
+	in.Source = mechops.InspectionSourceManual
 	out, replayed, err := h.svc.Domain().CreateInspectionRun(r.Context(), sc, &in)
 	if err != nil {
 		writeErr(w, r, err)

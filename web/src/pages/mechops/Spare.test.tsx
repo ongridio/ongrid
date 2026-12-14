@@ -472,7 +472,9 @@ describe('MeChOpsSpare', () => {
     // 没录的数不许被"顺手补成 0"或空串。
     expect('actual_qty' in body.items[0]).toBe(false);
     expect('diff_reason' in body.items[0]).toBe(false);
-    expect(await screen.findByText(/已保存 1 行/)).toBeInTheDocument();
+    // R7：提示里的「行」只算**本页**提交的行，跨页草稿另算，所以文案点明「本页」。
+    // 草稿单默认视图是「只看未盘」，因此后面还会跟一句「已录的行已移出本页」。
+    expect(await screen.findByText(/已保存本页 1 行/)).toBeInTheDocument();
   });
 
   // ---------------------------------------------------------------------------
