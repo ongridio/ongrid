@@ -230,4 +230,27 @@ describe('H5Spare', () => {
     });
     await waitFor(() => expect(screen.getByRole('button', { name: '提交领件' })).toBeEnabled());
   });
+
+  it('领件成功但水位重拉失败：done 横幅提示余量可能过期（R3）', async () => {
+    const user = userEvent.setup();
+    let loads = 0;
+    server.use(
+      http.get(ORDERS, () => HttpResponse.json({ items: [order], total: 1 })),
+      // 第一次成功；领件之后的第二次拉取失败（现场信号飘了）。
+      http.get(LEVELS, () => {
+        loads += 1;
+        if (loads > 1) return HttpResponse.error();
+        return HttpResponse.json({ items: [level], total: 1 });
+      }),
+      http.post(ISSUE, () => HttpResponse.json({ lines: [] })),
+    );
+
+    renderIssue();
+    await user.click(await screen.findByRole('button', { name: /摄像机电源/ }));
+    await user.click(screen.getByRole('button', { name: '提交领件' }));
+
+    // 领件确实成功了 —— 但余量没刷新，必须说出来，否则下一件会照旧数字白吃 409。
+    expect(await screen.findByText(/领件已提交/)).toBeInTheDocument();
+    expect(await screen.findByTestId('h5-levels-stale')).toHaveTextContent('余量未能刷新，提交前请刷新页面');
+  });
 });

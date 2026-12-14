@@ -223,6 +223,8 @@ export default function H5Spare() {
   const [shortage, setShortage] = useState<H5ShortageLine[]>([]);
   const [blocked, setBlocked] = useState<{ takeCode: string; takeID: number } | null>(null);
   const [done, setDone] = useState(false);
+  /** levelsStale = 领件成功后重拉水位失败，页面上的余量可能已经过期（R3）。 */
+  const [levelsStale, setLevelsStale] = useState(false);
   // D9：online 必须是**状态**，不是渲染时的快照。取快照的话，页面打开后断网
   // 不会翻转 —— 提交按钮仍是可点的，点下去才失败，而现场会以为是件数填错了。
   const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
@@ -332,8 +334,11 @@ export default function H5Spare() {
         try {
           const lv = await fetchH5StockLevels({ section_code: order.section_code || undefined });
           setLevels(lv.items ?? []);
+          setLevelsStale(false);
         } catch {
-          // 重拉失败不影响"已经领成功"这个事实；页面上的余量会旧一点，下次刷新纠正。
+          // R3：重拉失败不影响"已经领成功"这个事实，但**页面上的余量从此是旧的** ——
+          // 安静地留着它，下一次点提交就会拿旧数字去撞 409。所以要留一句提示。
+          setLevelsStale(true);
         }
       }
     } catch (err) {
@@ -432,9 +437,15 @@ export default function H5Spare() {
       ) : null}
 
       {done ? (
-        <p className="rounded border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200" role="status">
-          {tr('领件已提交，库存已扣减。', 'Issued — stock has been deducted.')}
-        </p>
+        <div className="space-y-1 rounded border border-emerald-500/30 bg-emerald-500/10 p-3" role="status">
+          <p className="text-xs text-emerald-200">{tr('领件已提交，库存已扣减。', 'Issued — stock has been deducted.')}</p>
+          {levelsStale ? (
+            // R3：余量没刷新成功就得说出来 —— 否则下一件会照着旧数字提交，白吃一次 409。
+            <p className="text-[11px] text-amber-200" data-testid="h5-levels-stale">
+              {tr('余量未能刷新，提交前请刷新页面。', 'Stock levels could not be refreshed — reload before issuing again.')}
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       {/* 短缺：逐行卡片，不做 toast（toast 会被划掉，而这几行数字是现场要照着改的）。 */}

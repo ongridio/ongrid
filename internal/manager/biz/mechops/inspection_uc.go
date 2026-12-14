@@ -527,6 +527,12 @@ func (s *Service) CreateInspectionRun(ctx context.Context, sc Scope, in *Inspect
 	//
 	// **只对 h5_offline 开**：PC 手工录入是"一次交完"的形态，缺项就该是 failed
 	// （报表要看得见）；而 source 是报表区分这两种形态的唯一依据。
+	//
+	// ⚠️ **已知未收口（T-43）**：`source` 仍由客户端在请求体里声明，用例只拒了
+	// `scheduler`。所以 PC 客户端今天可以自称 `h5_offline` 来换取"部分提交保持
+	// running"。要堵这条路得在 **handler 层**给 source 定白名单（PC 组只允许
+	// manual、H5 组强制 h5_offline），而它会牵到 T-34 的建单语义与既有 PC 用例，
+	// 所以留到 T-43 一起处理 —— **别以为这里已经堵上了**。
 	state, reportMd, finishedAt := outcome.State, outcome.ReportMd, &finished
 	resultsJSON := marshalJSON(outcome.Results)
 	if source == mechops.InspectionSourceH5Offline && isMissingRequiredOutcome(outcome) {

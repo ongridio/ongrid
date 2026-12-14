@@ -287,4 +287,68 @@ describe('H5Inspection', () => {
     expect(await screen.findByRole('button', { name: /继续录入/ })).toBeInTheDocument();
     expect(screen.getByText(/已有 0 项结论/)).toBeInTheDocument();
   });
+
+  it('计划已有一条在跑的 run 时，它不再出现在「可选计划」里，也不会再建一条（R1）', async () => {
+    const user = userEvent.setup();
+    let createCalls = 0;
+    server.use(
+      http.get(TASKS, () => HttpResponse.json(tasksBody({
+        runs: [{
+          id: 9, run_code: 'IR-3-1', plan_id: 3, state: 'running', dry_run: true,
+          started_at: '2026-12-13T01:00:00Z', source: 'scheduler',
+          results: [{ code: 'cam_online', state: 'ok', detail: '张三做过了' }],
+        }],
+      }))),
+      // 走"新建"就会打到这里 —— 本用例要求它一次都不被调用。
+      http.post(RUNS, () => {
+        createCalls += 1;
+        return HttpResponse.json({
+          id: 12, run_code: 'IR-3-2', plan_id: 3, state: 'running', dry_run: true,
+          started_at: '2026-12-13T02:00:00Z', results: [],
+        });
+      }),
+      http.post(RESULTS, () => HttpResponse.json({
+        run_id: 9, state: 'running', applied_codes: ['fan_vibration'], skipped_codes: [],
+      })),
+    );
+
+    renderPage();
+    // 只有**一个**入口（「进行中的巡检」），「可选计划」里已经没有它了。
+    const entries = await screen.findAllByRole('button', { name: /继续录入/ });
+    expect(entries).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: /开始/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/所有计划都在进行中/)).toBeInTheDocument();
+
+    // 打开的是**那条在跑的 run**：cam_online 已有结论所以只读，fan_vibration 还能录。
+    await user.click(entries[0]);
+    expect(screen.getByTestId('h5-item-cam_online')).toHaveTextContent('已由他人完成');
+    await user.click(within(screen.getByTestId('h5-item-fan_vibration')).getByRole('button', { name: '正常' }));
+    await user.click(screen.getByRole('button', { name: '提交已录的项' }));
+
+    // 提交走的是**合并**，一次"新建"都没发生（否则旧那条 run 会悬空成 aborted）。
+    await screen.findByText(/还差 0 项|已提交 1 项/);
+    expect(createCalls).toBe(0);
+  });
+
+  it('离线替换提示只出现一次：再打开一份计划就清掉（R2）', async () => {
+    const user = userEvent.setup();
+    // 队列里先有一条同计划的新建批 → 下一次入队会把它顶掉。
+    enqueueInspection({ client_op_id: 'op-old', plan_id: 3, started_at: '2026-12-13T00:00:00Z', results: [{ code: 'cam_online', state: 'ok' }] });
+    server.use(
+      http.get(TASKS, () => HttpResponse.json(tasksBody())),
+      http.post(RUNS, () => HttpResponse.error()),
+    );
+
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /隧道 A 日巡/ }));
+    await user.click(within(screen.getByTestId('h5-item-cam_online')).getByRole('button', { name: '正常' }));
+    await user.click(screen.getByRole('button', { name: '提交已录的项' }));
+
+    expect(await screen.findByText(/上一批还没交的结果已被本次替换/)).toBeInTheDocument();
+
+    // 回列表、再打开一份计划 —— 那条说明记的是**上一次入队**，不该跟着走。
+    await user.click(screen.getByRole('button', { name: '返回任务列表' }));
+    await user.click(await screen.findByRole('button', { name: /隧道 A 日巡/ }));
+    expect(screen.queryByText(/上一批还没交的结果已被本次替换/)).not.toBeInTheDocument();
+  });
 });

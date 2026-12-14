@@ -182,10 +182,30 @@ export default function H5Inspection() {
     };
   }, []);
 
-  const plans = tasks?.plans ?? [];
+  // useMemo 只是为了引用稳定：它同时是下面两个 useMemo 的依赖，写成裸表达式会
+  // 让那两个 memo 每次渲染都失效（eslint 也会提示）。
+  const plans = useMemo(() => tasks?.plans ?? [], [tasks]);
   const runningRuns = useMemo(
     () => (tasks?.runs ?? []).filter((r) => r.state === 'running'),
     [tasks],
+  );
+
+  // R1：这个计划今天**已经有**一条在跑的 run。
+  //
+  // 处置是**把它从「可选计划」里摘掉**，而不是把那一行也改成「继续录入」：
+  //   · 摘掉之后"进行中的巡检"是它唯一的入口 —— 两行同名同动作的按钮，现场
+  //     点哪个都一样，但会以为自己有两件事要做；
+  //   · 更关键的是：留着「开始」就等于留了一条"再建一条 run"的路，而旧那条
+  //     只能等 reaper 两小时后推成 aborted 进报表（现场看到的是"跑了两遍"）。
+  // 语义上也更准：一份计划在跑，它对「可选计划」这个区块就不再是"可选"。
+  const runningByPlan = useMemo(() => {
+    const m = new Map<number, H5InspectionRun>();
+    for (const r of runningRuns) if (!m.has(r.plan_id)) m.set(r.plan_id, r);
+    return m;
+  }, [runningRuns]);
+  const startablePlans = useMemo(
+    () => plans.filter((p) => !runningByPlan.has(p.id)),
+    [plans, runningByPlan],
   );
 
   const locked = useMemo(() => lockedFromRun(run), [run]);
@@ -197,6 +217,10 @@ export default function H5Inspection() {
     setRun(existing ?? null);
     setResult(null);
     setError('');
+    // R2：`replaceNotice` 是**一次性**说明（"上一批被本次替换"）。它记的是那一次
+    // 入队的后果，打开另一份计划之后再说它就是旧话了 —— 之前只 set 不 clear，
+    // 补传成功后队列已空，返回列表仍挂着它。
+    setReplaceNotice('');
     // 已经有答案的项预填成"别人的结论"，其余留空（**不给默认值**：默认 ok 会
     // 让"没点过"变成"点过 ok"，而那是伪造的巡检记录）。
     const seeded: Record<string, Draft> = {};
@@ -601,14 +625,17 @@ export default function H5Inspection() {
 
       <section className="space-y-2">
         <h3 className="text-xs text-zinc-400">{tr('可选计划', 'Plans')}</h3>
-        {plans.length === 0 ? (
+        {startablePlans.length === 0 ? (
           <p className="rounded border border-zinc-800 bg-zinc-900/60 px-3 py-4 text-center text-xs text-zinc-400">
-            {tr('没有启用的巡检计划。请联系路段管理员在控制台配置。',
-              'No enabled inspection plan. Ask a section administrator to configure one.')}
+            {plans.length === 0
+              ? tr('没有启用的巡检计划。请联系路段管理员在控制台配置。',
+                'No enabled inspection plan. Ask a section administrator to configure one.')
+              : tr('所有计划都在进行中，到上面「进行中的巡检」里继续。',
+                'Every plan is already in progress — continue from "In progress" above.')}
           </p>
         ) : (
           <ul className="space-y-2">
-            {plans.map((p) => (
+            {startablePlans.map((p) => (
               <li key={p.id}>
                 <button
                   type="button"
