@@ -30,6 +30,7 @@ import (
 
 // TestOrderFaultScopeColumns 断言两列的 DDL 形状。
 func TestOrderFaultScopeColumns(t *testing.T) {
+	t.Parallel()
 	// newIsolatedDB 而不是 testDB：testDB 是全进程共享的 `file::memory:` 库
 	// （migrate_test 用它断言"建表清单"），在这上面写业务行会污染同进程里
 	// 其它用例的数据假设。本文件的断言是"列形状 + 谓词行为"，独立库足够。
@@ -67,6 +68,7 @@ func TestOrderFaultScopeColumns(t *testing.T) {
 // 会在 INSERT 报 1406、SQLite 静默截断 —— 两种方言两种表现，且**测试全绿**。
 // SQLite 把 VARCHAR 折成 TEXT，所以只能在 tag 层钉住。
 func TestOrderFaultFamilyTagMatchesAlertColumn(t *testing.T) {
+	t.Parallel()
 	field, ok := reflect.TypeOf(mechops.WorkOrder{}).FieldByName("FaultFamily")
 	if !ok {
 		t.Fatal("WorkOrder 缺 FaultFamily 字段")
@@ -85,6 +87,7 @@ func TestOrderFaultFamilyTagMatchesAlertColumn(t *testing.T) {
 
 // TestOrderFaIDNullRoundTrip：NULL 能写能读，且读回是 nil（不是 0）。
 func TestOrderFaIDNullRoundTrip(t *testing.T) {
+	t.Parallel()
 	// newIsolatedDB 而不是 testDB：testDB 是全进程共享的 `file::memory:` 库
 	// （migrate_test 用它断言"建表清单"），在这上面写业务行会污染同进程里
 	// 其它用例的数据假设。本文件的断言是"列形状 + 谓词行为"，独立库足够。
@@ -149,6 +152,7 @@ func TestOrderFaIDNullRoundTrip(t *testing.T) {
 //   - closed 且 closed_at 在 24h 内 → 占位（关完立刻重报多半是返修）
 //   - closed 且 closed_at 在 25h 前 → 放行（反复发作的故障不该被永久堵死）
 func TestListOrdersLiveSincePredicate(t *testing.T) {
+	t.Parallel()
 	// newIsolatedDB 而不是 testDB：testDB 是全进程共享的 `file::memory:` 库
 	// （migrate_test 用它断言"建表清单"），在这上面写业务行会污染同进程里
 	// 其它用例的数据假设。本文件的断言是"列形状 + 谓词行为"，独立库足够。

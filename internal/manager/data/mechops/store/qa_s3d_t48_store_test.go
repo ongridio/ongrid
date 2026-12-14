@@ -69,6 +69,7 @@ func qaT48InsertLabel(t *testing.T, db *gorm.DB, incidentID uint64, isTrue strin
 //	incident 4  is_true=unknown  → **不计**（"还没答三问"不是金标）
 //	incident 5  is_true=true     ← 计（用来验窗口）
 func TestQAT48CountAlertLabelsThreeRules(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	db := repo.db
@@ -157,6 +158,7 @@ func TestQAT48CountAlertLabelsThreeRules(t *testing.T) {
 //	③ 回读是**直读 DB**：写完之后换一个 Repo 实例再读，值仍然在
 //	   （"≤30s 生效"的前提是每请求直读 DB、没有缓存/TTL）
 func TestQAT48RollbackLandsAndReadsBack(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	code := mechops.AnomalyModelCodeRootCauseQuality
@@ -216,6 +218,7 @@ func TestQAT48RollbackLandsAndReadsBack(t *testing.T) {
 // 这条是"一键回退 ≤30s 生效"的证据链里 QA 负责的一环：用例层写完之后**回读**
 // 拿到的就是库里那一行（不是内存变量），所以"下一个请求立刻看到"成立。
 func TestQAT48RollbackThroughUseCaseOnRealDB(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	domain := biz.New(biz.Options{AIEval: repo, Labels: repo})

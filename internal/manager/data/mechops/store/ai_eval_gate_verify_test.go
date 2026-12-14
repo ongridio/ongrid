@@ -38,6 +38,7 @@ func countAnomalyRows(t *testing.T, r *Repo, subjectType string) int {
 
 // TestT48InsertAnomalyResultsIsIdempotent 守幂等写（撞唯一键不写第二行）。
 func TestT48InsertAnomalyResultsIsIdempotent(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	models, err := repo.ListAnomalyModels(ctx, "")
@@ -63,6 +64,7 @@ func TestT48InsertAnomalyResultsIsIdempotent(t *testing.T) {
 
 // TestT48UnattributedEvalCasesAreInvisibleToCountEvalCases 守 model_id=0 的红利。
 func TestT48UnattributedEvalCasesAreInvisibleToCountEvalCases(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	rows := make([]mechops.AnomalyResult, 0, 3)
@@ -99,6 +101,7 @@ func TestT48UnattributedEvalCasesAreInvisibleToCountEvalCases(t *testing.T) {
 
 // TestT48SetAnomalyModelStageWritesExactlyFourColumns 守"只写四列"。
 func TestT48SetAnomalyModelStageWritesExactlyFourColumns(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	before, err := repo.GetAnomalyModel(ctx, mechops.AnomalyModelCodeRootCauseQuality)
@@ -153,6 +156,7 @@ func TestT48SetAnomalyModelStageWritesExactlyFourColumns(t *testing.T) {
 // eval」—— T-48 之后后者已经不成立，而把前者写下来才能继续拦住"顺手再加一个写
 // eval 的地方"。
 func TestT48OnlyTheGateEndpointsCanWriteEval(t *testing.T) {
+	t.Parallel()
 	repo := qaS3DRepo(t)
 	ctx := context.Background()
 	domain := biz.New(biz.Options{AIEval: repo, Labels: repo})

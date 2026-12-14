@@ -26,6 +26,7 @@ func bizNextStageForTest(st biz.RuleStageState, now time.Time) biz.StageVerdict 
 }
 
 func TestRuleStageColumnsAreAddedToExistingTable(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("first migrate: %v", err)

@@ -71,6 +71,7 @@ func qaS3cDimBuckets(rows []biz.PerfAggRow) map[string]map[string]int {
 // 一旦行数变少，`CohortTotal`（不连资源表的另一条 SQL）仍然会返回 3，于是
 // A/B 对账当场不等 —— 读路径 500 / 锁路径 409。这条断言就是那个闸门的地基。
 func TestQAS3cCohortKeepsOrphanAndSoftDeletedRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from, to := qaS3cWindow()
@@ -233,6 +234,7 @@ func itoaQA(n int) string {
 // 同一条断言也钉住了另一半的反差：报表跑批表**必须**有 UPDATE 路径
 // （pending → ready 是过程），所以「快照无 Update」不是"整个域都没有 Update"。
 func TestQAS3cPerformanceRepoHasNoMutationPath(t *testing.T) {
+	t.Parallel()
 	want := []string{
 		"AggregateAvailabilityByDim",
 		"CohortTotal",
@@ -282,6 +284,7 @@ func TestQAS3cPerformanceRepoHasNoMutationPath(t *testing.T) {
 // "先 DELETE 再 INSERT 覆盖"。只断言"返回了冲突"抓不住后者 —— 所以这里
 // 第二次写入**带不同的数值**，断言库里仍然是第一次那一份。
 func TestQAS3cSnapshotRejectsOverwriteWithDifferentValues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from, to := qaS3cWindow()
@@ -336,6 +339,7 @@ func TestQAS3cSnapshotRejectsOverwriteWithDifferentValues(t *testing.T) {
 // 这条用例的**全部要点**是：三条 schedule_id 全为 NULL 的同周期插入，第二、
 // 第三条必须撞冲突。去掉那个唯一索引（或把 schedule_id 拼进键里）就变红。
 func TestQAS3cReportRunUniqueIsTheOnlyIdempotencyAnchor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from, to := qaS3cWindow()
@@ -407,6 +411,7 @@ func TestQAS3cReportRunUniqueIsTheOnlyIdempotencyAnchor(t *testing.T) {
 // dom 为空的单、连不到资源的单，都必须落进一个可见的桶。否则它们的钱在分组表
 // 里消失，而 overall 里还在 —— 三张表加起来不等于 overall。
 func TestQAS3cCostGroupsHaveFallbackBuckets(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from, to := qaS3cWindow()
@@ -523,6 +528,7 @@ func int64PtrQA(v int64) *int64 { return &v }
 //	center → dom、team → **owner_team**（不是工单侧的 assignee_team）、
 //	contractor → maintenance_vendor、supplier → vendor、manufacturer → manufacturer
 func TestQAS3cAvailabilityCubeProjectsTheRightColumnPerDim(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from, to := qaS3cWindow()

@@ -56,6 +56,7 @@ func ptrU64(v uint64) *uint64 { return &v }
 
 // TestScanShadowFallsBackToMembership 覆盖 ①：存量行（fa_id NULL）靠派生表兜底。
 func TestScanShadowFallsBackToMembership(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -104,6 +105,7 @@ func TestScanShadowFallsBackToMembership(t *testing.T) {
 
 // TestScanShadowHalfOpenWindow 覆盖 ②：右边界不计入。
 func TestScanShadowHalfOpenWindow(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -135,6 +137,7 @@ func TestScanShadowHalfOpenWindow(t *testing.T) {
 
 // TestScanShadowFilters 覆盖 ③：fa_id / section_code / domains 过滤。
 func TestScanShadowFilters(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -200,6 +203,7 @@ func incidentIDs(rows []biz.ShadowRow) []uint64 {
 
 // TestScanShadowTruncates 覆盖 ④：LIMIT 用 limit+1 识别截断。
 func TestScanShadowTruncates(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -256,6 +260,7 @@ func TestScanShadowTruncates(t *testing.T) {
 // "本地写入 + UTC 窗口"两侧恰好相等，对照就失去意义。FixedZone(+08:00) 显式给出
 // 偏移，driver 按它格式化字符串，因此本用例在任何机器时区下都成立。
 func TestScanShadowWindowKeepsStoreTimeBasis(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -303,6 +308,7 @@ func TestScanShadowWindowKeepsStoreTimeBasis(t *testing.T) {
 
 // TestScanShadowEmptyTable 覆盖 ⑤：空表不报错。
 func TestScanShadowEmptyTable(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	rows, total, err := repo.ScanShadow(context.Background(), biz.ShadowQuery{
@@ -318,6 +324,7 @@ func TestScanShadowEmptyTable(t *testing.T) {
 
 // TestBackfillIsIdempotentAndCursorSafe 覆盖 ⑦。
 func TestBackfillIsIdempotentAndCursorSafe(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -394,6 +401,7 @@ func TestBackfillIsIdempotentAndCursorSafe(t *testing.T) {
 // ~3.7、meets_target=false。**上线当天验收指标自己判自己不达标**，而真相是把
 // 聚合的产出数进了它的输入。
 func TestScanShadowExcludesSymptomRows(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()

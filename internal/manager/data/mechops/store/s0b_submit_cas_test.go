@@ -34,6 +34,7 @@ import (
 // predicate is evaluated by the database, not by Go), which is the property that
 // matters here; a Go-level race in the caller would be invisible to it.
 func TestSubmitCheckIsSingleUseUnderConcurrency(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -94,6 +95,7 @@ func TestSubmitCheckIsSingleUseUnderConcurrency(t *testing.T) {
 // TestSubmitCheckOnlyLocksTheTargetRow guards the `id = ?` half of the WHERE
 // clause: one submit must not lock every other draft check in the deployment.
 func TestSubmitCheckOnlyLocksTheTargetRow(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -138,6 +140,7 @@ func TestSubmitCheckOnlyLocksTheTargetRow(t *testing.T) {
 // 结论因此从「不防」翻成「防」，用例保留同样的意图（这是分层边界的记录点），
 // 只翻转断言。
 func TestUpdateItemIsGuardedByTheCheckState(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

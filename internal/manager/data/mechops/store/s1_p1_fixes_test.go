@@ -36,6 +36,7 @@ func insertMemberRaw(t *testing.T, repo *Repo, faID, resourceID uint64, role str
 // TestFaMemberRoleIsEnforcedByTheDatabase 覆盖 ISSUE-05 的验收：直接 SQL 插入
 // 非法 member_role 必须被数据库拒绝，合法三态照常。
 func TestFaMemberRoleIsEnforcedByTheDatabase(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -67,6 +68,7 @@ func TestFaMemberRoleIsEnforcedByTheDatabase(t *testing.T) {
 //   - SQLite 加 CHECK 要重建表，**旧行必须保留**；
 //   - 重复 Migrate 幂等（每次启动都会跑一次 AutoMigrate）。
 func TestFaMemberRoleCheckSurvivesMigration(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("first migrate: %v", err)
@@ -100,6 +102,7 @@ func TestFaMemberRoleCheckSurvivesMigration(t *testing.T) {
 // TestUpdateItemRefusesSubmittedCheckAtStoreLayer 覆盖 ISSUE-06：不经 biz 直接
 // 调 store.UpdateItem，已提交单据必须拿到 conflict，且一行都没落库。
 func TestUpdateItemRefusesSubmittedCheckAtStoreLayer(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -147,6 +150,7 @@ func TestUpdateItemRefusesSubmittedCheckAtStoreLayer(t *testing.T) {
 // 明细不存在仍是 404 语义（not found），不能一律报 conflict —— 否则前端会
 // 把"这行没了"提示成"单子已提交"。
 func TestUpdateItemMissingItemIsNotFound(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -178,6 +182,7 @@ func TestUpdateItemMissingItemIsNotFound(t *testing.T) {
 // 这条必须存在，否则「新装环境有约束、老环境没有」这种最尴尬的情况会一直绿：
 // 前面三条用例都在 Migrate 之后建表，天然带 CHECK，证明不了升级有效。
 func TestFaMemberRoleCheckIsAddedToAnExistingTable(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 
 	// 1) 建一张"老版本"表：列与旧 schema 一致，不含 CHECK。

@@ -57,6 +57,7 @@ func seedStatus(t *testing.T, repo *Repo, resourceID uint64, status, reason stri
 }
 
 func TestQualitySnapshotCountsFourReasonsPerBucket(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -125,6 +126,7 @@ func TestQualitySnapshotCountsFourReasonsPerBucket(t *testing.T) {
 }
 
 func TestQualitySnapshotFilters(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -157,6 +159,7 @@ func TestQualitySnapshotFilters(t *testing.T) {
 // 退役资源不进快照：退役设备的 reason_code 停在被退役那一刻，
 // 把它算进"当前失败"会让质量报表永远显示一批修不好的设备。
 func TestQualitySnapshotSkipsDeletedResources(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

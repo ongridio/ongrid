@@ -46,6 +46,7 @@ func seedIncident(t *testing.T, repo *Repo, dedupe, rule, ruleName string, resou
 }
 
 func TestNoiseRowsGroupsByRuleTypeSection(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	migrateNoise(t, db)
 	repo := New(db)
@@ -107,6 +108,7 @@ func TestNoiseRowsGroupsByRuleTypeSection(t *testing.T) {
 }
 
 func TestNoiseRowsKeepsUnprojectedIncidents(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	migrateNoise(t, db)
 	repo := New(db)
@@ -132,6 +134,7 @@ func TestNoiseRowsKeepsUnprojectedIncidents(t *testing.T) {
 }
 
 func TestDailyRuleHitsSplitsByDay(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	migrateNoise(t, db)
 	repo := New(db)

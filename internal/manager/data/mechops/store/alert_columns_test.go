@@ -20,6 +20,7 @@ import (
 // 的 schema 缓存，同一进程里先建表再断言会拿到缓存结果（假绿）；PRAGMA 直接
 // 读库，断言的是引擎眼里真实存在的列。
 func TestAlertIncidentColumnsAndIndexExist(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := alertstore.Migrate(db); err != nil {
 		t.Fatalf("alert store Migrate: %v", err)
@@ -124,6 +125,7 @@ func TestAlertIncidentColumnsAndIndexExist(t *testing.T) {
 // TestAlertIncidentColumnCountIsStable 钉住"只加两列"这条边界：本期的 DDL 增量
 // 恰好是 +2 列 +1 索引，多一个少一个都是越界。
 func TestAlertIncidentColumnCountIsStable(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := alertstore.Migrate(db); err != nil {
 		t.Fatalf("alert store Migrate: %v", err)
@@ -163,6 +165,7 @@ func TestAlertIncidentColumnCountIsStable(t *testing.T) {
 // 自己没有任何列集合断言，而本期的硬边界是"alert 域的 biz/data 一行不动"，
 // 补缺口的测试只能放在消费方这一侧。
 func TestAlertIncidentParentIDColumnExists(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := alertstore.Migrate(db); err != nil {
 		t.Fatalf("alert store Migrate: %v", err)

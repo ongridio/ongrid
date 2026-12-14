@@ -219,6 +219,7 @@ var documentedIndexes = []indexSpec{
 // 无 priority 的索引列序就会跟着漂移，而 `ON CONFLICT(...)` 的列清单是写死的，
 // 漂移后两边的列不再一一对应。所以断言读的是真实列序，不是索引名是否存在。
 func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
+	t.Parallel()
 	// 用**隔离**库而不是 testDB(t)：本用例现在要 AutoMigrate alert 表，而
 	// testDB(t) 是包级共享的 `file::memory:?cache=shared`，把 alert_incidents
 	// 建进共享库会让同包其它用例看见一张它们没打算建的表（在并行跑多个包时
@@ -270,6 +271,7 @@ func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
 // idx_sh_res_time must no longer appear in those indexes, and the columns the
 // documented query patterns require must.
 func TestMigrateDoesNotIndexRetiredColumns(t *testing.T) {
+	t.Parallel()
 	db := testDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("Migrate: %v", err)

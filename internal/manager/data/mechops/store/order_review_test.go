@@ -57,6 +57,7 @@ func seedReviewOrder(t *testing.T, db *gorm.DB, no, status string, closedAt, due
 // ---------------------------------------------------------------------------
 
 func TestUpdateOrderWritesReviewColumns(t *testing.T) {
+	t.Parallel()
 	db := reviewOrderDB(t)
 	repo := New(db)
 	now := time.Now()
@@ -111,6 +112,7 @@ func TestUpdateOrderWritesReviewColumns(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestListOrdersReviewStateFilter(t *testing.T) {
+	t.Parallel()
 	db := reviewOrderDB(t)
 	repo := New(db)
 	now := time.Now()
@@ -198,6 +200,7 @@ func TestListOrdersReviewStateFilter(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBackfillReviewDueAtIsIdempotent(t *testing.T) {
+	t.Parallel()
 	db := reviewOrderDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
@@ -277,6 +280,7 @@ func TestBackfillReviewDueAtIsIdempotent(t *testing.T) {
 // Migrate 必须把回填跑掉（否则部署完仍是一堆 not_closed）。这条从"迁移"这一侧
 // 断言同一个出口条件，而不是直接调 repo —— 它证明的是**装配**接上了。
 func TestMigrateBackfillsReviewDueAt(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -309,6 +313,7 @@ func TestMigrateBackfillsReviewDueAt(t *testing.T) {
 // 逾期查询必须能用上 idx_order_review：断言索引存在且是单列 review_due_at，
 // 并且这条查询确实返回"应催"的行（谓词本身正确）。
 func TestOverdueQueryUsesReviewIndex(t *testing.T) {
+	t.Parallel()
 	db := reviewOrderDB(t)
 	repo := New(db)
 	now := time.Now()

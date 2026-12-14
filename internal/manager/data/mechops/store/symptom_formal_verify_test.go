@@ -169,6 +169,7 @@ func (f *vfFixture) readSymptomRaw(t *testing.T, id uint64) *alertmodel.Incident
 //   - 这一行的 scope/rule/status/fa_id/fault_family/parent_id 逐个对
 //   - `SELECT COUNT(*) ... WHERE parent_id = <该行>` == 6
 func TestVerifyFormalSymptomReallyPersisted(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	// 窗已关（SymptomReady 的非 P1 分支）
 	res, err := f.svc.AggregateSymptomsOnce(f.ctx, f.bucket.Add(601*time.Second))
@@ -284,6 +285,7 @@ func TestVerifyFormalSymptomReallyPersisted(t *testing.T) {
 // "同一 FA 同一族的一次持续故障"：症状应当只有一行，event_count 累加，
 // 所有 36 条证据都挂在它下面。
 func TestVerifyFormalHourLongFaultStaysOneRow(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	firstID := f.onlySymptomIDAfterAggregate(t, 601)
 	for w := 1; w <= 5; w++ {
@@ -348,6 +350,7 @@ func (f *vfFixture) onlySymptomIDAfterAggregate(t *testing.T, offsetSeconds int)
 // （ListUnackedIncidents）—— 否则症状会被重复升级、且 escalateIncident 会把
 // labels_json 整列覆写掉。
 func TestVerifyFormalP1CreatesRowBeforeWindowCloses(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	svc := vfService(repo)
@@ -436,6 +439,7 @@ func TestVerifyFormalP1CreatesRowBeforeWindowCloses(t *testing.T) {
 // 这是"收敛"这件事的分母：部分恢复就把症状关掉，会让运维看到"已恢复"的设备
 // 仍在报警（症状被关、证据还亮着），现场第一反应是数据错了。
 func TestVerifyFormalPartialRecoveryKeepsOpen(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	symptomID := f.onlySymptomIDAfterAggregate(t, 601)
 	for _, id := range f.ids[:3] {
@@ -459,6 +463,7 @@ func TestVerifyFormalPartialRecoveryKeepsOpen(t *testing.T) {
 
 // TestVerifyFormalAllRecoveredResolves：6 条全部恢复 → 症状 resolved。
 func TestVerifyFormalAllRecoveredResolves(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	symptomID := f.onlySymptomIDAfterAggregate(t, 601)
 	// gauge 的来源（工程师自称的偏差 2：SymptomRepo.CountOpenSymptoms）：
@@ -514,6 +519,7 @@ func TestVerifyFormalAllRecoveredResolves(t *testing.T) {
 // TestVerifyFormalManualResolveThenNewEvidence：人工 resolve → **新**证据
 // （first_fired_at > resolved_at）→ 症状重开。
 func TestVerifyFormalManualResolveThenNewEvidence(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	symptomID := f.onlySymptomIDAfterAggregate(t, 601)
 	// 证据全部恢复（否则 Pass B 会先把症状「合理地」关掉，分不清是谁关的）
@@ -579,6 +585,7 @@ func TestVerifyFormalManualResolveThenNewEvidence(t *testing.T) {
 // 这是"人工 resolve 到底有没有效"的唯一判据。用"有活跃子行"当判据会让每 30s
 // 一次的人工处置被无声撤销，且日志里写着 reopened（看起来像设备又坏了）。
 func TestVerifyFormalManualResolveRespectsOldOpenEvidence(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	symptomID := f.onlySymptomIDAfterAggregate(t, 601)
 	// 6 条证据**全部保持 open**（旧证据仍亮着），人工 resolve 症状
@@ -636,6 +643,7 @@ func vfColumnNames(t *testing.T, db *gorm.DB) []string {
 
 // TestVerifyParentIDColumnAndIndexExist 断言第 3 列与它的索引真的被建出来了。
 func TestVerifyParentIDColumnAndIndexExist(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	cols := vfColumnNames(t, db)
 	found := false
@@ -690,6 +698,7 @@ func TestVerifyParentIDColumnAndIndexExist(t *testing.T) {
 // 用例变红。这条断言把"它会漏"这件事钉死，避免下一个人以为那层筛子还在守着
 // "列增量恰好两列"。
 func TestVerifySchemaWhitelistTestIsFake(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	cols := vfColumnNames(t, db)
 
@@ -762,6 +771,7 @@ func TestVerifySchemaWhitelistTestIsFake(t *testing.T) {
 // 断言的是**可观察保证**：最终只有 1 行症状、6 条证据都绑上、没有 unique 约束
 // 错误漏到调用方（store 内部必须捕获 uniqueViolation → 重读 → UPDATE）。
 func TestVerifyConcurrentAggregateKeepsOneRow(t *testing.T) {
+	t.Parallel()
 	f := vfNewFixture(t, 6, "P3")
 	now := f.bucket.Add(601 * time.Second)
 
@@ -816,6 +826,7 @@ func TestVerifyConcurrentAggregateKeepsOneRow(t *testing.T) {
 // 两个 key 是同一个唯一索引（dedupe_key）里的居民，撞车的后果不是"多一行"，
 // 而是设备告警与症状互相顶掉对方（谁后写谁覆盖）。
 func TestVerifySymptomKeyDisjointFromDeviceKey(t *testing.T) {
+	t.Parallel()
 	deviceKeys := map[string]string{}
 	for _, rule := range []string{
 		"mechops_server_unreachable", "mechops_camera_offline", "mechops_service_down",
@@ -873,6 +884,7 @@ func TestVerifySymptomKeyDisjointFromDeviceKey(t *testing.T) {
 
 // TestVerifyDeviceDedupeKeyValueUnchanged 自己读实现算期望值（不依赖钉桩测试）。
 func TestVerifyDeviceDedupeKeyValueUnchanged(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		rule string
 		rid  uint64
@@ -899,6 +911,7 @@ func TestVerifyDeviceDedupeKeyValueUnchanged(t *testing.T) {
 // fa_scoped_ratio 同口径）"，所以这不是偏差而是**照做**。这里独立验两态：
 // 空表 null + 有数据 6。
 func TestVerifyFormalConvergenceRatioNullOnEmptyTable(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	svc := vfService(repo)
@@ -945,6 +958,7 @@ func TestVerifyFormalConvergenceRatioNullOnEmptyTable(t *testing.T) {
 // 一个控制组"，这里用**同一个库同时压三条路径**，断言的是"症状行在这三条读
 // 路径里都不存在，而设备行全都还在"。两条用例互为交叉验证。
 func TestVerifyReadPathsExcludeSymptomRows(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -1006,6 +1020,7 @@ func TestVerifyReadPathsExcludeSymptomRows(t *testing.T) {
 // TestVerifyEvidenceResourceCodeJoinsLedger 验证工程师自称的偏差 3：
 // 证据行带 ResourceCode（join mechops_resources），summary 用台账编码而不是 #id。
 func TestVerifyEvidenceResourceCodeJoinsLedger(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()

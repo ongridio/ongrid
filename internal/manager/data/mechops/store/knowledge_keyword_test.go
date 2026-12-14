@@ -50,6 +50,7 @@ func seedKeywordEntry(t *testing.T, repo *Repo, title, symptom, cause, resourceT
 
 // TestKnowledgeKeywordMatchesThreeFields 钉住"LIKE 三字段"（title / symptom / cause）。
 func TestKnowledgeKeywordMatchesThreeFields(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -82,6 +83,7 @@ func TestKnowledgeKeywordMatchesThreeFields(t *testing.T) {
 // 草稿被关键词搜出来 = **未经审核的内容被当成处置依据**，这是本期最严重的
 // 一类静默缺陷（没有任何报错、没有任何日志）。
 func TestKnowledgeKeywordExcludesDraftAndArchived(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -124,6 +126,7 @@ func TestKnowledgeKeywordExcludesDraftAndArchived(t *testing.T) {
 // `resource_type=”` 表示"适用所有设备类型"。按类型过滤时把它排除掉，会让
 // "摄像机离线"查不到任何通用经验 —— 而那恰恰是最该被复用的知识。
 func TestKnowledgeKeywordResourceTypeIncludesUniversal(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -159,6 +162,7 @@ func TestKnowledgeKeywordResourceTypeIncludesUniversal(t *testing.T) {
 // 上限只决定"最多看多少候选"，最终只取 top3 —— 但它是把"一条宽泛查询把全库读进
 // 内存"这条路径封死的唯一手段，所以必须真的生效。
 func TestKnowledgeKeywordScanLimit(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -191,6 +195,7 @@ func TestKnowledgeKeywordScanLimit(t *testing.T) {
 // 字面量处理不同，而这条查询两个方言都要跑。剥掉通配符对中文关键词检索没有
 // 语义损失，换来的是"一个 `%` 不会在 MySQL 上悄悄变成匹配一切"。
 func TestKnowledgeTermsStripWildcards(t *testing.T) {
+	t.Parallel()
 	raw := "  栏杆机  %   不落杆___  栏杆机 "
 	terms := knowledgeTerms(raw)
 	if len(terms) != 2 {

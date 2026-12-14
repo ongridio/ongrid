@@ -37,6 +37,7 @@ func seedContract(t *testing.T, repo *Repo, code, resourceType, vendor, model, p
 // pre-checks it, but the index is what makes the guarantee hold under
 // concurrency, so it is asserted here at the database level.
 func TestContractUniqueTupleIsEnforcedByTheDatabase(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -59,6 +60,7 @@ func TestContractUniqueTupleIsEnforcedByTheDatabase(t *testing.T) {
 // TestEffectiveContractResolution covers the three-step lookup the FR-101
 // collection gate relies on.
 func TestEffectiveContractResolution(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -127,6 +129,7 @@ func TestEffectiveContractResolution(t *testing.T) {
 
 // TestListContractsFilters covers the whitelisted filters of GET /data-contracts.
 func TestListContractsFilters(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

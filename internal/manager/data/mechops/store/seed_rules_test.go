@@ -13,6 +13,7 @@ import (
 // 并成一组，收敛比虚高。新增模板忘了登记族，必须在这里打红，而不是在影子报表
 // 里静默显示"other 占 90%"。
 func TestEverySeedRuleHasAFaultFamily(t *testing.T) {
+	t.Parallel()
 	if len(seedRules) != 13 {
 		t.Fatalf("种子模板 = %d 条，want 13（T-18 的映射表按 13 条覆盖编写）", len(seedRules))
 	}
@@ -31,6 +32,7 @@ func TestEverySeedRuleHasAFaultFamily(t *testing.T) {
 // TestSeedRuleCodesAreUnique 是映射表一一对应的前提：模板 code 重复会让
 // faultFamilyByTemplate 的覆盖变得不可判定。
 func TestSeedRuleCodesAreUnique(t *testing.T) {
+	t.Parallel()
 	seen := map[string]struct{}{}
 	for _, r := range seedRules {
 		if _, dup := seen[r.code]; dup {

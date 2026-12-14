@@ -44,6 +44,7 @@ func (f fakeFPPort) FalsePositiveRate(context.Context, string) (float64, bool, e
 
 // 验收 1：无记录的规则返回 candidate，不报错。
 func TestGetRuleStageDefaultsToCandidate(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -75,6 +76,7 @@ func TestGetRuleStageDefaultsToCandidate(t *testing.T) {
 
 // 验收 2：SetRuleStage 只改三列 —— 改完逐字段断言其它列没变。
 func TestSetRuleStageOnlyTouchesThreeColumns(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -121,6 +123,7 @@ func TestSetRuleStageOnlyTouchesThreeColumns(t *testing.T) {
 // 这是 annotations_json 那个坑的同款：UpdateRuleTemplate 的 Select 列表一旦
 // 把三列带进来，改一次阈值就把 active 打回 candidate。
 func TestUpdateRuleTemplateKeepsLifecycleStage(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -170,6 +173,7 @@ func TestUpdateRuleTemplateKeepsLifecycleStage(t *testing.T) {
 
 // 验收 5：端到端 —— shadow 满 14 天 + 误报率 10% → 读库确认落到 canary。
 func TestEvaluateRuleStageAdvancesToCanaryInDatabase(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -219,6 +223,7 @@ func TestEvaluateRuleStageAdvancesToCanaryInDatabase(t *testing.T) {
 // 清空 stage_reason、把 stage_entered_at 写回零值，都是合法操作。struct 形式
 // 会跳过零值字段 → 静默保留上一次的原因，而运营看到的是"已经清空了"。
 func TestSetRuleStageClearsValuesOnDemand(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

@@ -85,6 +85,7 @@ func (f *reconcileFixture) symptom(t *testing.T) *alertmodel.Incident {
 
 // TestReconcileKeepsSymptomOpenOnPartialRecovery 覆盖 ①。
 func TestReconcileKeepsSymptomOpenOnPartialRecovery(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	f.resolveEvidence(t, 1) // 只恢复一条
 
@@ -102,6 +103,7 @@ func TestReconcileKeepsSymptomOpenOnPartialRecovery(t *testing.T) {
 
 // TestReconcileResolvesWhenAllEvidenceRecovered 覆盖 ②。
 func TestReconcileResolvesWhenAllEvidenceRecovered(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	f.resolveEvidence(t, 1)
 	f.resolveEvidence(t, 2)
@@ -140,6 +142,7 @@ func TestReconcileResolvesWhenAllEvidenceRecovered(t *testing.T) {
 // TestReconcileDoesNotTouchAcknowledged 覆盖 ③：ack 的症状不许被 B 改成 open，
 // 也不许因为"有活跃子行"被 C 重开。
 func TestReconcileDoesNotTouchAcknowledged(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	if err := f.db.Table("alert_incidents").Where("id = ?", f.symptomID).
 		Update("status", alertmodel.StatusAcknowledged).Error; err != nil {
@@ -163,6 +166,7 @@ func TestReconcileDoesNotTouchAcknowledged(t *testing.T) {
 // 开着（还没恢复）。如果 C 的判据是"有活跃子行"，这些**旧证据**每 30s 会把症状
 // 打回 open —— 人工处置完全无效。
 func TestReconcileIgnoresOldEvidence(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	// 人工 resolve 症状：resolved_at = 证据全部 fired 之后
 	resolvedAt := f.at.Add(time.Hour)
@@ -187,6 +191,7 @@ func TestReconcileIgnoresOldEvidence(t *testing.T) {
 
 // TestReconcileReopensOnNewEvidence 覆盖 ⑤⑥。
 func TestReconcileReopensOnNewEvidence(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	f.resolveEvidence(t, 1)
 	f.resolveEvidence(t, 2)
@@ -230,6 +235,7 @@ func TestReconcileReopensOnNewEvidence(t *testing.T) {
 
 // TestReconcileIsIdempotent 覆盖 ⑦。
 func TestReconcileIsIdempotent(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	f.resolveEvidence(t, 1)
 	f.resolveEvidence(t, 2)
@@ -257,6 +263,7 @@ func TestReconcileIsIdempotent(t *testing.T) {
 // TestReconcileResolvesSymptomWithoutEvidence：一条证据都没有的症状（理论上不该
 // 出现：建行与绑定在同一个事务里）也必须能被收敛掉，否则它会永远挂 open。
 func TestReconcileResolvesSymptomWithoutEvidence(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	// 把已绑的两条证据挪走，模拟"子行被清理/硬删"。
 	if err := f.db.Table("alert_incidents").Where("parent_id = ?", f.symptomID).
@@ -277,6 +284,7 @@ func TestReconcileResolvesSymptomWithoutEvidence(t *testing.T) {
 
 // TestReconcileReportsTruncation：命中上限时要如实自报，不能默默只处理一部分。
 func TestReconcileReportsTruncation(t *testing.T) {
+	t.Parallel()
 	f := newReconcileFixture(t)
 	f.resolveEvidence(t, 1)
 	f.resolveEvidence(t, 2)

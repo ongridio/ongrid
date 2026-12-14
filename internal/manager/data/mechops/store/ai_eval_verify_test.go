@@ -62,6 +62,7 @@ func aiEvalInsertResult(t *testing.T, r *Repo, modelID uint64, subjectType strin
 // ---------------------------------------------------------------------------
 
 func TestAnomalyTablesRegistered(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	db := r.db
 
@@ -144,6 +145,7 @@ func uniqueIndexColumns(t *testing.T, db *gorm.DB, table, mustContain string) []
 // 加一列 delete_marker 就等于开了一条删除路径 —— 那会让"两周影子的证据"可以
 // 被删掉，而 mechopsTableCount 的断言抓不到它（表数没变）。
 func TestAnomalyTablesHaveNoDeleteMarker(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	db := r.db
 	for _, table := range []string{"mechops_anomaly_models", "mechops_anomaly_results"} {
@@ -158,6 +160,7 @@ func TestAnomalyTablesHaveNoDeleteMarker(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEnsureAnomalyModelsIsIdempotent(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	db := r.db
 	ctx := context.Background()
@@ -231,6 +234,7 @@ func TestEnsureAnomalyModelsIsIdempotent(t *testing.T) {
 }
 
 func TestGetAnomalyModelMissingIsNotAnError(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	got, err := r.GetAnomalyModel(context.Background(), "no.such.model")
 	if err != nil {
@@ -246,6 +250,7 @@ func TestGetAnomalyModelMissingIsNotAnError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestInsertAnomalyResultIsIdempotentAndNeverOverwrites(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	ctx := context.Background()
 	merge, err := r.GetAnomalyModel(ctx, mechops.AnomalyModelCodeMerge)
@@ -290,6 +295,7 @@ func TestInsertAnomalyResultIsIdempotentAndNeverOverwrites(t *testing.T) {
 }
 
 func TestGetAnomalyResultMissingIsNotAnError(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	got, err := r.GetAnomalyResult(context.Background(), 1, mechops.AnomalySubjectMergeDay, 12345)
 	if err != nil {
@@ -305,6 +311,7 @@ func TestGetAnomalyResultMissingIsNotAnError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestAnomalyReadModelsOnEmptyTable(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	ctx := context.Background()
 
@@ -342,6 +349,7 @@ func TestAnomalyReadModelsOnEmptyTable(t *testing.T) {
 }
 
 func TestCountAnomalyResultDaysCountsOnlyItsOwnSubjectType(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	ctx := context.Background()
 	merge, _ := r.GetAnomalyModel(ctx, mechops.AnomalyModelCodeMerge)
@@ -381,6 +389,7 @@ func TestCountAnomalyResultDaysCountsOnlyItsOwnSubjectType(t *testing.T) {
 //
 // 断言用"两种跑法对照"：把症状行写进去之后，两次扫描的**行数相等**。
 func TestScanMergeInputExcludesSymptomRows(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	db := r.db
 	ctx := context.Background()
@@ -439,6 +448,7 @@ func (incidentRow) TableName() string { return "alert_incidents" }
 // fault_code）与 title（相似度输入）。少了它们，所有相似度都是 0、所有码都是
 // 空 —— 报表不会报错，只会得出"一条都并不了"。
 func TestScanMergeInputCarriesRuleAndTitle(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	db := r.db
 	ctx := context.Background()
@@ -485,6 +495,7 @@ func TestScanMergeInputCarriesRuleAndTitle(t *testing.T) {
 // 而它不会报错。同刻的行用 id 降序做稳定键（否则同一批数据的两次采样会取到
 // 不同的行，可复现性从这里开始）。
 func TestScanMergeInputNewestFirst(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	db := r.db
 	ctx := context.Background()
@@ -518,6 +529,7 @@ func TestScanMergeInputNewestFirst(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCountEvalCasesFiltersByKind(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	ctx := context.Background()
 	merge, _ := r.GetAnomalyModel(ctx, mechops.AnomalyModelCodeMerge)
@@ -554,6 +566,7 @@ func TestCountEvalCasesFiltersByKind(t *testing.T) {
 // TestListAnomalyResultsFiltersByModelVersion 守"改阈值 = model_version + 1，
 // 旧结果按版本分批不混算"这条口径：model_version 的谓词必须真的落到 SQL 上。
 func TestListAnomalyResultsFiltersByModelVersion(t *testing.T) {
+	t.Parallel()
 	r := aiEvalTestRepo(t)
 	ctx := context.Background()
 	merge, _ := r.GetAnomalyModel(ctx, mechops.AnomalyModelCodeMerge)

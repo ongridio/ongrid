@@ -36,6 +36,7 @@ func clausesToString(clauses []whereClause) string {
 // TestOrderScopeClauseGoldenIsByteIdentical is the regression guarantee: the
 // non-F and pure-F shapes are exactly what shipped before T-51.
 func TestOrderScopeClauseGoldenIsByteIdentical(t *testing.T) {
+	t.Parallel()
 	page := biz.Page{Page: 1, PageSize: 20}
 
 	cases := []struct {
@@ -105,6 +106,7 @@ func TestOrderScopeClauseGoldenIsByteIdentical(t *testing.T) {
 // TestResourceScopeClauseGoldenIsByteIdentical is the same guarantee for the
 // device ledger.
 func TestResourceScopeClauseGoldenIsByteIdentical(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		sc      biz.Scope
@@ -149,6 +151,7 @@ func TestResourceScopeClauseGoldenIsByteIdentical(t *testing.T) {
 // dropped, otherwise the superuser would be restricted to the centres where he
 // happens to be an F.
 func TestResourceScopeIgnoresFieldDomsWithoutDomains(t *testing.T) {
+	t.Parallel()
 	q := biz.ResourceQuery{Page: biz.Page{Page: 1, PageSize: 20}, FieldDoms: []string{"dom:2"}, FieldUserID: "42"}
 	clauses := resourceScopeClauses(q)
 	if len(clauses) != 1 {
@@ -163,6 +166,7 @@ func TestResourceScopeIgnoresFieldDomsWithoutDomains(t *testing.T) {
 // the `IN ?` placeholders inside the OR branches must expand to one placeholder
 // per element, not to a single badly-bound value.
 func TestCompositeClauseRendersUnderGorm(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 
 	q := biz.OrderListQuery(biz.Scope{
@@ -200,6 +204,7 @@ func TestCompositeClauseRendersUnderGorm(t *testing.T) {
 // fixture where the caller is S in centre A and F in centre B. He must see every
 // order of A, and only his own in B — in one statement, with a correct total.
 func TestMixedRoleOrderListIsCorrectOnRealData(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

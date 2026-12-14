@@ -159,6 +159,7 @@ func incident(id, resourceID uint64, rule, status string, first, last time.Time)
 }
 
 func TestFaultHistoryByResourcesCountsAndPredicates(t *testing.T) {
+	t.Parallel()
 	db := newFaultHistoryDB(t)
 	repo, ids := seedFaultHistory(t, db)
 	ctx := context.Background()
@@ -211,6 +212,7 @@ func fixedTime(t *testing.T, db *gorm.DB, incidentID uint64) time.Time {
 }
 
 func TestFaultHistoryByResourcesFamilyAxisMergesPerDevice(t *testing.T) {
+	t.Parallel()
 	// 族轴：一个族覆盖多个码，**必须合成一行一台设备**（契约见 ports.go）。
 	db := newFaultHistoryDB(t)
 	repo, ids := seedFaultHistory(t, db)
@@ -247,6 +249,7 @@ func TestFaultHistoryByResourcesFamilyAxisMergesPerDevice(t *testing.T) {
 }
 
 func TestFaultHistoryFailsClosedWithoutDomains(t *testing.T) {
+	t.Parallel()
 	// fail-closed：biz 层用 domFilter 给出 [""] 表达"什么都看不见"。
 	db := newFaultHistoryDB(t)
 	repo, ids := seedFaultHistory(t, db)
@@ -275,6 +278,7 @@ func TestFaultHistoryFailsClosedWithoutDomains(t *testing.T) {
 }
 
 func TestFaultHistoryEmptyResourceSetSkipsQuery(t *testing.T) {
+	t.Parallel()
 	// 空设备集合 → 空结果 + nil error（**不**打一条 `IN ()` 的坏 SQL）。
 	db := newFaultHistoryDB(t)
 	repo := New(db)
@@ -292,6 +296,7 @@ func TestFaultHistoryEmptyResourceSetSkipsQuery(t *testing.T) {
 }
 
 func TestActiveIncidentsByResources(t *testing.T) {
+	t.Parallel()
 	db := newFaultHistoryDB(t)
 	repo, ids := seedFaultHistory(t, db)
 	ctx := context.Background()
@@ -339,6 +344,7 @@ func TestActiveIncidentsByResources(t *testing.T) {
 }
 
 func TestListIncidentsFiltersByResourceID(t *testing.T) {
+	t.Parallel()
 	// T-31 补的 IncidentQuery.ResourceID 走投影表（idx_scope_res），
 	// 0 = 不加谓词（列表默认行集合与改动前一致）。
 	db := newFaultHistoryDB(t)

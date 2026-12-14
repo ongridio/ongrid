@@ -133,6 +133,7 @@ func qaStoreScope() biz.Scope {
 // 里的 point 永久留着。这就是设计文档内部自相矛盾的那一处，工程师选择改判据
 // 而不是照抄字面。
 func TestQAPurgeWorkPredicateCatchesArchivedIndexedEntry(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -195,6 +196,7 @@ func TestQAPurgeWorkPredicateCatchesArchivedIndexedEntry(t *testing.T) {
 // 从没索引过的草稿不该进清理轮：否则每 30s 会有 20 条草稿被反复"删除不存在的
 // point"，而清理轮永远清不完（永远有下一批草稿）。
 func TestQAPurgeWorkSkipsNeverIndexedDraft(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -255,6 +257,7 @@ func TestQAPurgeWorkSkipsNeverIndexedDraft(t *testing.T) {
 // 存储层谓词对了，还要证明 worker 真的**用到**它并真的删了 point（用替身记录
 // DeleteByEntry 的入参）。同时验"只清一次"：第二拍不该再删。
 func TestQAIndexWorkerDeletesArchivedPointOnce(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	svc, idx := qaKnowledgeService(db)
 	ctx := context.Background()
@@ -343,6 +346,7 @@ func TestQAIndexWorkerDeletesArchivedPointOnce(t *testing.T) {
 
 // TestQAIndexWorkerLeavesDraftsAlone 验"从没索引过的草稿不进清理轮"在行为层成立。
 func TestQAIndexWorkerLeavesDraftsAlone(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	svc, idx := qaKnowledgeService(db)
 	ctx := context.Background()
@@ -380,6 +384,7 @@ func TestQAIndexWorkerLeavesDraftsAlone(t *testing.T) {
 //    多个 NULL；把列改成 NOT NULL 或用 0 表示手工，这条立刻红）
 //  - uk_kb_code：同一编码只能有一条活行
 func TestQAOneKnowledgePerOrderAndNullIsUnlimited(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -427,6 +432,7 @@ func TestQAOneKnowledgePerOrderAndNullIsUnlimited(t *testing.T) {
 
 // TestQAEntryCodeIsUnique 是"entry_code 唯一"的存储侧证据。
 func TestQAEntryCodeIsUnique(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -460,6 +466,7 @@ func TestQAEntryCodeIsUnique(t *testing.T) {
 // published_at / self_reviewed 六列必须一起回到初始态，且 index_state=pending
 // （改了正文要重切段）。
 func TestQAPublishedContentEditClearsReviewEvidence(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -550,6 +557,7 @@ func TestQAPublishedContentEditClearsReviewEvidence(t *testing.T) {
 // **"回到 draft"有两条路（改正文 / 恢复归档），两边必须一样干净。** 逐列断言
 // 五列：reviewed_by / reviewed_by_name / reviewed_at / published_at / self_reviewed。
 func TestQARestoreClearsReviewEvidence(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -619,6 +627,7 @@ func TestQARestoreClearsReviewEvidence(t *testing.T) {
 // TestQAPublishedMetadataChangeKeepsPublished 验 published 只改元数据（tags）仍留在
 // published，且审核证据不被动。
 func TestQAPublishedMetadataChangeKeepsPublished(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -655,6 +664,7 @@ func TestQAPublishedMetadataChangeKeepsPublished(t *testing.T) {
 // 裁决 R-2 的配套：单管理员部署里"自己建自己发"是常态，所以"哪些知识是自审
 // 上线的"必须能随时筛出来（不靠人肉翻日志）。
 func TestQASelfReviewedScreeningThroughStore(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -712,6 +722,7 @@ func TestQASelfReviewedScreeningThroughStore(t *testing.T) {
 // 不变量落在 store 的一次 UPDATE 里，这里扫全表确认没有任何一行违反它：
 // `status='published' ⇒ reviewed_by / reviewed_at / published_at 非空`。
 func TestQAPublishedImpliesReviewedAcrossWholeTable(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()

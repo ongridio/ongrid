@@ -35,6 +35,7 @@ import (
 // 本用例补的是它们没有的那一半："这两张表在清单里，而且表名没被改过"。
 // 只见总数的话，"加了两张表、删了两个别的"照样绿。
 func TestVerifySpareRelationTablesRegistered(t *testing.T) {
+	t.Parallel()
 	if n := len(allModels()); n != mechopsTableCount {
 		t.Fatalf("allModels() = %d 项, want %d（migrate.go 的 mechopsTableCount）", n, mechopsTableCount)
 	}
@@ -75,6 +76,7 @@ func TestVerifySpareRelationTablesRegistered(t *testing.T) {
 // 清单（"设计写了什么"），本用例从模型定义反读（"代码里到底建了什么"）。
 // 两边都红才算真的错；只红一边说明清单与实现里有一个漏改了。
 func TestVerifySpareRelationIndexColumnOrder(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -134,6 +136,7 @@ func TestVerifySpareRelationIndexColumnOrder(t *testing.T) {
 //
 // 顺带证"一个故障码可绑多个备件"（R-36-2 原文）：不同 spare_part_id 不冲突。
 func TestBindingUniqueQuad(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo := f.repo
 	ctx := context.Background()
@@ -188,6 +191,7 @@ func TestBindingUniqueQuad(t *testing.T) {
 // 帮用户省事，实际会把一条"只能应急用"的关系变成双向可用 —— 而兼容性往往
 // 不对称（大功率电源能顶小功率，反过来会烧坏设备）。
 func TestSubstituteIsDirected(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo := f.repo
 	ctx := context.Background()
@@ -242,6 +246,7 @@ func TestSubstituteIsDirected(t *testing.T) {
 // 默认值的列，Create 之后结构体里的 Enabled 可能已经被改写成 true —— 那条
 // 路径正是 write_guards.go 记录的历史缺陷（"停用"被静默写成"启用"）。
 func TestSparePartCodeReusableAfterSoftDelete(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo := f.repo
 	ctx := context.Background()
@@ -311,6 +316,7 @@ func errIsNotFound(err error) bool { return errors.Is(err, errs.ErrNotFound) }
 // 把 join 条件写反，都会在 fake 全绿的情况下于生产返回空列表 —— 而空列表
 // 长得像"还没录数据"。
 func TestSpareMasterQueriesAgainstRealSchema(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo := f.repo
 	ctx := f.ctx
@@ -560,6 +566,7 @@ func uintToStr(v uint64) string {
 // TestListBindingsSoftDeleteIsInvisible 是"撤销绑定/替代后读路径不再返回"的
 // 最小证据：软删过的行如果还出现在读投影里，替代推荐会推荐一条已撤销的关系。
 func TestListBindingsSoftDeleteIsInvisible(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo := f.repo
 	ctx := f.ctx
@@ -607,6 +614,7 @@ func TestListBindingsSoftDeleteIsInvisible(t *testing.T) {
 // 为什么只能在真库证：这个标志是一条 SQL 表达式
 // （`p.id IS NULL OR COALESCE(p.delete_marker,0) <> 0`），fake 里没有 SQL。
 func TestProjectionExposesSoftDeletedFlag(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo, ctx := f.repo, f.ctx
 	alt := &mechops.SparePart{PartCode: "SP-0008", Name: "备用电源", Unit: "个", Enabled: true}

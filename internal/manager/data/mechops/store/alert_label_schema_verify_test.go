@@ -58,6 +58,7 @@ func labelColumns(t *testing.T, db *gorm.DB, table string) map[string]labelColum
 // TestAlertLabelTableIsRegisteredAndBuilt 覆盖 ①②：表数双向比对
 // （mechopsTableCount 张）。
 func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
+	t.Parallel()
 	// ① 模型列表里必须有它，且总数是 mechopsTableCount（它是第 27 张）。
 	declared := make([]string, 0, len(allModels()))
 	for _, m := range allModels() {
@@ -106,6 +107,7 @@ func TestAlertLabelTableIsRegisteredAndBuilt(t *testing.T) {
 
 // TestAlertLabelSchemaShape 覆盖 ②③④⑤：列、可空性、唯一键、时间索引、无软删。
 func TestAlertLabelSchemaShape(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -204,6 +206,7 @@ func TestAlertLabelSchemaShape(t *testing.T) {
 
 // TestAlertLabelMigrateTwiceIsIdempotent 覆盖 ⑥。
 func TestAlertLabelMigrateTwiceIsIdempotent(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, true); err != nil {
 		t.Fatalf("first migrate: %v", err)
@@ -255,6 +258,7 @@ func sortedKeysOf(m map[string]labelColumnInfo) []string {
 // allModels() 里漏掉一个条目时，上面那些 schema 断言会以"表不存在"的形式红，
 // 但错误信息指向的是 migrate 而不是清单。这条把定位缩短一格。
 func TestAlertLabelModelIsInAllModels(t *testing.T) {
+	t.Parallel()
 	for _, m := range allModels() {
 		if _, ok := m.(*mechops.AlertLabel); ok {
 			return

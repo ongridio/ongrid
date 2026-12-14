@@ -70,6 +70,7 @@ func availabilityOfSection(t *testing.T, repo *Repo, from, to time.Time) mechops
 //
 // 手工算：可用率 = up / (up + down) = 1 / (1 + 1) = 50.00%
 func TestAvailabilityHandRecomputedWithRetiredDownAndNormal(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -131,6 +132,7 @@ func deletedOrMissing(ctx context.Context, t *testing.T, repo *Repo) []uint64 {
 //
 // 手工算：只有 CAM-NORMAL 的 1 次 online 进分子，分母 1 → 100%。
 func TestAvailabilityMaintenanceStaysOutOfDenominator(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -167,6 +169,7 @@ func TestAvailabilityMaintenanceStaysOutOfDenominator(t *testing.T) {
 // 它应进分母且分子不计 → 可用率 = 1 / 2 = 50%。当前实现把它从分子分母同时剔除
 // → 100%。
 func TestAvailabilityUnknownIsCountedAsUnavailable(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -199,6 +202,7 @@ func TestAvailabilityUnknownIsCountedAsUnavailable(t *testing.T) {
 // 三个点；把它从"记录缺陷"改成"验证修复"，缺陷若回归就会红而不是只在日志里
 // 说一句。
 func TestAvailabilityBucketsByDay(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

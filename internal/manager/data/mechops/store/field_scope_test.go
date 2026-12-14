@@ -43,6 +43,7 @@ func seedOrderFor(t *testing.T, repo *Repo, no string, assignee uint64, resource
 // T-51 起判据叫 fieldDoms()（"哪些中心是 F"），单中心纯 F 的形态不变 ——
 // 本用例守的就是"形态没变"这一半。
 func TestFieldScopeSeesOwnOrders(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -79,6 +80,7 @@ func TestFieldScopeSeesOwnOrders(t *testing.T) {
 
 // 验收 3：F 只看到"工单里的设备 + 自己扫过的设备"。
 func TestFieldSeesOnlyWorkOrderAndScannedDevices(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -145,6 +147,7 @@ func TestFieldSeesOnlyWorkOrderAndScannedDevices(t *testing.T) {
 
 // 验收 4 的存储侧对照：非 F 角色（不带谓词）看到的还是全部。
 func TestNonFieldSeesEverything(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

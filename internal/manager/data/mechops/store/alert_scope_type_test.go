@@ -70,6 +70,7 @@ func countIncidentsWhere(t *testing.T, db *gorm.DB, where string, args ...any) i
 // key，调 ResolveByDedupeKey(症状 key) → **进程每重启一次，全场 open 症状被静默
 // 置 resolved**。日志里只有一条 resolved 事件，两周内几乎发现不了。
 func TestActiveIncidentsByPrefixSkipsSymptoms(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -103,6 +104,7 @@ func TestActiveIncidentsByPrefixSkipsSymptoms(t *testing.T) {
 // 覆写 labels_json** → 症状的 resource_id / symptom_* 键消失 → 下一拍 Pass A 又
 // 覆写回来 → 每拍一次 UPDATE 抖动，event_count 语义漂移。
 func TestListUnackedIncidentsSkipsSymptoms(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -135,6 +137,7 @@ func TestListUnackedIncidentsSkipsSymptoms(t *testing.T) {
 // （PRD 量级 300 症状/日，在所有规则里排第一），噪声预算白算一份。噪声治理的对象
 // 是**原始告警**，不是聚合结果。
 func TestNoiseRowsSkipsSymptoms(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -179,6 +182,7 @@ func TestNoiseRowsSkipsSymptoms(t *testing.T) {
 // "症状行不在结果里"，这条再证一步"去掉过滤它就在"。两条合起来才排除了"夹具没
 // 造对导致的假绿"。
 func TestScanShadowSkipsSymptoms(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -211,6 +215,7 @@ func TestScanShadowSkipsSymptoms(t *testing.T) {
 // 症状行必须仍然能被 GetIncident 打开、被增量投影捞到。否则症状"建了等于没建"
 // （详情 403、/alerts 的 INNER JOIN 直接看不到它）。
 func TestSymptomRowsStayVisibleToDetailAndProjection(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()

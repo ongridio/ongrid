@@ -52,6 +52,7 @@ func quietLogger() *slog.Logger {
 // field from the INSERT unless the store forces it, so `Enabled: false` used to
 // land as 1. One row per affected model.
 func TestCreateHonorsEnabledFalse(t *testing.T) {
+	t.Parallel()
 	db := enabledZeroDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -148,6 +149,7 @@ func TestCreateHonorsEnabledFalse(t *testing.T) {
 // TestUpdateHonorsEnabledFalse covers the UPDATE half: a struct-based Updates
 // only writes a zero-valued column when it is explicitly Selected.
 func TestUpdateHonorsEnabledFalse(t *testing.T) {
+	t.Parallel()
 	db := enabledZeroDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -196,6 +198,7 @@ func TestUpdateHonorsEnabledFalse(t *testing.T) {
 // mechops mirror of an alert rule MUST be enabled=false on both the insert and
 // the conflict path, otherwise the alert ticker double-evaluates it (F-01).
 func TestUpsertMirrorRuleStaysDisabled(t *testing.T) {
+	t.Parallel()
 	db := enabledZeroDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -237,6 +240,7 @@ func TestUpsertMirrorRuleStaysDisabled(t *testing.T) {
 // TestCreateResourceDuplicateIsConflict covers D-1: a UNIQUE violation on
 // resource_code must surface as errs.ErrConflict (→ 409), not a 500.
 func TestCreateResourceDuplicateIsConflict(t *testing.T) {
+	t.Parallel()
 	db := enabledZeroDB(t)
 	repo := New(db)
 	ctx := context.Background()

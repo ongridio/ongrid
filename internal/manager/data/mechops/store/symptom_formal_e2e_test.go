@@ -100,6 +100,7 @@ func (f *formalFixture) symptomIDs(t *testing.T) []uint64 {
 
 // TestFormalEndToEndSixToOne 是验收 ① + ④ 的贯通断言。
 func TestFormalEndToEndSixToOne(t *testing.T) {
+	t.Parallel()
 	f := newFormalFixture(t)
 
 	// ---- Pass A：6 条 → 1 条 ----
@@ -187,6 +188,7 @@ func TestFormalEndToEndSixToOne(t *testing.T) {
 
 // TestFormalEndToEndResolveAndReopen 走完"全部恢复 → resolved → 再坏 → reopen"。
 func TestFormalEndToEndResolveAndReopen(t *testing.T) {
+	t.Parallel()
 	f := newFormalFixture(t)
 	if _, err := f.svc.AggregateSymptomsOnce(f.ctx, f.at.Add(time.Minute)); err != nil {
 		t.Fatalf("Pass A: %v", err)
@@ -256,6 +258,7 @@ func TestFormalEndToEndResolveAndReopen(t *testing.T) {
 // TestFormalEndToEndSwitchOffStaysEmpty：开关关掉时 Pass A 一条都不建，但报表
 // 仍然能出（formal.symptoms=0、ratio=null）—— 空报表不等于"接口不可用"。
 func TestFormalEndToEndSwitchOffStaysEmpty(t *testing.T) {
+	t.Parallel()
 	f := newFormalFixture(t)
 	svc := biz.New(biz.Options{Symptoms: f.repo}) // SymptomWrite 默认 false
 	res, err := svc.AggregateSymptomsOnce(f.ctx, f.at.Add(time.Minute))

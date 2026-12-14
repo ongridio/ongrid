@@ -21,6 +21,7 @@ import (
 )
 
 func TestMergeRunResultsIsCompareAndSwap(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 	plan := newTestPlan("TUN-A-DAILY")

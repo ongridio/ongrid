@@ -135,6 +135,7 @@ func idsOf(rows []*biz.IncidentRow) []uint64 {
 }
 
 func TestVerifyIncidentResourceIDPredicateHasNoSideEffect(t *testing.T) {
+	t.Parallel()
 	db := newResourceFilterDB(t)
 	repo, a, b := seedResourceFilter(t, db)
 	ctx := context.Background()
@@ -214,6 +215,7 @@ func TestVerifyIncidentResourceIDPredicateHasNoSideEffect(t *testing.T) {
 // "一份 SQL 两个消费者"是结构事实（store 只实现了这一处，两处调用点都走
 // AlertRepo 接口），这里量的是它**算出来的集合**与根因视图、影响面看到的一致。
 func TestVerifyActiveIncidentsByResourcesSinglePredicateSet(t *testing.T) {
+	t.Parallel()
 	db := newResourceFilterDB(t)
 	repo, a, _ := seedResourceFilter(t, db)
 	ctx := context.Background()

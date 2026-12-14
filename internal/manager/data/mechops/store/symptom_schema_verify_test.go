@@ -89,6 +89,7 @@ func verifyMechopsTableNames(t *testing.T, db *gorm.DB) []string {
 // 让下一个人以为它还在守旧的不变量。
 // 断言的**语义**没变：模型列表 == 真实建表，双向比对。
 func TestVerifyTableCountMatchesModels(t *testing.T) {
+	t.Parallel()
 	// ① 模型列表：T-34 之后是 30（第 27 张 alert_labels，第 28 张 technicians，
 	//    第 29/30 张巡检 plans/runs）。
 	if got := len(allModels()); got != mechopsTableCount {
@@ -276,6 +277,7 @@ func verifySnapshotScopes(t *testing.T, db *gorm.DB) map[uint64]string {
 // 用**真实 store + 真实 biz 用例**跑一次完整报表：这是"影子不落症状行"最贴近
 // 生产的形状 —— fake 报表永远证明不了 SQL 没写库。
 func TestVerifyShadowRunDoesNotTouchIncidents(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()

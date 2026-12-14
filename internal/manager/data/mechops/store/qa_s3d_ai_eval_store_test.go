@@ -47,6 +47,7 @@ func qaS3DRepo(t *testing.T) *Repo {
 // ---------------------------------------------------------------------------
 
 func TestQAS3DTableCountIs41(t *testing.T) {
+	t.Parallel()
 	if got := TableCount(); got != 41 {
 		t.Fatalf("TableCount() = %d，want 41（T-46 的 40/41 两张）", got)
 	}
@@ -75,6 +76,7 @@ func TestQAS3DTableCountIs41(t *testing.T) {
 }
 
 func TestQAS3DAnomalyTablesHaveNoDeleteMarker(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	for _, table := range []string{"mechops_anomaly_models", "mechops_anomaly_results"} {
 		type colRow struct {
@@ -101,6 +103,7 @@ func TestQAS3DAnomalyTablesHaveNoDeleteMarker(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestQAS3DSeedsAreShadowOnly(t *testing.T) {
+	t.Parallel()
 	r := qaS3DRepo(t)
 	models, err := r.ListAnomalyModels(context.Background(), "")
 	if err != nil {
@@ -165,6 +168,7 @@ func TestQAS3DSeedsAreShadowOnly(t *testing.T) {
 // 做法：把 stage_entered_at 改成 30 天前、enabled=false、params_json 改成运维
 // 手改的值 → 再跑一次 Migrate（等价于重启/重部署）→ 三列都必须**原样不动**。
 func TestQAS3DRemigrateNeverResetsShadowClock(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	r := New(db)
 	ctx := context.Background()
@@ -215,6 +219,7 @@ func TestQAS3DRemigrateNeverResetsShadowClock(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestQAS3DResultIsAppendOnlyAndNeverOverwritten(t *testing.T) {
+	t.Parallel()
 	r := qaS3DRepo(t)
 	ctx := context.Background()
 	models, err := r.ListAnomalyModels(ctx, mechops.AnomalyKindMerge)
@@ -292,6 +297,7 @@ func TestQAS3DResultIsAppendOnlyAndNeverOverwritten(t *testing.T) {
 //	symptom.go   COALESCE(i.scope_type 只出现一次（在 applyDeviceIncidentScope 里），
 //	             ScanShadow 也调它
 func TestQAS3DSinglePredicateDefinition(t *testing.T) {
+	t.Parallel()
 	read := func(name string) string {
 		t.Helper()
 		b, err := os.ReadFile(name)
@@ -351,6 +357,7 @@ func qaS3DStripComments(src string) string {
 
 // TestQAS3DSymptomRowsNeverEnterMergeInput 是行为级守卫（配上面那条源码守卫）。
 func TestQAS3DSymptomRowsNeverEnterMergeInput(t *testing.T) {
+	t.Parallel()
 	r := qaS3DRepo(t)
 	db := r.db
 	ctx := context.Background()
@@ -404,6 +411,7 @@ func TestQAS3DSymptomRowsNeverEnterMergeInput(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestQAS3DProductDBNeverHasGoldenSet(t *testing.T) {
+	t.Parallel()
 	r := qaS3DRepo(t)
 	ctx := context.Background()
 	for _, kind := range mechops.AllAnomalyKinds() {
@@ -484,6 +492,7 @@ func TestQAS3DProductDBNeverHasGoldenSet(t *testing.T) {
 //	*Repo（实现）       只查 *Anomaly* 方法 —— 它同时是全域仓库，别的域本来就有
 //	                   Delete*（工单、备件…），按名字过滤才不会误报
 func TestQAS3DNoAnomalyUpdateOrDeleteMethod(t *testing.T) {
+	t.Parallel()
 	check := func(name string, rt reflect.Type, onlyAnomaly bool) {
 		t.Helper()
 		hits := 0
@@ -510,6 +519,7 @@ func TestQAS3DNoAnomalyUpdateOrDeleteMethod(t *testing.T) {
 
 // TestQAS3DListAnomalyResultsKindFilterJoinsModels 守 kind 过滤走 models 表。
 func TestQAS3DListAnomalyResultsKindFilterJoinsModels(t *testing.T) {
+	t.Parallel()
 	r := qaS3DRepo(t)
 	ctx := context.Background()
 	models, err := r.ListAnomalyModels(ctx, "")
@@ -556,6 +566,7 @@ func TestQAS3DListAnomalyResultsKindFilterJoinsModels(t *testing.T) {
 
 // TestQAS3DCountAnomalyResultDaysSpan 守 days 与首尾日的口径（COUNT/MIN/MAX）。
 func TestQAS3DCountAnomalyResultDaysSpan(t *testing.T) {
+	t.Parallel()
 	r := qaS3DRepo(t)
 	ctx := context.Background()
 	models, err := r.ListAnomalyModels(ctx, mechops.AnomalyKindMerge)

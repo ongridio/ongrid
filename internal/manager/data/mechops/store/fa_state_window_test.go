@@ -18,6 +18,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestListFAStateHistoryWindowIncludesLeadingRow(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -59,6 +60,7 @@ func TestListFAStateHistoryWindowIncludesLeadingRow(t *testing.T) {
 // 没有任何流水的功能体（刚建模、还没跑过评估）：返回空切片，不是错误。
 // 上层据此算出的 SA 是 0%（整窗 unknown），这是有意的保守值。
 func TestListFAStateHistoryWindowEmptyIsNotAnError(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

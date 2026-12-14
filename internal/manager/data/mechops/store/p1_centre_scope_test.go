@@ -193,6 +193,7 @@ func seedP1Fixture(t *testing.T) *p1Fixture {
 
 // ① 未归属（dom=''）对任何人不可见 —— 含超管。
 func TestP1UnassignedLocationInvisibleToEveryone(t *testing.T) {
+	t.Parallel()
 	f := seedP1Fixture(t)
 	for _, tc := range []struct {
 		name string
@@ -228,6 +229,7 @@ func TestP1UnassignedLocationInvisibleToEveryone(t *testing.T) {
 
 // ② 跨中心 → 200 空集：六条备件读路径逐条覆盖。
 func TestP1SpareReadsAreCentreScoped(t *testing.T) {
+	t.Parallel()
 	f := seedP1Fixture(t)
 	// 该调用者（viewer 角色、只授 dom-b）应当只看到 B 中心的数据。
 	scB := biz.Scope{UserID: 8, Role: biz.RoleViewer, Domains: []string{"dom-b"}}
@@ -336,6 +338,7 @@ func TestP1SpareReadsAreCentreScoped(t *testing.T) {
 
 // ③ 备件主数据的派生口径：没有水位的件对受限调用者不可见，对超管仍可见。
 func TestP1SparePartsUnstockedVisibleToSuperuserOnly(t *testing.T) {
+	t.Parallel()
 	f := seedP1Fixture(t)
 	super, superTotal, err := f.repo.ListParts(f.ctx, biz.SparePartQueryFor(p1Super(), biz.SparePartFilter{Page: biz.Page{Page: 1, PageSize: 50}}))
 	if err != nil {
@@ -372,6 +375,7 @@ func TestP1SparePartsUnstockedVisibleToSuperuserOnly(t *testing.T) {
 
 // ④ 盘点单的中心按"明细行所在库位的 dom"派生：未归属库位上的单谁都不给。
 func TestP1StocktakeCentreIsDerivedFromItsItems(t *testing.T) {
+	t.Parallel()
 	f := seedP1Fixture(t)
 
 	rows, total, err := f.repo.ListStocktakes(f.ctx, biz.StocktakeQueryFor(p1ScopeA(), biz.StocktakeFilter{Page: biz.Page{Page: 1, PageSize: 50}}))
@@ -385,6 +389,7 @@ func TestP1StocktakeCentreIsDerivedFromItsItems(t *testing.T) {
 
 // ⑤ 巡检计划 / run 的中心：run 经 plan_id 继承，未归属计划谁都不给。
 func TestP1InspectionPlansAndRunsAreCentreScoped(t *testing.T) {
+	t.Parallel()
 	f := seedP1Fixture(t)
 
 	plans, err := f.repo.ListPlans(f.ctx, biz.InspectionPlanQueryFor(p1ScopeA(), biz.InspectionPlanFilter{}))
@@ -429,6 +434,7 @@ func TestP1InspectionPlansAndRunsAreCentreScoped(t *testing.T) {
 
 // ⑥ 零中心的非超管：所有 P1 读路径都匹配不到（fail-closed），不能退化成"不过滤"。
 func TestP1ZeroCentreCallerSeesNothing(t *testing.T) {
+	t.Parallel()
 	f := seedP1Fixture(t)
 	zero := biz.Scope{UserID: 5, Role: biz.RoleViewer}
 

@@ -30,6 +30,7 @@ func seedFAWithID(t *testing.T, repo *Repo, code string, id uint64) *mechops.Fun
 }
 
 func TestAppendAndListFAStateHistory(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -62,6 +63,7 @@ func TestAppendAndListFAStateHistory(t *testing.T) {
 }
 
 func TestPruneFAStateHistoryIsBatchedAndKeepsRecent(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -107,6 +109,7 @@ func TestPruneFAStateHistoryIsBatchedAndKeepsRecent(t *testing.T) {
 }
 
 func TestLoadLiveStateJoinsMemberStatusAndObservation(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -167,6 +170,7 @@ func TestLoadLiveStateJoinsMemberStatusAndObservation(t *testing.T) {
 // 没有 status_current 行的成员：State 空、ObservedAt 零值 —— 这正是"从未采到"，
 // 由评估层按 unknown 处理，store 不替它编一个默认状态。
 func TestLoadLiveStateWithoutCurrentRowIsEmptyNotNormal(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

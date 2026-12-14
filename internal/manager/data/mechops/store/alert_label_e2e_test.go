@@ -108,6 +108,7 @@ func (f *labelE2EFixture) window() biz.LabelRateQuery {
 
 // TestE2ELabelGateClosesTheLoop 是 FR-305 四条验收的一条链。
 func TestE2ELabelGateClosesTheLoop(t *testing.T) {
+	t.Parallel()
 	f := newLabelE2EFixture(t)
 	ctx := context.Background()
 
@@ -232,6 +233,7 @@ func TestE2ELabelGateClosesTheLoop(t *testing.T) {
 
 // TestE2ELabelIsRewritableOnce ②"一 incident 一条"：改标注是覆写，不是新增。
 func TestE2ELabelIsRewritableOnce(t *testing.T) {
+	t.Parallel()
 	f := newLabelE2EFixture(t)
 	ctx := context.Background()
 
@@ -270,6 +272,7 @@ func TestE2ELabelIsRewritableOnce(t *testing.T) {
 // TestE2ELabelGateExemptsOrderWithoutIncident 是门禁定义域边界那条：
 // 造一条**现场报修**形状的单（不设 IncidentID），确认它能关掉。
 func TestE2ELabelGateExemptsOrderWithoutIncident(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()

@@ -18,6 +18,7 @@ import (
 // the SRS scenario that happens to equal the cap, so this test deliberately
 // over-fills.
 func TestPruneHistoryHonoursLimit(t *testing.T) {
+	t.Parallel()
 	db := enabledZeroDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -98,6 +99,7 @@ func TestPruneHistoryHonoursLimit(t *testing.T) {
 // TestPruneHistoryRejectsNonPositiveLimit pins the safety valve: a zero or
 // negative limit must not degenerate into "delete everything".
 func TestPruneHistoryRejectsNonPositiveLimit(t *testing.T) {
+	t.Parallel()
 	db := enabledZeroDB(t)
 	repo := New(db)
 	ctx := context.Background()

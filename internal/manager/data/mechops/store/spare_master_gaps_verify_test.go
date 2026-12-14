@@ -43,6 +43,7 @@ import (
 // "重复"—— 于是"撤销错了想改回来"这条业务永久走不通，且没人能从报错里看出
 // 原因。
 func TestVerifySubstituteRecreateAfterSoftDelete(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo, ctx := f.repo, f.ctx
 	alt := &mechops.SparePart{PartCode: "SP-0100", Name: "通用摄像机电源", Unit: "个", Enabled: true}
@@ -117,6 +118,7 @@ func TestVerifySubstituteRecreateAfterSoftDelete(t *testing.T) {
 // 时最常撞的那一条。冲突必须由 uk_part_code 兜住并映射成 ErrConflict（而不是
 // 500 mechops.internal）。
 func TestVerifyUpdatePartCodeConflict(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t) // 已有 SP-0007
 	repo, ctx := f.repo, f.ctx
 	other := &mechops.SparePart{PartCode: "SP-0101", Name: "备用电源", Unit: "个", Enabled: true}
@@ -159,6 +161,7 @@ func TestVerifyUpdatePartCodeConflict(t *testing.T) {
 //
 // 这条只能读库里的列来证：结构体上的 Enabled 在两种实现下都可能是 false。
 func TestVerifyUpdatePartEnabledFalsePersists(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo, ctx := f.repo, f.ctx
 
@@ -193,6 +196,7 @@ func TestVerifyUpdatePartEnabledFalsePersists(t *testing.T) {
 // `not null default true`。这条是为了**滚动发布**：旧进程不认识这一列，INSERT
 // 时省略它 → 必须落成"启用"，否则升级窗口里新建的备件会全部变成停用。
 func TestVerifySparePartsEnabledColumnDDL(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -270,6 +274,7 @@ func TestVerifySparePartsEnabledColumnDDL(t *testing.T) {
 // §3.2）只查 location.enabled，**不查 part.enabled / discontinued_at**。所以
 // T-37 落地时这里必须保持读得到，否则"停用件仍可领用"会以 404 的形式失效。
 func TestVerifyRetiredPartsRemainReadable(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	repo, ctx := f.repo, f.ctx
 	if err := f.db.Create(&mechops.SpareStockLevel{
@@ -350,6 +355,7 @@ func TestVerifyRetiredPartsRemainReadable(t *testing.T) {
 // 门禁是"模型清单与真实 schema 一一对应"。这里把那一半独立出来，顺便断言
 // 常量没有与清单脱钩（T-36 之前常量被抄在 11 处，脱钩过一次）。
 func TestVerifyTableCountThreeWayConsistent(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

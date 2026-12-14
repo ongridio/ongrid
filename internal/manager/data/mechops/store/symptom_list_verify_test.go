@@ -154,6 +154,7 @@ func vsHasID(rows []biz.SymptomListRow, id uint64) bool {
 //
 // 如果是 N+1，20 行会变成 ~21 条（列表 1 + 每条一次 COUNT），本用例必红。
 func TestVerifySymptomEvidenceCountIsConstantQueries(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
 	// 同一个 DB 里造两批（不同 FA、不同 id 段），避免"两次 newLedgerDB 同名共享库"
 	// 的坑（newIsolatedDB 以 t.Name() 命名 in-memory 库）。
@@ -233,6 +234,7 @@ func TestVerifySymptomEvidenceCountIsConstantQueries(t *testing.T) {
 //
 // 一旦实现把 open 写成字面量等值（`status = 'open'`），第 1 段就会丢掉 ack → 红。
 func TestVerifySymptomStatusOpenIncludesAcknowledged(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -267,6 +269,7 @@ func TestVerifySymptomStatusOpenIncludesAcknowledged(t *testing.T) {
 // TestVerifySymptomStatusDefaultIsOpen 覆盖"不传 status"的语义：走 biz 层，
 // 空串应被规范化成 open，于是返回 open + ack（不是只返回 open，也不是全返回）。
 func TestVerifySymptomStatusDefaultIsOpen(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.Local)
@@ -298,6 +301,7 @@ func TestVerifySymptomStatusDefaultIsOpen(t *testing.T) {
 // TestVerifySymptomFaIDFilterAndEmptyShape 段 1：按 fa_id 只回该 FA 的；
 // 段 2：空结果必须是 ([],0,nil)（非 nil 切片）。
 func TestVerifySymptomFaIDFilterAndEmptyShape(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -329,6 +333,7 @@ func TestVerifySymptomFaIDFilterAndEmptyShape(t *testing.T) {
 // TestVerifySymptomListExcludesEvidenceParentRows 造一条症状 + 两条指回它的
 // 证据行（scope_type='resource'，parent_id 非 NULL）。证据行不得出现。
 func TestVerifySymptomListExcludesEvidenceParentRows(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -356,6 +361,7 @@ func TestVerifySymptomListExcludesEvidenceParentRows(t *testing.T) {
 // 所以哪怕是这种矛盾行也必须被挡在症状列表外 —— 本用例把这条兜底钉死，防止
 // 未来有人删掉那行 parent_id 谓词。
 func TestVerifySymptomListExcludesFaScopeEvidence(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -381,6 +387,7 @@ func TestVerifySymptomListExcludesFaScopeEvidence(t *testing.T) {
 //   - 查询 Domains=["dom:1"] → 1（域内可见）
 //   - biz 层非超级用户 + 空域 → 传下 [""]，store 一条都不返回（fail-closed）
 func TestVerifySymptomDomainFailClosed(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)

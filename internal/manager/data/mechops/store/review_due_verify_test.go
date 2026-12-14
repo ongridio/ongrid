@@ -87,6 +87,7 @@ func vfyRawDue(t *testing.T, db *gorm.DB, id uint64) string {
 // ---------------------------------------------------------------------------
 
 func TestVerifyBackfillLegacyClosedOrders(t *testing.T) {
+	t.Parallel()
 	db := vfyDB(t)
 	repo := New(db)
 	now := vfyTrunc(time.Now())
@@ -195,6 +196,7 @@ func TestVerifyBackfillLegacyClosedOrders(t *testing.T) {
 // 与上一条的区别：这里全程只用 seed=false，并且断言回填**在迁移里**而不是
 // 在播种里 —— 只要有人把这一行挪进 `if !seed` 之后，本用例立刻红。
 func TestVerifyBackfillRunsWhenSeedDisabled(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -214,6 +216,7 @@ func TestVerifyBackfillRunsWhenSeedDisabled(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyReviewStateBucketsPartition(t *testing.T) {
+	t.Parallel()
 	db := vfyDB(t)
 	repo := New(db)
 	now := vfyTrunc(time.Now())
@@ -329,6 +332,7 @@ func TestVerifyReviewStateBucketsPartition(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyModelCountStillTwentyEight(t *testing.T) {
+	t.Parallel()
 	// 数字一律取 mechopsTableCount，不再抄一份：T-36 之前这条断言里的 28/30
 	// 是手写维护的，每加一张表都要回来改，而它守的不变量其实是"T-33 只加列
 	// 不建表"，与具体表数无关。

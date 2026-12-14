@@ -11,6 +11,7 @@ import (
 )
 
 func TestIncidentUpsertAndFailClosedDomainList(t *testing.T) {
+	t.Parallel()
 	db := testDB(t)
 	// The mechops domain never owns the alert_* tables: they are created by
 	// the alert module's own migrator. The test schema mirrors that split.

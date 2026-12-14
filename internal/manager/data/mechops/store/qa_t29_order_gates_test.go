@@ -250,6 +250,7 @@ func (q *qaStack) backdate(t *testing.T, id uint64, column string, at time.Time)
 //  4. 这次关单对 mechops_work_orders 只有**一条** UPDATE，事件链只多**一条**
 //     （证明 resolution 与状态流转同一次落库，没有"先存一次处置措施"的旁路）。
 func TestQAResolutionGateAndSingleUpdate(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	o := q.mustCreate(t, qaIncID, mechops.LevelP3)
@@ -313,6 +314,7 @@ func TestQAResolutionGateAndSingleUpdate(t *testing.T) {
 // TestQAOpenOrderOccupiesForever 是"创建后 24h 窗"错解的**唯一**必红用例：
 // 三天前创建、至今仍是 pending 的单必须继续占位。
 func TestQAOpenOrderOccupiesForever(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	first := q.mustCreate(t, qaIncID, mechops.LevelP3)
@@ -327,6 +329,7 @@ func TestQAOpenOrderOccupiesForever(t *testing.T) {
 
 // TestQAClosedCooldownWindow 量 closed 的两侧：23h 占位、25h 放行。
 func TestQAClosedCooldownWindow(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	first := q.mustCreate(t, qaIncID, mechops.LevelP3)
@@ -353,6 +356,7 @@ func TestQAClosedCooldownWindow(t *testing.T) {
 
 // TestQACancelledNeverOccupies：取消的单永不占位。
 func TestQACancelledNeverOccupies(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	first := q.mustCreate(t, qaIncID, mechops.LevelP3)
@@ -364,6 +368,7 @@ func TestQACancelledNeverOccupies(t *testing.T) {
 
 // TestQANoDedupeKeySkipsDedupe：fa_id 为 NULL 或 fault_family 为空串 → 不判重。
 func TestQANoDedupeKeySkipsDedupe(t *testing.T) {
+	t.Parallel()
 	t.Run("fa_id_null", func(t *testing.T) {
 		q := newQAStack(t)
 		const incID = uint64(62001)
@@ -395,6 +400,7 @@ func TestQANoDedupeKeySkipsDedupe(t *testing.T) {
 //   - 该判定在 **Go 侧**：store 包的非测试源码里不出现 system_suggestion，
 //     也就是没有把 props_json 匹配下推成 LIKE。
 func TestQASuggestionOrderDoesNotOccupy(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 
@@ -445,6 +451,7 @@ func TestQASuggestionOrderDoesNotOccupy(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestQAForceSemantics(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	first := q.mustCreate(t, qaIncID, mechops.LevelP3)
@@ -497,6 +504,7 @@ func TestQAForceSemantics(t *testing.T) {
 
 // TestQAGateOrderAndBlockers 三缺 → 缺标注 → 缺复盘 → 全满足，逐级推进。
 func TestQAGateOrderAndBlockers(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	o := q.mustCreate(t, qaIncID, mechops.LevelP1) // P1：三道门禁都会命中
@@ -566,6 +574,7 @@ func TestQAGateOrderAndBlockers(t *testing.T) {
 //  4. 症状单那条路径不受影响（= symptom.first_fired_at + "symptom"，见
 //     TestQASymptomOrderMapping）。
 func TestQAFaultStartedAtSource(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	const incID = uint64(63001)
 	firstFired := time.Now().Add(-5 * time.Hour).Truncate(time.Second)
@@ -631,6 +640,7 @@ func TestQAFaultStartedAtSource(t *testing.T) {
 // incident_id = 症状行 id、fa_id/fault_family 继承、fault_started_at = first_fired_at、
 // props.fault_started_source = symptom、resource_ids_json 锚点置首、status = pending。
 func TestQASymptomOrderMapping(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	anchor := qaResID
 	firstFired := time.Now().Add(-36 * time.Hour).Truncate(time.Second)
@@ -685,6 +695,7 @@ func TestQASymptomOrderMapping(t *testing.T) {
 
 // TestQASymptomOrderRespectsGates：转单受 24h 判重约束，且**不豁免**标注门禁。
 func TestQASymptomOrderRespectsGates(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedSymptom(t, qaSymID, biz.SymptomStatusOpen, time.Now().Add(-2*time.Hour), qaResID, []uint64{qaResID})
 
@@ -719,6 +730,7 @@ func TestQASymptomOrderRespectsGates(t *testing.T) {
 
 // TestQASymptomResolvedRejected：resolved 症状拒绝转单（Q-4）。
 func TestQASymptomResolvedRejected(t *testing.T) {
+	t.Parallel()
 	q := newQAStack(t)
 	q.seedSymptom(t, qaSymID, biz.SymptomStatusResolved, time.Now().Add(-2*time.Hour), qaResID, []uint64{qaResID})
 

@@ -92,6 +92,7 @@ func seedFaMember(t *testing.T, db *gorm.DB, faID, resourceID uint64, enabled bo
 
 // TestUpsertIncidentsWritesFaColumns 覆盖 ①②⑤⑥。
 func TestUpsertIncidentsWritesFaColumns(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	seedFaMember(t, db, 12, 3101, true)
@@ -161,6 +162,7 @@ func TestUpsertIncidentsWritesFaColumns(t *testing.T) {
 // TestUpsertIncidentsHealsFaIDBackToNull 覆盖 ③：设备被移出 FA 之后，下一拍
 // 必须把 fa_id 写回 NULL，否则报表会永远把它算进那个 FA 的收敛比。
 func TestUpsertIncidentsHealsFaIDBackToNull(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	seedFaMember(t, db, 12, 3101, true)
@@ -203,6 +205,7 @@ func TestUpsertIncidentsHealsFaIDBackToNull(t *testing.T) {
 // 不写（保留旧值），告警本身照常更新 —— 一次 fa_members 抖动不该让一批真告警
 // 消失，也不该把好数据洗成 NULL。
 func TestUpsertIncidentsKeepsColumnsWhenLookupFailed(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	seedFaMember(t, db, 12, 3101, true)
@@ -248,6 +251,7 @@ func TestUpsertIncidentsKeepsColumnsWhenLookupFailed(t *testing.T) {
 // TestFaIDsOfResourcesSemantics 覆盖反查口径：多归属取 MIN、停用/软删的 FA 与
 // 成员不产生归属、缺 key = 无归属。
 func TestFaIDsOfResourcesSemantics(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -291,6 +295,7 @@ func TestFaIDsOfResourcesSemantics(t *testing.T) {
 // FaIDsOfResources 算出的 map 去驱动 UpsertIncidents，断言两列同时正确。
 // 单测各自都绿但口径不一致（比如 JOIN 条件写错）时，只有这条会红。
 func TestE2EFaAttributionToIncidentColumns(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()

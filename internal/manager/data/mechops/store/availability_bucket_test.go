@@ -51,6 +51,7 @@ func bucketsOf(points []mechops.AvailabilityPoint) []string {
 
 // 2026-12-01 是周二，所以 12-02 属于 11-30（周一）那一周，12-09 属于 12-07 那一周。
 func TestAvailabilityBucketByWeek(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -77,6 +78,7 @@ func TestAvailabilityBucketByWeek(t *testing.T) {
 }
 
 func TestAvailabilityBucketByMonth(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -110,6 +112,7 @@ func TestAvailabilityBucketByMonth(t *testing.T) {
 // 这条同时说明前端为什么必须按 bucket 字段对齐 x 轴，而不是按数组下标 ——
 // 数组里没有"第 2 天"这个位置。
 func TestAvailabilityDoesNotFabricateEmptyBuckets(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -141,6 +144,7 @@ func TestAvailabilityDoesNotFabricateEmptyBuckets(t *testing.T) {
 // 若分桶 SQL 写错（比如漏了某个条件），最典型的症状是样本被漏掉：某个桶少一行、
 // 或者总数对不上，此时桶内 pct 会不一样。
 func TestAvailabilityBucketsAgreeWithWholeWindow(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -190,6 +194,7 @@ func TestAvailabilityBucketsAgreeWithWholeWindow(t *testing.T) {
 
 // 分桶与分组是两个正交维度：2 个 section × 2 天 = 4 行，且按 (bucket, key) 排。
 func TestAvailabilityBucketAndGroupAreOrthogonal(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

@@ -66,6 +66,7 @@ func mergedRun(t *testing.T, repo *Repo, planID uint64) *mechops.InspectionRun {
 // TestMergeThreeBatchesTrajectoryFromDB 是缺口一 + 缺口二：
 // 三批提交，每一批都**读库**断言 state / finished_at / results_json。
 func TestMergeThreeBatchesTrajectoryFromDB(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 	plan := twoRequiredPlan(t, repo)
@@ -183,6 +184,7 @@ func TestMergeThreeBatchesTrajectoryFromDB(t *testing.T) {
 // 而根本没有人并发）。SQLite 数的是匹配行，所以本机看不到 —— 这正是必须留一条
 // 断言把"重复提交 skipped 不许 409"钉在用例层的原因。
 func TestMergeReapplyingIdenticalSkippedIsNotAConflict(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 	plan := twoRequiredPlan(t, repo)
@@ -214,6 +216,7 @@ func TestMergeReapplyingIdenticalSkippedIsNotAConflict(t *testing.T) {
 // GET /h5/inspection/tasks（用例层）—— 今日边界、只含启用的计划、
 // plans_version 由服务端算且等于 max(updated_at)。
 func TestListH5InspectionTasksRealDayBoundary(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 	svc := biz.New(biz.Options{Inspections: repo})

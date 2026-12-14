@@ -66,6 +66,7 @@ func seedOrder(t *testing.T, r *Repo, o *mechops.WorkOrder) *mechops.WorkOrder {
 // ---------------------------------------------------------------------------
 
 func TestUpdateOrderCostSnapshotIsWriteOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := newCostRepo(t)
 	o := seedOrder(t, r, &mechops.WorkOrder{Title: "K12 照明失联", Dom: "dom-a", SectionCode: "SEC-1"})
@@ -128,6 +129,7 @@ func TestUpdateOrderCostSnapshotIsWriteOnce(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCostColumnsDistinguishNullFromZero(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := newCostRepo(t)
 	// A：明确"没花备件的钱"。B：还没人填。
@@ -164,6 +166,7 @@ func TestCostColumnsDistinguishNullFromZero(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestListOrdersForSLAScanGates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := newCostRepo(t)
 	now := time.Now()
@@ -220,6 +223,7 @@ func TestListOrdersForSLAScanGates(t *testing.T) {
 // TestUpdateOrderEscalationStampIsWriteOnce 钉住 UpdateOrder 里那条
 // `WHERE sla_escalated_at IS NULL` 的语句。
 func TestUpdateOrderEscalationStampIsWriteOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := newCostRepo(t)
 	o := seedOrder(t, r, &mechops.WorkOrder{Title: "P1 挂夜", Dom: "dom-a"})
@@ -267,6 +271,7 @@ func TestUpdateOrderEscalationStampIsWriteOnce(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCostSummaryAggregatesInSQL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := newCostRepo(t)
 	closedAt := time.Now().Add(-24 * time.Hour)
@@ -357,6 +362,7 @@ func TestCostSummaryAggregatesInSQL(t *testing.T) {
 // 场景复刻：写入成本之后，用一个"成本列为空"的旧快照走一次 UpdateOrder
 // （并发的状态流转就是这样拿到旧值的），成本必须还在。
 func TestUpdateOrderDoesNotClobberCost(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := newCostRepo(t)
 	o := seedOrder(t, r, &mechops.WorkOrder{Title: "并发流转 vs 成本补录", Dom: "dom-a"})

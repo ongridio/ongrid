@@ -106,6 +106,7 @@ func (f *dedupeE2EFixture) createOrder(t *testing.T, bypass biz.DedupeBypass) (*
 
 // TestE2EDedupeCooldownLoop 是判重冷却的真库闭环。
 func TestE2EDedupeCooldownLoop(t *testing.T) {
+	t.Parallel()
 	f := newDedupeE2EFixture(t)
 	ctx := context.Background()
 
@@ -177,6 +178,7 @@ func TestE2EDedupeCooldownLoop(t *testing.T) {
 
 // force 在真库上放行，并且创建事件的 payload 带 duplicate_of。
 func TestE2EDedupeForceLeavesTrail(t *testing.T) {
+	t.Parallel()
 	f := newDedupeE2EFixture(t)
 	ctx := context.Background()
 
@@ -207,6 +209,7 @@ func TestE2EDedupeForceLeavesTrail(t *testing.T) {
 
 // 取消的单不占位（真库上跑一遍 SQL 谓词里的 status <> cancelled）。
 func TestE2ECancelledOrderDoesNotBlock(t *testing.T) {
+	t.Parallel()
 	f := newDedupeE2EFixture(t)
 	ctx := context.Background()
 

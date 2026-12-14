@@ -44,6 +44,7 @@ func seedResource(t *testing.T, repo *Repo, code, dom, lifecycle string) *mechop
 // TestFAMemberUniquenessIsADatabaseInvariant covers FR-104's "同一 FA 内
 // resource_id 不重复": the use case pre-checks it, uk_fa_member guarantees it.
 func TestFAMemberUniquenessIsADatabaseInvariant(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -70,6 +71,7 @@ func TestFAMemberUniquenessIsADatabaseInvariant(t *testing.T) {
 // TestDeleteFACascadesMembers makes sure a deleted FA leaves no orphan member
 // rows behind (they would keep a resource "member of" something unreachable).
 func TestDeleteFACascadesMembers(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -103,6 +105,7 @@ func TestDeleteFACascadesMembers(t *testing.T) {
 // TestCountChildFAs covers the delete guard: a FA that still holds child FAs
 // must be reported, so the use case can refuse with 409.
 func TestCountChildFAs(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -132,6 +135,7 @@ func TestCountChildFAs(t *testing.T) {
 // TestListFAsFilters covers GET /fa's whitelisted filters, including the
 // resolved site-id list the use case hands over.
 func TestListFAsFilters(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -169,6 +173,7 @@ func TestListFAsFilters(t *testing.T) {
 // every asset online, so the numerator and denominator moved together and the
 // assertion held even with the clause deleted (QA S0-R2).
 func TestAvailabilityExcludesRetiredResources(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -235,6 +240,7 @@ func TestAvailabilityExcludesRetiredResources(t *testing.T) {
 // new column: a resource inserted the way the pre-S0 code inserted it (no
 // lifecycle_state) reads back as in_service, not as an empty string.
 func TestLifecycleDefaultsToInService(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -260,6 +266,7 @@ func TestLifecycleDefaultsToInService(t *testing.T) {
 // TestAssetChangeListCoversBothSides covers "旧设备历史可查": the history of a
 // replaced asset must be visible from the old side and from the new side.
 func TestAssetChangeListCoversBothSides(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

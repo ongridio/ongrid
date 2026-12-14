@@ -152,6 +152,7 @@ func (f *stockFixture) issueWrite(lines ...biz.IssueLine) biz.IssueWrite {
 //	⑤ 用户可见：返回 *ShortageError，Is(ErrStockShortage) 与 Is(ErrConflict)
 //	   同时成立（409 + 专属 code），details 给出"哪一行、要几个、只剩几个、差几个"。
 func TestIssueShortageRollsBackAllFiveDimensions(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 1, 10)
 	other := &mechops.SparePart{PartCode: "SP-0009", Name: "通用电源", Unit: "个", Enabled: true}
@@ -268,6 +269,7 @@ func assertLevelUnchanged(t *testing.T, what string, before, after mechops.Spare
 // 注意：判定仍然由第一条扣不动的行做出（禁止"先 SELECT 再判断"），后几行只是
 // 在失败之后补一次只读扫描 —— 读到的是"本事务开始前"的数量。
 func TestIssueShortageReportsEveryShortLine(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 1, 0, 10)
 	other := &mechops.SparePart{PartCode: "SP-0009", Name: "通用电源", Unit: "个", Enabled: true}
@@ -311,6 +313,7 @@ func TestIssueShortageReportsEveryShortLine(t *testing.T) {
 // TestIssueWritesOneEventPerLineAndZeroStockMismatch：两行领用 →
 // 两条事件 + 两条流水（流水回填了 event_id）+ 汇总与明细差额为 0。
 func TestIssueWritesOneEventPerLineAndZeroStockMismatch(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 6, 1, 10)
 	f.syncStock(t, f.part.ID)
@@ -377,6 +380,7 @@ func TestIssueWritesOneEventPerLineAndZeroStockMismatch(t *testing.T) {
 // （append-only 是项目铁律里"唯一索引收尾 delete_marker"的唯一例外，
 // 两件事一起成立才例外：没有唯一索引、也没有删除动作）。
 func TestMovementTableIsAppendOnly(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	cols := map[string]bool{}
 	rows, err := f.db.Raw(`SELECT name FROM pragma_table_info('mechops_stock_movements')`).Rows()
@@ -415,6 +419,7 @@ func TestMovementTableIsAppendOnly(t *testing.T) {
 // TestScanEmptyIsIdempotentAndDoesNotTouchQty：同件同柜只一条未完成需求；
 // 库存数字与流水都是 0 变动（R-37-7 原文"不动任何库存数字"）。
 func TestScanEmptyIsIdempotentAndDoesNotTouchQty(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 0, 1, 8)
 	f.syncStock(t, f.part.ID)
@@ -477,6 +482,7 @@ func TestScanEmptyIsIdempotentAndDoesNotTouchQty(t *testing.T) {
 // 这是设计 R-9 点名的坑：漏写那一处 NULL，唯一索引里旧的 "open" 还在，
 // 该库位**永久**不能再建补货单，而症状只是"扫码没反应"。
 func TestReceivePartialThenFulfilledAndReopens(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 0, 1, 4)
 	f.addLevel(t, f.part.ID, f.hub.ID, 20, 0, 50)
@@ -551,6 +557,7 @@ func TestReceivePartialThenFulfilledAndReopens(t *testing.T) {
 
 // TestReceiveRejectsClosedReplenishment：已关闭的单再到货 → ErrReplenishmentClosed。
 func TestReceiveRejectsClosedReplenishment(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 0, 1, 1)
 	f.addLevel(t, f.part.ID, f.hub.ID, 5, 0, 50)
@@ -575,6 +582,7 @@ func TestReceiveRejectsClosedReplenishment(t *testing.T) {
 
 // TestTransferMovesStockAndKeepsNetZero：一次调拨 = 两条流水 + 汇总列不变。
 func TestTransferMovesStockAndKeepsNetZero(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.hub.ID, 10, 0, 50)
 	f.addLevel(t, f.part.ID, f.柜.ID, 0, 1, 10)
@@ -616,6 +624,7 @@ func TestTransferMovesStockAndKeepsNetZero(t *testing.T) {
 
 // TestCreateTransferShortageRollsBack：来源不足 → 整单失败，连补货单都不该留下。
 func TestCreateTransferShortageRollsBack(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.hub.ID, 1, 0, 50)
 	f.addLevel(t, f.part.ID, f.柜.ID, 0, 1, 10)
@@ -645,6 +654,7 @@ func TestCreateTransferShortageRollsBack(t *testing.T) {
 
 // TestStockMovementsFilteredBySourceNo：流水可按来源单号过滤（R-37-10）。
 func TestStockMovementsFilteredBySourceNo(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 10, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -682,6 +692,7 @@ func TestStockMovementsFilteredBySourceNo(t *testing.T) {
 // TestUnreplacedEmergencyLifecycle：应急替代领用 → 待换回清单里出现 →
 // 登记换回 → 清单清空。它是 R-36-4 关单门禁的数据侧。
 func TestUnreplacedEmergencyLifecycle(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 10)
 	f.syncStock(t, f.part.ID)
@@ -746,6 +757,7 @@ func TestUnreplacedEmergencyLifecycle(t *testing.T) {
 // TestLevelUniquePerPartLocation：(part, location) 只能有一条水位；软删之后
 // **能重建**（uk_ssl 末列是 delete_marker 的理由）。
 func TestLevelUniquePerPartLocation(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	first := f.addLevel(t, f.part.ID, f.柜.ID, 1, 0, 5)
 	if err := f.repo.CreateLevel(f.ctx, &mechops.SpareStockLevel{
@@ -772,6 +784,7 @@ func TestLevelUniquePerPartLocation(t *testing.T) {
 
 // TestUpstreamLocationFollowsHierarchy：上级库位按 R-37-2 的层级推导。
 func TestUpstreamLocationFollowsHierarchy(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	up, err := f.repo.UpstreamLocation(f.ctx, "S01", mechops.LocationTypeCenter)
 	if err != nil {
@@ -808,6 +821,7 @@ func TestUpstreamLocationFollowsHierarchy(t *testing.T) {
 // 为什么这条只有真库能验：过滤条件里同时有 LEFT JOIN 的 COALESCE 与 NULL 判断，
 // fake 写一遍等于把 SQL 抄进测试，抄错了也绿。
 func TestOpenReplenishmentsExcludeRetiredParts(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.hub.ID, 20, 0, 50)
 	f.addLevel(t, f.part.ID, f.柜.ID, 0, 1, 5)
@@ -872,6 +886,7 @@ func TestOpenReplenishmentsExcludeRetiredParts(t *testing.T) {
 // 落点是事件 Note（不新增列）：事件链是"这次维修发生了什么"的唯一时间线。
 // payload 一个字节都不动 —— 它是 T-55 聚合器的对外契约。
 func TestIssueEventNoteRecordsAdaptedConfirm(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 10)
 	f.syncStock(t, f.part.ID)
@@ -936,6 +951,7 @@ func TestIssueEventNoteRecordsAdaptedConfirm(t *testing.T) {
 // 水位行本身**仍然返回**：它携带的数量是真实存在的实物账，藏起来只会造出
 // 无法解释的账实差异。三个标志分开说三件事：删除 / 停用 / 停产。
 func TestLevelProjectionFailsClosedWhenPartIsGone(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 3, 0, 10)
 

@@ -178,6 +178,7 @@ func (e *vfyEnv) labelRowCount() int64 {
 // ---------------------------------------------------------------------------
 
 func TestVerifyAcceptance1GateBlocksCloseUntilLabeled(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -239,6 +240,7 @@ func TestVerifyAcceptance1GateBlocksCloseUntilLabeled(t *testing.T) {
 // 门禁排在复盘门禁之前：P1 且没复盘、没标注时，先报 label_required。
 // 反过来说，用户不会"先补复盘、提交、再发现还要标注"来回两趟。
 func TestVerifyGateOrderIsLabelBeforeReview(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -271,6 +273,7 @@ func TestVerifyGateOrderIsLabelBeforeReview(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyLegacyEmptyScopeTypeIsGroupedAsUnknown(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 	res := e.vfyResource("CAM-8012", "dom:1")
@@ -327,6 +330,7 @@ func TestVerifyLegacyEmptyScopeTypeIsGroupedAsUnknown(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyAcceptance2SecondLabelOverwritesInPlace(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -394,6 +398,7 @@ func TestVerifyAcceptance2SecondLabelOverwritesInPlace(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyAcceptance3RateUsesResolvedAtWindow(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -501,6 +506,7 @@ func TestVerifyAcceptance3RateUsesResolvedAtWindow(t *testing.T) {
 // 一条未投影且已标注的已关闭 incident 必须在分母里；INNER JOIN 会把它丢掉，
 // 分母变小、标注率虚高。
 func TestVerifyLeftJoinKeepsUnprojectedIncident(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -542,6 +548,7 @@ func TestVerifyLeftJoinKeepsUnprojectedIncident(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyAcceptance4ExportShape(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -653,6 +660,7 @@ func keysOf(m map[string][]string) []string {
 // 并发防线（先查后写在并发下会撞键）。这里绕开 biz / store，直接往表里插两行
 // 同一 incident，验证约束在**库**上真的存在。
 func TestVerifyUniqueIndexEnforcesOneLabelPerIncident(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 
 	// ① 索引存在且唯一
@@ -706,6 +714,7 @@ func TestVerifyUniqueIndexEnforcesOneLabelPerIncident(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyOrderWithoutIncidentClosesWithoutLabel(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 	res := e.vfyResource("CAM-8007", "dom:1")
@@ -748,6 +757,7 @@ func TestVerifyOrderWithoutIncidentClosesWithoutLabel(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyCancelIsNotGated(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 
@@ -785,6 +795,7 @@ func TestVerifyCancelIsNotGated(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyUnknownExcludedFromFalsePositiveRate(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 	res := e.vfyResource("CAM-8009", "dom:1")
@@ -850,6 +861,7 @@ func (e *vfyEnv) vfyRule(code string) {
 }
 
 func TestVerifyT19GateOpensWithEnoughLabels(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 	res := e.vfyResource("CAM-8010", "dom:1")
@@ -907,6 +919,7 @@ func TestVerifyT19GateOpensWithEnoughLabels(t *testing.T) {
 // 3 true + 1 false + 6 unknown = 10 条标注，但可用样本只有 4 → 仍然拦住。
 // 把 unknown 的排除去掉（分母变 10、rate=10%）这条就会红。
 func TestVerifyT19GateStaysShutWhenOnlyUnknownFillsTheSample(t *testing.T) {
+	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
 	res := e.vfyResource("CAM-8011", "dom:1")
@@ -947,6 +960,7 @@ func TestVerifyT19GateStaysShutWhenOnlyUnknownFillsTheSample(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestVerifyExportDatasetVersionIsStable(t *testing.T) {
+	t.Parallel()
 	// 26 列 + 首列 dataset_version 是 T-46 消费脚本的唯一格式契约；
 	// 列集合变更必须改版本号（这一条是"两个常量不许各改各的"的守卫）。
 	if len(svc.LabelExportHeader) != 26 {

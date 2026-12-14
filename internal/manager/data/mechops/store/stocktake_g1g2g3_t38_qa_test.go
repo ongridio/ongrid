@@ -51,6 +51,7 @@ func seedLocation(t *testing.T, f *stocktakeFixture, code, section string, partI
 // 同一个单、同一次查询，只有 sectionCodes 不同 —— 这样"封"与"不封"的差别只可能
 // 来自 IN 过滤，不可能来自"恰好有张全库单"之类的别的条件。
 func TestQAGateSectionScoped(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20) // 柜 在 S01
 	s90 := seedLocation(t, f, "LOC-S90-01", "S90", f.part.ID, 4)
@@ -124,6 +125,7 @@ func TestQAGateSectionScoped(t *testing.T) {
 // scope_all=false 且 section_code=” → 门禁匹配不到它 → 它冻结的账面在录入期间
 // **不受领用保护**。这是"宁可诚实、不要假装"的取舍，登记在交付说明里。
 func TestQAGateSectionDerivationIsHonest(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)                   // S01
 	s90 := seedLocation(t, f, "LOC-S90-01", "S90", f.part.ID, 4) // S90
@@ -199,6 +201,7 @@ func TestQAGateSectionDerivationIsHonest(t *testing.T) {
 // 断言里第一条（必须返回 *BookChangedError）是修复前为假的那一条：旧实现
 // `SET qty = actual` 会直接覆盖成功、返回 nil。
 func TestQACASRejectsStaleCurrentQty(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -245,6 +248,7 @@ func TestQACASRejectsStaleCurrentQty(t *testing.T) {
 //
 // 两向必须成对存在，否则"CAS 生效"这件事没有任何证据。
 func TestQACASWritesWhenCurrentQtyMatches(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -287,6 +291,7 @@ func TestQACASWritesWhenCurrentQtyMatches(t *testing.T) {
 // 而列序这种东西，模型里的 priority 写反、或有人给某一列补了另一个索引，
 // 都不会有任何症状 —— 只有把顺序钉在真实 DDL 上才发现。
 func TestQAIndexTakeOpenOnRealDDL(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 
 	cols, err := indexColumns(f.db, "idx_take_open")

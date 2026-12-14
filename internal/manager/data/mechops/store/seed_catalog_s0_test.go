@@ -10,6 +10,7 @@ import (
 // every one of them must be creatable and must be able to bind at least one
 // benchmark protocol, otherwise an asset of that type could never be collected.
 func TestSeededTypesAreThePrdThirteen(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, true); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -55,6 +56,7 @@ func TestSeededTypesAreThePrdThirteen(t *testing.T) {
 // types must accept the protocol their adapters speak, and must reject one they
 // cannot.
 func TestNewTypesAcceptTheirProtocols(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		resourceType string
 		allowed      string

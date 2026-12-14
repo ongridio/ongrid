@@ -19,6 +19,7 @@ import (
 )
 
 func TestTouchScanWritesBothColumns(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -46,6 +47,7 @@ func TestTouchScanWritesBothColumns(t *testing.T) {
 // 留痕只动这两列。如果实现写成"读整行 → 改两列 → 整行写回"，那么并发改
 // owner_team 的请求会被扫码覆盖掉 —— 这类覆盖在联调时不会复现。
 func TestTouchScanDoesNotClobberOtherColumns(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -74,6 +76,7 @@ func TestTouchScanDoesNotClobberOtherColumns(t *testing.T) {
 // 空标识必须拒：写进去会让 last_scanned_by=” 与"从没扫过"无法区分，
 // 可见性判定也就失去意义。
 func TestTouchScanRejectsEmptyUser(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -87,6 +90,7 @@ func TestTouchScanRejectsEmptyUser(t *testing.T) {
 }
 
 func TestTouchScanMissingResource(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

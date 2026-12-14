@@ -25,6 +25,7 @@ func faTransition(state, reason string, at time.Time, h *mechops.FaStateHistory)
 }
 
 func TestApplyFAStateTransitionPersistsStateAndHistory(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -65,6 +66,7 @@ func TestApplyFAStateTransitionPersistsStateAndHistory(t *testing.T) {
 // 没有状态变化时：computed_at 仍要刷新，但不写流水。
 // computed_at 是"上次评估时刻"，子功能体的 unknown 超时靠它判断"还在被算吗"。
 func TestApplyFAStateTransitionRefreshesComputedAtWithoutHistory(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -98,6 +100,7 @@ func TestApplyFAStateTransitionRefreshesComputedAtWithoutHistory(t *testing.T) {
 // 构造方式：先插一行 id=1 的流水，再让本次的 History 也带 id=1（主键冲突）→
 // 事务里的 Create 失败 → 实体更新回滚。
 func TestApplyFAStateTransitionIsAtomic(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -137,6 +140,7 @@ func TestApplyFAStateTransitionIsAtomic(t *testing.T) {
 
 // 白名单不变量：UpdateFA（建模表单路径）写 state 必须无效。
 func TestUpdateFACannotWriteRuntimeState(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

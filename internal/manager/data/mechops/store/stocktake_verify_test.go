@@ -107,6 +107,7 @@ func (f *stocktakeFixture) seedPart(t *testing.T, code string, qty int, locID ui
 // 这条如果只"读一次比对一次"永远是真的 —— 必须在建单之后**真的去领用**，
 // 再看单据里的账面数。这也是"书上的数"与"柜子里的数"第一次分离的地方。
 func TestStocktakeFreezesBookQty(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 8, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -159,6 +160,7 @@ func TestStocktakeFreezesBookQty(t *testing.T) {
 // TestUnenteredIsNotZero：没录的行 `actual_qty` 是 NULL（不是 0），
 // 提交被 400 拦下并报出"还剩几行"；录成 0 才是真的 0。
 func TestUnenteredIsNotZero(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	other := f.seedPart(t, "SP-0009", 4, f.柜.ID)
 	f.addLevel(t, f.part.ID, f.柜.ID, 6, 0, 20)
@@ -231,6 +233,7 @@ func (f *stocktakeFixture) GetStocktake(t *testing.T, id uint64) *biz.StocktakeD
 // **当下的真实账面**（通常是 0），而不是硬写 0 —— 否则"账上有 5 个、盘出 7 个"
 // 会被错写成"盘盈 7 个"。
 func TestStocktakeAllowsSurplusLine(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 2, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -319,6 +322,7 @@ func TestStocktakeAllowsSurplusLine(t *testing.T) {
 //	   另一行的已录实盘数还在（用户半天的录入没丢）
 //	⑤ 库存与流水 0 变动：整单未生效
 func TestSubmitBookChangedIsWholeOrder409(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	other := f.seedPart(t, "SP-0009", 5, f.柜.ID)
 	f.addLevel(t, f.part.ID, f.柜.ID, 10, 0, 30)
@@ -417,6 +421,7 @@ func TestSubmitBookChangedIsWholeOrder409(t *testing.T) {
 //	新单保留原单已录的 actual_qty（不保留就退化成"重新盘一次"）
 //	原单被标记 superseded_by，且不再挡住领用（它仍是 draft，但已过期）
 func TestReopenKeepsCountsAndMarksOld(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 10, 0, 30)
 	f.syncStock(t, f.part.ID)
@@ -493,6 +498,7 @@ func TestReopenKeepsCountsAndMarksOld(t *testing.T) {
 //	→ 分母 = 2（不含排除行）、相符率 = 1/2 = 50.0
 //	→ 同一张单读两次、提交后再读一次，**三次同一个数字**（R-38-8）
 func TestRateIsReproducibleAndExcludesExcluded(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	other := f.seedPart(t, "SP-0009", 5, f.柜.ID)
 	third := f.seedPart(t, "SP-0010", 9, f.柜.ID)
@@ -570,6 +576,7 @@ func TestRateIsReproducibleAndExcludesExcluded(t *testing.T) {
 // TestSubmittedIsImmutable：提交之后录数、加行、排除、删除、再提交全部 409；
 // 且建单人与提交人分开记录（R-38-10）。
 func TestSubmittedIsImmutable(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 3, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -629,6 +636,7 @@ func TestSubmittedIsImmutable(t *testing.T) {
 // TestStocktakeSummaryByReason：台账按单据聚合盘盈/盘亏行数，且**相符率与详情
 // 同源**（同一个纯函数，两处永远一致）。
 func TestStocktakeSummaryByReason(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	other := f.seedPart(t, "SP-0009", 6, f.柜.ID)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
@@ -705,6 +713,7 @@ func TestStocktakeSummaryByReason(t *testing.T) {
 //	全库但已被重开单取代         → 不命中（旧单账面已过期，挡着没意义）
 //	全库已提交                   → 不命中（盘完了当然可以领）
 func TestHasOpenStocktakeGate(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -788,6 +797,7 @@ func TestHasOpenStocktakeGate(t *testing.T) {
 // 一张空单最糟的后果不是报错，而是"建成功但没行" —— 用户会以为盘完了，
 // 而实际上库里一件都没进这张单。
 func TestCreateStocktakeRejectsEmptyScope(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	// 一个没有任何水位行的库位。
 	empty := &mechops.StockLocation{
@@ -839,6 +849,7 @@ func TestCreateStocktakeRejectsEmptyScope(t *testing.T) {
 //	明细层   diff_reason 必须为空 —— R-38-5「无差异行不允许填原因」
 //	台账层   按该原因过滤不能命中这张 0 条盘亏的单 —— R-38-9 的 EXISTS 过滤
 func TestPatchClearsReasonWhenDiffGoesBackToZero(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -895,6 +906,7 @@ func TestPatchClearsReasonWhenDiffGoesBackToZero(t *testing.T) {
 // 而那会把"先录数、后补原因"这条最自然的路径彻底废掉（每次保存都把上一步填的
 // 原因抹掉，用户永远保存不完）。
 func TestPatchKeepsReasonWhenDiffIsStillThere(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -946,6 +958,7 @@ func TestPatchKeepsReasonWhenDiffIsStillThere(t *testing.T) {
 // 为什么它不只是"显示问题"：用户加了一行、行数不变，会以为"我加的那行没生效"，
 // 于是再点一次 —— 第二次撞 uk_take_item 报 409，而他完全不知道第一次是成功的。
 func TestCreateItemRefreshesLineCount(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 2, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -1006,6 +1019,7 @@ func TestCreateItemRefreshesLineCount(t *testing.T) {
 // 这条如果改成原来的 `SET qty = actual`：水位会变成 7，水位与流水之间的矛盾
 // 永远不会体现在任何一条断言上 —— 它只体现为"账上少了 4 件，而没人知道"。
 func TestApplyStocktakeLineRejectsStaleQty(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -1055,6 +1069,7 @@ func TestApplyStocktakeLineRejectsStaleQty(t *testing.T) {
 //
 // 没有这条，把 CAS 写成 `WHERE 1=0` 也能让上一条变绿。
 func TestApplyStocktakeLineWritesWhenQtyMatches(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)

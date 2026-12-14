@@ -25,6 +25,7 @@ import (
 )
 
 func TestVerifyInspectionTableCountIs30(t *testing.T) {
+	t.Parallel()
 	db := testDB(t)
 	if err := Migrate(db, true); err != nil {
 		t.Fatalf("Migrate: %v", err)
@@ -63,6 +64,7 @@ func TestVerifyInspectionTableCountIs30(t *testing.T) {
 //	② CreatePlan(Enabled=false) 之后 raw 读出来是 0：证明补写真的发生了；
 //	③ CreatePlan(Enabled=true) 之后 raw 读出来是 1：证明补写没有把正常路径写坏。
 func TestVerifyInspectionEnabledDefaultIsTrueAndExplicitFalseSticks(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 
@@ -113,6 +115,7 @@ func verifyReadEnabled(t *testing.T, db *gorm.DB, planCode string) int {
 // dry_run=false 的 fixture，而 GORM 会把 false 省略掉。少一次补写，一条
 // "真下发过"的记录在库里就会显示成"演练"。
 func TestVerifyInspectionDryRunDefaultIsTrueAndExplicitFalseSticks(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 	if err := repo.CreatePlan(ctx, newTestPlan("PLAN-1")); err != nil {

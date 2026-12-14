@@ -112,6 +112,7 @@ func assertIndex(t *testing.T, db *gorm.DB, table, index string, want []string) 
 
 // TestDataContractsSchemaMatchesDoc covers §4.2 `mechops_data_contracts`.
 func TestDataContractsSchemaMatchesDoc(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -140,6 +141,7 @@ func TestDataContractsSchemaMatchesDoc(t *testing.T) {
 
 // TestFaMembersSchemaMatchesDoc covers §4.2 `mechops_fa_members`.
 func TestFaMembersSchemaMatchesDoc(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -173,6 +175,7 @@ func TestFaMembersSchemaMatchesDoc(t *testing.T) {
 // TestLedgerChecksSchemaMatchesDoc covers §4.2 `mechops_ledger_checks` +
 // `mechops_ledger_check_items`.
 func TestLedgerChecksSchemaMatchesDoc(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -207,6 +210,7 @@ func TestLedgerChecksSchemaMatchesDoc(t *testing.T) {
 // TestResourcesS0ColumnsCarrySafeDefaults covers §4.3：给已有表加的列必须
 // NULL 或带默认值，否则滚动发布期间老进程写入会被新 schema 拒绝。
 func TestResourcesS0ColumnsCarrySafeDefaults(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -239,6 +243,7 @@ func TestResourcesS0ColumnsCarrySafeDefaults(t *testing.T) {
 // §4.2 给的 VARCHAR(n) 必须出现在 GORM tag 的 size:n 上，否则 MySQL 方言下
 // 会落成默认长度，长文本列的唯一索引在 MySQL 上会建不出来。
 func TestS0ModelGormTagsMatchDocSizes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		model any
 		field string

@@ -180,6 +180,7 @@ func verifyReportWindow(rows []verifyWrittenIncident) biz.ShadowQuery {
 // ===========================================================================
 
 func TestVerifyE2ESixToOne(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -274,6 +275,7 @@ func TestVerifyE2ESixToOne(t *testing.T) {
 // 这一条是"族按性质分而不是按设备类型分"的实证：按设备类型分族的话这里会得到
 // 6 组、收敛比 1:1，影子期两周的结论会变成"不达标"，而错的不是聚合算法。
 func TestVerifyE2EUAT01HeterogeneousDevices(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -340,6 +342,7 @@ func TestVerifyE2EUAT01HeterogeneousDevices(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyE2ECrossFADoesNotMerge(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -383,6 +386,7 @@ func TestVerifyE2ECrossFADoesNotMerge(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyE2ENullFaNeverMerges(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -451,6 +455,7 @@ func TestVerifyE2ENullFaNeverMerges(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyE2EP1IsMarkedNotDelayed(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -510,6 +515,7 @@ func TestVerifyE2EP1IsMarkedNotDelayed(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyE2EAttributionFailureKeepsOldValues(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -563,6 +569,7 @@ func TestVerifyE2EAttributionFailureKeepsOldValues(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyE2EMultiMembershipTakesMinFaID(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -611,6 +618,7 @@ func TestVerifyE2EMultiMembershipTakesMinFaID(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyBucketIsHalfOpenAt600s(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -651,6 +659,7 @@ func TestVerifyBucketIsHalfOpenAt600s(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyEmptyFamilyDoesNotMergeWithOther(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -708,6 +717,7 @@ func TestVerifyEmptyFamilyDoesNotMergeWithOther(t *testing.T) {
 // ===========================================================================
 
 func TestVerifyScanTruncatesAtHardLimit(t *testing.T) {
+	t.Parallel()
 	// 用 100 而不是 ShadowScanLimit（50000）：截断判据只看"是否取到第 limit+1 行"，
 	// 与 limit 的绝对值无关。此前真的插 5 万行，一条用例占掉整包 96% 的时间
 	// （131s 里的 127s），而且它对编译形态异常敏感（加一行 t.Logf 就从 127s 变 13s），

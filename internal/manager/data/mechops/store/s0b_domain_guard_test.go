@@ -20,6 +20,7 @@ import (
 // TestCountItemsInDomainsIsScopedAndFailClosed pins the four outcomes the biz
 // layer relies on: mine / theirs / nobody's / unfiltered.
 func TestCountItemsInDomainsIsScopedAndFailClosed(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -71,6 +72,7 @@ func TestCountItemsInDomainsIsScopedAndFailClosed(t *testing.T) {
 // 这是 fail-closed 的正确方向（宁可看不见也不跨域泄漏），但后果要写进文档：
 // 抽检期间删设备可能让抽检单无法提交。用例把它钉住。
 func TestCountItemsInDomainsIgnoresSoftDeletedResources(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

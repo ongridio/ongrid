@@ -64,6 +64,7 @@ func newTestRun(code string, planID uint64, state string) *mechops.InspectionRun
 }
 
 func TestInspectionPlanCodeIsUnique(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 
@@ -80,6 +81,7 @@ func TestInspectionPlanCodeIsUnique(t *testing.T) {
 }
 
 func TestInspectionRunCodeAndClientOpAreUnique(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 
@@ -122,6 +124,7 @@ func TestInspectionRunCodeAndClientOpAreUnique(t *testing.T) {
 }
 
 func TestGetRunByClientOpID(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 	if err := repo.CreatePlan(ctx, newTestPlan("PLAN-1")); err != nil {
@@ -149,6 +152,7 @@ func TestGetRunByClientOpID(t *testing.T) {
 }
 
 func TestAdvancePlanScheduleOnlyMovesForward(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 	if err := repo.CreatePlan(ctx, newTestPlan("PLAN-1")); err != nil {
@@ -187,6 +191,7 @@ func TestAdvancePlanScheduleOnlyMovesForward(t *testing.T) {
 }
 
 func TestUpdatePlanDoesNotTouchLastScheduledAt(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 	if err := repo.CreatePlan(ctx, newTestPlan("PLAN-1")); err != nil {
@@ -215,6 +220,7 @@ func TestUpdatePlanDoesNotTouchLastScheduledAt(t *testing.T) {
 }
 
 func TestCreateScheduledRunAdvancesBaselineInOneTransaction(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 	if err := repo.CreatePlan(ctx, newTestPlan("PLAN-1")); err != nil {
@@ -251,6 +257,7 @@ func TestCreateScheduledRunAdvancesBaselineInOneTransaction(t *testing.T) {
 }
 
 func TestListEnabledPlansAndListRunsFilters(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 
@@ -316,6 +323,7 @@ func TestListEnabledPlansAndListRunsFilters(t *testing.T) {
 }
 
 func TestReapStaleRunningRuns(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 	if err := repo.CreatePlan(ctx, newTestPlan("PLAN-1")); err != nil {
@@ -377,6 +385,7 @@ func TestReapStaleRunningRuns(t *testing.T) {
 }
 
 func TestInspectionIndexesExist(t *testing.T) {
+	t.Parallel()
 	_, db := inspectionDB(t)
 	// 三条关键谓词各自的索引：调度扫 enabled、回收扫 state、列表按时间倒序。
 	for table, want := range map[string][]string{
@@ -423,6 +432,7 @@ func TestInspectionIndexesExist(t *testing.T) {
 // 第二层坑：GORM 在 SQLite 上用 RETURNING 回读带默认值的列，所以 Create 之后
 // 结构体里的 `p.Enabled` 已经被改写成 true。补写的判断必须用 **Create 之前** 的值。
 func TestCreatePlanPersistsEnabledFalse(t *testing.T) {
+	t.Parallel()
 	repo, _ := inspectionDB(t)
 	ctx := context.Background()
 
@@ -464,6 +474,7 @@ func TestCreatePlanPersistsEnabledFalse(t *testing.T) {
 //
 // 断言的是**返回值**而不是库里（库里本来就对，QA 已有 raw SQL 用例钉住）。
 func TestCreatePlanAndRunReturnWhatTheyPersisted(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	ctx := context.Background()
 
@@ -537,6 +548,7 @@ func boolPtr(v bool) *bool { return &v }
 //     在 Create 之后变成 true；补写只改库不改内存，视图据此渲染出
 //     `enabled:true, runnable:true, next_fire_at:明天 09:00`。
 func TestDisabledPlanResponseMatchesRawSQL(t *testing.T) {
+	t.Parallel()
 	repo, db := inspectionDB(t)
 	svc := biz.New(biz.Options{
 		Inspections: repo,

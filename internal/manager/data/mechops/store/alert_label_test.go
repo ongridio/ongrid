@@ -98,6 +98,7 @@ func mustUpsert(t *testing.T, repo *Repo, incidentID uint64, isTrue, rootCause, 
 // ---------------------------------------------------------------------------
 
 func TestUpsertLabelIsIdempotentPerIncident(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -147,6 +148,7 @@ func TestUpsertLabelIsIdempotentPerIncident(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestLabelThreeStateRoundTrip(t *testing.T) {
+	t.Parallel()
 	repo, _ := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -173,6 +175,7 @@ func TestLabelThreeStateRoundTrip(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestGetLabelReturnsNilForUnlabeledIncident(t *testing.T) {
+	t.Parallel()
 	repo, _ := newLabelTestRepo(t)
 	got, err := repo.GetLabel(context.Background(), 999999)
 	if err != nil {
@@ -188,6 +191,7 @@ func TestGetLabelReturnsNilForUnlabeledIncident(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestLabelRateExcludesResolvedWithoutTime(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -228,6 +232,7 @@ func TestLabelRateExcludesResolvedWithoutTime(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestLabelRateKeepsUnprojectedRowsForAdmin(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -272,6 +277,7 @@ func TestLabelRateKeepsUnprojectedRowsForAdmin(t *testing.T) {
 // ⚠️ 这条是 `SUM(CASE WHEN l.id IS NULL ...)` 那类写法最容易错的地方的对偶：
 // gated 的判据是**派生表里有没有这一行**，不是工单表的任意状态。
 func TestLabelRateGatedSplit(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -332,6 +338,7 @@ func TestLabelRateGatedSplit(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestScanLabelRateOnEmptyTable(t *testing.T) {
+	t.Parallel()
 	repo, _ := newLabelTestRepo(t)
 	rows, err := repo.ScanLabelRate(context.Background(), biz.LabelRateQuery{
 		From: labelBase.Add(-time.Hour), To: labelBase.Add(time.Hour),
@@ -352,6 +359,7 @@ func TestScanLabelRateOnEmptyTable(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestListLabelsForExportDetectsTruncation(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -406,6 +414,7 @@ func TestListLabelsForExportDetectsTruncation(t *testing.T) {
 // （resolved_at 为 NULL）——后者用 time.Time 接 NULL 会让整份导出报
 // "converting NULL to time.Time is unsupported"。
 func TestListLabelsForExportKeepsNullCells(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -439,6 +448,7 @@ func TestListLabelsForExportKeepsNullCells(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRuleFalsePositiveExcludesUnknownFromDenominator(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -487,6 +497,7 @@ func timePtrOf(v time.Time) *time.Time { return &v }
 // 存量行的 scope_type 是空串（DDL 默认），显示成 unknown。过滤 'unknown'
 // 必须命中它们 —— 直接写 `i.scope_type = 'unknown'` 会一条也查不到。
 func TestScanLabelRateScopeTypeFilter(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 
@@ -524,6 +535,7 @@ func TestScanLabelRateScopeTypeFilter(t *testing.T) {
 // TestScanLabelRateSymptomRowsGoIntoMainDenominator 是 Q-1 裁决的落点：
 // 症状行（scope_type='fa'）计入主分母，并单独成行（不再被排除）。
 func TestScanLabelRateSymptomRowsGoIntoMainDenominator(t *testing.T) {
+	t.Parallel()
 	repo, db := newLabelTestRepo(t)
 	ctx := context.Background()
 

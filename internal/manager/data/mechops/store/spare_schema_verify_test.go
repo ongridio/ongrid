@@ -34,6 +34,7 @@ type tableNamer interface{ TableName() string }
 // 集合比对是这条断言唯一能自证的形式；数字本身来自 migrate.go 的常量
 // （T-36 之前它被抄在 11 处断言里，每加一张表都要改 11 遍）。
 func TestVerifyAllModelsMatchesRealSchema(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -129,6 +130,7 @@ func realMechopsTables(t *testing.T, db *gorm.DB) []string {
 // TestVerifyMigrateTwiceIsIdempotent ②：Migrate(db,true) 连跑两次，表数与索引数
 // 都不变（AutoMigrate 不得在第二次多建/重建任何东西）。
 func TestVerifyMigrateTwiceIsIdempotent(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, true); err != nil {
 		t.Fatalf("first migrate: %v", err)
@@ -207,6 +209,7 @@ func indexInfo(t *testing.T, db *gorm.DB, index string) (cols []string, unique b
 // 这条是"漏写 priority:4"的唯一探针：漏了之后索引名还在（退化成 4 份单列
 // 索引），HasIndex 照样 true，只有列序/唯一性读回来才看得见。
 func TestVerifyUKForecastColumnOrder(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -232,6 +235,7 @@ func TestVerifyUKForecastColumnOrder(t *testing.T) {
 // TestVerifyUKSSLIncludesDeleteMarker ④：uk_ssl 必须含 delete_marker（三列）。
 // 缺它 → "软删一条库存行后，同 (part, location) 再也建不起来"。
 func TestVerifyUKSSLIncludesDeleteMarker(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -274,6 +278,7 @@ func TestVerifyUKSSLIncludesDeleteMarker(t *testing.T) {
 // method 必须 NOT NULL DEFAULT 'none'。用 table_info 读，不读 struct tag
 // （tag 与 DDL 不一致时，正是"注释对、实现错"的典型）。
 func TestVerifyForecastColumnNullability(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

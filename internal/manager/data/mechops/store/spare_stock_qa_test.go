@@ -48,6 +48,7 @@ func qaBool(v bool) *bool { return &v }
 //
 // 所以本用例是**缺陷的可执行复现**（红），不是回归保护。
 func TestIssueShortageNamesTheFailingLineWhenAPartRepeats(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 10)
 	f.syncStock(t, f.part.ID)
@@ -107,6 +108,7 @@ func TestIssueShortageNamesTheFailingLineWhenAPartRepeats(t *testing.T) {
 // "库存启用前未扣减"（Q-9 唯一的判据就是这一列）。这种"静默降级"必须有
 // 一条有名字的用例盯着，而不是藏在"零差额"那条大用例的尾部。
 func TestIssueLinksEachMovementToItsOwnEvent(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 9, 0, 10)
 	other := &mechops.SparePart{PartCode: "SP-0009", Name: "通用电源", Unit: "个", Enabled: true}
@@ -186,6 +188,7 @@ func TestIssueLinksEachMovementToItsOwnEvent(t *testing.T) {
 // 既有用例 TestReceivePartialThenFulfilledAndReopens 走的是"先 3 后 1"，
 // 两条关闭分支共用同一段代码，但"共用"是会变的 —— 这条把另一条入口也钉住。
 func TestOneShotReceiptReleasesOpenKey(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 0, 0, 4)
 	f.addLevel(t, f.part.ID, f.hub.ID, 30, 0, 50)
@@ -260,6 +263,7 @@ func TestOneShotReceiptReleasesOpenKey(t *testing.T) {
 // 不是"随便哪个中心库"。既有用例只覆盖了站级柜，而车载是四类库里唯一
 // "跟着人跑、但补给仍归本中心"的一类。
 func TestVehicleUpstreamIsCenterOfItsOwnSection(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	second := &mechops.StockLocation{
 		LocationCode: "LOC-S02-C", LocationType: mechops.LocationTypeCenter,
@@ -299,6 +303,7 @@ func TestVehicleUpstreamIsCenterOfItsOwnSection(t *testing.T) {
 // TestTransferRejectsIdenticalLocations：来源与去向相同 → 400，且一条流水都
 // 不写（两条方向相反、数量相同的流水会让"这个月发了多少"翻倍）。
 func TestTransferRejectsIdenticalLocations(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 10)
 	if _, err := f.repo.CreateTransfer(f.ctx, biz.TransferWrite{
@@ -323,6 +328,7 @@ func TestTransferRejectsIdenticalLocations(t *testing.T) {
 // 信号。两者都要求这个数字在同一个快照里算出来（并发下才不会把"账漂了"
 // 与"别人刚好也在领"混成一个数）。
 func TestStockMismatchReportsPreexistingDrift(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 6, 0, 10)
 	f.syncStock(t, f.part.ID)
@@ -358,6 +364,7 @@ func TestStockMismatchReportsPreexistingDrift(t *testing.T) {
 // 尚未换回"的**领用**流水；`unreplaced=false` 是它的补集（换成 0 条或 2 条
 // 都说明布尔被当成了"忽略"）。
 func TestUnreplacedFilterSelectsOnlyEmergencyIssues(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 10, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -434,6 +441,7 @@ func TestUnreplacedFilterSelectsOnlyEmergencyIssues(t *testing.T) {
 //
 // 附带验 R-37-3 的红标数据半：停产件的水位照常列出，但带 discontinued=true。
 func TestBelowMinFilterAgreesWithLowFlag(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	a := f.addLevel(t, f.part.ID, f.柜.ID, 1, 2, 10)
 	b := f.addLevel(t, f.part.ID, f.hub.ID, 0, 0, 10)
@@ -495,6 +503,7 @@ func TestBelowMinFilterAgreesWithLowFlag(t *testing.T) {
 // 一个建错的库位被停用/删掉之后就永远占着那个编码，现场只能改用 "LOC-01-1"
 // 这种"看着像同一个"的编码，而历史单据再也对不上。
 func TestLocationCodeIsUnique(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	dup := &mechops.StockLocation{
 		LocationCode: f.柜.LocationCode, LocationType: mechops.LocationTypeStation,
@@ -527,6 +536,7 @@ func TestLocationCodeIsUnique(t *testing.T) {
 //	② 没确认的行**不能**出现这句话（否则整条时间线都在声称改造过）；
 //	③ 响应逐行回显 confirm_adapted，审计与前端才能指出"哪一行需要改造"。
 func TestAdaptedConfirmIsRecordedInEventNote(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 9, 0, 10)
 	other := &mechops.SparePart{PartCode: "SP-0009", Name: "通用电源", Unit: "个", Enabled: true}
@@ -571,6 +581,7 @@ func TestAdaptedConfirmIsRecordedInEventNote(t *testing.T) {
 // 物理删）时，水位行**照常返回**（它携带的是真实实物账），但必须能被标成
 // 「这件备件已经没有了」，而不是被 COALESCE 兜成"启用在用"。
 func TestSoftDeletedPartLevelIsFlaggedNotHidden(t *testing.T) {
+	t.Parallel()
 	f := newStockFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 2, 0, 10)
 

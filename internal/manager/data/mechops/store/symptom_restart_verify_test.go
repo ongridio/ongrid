@@ -133,6 +133,7 @@ func vfWaitEvaluatorRuns(t *testing.T, svc *biz.Service) biz.EvaluatorStats {
 
 // TestVerifyRestartSeedingDoesNotResolveSymptoms 是 R-1 的唯一防线。
 func TestVerifyRestartSeedingDoesNotResolveSymptoms(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := vfBase()
@@ -202,6 +203,7 @@ func TestVerifyRestartSeedingDoesNotResolveSymptoms(t *testing.T) {
 // 与上面那条互补：上面证明"结果没坏"，这条证明"手段对"——
 // 种子必须仍然包含设备级告警（否则设备告警的重启防重放会失效），且不含症状。
 func TestVerifyRestartSeedSkipsSymptomsButKeepsDeviceRows(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := vfBase()

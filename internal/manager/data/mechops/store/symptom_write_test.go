@@ -119,6 +119,7 @@ func (f *symptomFixture) upsert(ids []uint64, level string, anchor uint64) biz.S
 }
 
 func TestUpsertSymptomsCreatesAndBinds(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	writes, err := f.repo.UpsertSymptoms(f.ctx, []biz.SymptomUpsert{f.upsert(f.ids, "P2", 3101)})
 	if err != nil {
@@ -157,6 +158,7 @@ func TestUpsertSymptomsCreatesAndBinds(t *testing.T) {
 
 // TestUpsertSymptomsSecondCallUpdates 覆盖 ②⑤⑥⑦：二次调用是 UPDATE。
 func TestUpsertSymptomsSecondCallUpdates(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if _, err := f.repo.UpsertSymptoms(f.ctx, []biz.SymptomUpsert{f.upsert(f.ids, "P3", 3101)}); err != nil {
 		t.Fatalf("第一拍: %v", err)
@@ -212,6 +214,7 @@ func TestUpsertSymptomsSecondCallUpdates(t *testing.T) {
 // TestUpsertSymptomsKeepsAcknowledgedStatus 覆盖"ack 不被聚合覆盖"：
 // 用户 ack 过症状之后，下一拍的 Pass A 绝不能把它打回 open。
 func TestUpsertSymptomsKeepsAcknowledgedStatus(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if _, err := f.repo.UpsertSymptoms(f.ctx, []biz.SymptomUpsert{f.upsert(f.ids, "P2", 3101)}); err != nil {
 		t.Fatalf("第一拍: %v", err)
@@ -234,6 +237,7 @@ func TestUpsertSymptomsKeepsAcknowledgedStatus(t *testing.T) {
 
 // TestUpsertSymptomsDoesNotRebindEvidence 覆盖 ④：一条证据一旦归属就不再改写。
 func TestUpsertSymptomsDoesNotRebindEvidence(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if _, err := f.repo.UpsertSymptoms(f.ctx, []biz.SymptomUpsert{f.upsert(f.ids, "P2", 3101)}); err != nil {
 		t.Fatalf("第一拍: %v", err)
@@ -263,6 +267,7 @@ func TestUpsertSymptomsDoesNotRebindEvidence(t *testing.T) {
 // （store/alert.go），而 evaluator 每 10s 拍一次。任何写在 label 里的关联生命周期
 // 不超过一个评估拍 —— 这条用例把"跑过一拍之后关联还在"钉死。
 func TestSymptomLabelsSurviveDeviceAlertUpsert(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if _, err := f.repo.UpsertIncidents(f.ctx, []*biz.IncidentUpsert{{
 		DedupeKey: biz.DedupeKey("server_unreachable", 3101),
@@ -320,6 +325,7 @@ func TestSymptomLabelsSurviveDeviceAlertUpsert(t *testing.T) {
 
 // TestSymptomDedupeKeyIsUniqueInDatabase 覆盖 ⑧：唯一索引兜底，不是君子协定。
 func TestSymptomDedupeKeyIsUniqueInDatabase(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if _, err := f.repo.UpsertSymptoms(f.ctx, []biz.SymptomUpsert{f.upsert(f.ids, "P2", 3101)}); err != nil {
 		t.Fatalf("UpsertSymptoms: %v", err)
@@ -340,6 +346,7 @@ func TestSymptomDedupeKeyIsUniqueInDatabase(t *testing.T) {
 
 // TestUpsertSymptomsRejectsMissingGroupKeys：缺 fa_id / fault_family 直接报错。
 func TestUpsertSymptomsRejectsMissingGroupKeys(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	up := f.upsert(f.ids, "P2", 3101)
 	up.FaID = 0
@@ -359,6 +366,7 @@ func TestUpsertSymptomsRejectsMissingGroupKeys(t *testing.T) {
 
 // TestListUnboundEvidenceFilters 逐条钉住 Pass A 的输入谓词。
 func TestListUnboundEvidenceFilters(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	ctx := f.ctx
 
@@ -402,6 +410,7 @@ func TestListUnboundEvidenceFilters(t *testing.T) {
 
 // TestSymptomEvidenceRoundTrip 覆盖 ⑨：双向可查。
 func TestSymptomEvidenceRoundTrip(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if _, err := f.repo.UpsertSymptoms(f.ctx, []biz.SymptomUpsert{f.upsert(f.ids, "P2", 3101)}); err != nil {
 		t.Fatalf("UpsertSymptoms: %v", err)
@@ -440,6 +449,7 @@ func TestSymptomEvidenceRoundTrip(t *testing.T) {
 
 // TestCountOpenSymptoms 覆盖 ⑩。
 func TestCountOpenSymptoms(t *testing.T) {
+	t.Parallel()
 	f := newSymptomFixture(t)
 	if n, err := f.repo.CountOpenSymptoms(f.ctx); err != nil || n != 0 {
 		t.Fatalf("空表 = (%d, %v), want (0, nil)", n, err)

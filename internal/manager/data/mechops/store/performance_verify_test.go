@@ -127,6 +127,7 @@ func perfSeedOrder(t *testing.T, r *Repo, o *mechops.WorkOrder) *mechops.WorkOrd
 //	                    (period,scope,dim,bucket) 组合会被当成不同行）
 //	没有 delete_marker —— 「锁定后不可改」的兑现方式；加一列就等于开了一条删除路径
 func TestPerformanceSnapshotTableRegistered(t *testing.T) {
+	t.Parallel()
 	r := perfTestRepo(t)
 	db := r.db
 
@@ -174,6 +175,7 @@ func TestPerformanceSnapshotTableRegistered(t *testing.T) {
 
 // TestReportRunTableRegistered 是表 39 的同一条登记门禁。
 func TestReportRunTableRegistered(t *testing.T) {
+	t.Parallel()
 	r := perfTestRepo(t)
 	db := r.db
 	if got := (mechops.ReportRun{}).TableName(); got != "mechops_report_runs" {
@@ -237,6 +239,7 @@ func mustIndexes(t *testing.T, db *gorm.DB, model any) []interface {
 //
 // 所以这条断言不能只验"五维之和 = 总量"（那会假绿），它必须验**这张单还在**。
 func TestCohortKeepsOrphanOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -313,6 +316,7 @@ func TestCohortKeepsOrphanOrder(t *testing.T) {
 // A 路径 = `ListCohortOrders` 拿回来的行在 Go 里数；B 路径 = `CohortTotal` 的
 // 独立 SQL（不连资源表）。两者算法不同，相等才有信息量。
 func TestCohortTotalMatchesRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -409,6 +413,7 @@ func TestCohortTotalMatchesRows(t *testing.T) {
 // `AggregateAvailabilityByDim` 给 up/total 两个整数。若哪天有人只改了其中一处
 // 的 WHERE，这条立刻红 —— 而不是等到"看板 99%、绩效 97%"被人发现。
 func TestAvailabilityByDimMatchesAvailability(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -492,6 +497,7 @@ func TestAvailabilityByDimMatchesAvailability(t *testing.T) {
 // 这是「锁后不可改」的机制本身：第二次写入必须失败（→ 409），而**不是**把第一
 // 次的行更新掉。端口上也没有 Update 方法 —— 两道保证一起成立。
 func TestInsertSnapshotUniqueConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -531,6 +537,7 @@ func TestInsertSnapshotUniqueConflict(t *testing.T) {
 
 // TestListLockedPeriods 验分页与"一个锁一行"（桶数 = 该锁的行数）。
 func TestListLockedPeriods(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
@@ -598,6 +605,7 @@ func TestListLockedPeriods(t *testing.T) {
 
 // TestCountDrift 验"锁后补录的工单会被数出来"（D-2 的可见性）。
 func TestCountDrift(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r := perfTestRepo(t)
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)

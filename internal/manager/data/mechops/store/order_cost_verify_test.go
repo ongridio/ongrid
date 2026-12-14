@@ -116,6 +116,7 @@ func vfyReadCost(t *testing.T, db *gorm.DB, id uint64) vfyRawCost {
 //
 // 三组数字互不相同，所以任何一个实现偏差都会红。
 func TestVerifyCostSummaryNullVsZeroDenominators(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r, _ := vfyRepo(t)
 	closedAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
@@ -228,6 +229,7 @@ func TestVerifyCostSummaryNullVsZeroDenominators(t *testing.T) {
 // 如果成本列进了 UpdateOrder 的 Select 白名单，`Updates(o)` 会把内存里的 nil
 // 写回库里 → 成本被静默抹掉，且没有任何报错。
 func TestVerifyUpdateOrderDoesNotClobberCost(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r, db := vfyRepo(t)
 
@@ -312,6 +314,7 @@ func TestVerifyUpdateOrderDoesNotClobberCost(t *testing.T) {
 //	② status IN (pending, assigned, processing) → resolved / closed / cancelled 不扫
 //	③ sla_due_at IS NOT NULL AND < now → 未超时、无 SLA 的单不扫
 func TestVerifySLAScanThreeGates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r, _ := vfyRepo(t)
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.Local)
@@ -365,6 +368,7 @@ func TestVerifySLAScanThreeGates(t *testing.T) {
 // 的费率，行上的快照一个字节都不能变；同时成本输入本身仍然可改（否则"补录"
 // 这件事就不成立了）。
 func TestVerifyRateSnapshotWriteOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	r, db := vfyRepo(t)
 	o := vfyCreate(t, r, vfyNewOrder("MO-VFY-FREEZE"))

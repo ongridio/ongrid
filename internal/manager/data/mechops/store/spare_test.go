@@ -89,6 +89,7 @@ func forecastRow(partID uint64, section, month string, qty int) *mechops.SpareFo
 // TestUpsertForecastsIsIdempotentPerBusinessKey：同键写两次 → 一行，
 // actual_qty 取第二次的值（重跑覆盖，不是相加）。
 func TestUpsertForecastsIsIdempotentPerBusinessKey(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	row := forecastRow(f.part.ID, "S01", "2026-11", 3)
 	if err := f.repo.UpsertForecasts(f.ctx, []*mechops.SpareForecast{row}); err != nil {
@@ -122,6 +123,7 @@ func TestUpsertForecastsIsIdempotentPerBusinessKey(t *testing.T) {
 // 预测列必须原样保留。若有人把 forecast_qty 加进 AssignmentColumns，
 // 这条会红 —— 而且生产上表现为"预测一直算不出来"，极难定位。
 func TestUpsertForecastsKeepsPredictionColumns(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	seeded := forecastRow(f.part.ID, "S01", "2026-11", 3)
 	seeded.ForecastQty = spareIntPtr(9)
@@ -157,6 +159,7 @@ func TestUpsertForecastsKeepsPredictionColumns(t *testing.T) {
 // TestUpsertForecastsAllowsRebuildAfterSoftDelete 是 uk_forecast 四列的证据：
 // 软删一行后，同一 (备件, 中心, 月) 必须能重新插入。
 func TestUpsertForecastsAllowsRebuildAfterSoftDelete(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	if err := f.repo.UpsertForecasts(f.ctx, []*mechops.SpareForecast{forecastRow(f.part.ID, "S01", "2026-11", 3)}); err != nil {
 		t.Fatalf("upsert: %v", err)
@@ -183,6 +186,7 @@ func TestUpsertForecastsAllowsRebuildAfterSoftDelete(t *testing.T) {
 // TestForecastHistoryOnlyReturnsRollingWindow：只回窗口内的月份，
 // 更早的行既不贡献 samples_months 也不该被读出来。
 func TestForecastHistoryOnlyReturnsRollingWindow(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	for _, month := range []string{"2025-11", "2025-12", "2026-01", "2026-02"} {
 		if err := f.repo.UpsertForecasts(f.ctx, []*mechops.SpareForecast{forecastRow(f.part.ID, "S01", month, 1)}); err != nil {
@@ -216,6 +220,7 @@ func TestForecastHistoryOnlyReturnsRollingWindow(t *testing.T) {
 // 5 条事件按 limit=2 翻三页，id 不重不漏；右边界（=to）不计入；
 // 工单被软删后它的事件仍然返回（领用是已发生的事实）。
 func TestListPartIssuedEventsPaginatesWithoutGaps(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -273,6 +278,7 @@ func TestListPartIssuedEventsPaginatesWithoutGaps(t *testing.T) {
 
 // TestCountForecastMonthsOnEmptyTableIsZeroNotError 是验收项「表空不报错」。
 func TestCountForecastMonthsOnEmptyTableIsZeroNotError(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	n, err := f.repo.CountForecastMonths(f.ctx, "")
 	if err != nil {
@@ -311,6 +317,7 @@ func (f *spareFixture) mustPartID(t *testing.T) uint64 {
 // TestListForecastsJoinsPartMasterAndTruncates：报表行带出备件展示列，
 // total 是过滤后的命中数（用于 truncated），排序按 period DESC。
 func TestListForecastsJoinsPartMasterAndTruncates(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	for _, month := range []string{"2026-10", "2026-11"} {
 		if err := f.repo.UpsertForecasts(f.ctx, []*mechops.SpareForecast{forecastRow(f.part.ID, "S01", month, 2)}); err != nil {
@@ -354,6 +361,7 @@ func TestListForecastsJoinsPartMasterAndTruncates(t *testing.T) {
 // documentedIndexes（那份清单只列复合索引），但它们同样会被漏掉，而漏掉
 // 的表现是"报表变慢"而不是报错。这里点名把 T-55 声明的单列索引钉住。
 func TestSpareTablesCarryTheirSingleColumnIndexes(t *testing.T) {
+	t.Parallel()
 	f := newSpareFixture(t)
 	for _, tc := range []struct {
 		model any

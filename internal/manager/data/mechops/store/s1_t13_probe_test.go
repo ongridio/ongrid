@@ -42,6 +42,7 @@ func s1f13FA(t *testing.T, repo *Repo, code string) *mechops.FunctionalAsset {
 // 期望：GetFA 读回来 state=degraded、state_reason 非空、computed_at 非空。
 // 现状：UpdateFA 的 Select 白名单里没有这三列 → 回写是空操作。
 func TestS1UpdateFAPersistsStateWriteBack(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -97,6 +98,7 @@ func TestS1UpdateFAPersistsStateWriteBack(t *testing.T) {
 //   - 子功能体的 observed_at 优先取 computed_at；
 //   - 没有 status_current 行的成员必须带零值 ObservedAt（评估层据此判 unknown）。
 func TestS1LoadLiveStateReadsMemberObservedAt(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -164,6 +166,7 @@ func TestS1LoadLiveStateReadsMemberObservedAt(t *testing.T) {
 //
 // 期望：回写子件状态后，父的 LoadLiveState 能读到 degraded。
 func TestS1ChildStateNeverUpdatesSoNodesStayDown(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -213,6 +216,7 @@ func TestS1ChildStateNeverUpdatesSoNodesStayDown(t *testing.T) {
 // TestS1HistoryIsAppendOnlyAndPrunable pins the two store operations the loop
 // depends on: append without any update path, and retention pruning by时间.
 func TestS1HistoryIsAppendOnlyAndPrunable(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

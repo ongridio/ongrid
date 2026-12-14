@@ -1,63 +1,78 @@
 package store
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
-	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 
-// testDBAlertModels 是 testDB 清理时要一起 drop 的**非 mechops** 表。
+// testDB 打开**每个测试各自一个**内存库。
 //
-// 为什么不只 drop allModels()：共享的内存库是**全进程单例**，`-count=N` 的
-// 第 N 轮会看到第 N-1 轮留下的行。alert_test.go 在这里 AutoMigrate 了 6 张
-// alert_* 表并写入 incident —— 只清 mechops 表的话，第二轮会撞
-// `alert_incidents.dedupe_key` 的唯一键（那比 resource_code 更难看出来，
-// 因为 UpsertIncidents 会把它当成"已存在"而走更新分支，断言 `Created` 变假）。
-var testDBAlertModels = []any{
-	&alertmodel.Incident{}, &alertmodel.Event{}, &alertmodel.Silence{},
-	&alertmodel.Rule{}, &alertmodel.Channel{}, &alertmodel.Delivery{},
-}
-
-// testDB 打开**包级共享**的内存库。
+// 变更历史（动它之前先读这段）：
 //
-// DSN 刻意保持"无名"（`file::memory:?cache=shared`）：同一个测试里可能取多次
-// 句柄，它们必须指向同一个库（migrate_indexes_test.go 的索引断言就是这么用的）。
-// 换成按调用命名会把这个前提悄悄改掉。
+//   - 它曾经是**包级共享**的无名库 `file::memory:?cache=shared`，靠 t.Cleanup
+//     逐个 DropTable 清理。那是为了让"同一测试里取多次句柄仍指向同一个库"成立
+//     （migrate_indexes_test.go 的索引断言曾这么用），代价是所有测试共用一个库。
+//   - T-51 P1 之后本包的测试要**并行**（`t.Parallel()`）：共享一个库就是数据竞
+//     争 —— 两个测试同时 AutoMigrate / INSERT 会互相踩，症状是偶发红，而且
+//     `-count=2` 也不一定复现。所以 DSN 改成按 ***testing.T** 唯一的名字：
+//     同一个测试里多次调用仍返回同一个库（testDBNames 按 t 记忆），不同测试、
+//     不同 `-count` 轮次各自一个。
+//   - 清理方式随之从"每个测试 Drop 47 张表"改成"关掉连接池"：关掉最后一个连接，
+//     那个有名内存库就真的销毁了（与 newIsolatedDB 同一条路，且快一个数量级）。
+//     顺带说明为什么原来那份 `testDBAlertModels`（cleanup 里顺手 drop 的 6 张
+//     alert 表）消失了：库是每个测试自己的，这个测试建过的表不会漏到下一个测试。
 //
-// 但共享 + 无人清理 = `-count` 的第二轮看到第一轮的行（QA 用 `-count=5` 压出
-// 4 次红，全是 TestIncidentUpsertAndFailClosedDomainList 撞 resource_code
-// 唯一键）。而 `-count>1` 恰好是本机唯一可用的"并发/顺序缺陷"探测手段
-// （无 gcc → 跑不了 -race），所以这一条必须修：**每个测试结束时把库清空**。
-//
-// 清理用 DropTable（GORM 发的是 `DROP TABLE IF EXISTS`，幂等）：同一测试注册
-// 两次 cleanup 也只会把已经干净的库再 DROP 一遍，不报错。
+// ⚠️ 不要退回共享 DSN：那样只有"不给测试加 t.Parallel()"才安全，而本包绝大多数
+// 测试现在都并行跑。
 func testDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open("file:"+testDBName(t)+"?mode=memory&cache=shared"), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	t.Cleanup(func() {
-		// 这个 DSN 没有名字，全进程共用一个内存库。不清理的话 `go test -count=N`
-		// 的第 N 轮会看到第 N-1 轮留下的行 —— TestIncidentUpsertAndFailClosedDomainList
-		// 就是这样撞上 resource_code 唯一键的。同一测试内可能取多次句柄（必须指向
-		// 同一个库），所以不能按调用换 DSN，只能在本测试结束时清表。
-		//
-		// 容错而不是 Fatal：cleanup 阶段再失败一次没有意义，且第二次 drop 是合法的
-		// 空操作；但也不能静默 —— 留在日志里，下一次有人加表时能看见。
-		models := append(allModels(), testDBAlertModels...)
-		if err := db.Migrator().DropTable(models...); err != nil {
-			t.Logf("cleanup: drop test schema: %v", err)
+		// 关连接池而不是 DropTable：有名内存库的寿命跟着最后一个连接走。
+		// 失败只记日志（cleanup 阶段再 Fatal 没有意义，也不该掩盖真断言失败）。
+		if sqlDB, err := db.DB(); err == nil {
+			if cerr := sqlDB.Close(); cerr != nil {
+				t.Logf("cleanup: close sqlite pool: %v", cerr)
+			}
 		}
+		testDBMu.Lock()
+		delete(testDBNames, t)
+		testDBMu.Unlock()
 	})
 	return db
+}
+
+// testDBNames 把一次测试运行（一个 *testing.T）映射到它专属的库名。
+//
+// 键是 *testing.T 而不是 t.Name()：`-count=N` 的每一轮同名，用名字会把两轮指到
+// 同一个内存库上（上一轮的连接可能还没释放），而 t 指针在一轮里唯一。
+var (
+	testDBMu    sync.Mutex
+	testDBNames = map[*testing.T]string{}
+)
+
+// testDBName 返回 t 专属的库名，第一次调用时分配（进程内唯一）。
+func testDBName(t *testing.T) string {
+	testDBMu.Lock()
+	defer testDBMu.Unlock()
+	if name, ok := testDBNames[t]; ok {
+		return name
+	}
+	name := fmt.Sprintf("testdb_%d", isolatedDBCounter.Add(1))
+	testDBNames[t] = name
+	return name
 }
 
 // TestMigrateCreatesAllTablesAndSeedsCatalogs covers the both-dialect
@@ -65,6 +80,7 @@ func testDB(t *testing.T) *gorm.DB {
 // >=3 metrics per type, 4 alert levels, >=2 view templates and >=9 collect
 // profiles.
 func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
+	t.Parallel()
 	db := testDB(t)
 	if err := Migrate(db, true); err != nil {
 		t.Fatalf("Migrate: %v", err)
@@ -174,6 +190,7 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 // valid PromQL-shaped input for the compiler (it cannot parse PromQL, but it
 // enforces the placeholder / window / code constraints).
 func TestSeededRuleTemplatesCompileWithStore(t *testing.T) {
+	t.Parallel()
 	db := testDB(t)
 	if err := Migrate(db, true); err != nil {
 		t.Fatalf("Migrate: %v", err)

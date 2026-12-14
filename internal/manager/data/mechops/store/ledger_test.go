@@ -33,6 +33,7 @@ func seedLedgerCheck(t *testing.T, repo *Repo, code string, resources []uint64) 
 // decide the sampling universe: a retired asset must never be sampled (it is no
 // longer on the ledger), and a foreign domain must stay invisible.
 func TestSamplingCandidatesExcludesRetiredAndForeign(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -72,6 +73,7 @@ func TestSamplingCandidatesExcludesRetiredAndForeign(t *testing.T) {
 // TestCreateCheckWritesItemsInOneTransaction covers the invariant that a check
 // is never stored without its items (an empty denominator would read as 0%).
 func TestCreateCheckWritesItemsInOneTransaction(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -103,6 +105,7 @@ func TestCreateCheckWritesItemsInOneTransaction(t *testing.T) {
 // guarded by state='draft', so the second submit changes zero rows and the
 // caller turns that into 409 instead of overwriting the stored accuracy.
 func TestSubmitCheckIsSingleUse(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -139,6 +142,7 @@ func TestSubmitCheckIsSingleUse(t *testing.T) {
 // denominator auditable: pending must be visible in the map so the use case can
 // report it separately (未判定不入分母 是口径，不是"看不见").
 func TestCountItemsByResultIgnoresNothingAndCountsPending(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -179,6 +183,7 @@ func TestCountItemsByResultIgnoresNothingAndCountsPending(t *testing.T) {
 // TestListChecksFiltersByDomainThroughItems covers the fail-closed domain
 // filter: a check whose items are all foreign is invisible to this caller.
 func TestListChecksFiltersByDomainThroughItems(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

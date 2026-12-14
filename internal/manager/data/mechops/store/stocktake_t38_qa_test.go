@@ -61,6 +61,7 @@ func unitItemAt(t *testing.T, f *stocktakeFixture, takeID, partID, locID uint64)
 // 然后提交，断言：分母 = 2（P2/P3，不含被排除的 P1）、相符率 100.0、
 // P1 的库位数量一个都没动（排除 = 本单不管它）、整单一条流水都没有。
 func TestQAExcludeClearsActualAndLeavesNoHalfState(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	// P2 / P3 是本用例的陪衬行；P1 用 fixture 自带的 part。
 	p2 := f.seedPart(t, "SP-QA-02", 5, f.柜.ID)
@@ -184,6 +185,7 @@ func TestQAExcludeClearsActualAndLeavesNoHalfState(t *testing.T) {
 // 本用例把这两点都摆出来：柜上的件**不在本单范围**（只盘中心库），于是它可以
 // 被当成"账面没有"来盘盈；但它其实有账（5 个）。硬写 0 的实现在这里会红两次。
 func TestQAStocktakeSurplusLineTakesLiveBookQty(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	// 柜：5 个（不在本单范围）；中心库：1 个（在范围内，让建单有行）。
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
@@ -262,6 +264,7 @@ func TestQAStocktakeSurplusLineTakesLiveBookQty(t *testing.T) {
 // 写进去"的机会（前者最像入库、后者最像零库存处理），而它们一旦写，R-38-7 的
 // "提交前库存变动条数 = 0"就在生产上不再成立，且没有任何用例会红。
 func TestQADraftWritesNeverTouchStock(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	other := f.seedPart(t, "SP-QA-09", 4, f.柜.ID)
 	f.addLevel(t, f.part.ID, f.柜.ID, 6, 0, 20)
@@ -336,6 +339,7 @@ func TestQADraftWritesNeverTouchStock(t *testing.T) {
 // 最后一点最容易被"顺手补 0"：补了之后重开单能一路提交成功，而用户丢了 3 行
 // 真实盘点，且没有任何报错。
 func TestQAReopenInheritsAllThreeStates(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	excludedPart := f.seedPart(t, "SP-QA-12", 4, f.柜.ID)
 	f.addLevel(t, f.part.ID, f.柜.ID, 10, 0, 30)
@@ -465,6 +469,7 @@ func TestQAReopenInheritsAllThreeStates(t *testing.T) {
 // 一个都没有的明细会被静默放过，提交后单据显示"相符"，而账实差 3 个 —— 这正是
 // 盘点最该抓的那种差异。
 func TestQABookChangedWhenLevelRowVanished(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	level := f.addLevel(t, f.part.ID, f.柜.ID, 3, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -531,6 +536,7 @@ func TestQABookChangedWhenLevelRowVanished(t *testing.T) {
 // 那条旧原因留了下来。修法是 biz 与 store 两处都按"合并后 diff==0 → 原因置空"
 // 归一（biz 显式传空串，store 再用 CASE WHEN 兜住任何未来的新写路径）。
 func TestQANoDiffLineMustNotKeepReason(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 5, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -585,6 +591,7 @@ func TestQANoDiffLineMustNotKeepReason(t *testing.T) {
 // `refreshHeaderCounts` 一条语句同时刷两列 —— 两列都是"明细的派生值"，
 // 分开刷是漂移最常见的成因。
 func TestQALineCountFollowsNewLines(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 2, 0, 20)
 	f.syncStock(t, f.part.ID)
@@ -619,6 +626,7 @@ func TestQALineCountFollowsNewLines(t *testing.T) {
 // 这条路径必须端到端通：建单 → 加盘盈行（note 有、reason 空）→ 提交 → 落水位 +
 // 写流水 + 台账把盘盈计数算对。任何一环把它当成"缺原因"拦下来，基线就做不完。
 func TestQABaselineSurplusLinesCarryNoteOnly(t *testing.T) {
+	t.Parallel()
 	f := newStocktakeFixture(t)
 	f.addLevel(t, f.part.ID, f.柜.ID, 1, 0, 20)
 	f.syncStock(t, f.part.ID)

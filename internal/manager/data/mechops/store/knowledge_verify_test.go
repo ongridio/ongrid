@@ -57,6 +57,7 @@ func knowledgeCreateInput(title string) biz.KnowledgeCreate {
 // TestVerifyAllModelsMatchesRealSchema 承担；本用例补的是"这张表在清单里，而且
 // 表名没被改过"—— 只见总数的话，"加一张表、删一张别的"照样绿。
 func TestKnowledgeTableRegistered(t *testing.T) {
+	t.Parallel()
 	if n := len(allModels()); n != mechopsTableCount {
 		t.Fatalf("allModels() = %d 项, want %d（migrate.go 的 mechopsTableCount）", n, mechopsTableCount)
 	}
@@ -88,6 +89,7 @@ func TestKnowledgeTableRegistered(t *testing.T) {
 // 这是验收"`entry_code` 唯一"的存储侧证据 —— 用例层"先查后建"挡不住并发，
 // 只有唯一索引能。
 func TestKnowledgeEntryCodeUnique(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -118,6 +120,7 @@ func TestKnowledgeEntryCodeUnique(t *testing.T) {
 // 容易被做错（把列改成 NOT NULL、或用 0 表示手工），而缺陷形状是"第二条手工
 // 知识永远建不出来，错误只说重复"。
 func TestKnowledgeOneEntryPerOrder(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -148,6 +151,7 @@ func TestKnowledgeOneEntryPerOrder(t *testing.T) {
 // 用 COUNT 取号的实现会在这里红：删掉 #1 之后 COUNT 回到 0，下一条又拿 #1，
 // 于是"删了一条之后再也建不出来"（uk_kb_code 撞已删行）。
 func TestKnowledgeEntryCodeIsMonotonic(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -185,6 +189,7 @@ func TestKnowledgeEntryCodeIsMonotonic(t *testing.T) {
 // 是因为这条不变量最容易被破坏的地方是**别的写路径**（比如某天有人给
 // PATCH 加了一条"顺手置 published"）。
 func TestKnowledgePublishedImpliesReviewed(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -245,6 +250,7 @@ func TestKnowledgePublishedImpliesReviewed(t *testing.T) {
 // 如果只退回 draft 却留着 reviewed_by，审计会看到"某人审过"却看不到"审的不是
 // 这一版" —— 那正是这条不变量存在的理由。
 func TestKnowledgeBodyChangeResetsToDraft(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -285,6 +291,7 @@ func TestKnowledgeBodyChangeResetsToDraft(t *testing.T) {
 // 元数据（设备类型 / 族 / 标签）只改变"能不能被检索到"，不改变"怎么修" ——
 // 把它也算成正文会让"给一条已发布知识补个设备类型"变成"重新走一次审核"。
 func TestKnowledgeMetadataChangeKeepsPublished(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -325,6 +332,7 @@ func TestKnowledgeMetadataChangeKeepsPublished(t *testing.T) {
 // 永远无效（按了按钮没反应）；purge 只扫 index_state='indexed' 漏掉会让
 // "已归档的条目永远留在向量库"（检索侧二次回查能兜住，但垃圾会一直涨）。
 func TestKnowledgeIndexWorkAndPurge(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -383,6 +391,7 @@ func TestKnowledgeIndexWorkAndPurge(t *testing.T) {
 
 // TestKnowledgeMarkIndexFailedBacksOff 钉住失败退避：attempts 递增 + 错误截断。
 func TestKnowledgeMarkIndexFailedBacksOff(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -432,6 +441,7 @@ func TestKnowledgeMarkIndexFailedBacksOff(t *testing.T) {
 // 没有它，"发布后 30s 内检索"会给出**假拒答** —— 而验收现场的第一件事就是
 // 发一条再去搜。
 func TestKnowledgeCountUnindexedPublished(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -468,6 +478,7 @@ func TestKnowledgeCountUnindexedPublished(t *testing.T) {
 // 收窄扫描，再在 Go 侧解析" —— 本用例同时钉住解析与"已产出的单不出现在队列
 // 可用行里"（promoted_entry_code）。
 func TestKnowledgeReviewCandidatesFromReviewJSON(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()
@@ -542,6 +553,7 @@ func TestKnowledgeReviewCandidatesFromReviewJSON(t *testing.T) {
 // worker 没跑（point 还在向量库）也必须通过：检索侧靠**二次回查**
 // （GetPublishedByCodes 只看 published）兜住归档后 30s 的窗口。
 func TestKnowledgeArchivedNotRetrievable(t *testing.T) {
+	t.Parallel()
 	db := knowledgeTestDB(t)
 	repo := New(db)
 	ctx := context.Background()

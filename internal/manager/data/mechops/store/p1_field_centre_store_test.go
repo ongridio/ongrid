@@ -46,6 +46,7 @@ func p1SeedResources(t *testing.T, repo *Repo) map[string]uint64 {
 
 // ① 单行判定把中心集合下推进 SQL。
 func TestP1FieldVisibleResourceIDIsCentreBounded(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -93,6 +94,7 @@ func TestP1FieldVisibleResourceIDIsCentreBounded(t *testing.T) {
 
 // ② 混合角色（A 中心 S + B 中心 F）在真数据上的集合。
 func TestP1MixedRoleResourceListMergesPredicates(t *testing.T) {
+	t.Parallel()
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

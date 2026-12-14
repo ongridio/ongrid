@@ -83,6 +83,7 @@ func listSymptoms(t *testing.T, repo *Repo, q biz.SymptomQuery) ([]biz.SymptomLi
 
 // TestListSymptomsFiltersByFaAndCountsEvidence 覆盖 ① ②。
 func TestListSymptomsFiltersByFaAndCountsEvidence(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -127,6 +128,7 @@ func TestListSymptomsFiltersByFaAndCountsEvidence(t *testing.T) {
 
 // TestListSymptomsExcludesEvidenceRows 覆盖 ⑤：证据行不是症状。
 func TestListSymptomsExcludesEvidenceRows(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -144,6 +146,7 @@ func TestListSymptomsExcludesEvidenceRows(t *testing.T) {
 
 // TestListSymptomsEmptyIsNotAnError 覆盖 ③。
 func TestListSymptomsEmptyIsNotAnError(t *testing.T) {
+	t.Parallel()
 	repo := New(newLedgerDB(t))
 	rows, total := listSymptoms(t, repo, biz.SymptomQuery{
 		FaID: 999, Status: biz.SymptomStatusOpen, Page: biz.Page{Page: 1, PageSize: 20},
@@ -155,6 +158,7 @@ func TestListSymptomsEmptyIsNotAnError(t *testing.T) {
 
 // TestListSymptomsPaginatesAndKeepsTotal 覆盖 ④ + 排序。
 func TestListSymptomsPaginatesAndKeepsTotal(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -196,6 +200,7 @@ func TestListSymptomsPaginatesAndKeepsTotal(t *testing.T) {
 
 // TestListSymptomsStatusIsTwoState 覆盖 ⑥：ack 属于 open，不属于 resolved。
 func TestListSymptomsStatusIsTwoState(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -230,6 +235,7 @@ func TestListSymptomsStatusIsTwoState(t *testing.T) {
 // 怀疑聚合算法，两天后才发现是脏数据。所以这里同时钉住 items 和 total：
 // 只挡 SELECT 不挡 COUNT 会得到"total 说 2 条、列表只有 1 条"的错位分页。
 func TestListSymptomsExcludesContradictoryFaChildRows(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -275,6 +281,7 @@ func TestListSymptomsExcludesContradictoryFaChildRows(t *testing.T) {
 // TestListSymptomsDomainFilterFailsClosed 确认非超级用户的空域集合看不见任何行
 // （domFilter 用 [""] 表达 fail-closed）。
 func TestListSymptomsDomainFilterFailsClosed(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -298,6 +305,7 @@ func TestListSymptomsDomainFilterFailsClosed(t *testing.T) {
 
 // TestListSymptomsSiteCodeFilter 确认站点过滤走投影表（症状自身没有站点列）。
 func TestListSymptomsSiteCodeFilter(t *testing.T) {
+	t.Parallel()
 	db := newLedgerDB(t)
 	repo := New(db)
 	base := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)

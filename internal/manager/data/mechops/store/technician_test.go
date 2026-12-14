@@ -91,6 +91,7 @@ func createTech(t *testing.T, repo *Repo, userID uint64, name string, siteID uin
 // ---------------------------------------------------------------------------
 
 func TestTechnicianTableHasNoLoadScoreColumn(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	type columnRow struct {
 		Name string `gorm:"column:name"`
@@ -130,6 +131,7 @@ func TestTechnicianTableHasNoLoadScoreColumn(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestUKTechUserIncludesDeleteMarker(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	cols, unique, table := indexInfo(t, db, "uk_tech_user")
 	want := []string{"user_id", "delete_marker"}
@@ -171,6 +173,7 @@ func TestUKTechUserIncludesDeleteMarker(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCreateTechnicianConflictDoesNotOverwrite(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	repo := technicianFixture(t, db)
 	first := createTech(t, repo, 1001, "张伟", 2, true,
@@ -210,6 +213,7 @@ func TestCreateTechnicianConflictDoesNotOverwrite(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestListDispatchCandidatesHardFilterAndJoin(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	repo := technicianFixture(t, db)
 
@@ -280,6 +284,7 @@ func TestListDispatchCandidatesHardFilterAndJoin(t *testing.T) {
 
 // 花名册用 LEFT JOIN：站点被删的档案仍要出现在名录里（否则永远修不了它）。
 func TestListTechniciansKeepsOrphanSiteRow(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	repo := technicianFixture(t, db)
 	createTech(t, repo, 1001, "张伟", 2, true, "{}")
@@ -328,6 +333,7 @@ func TestListTechniciansKeepsOrphanSiteRow(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestInFlightCountsExcludesResolved(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	repo := technicianFixture(t, db)
 	createTech(t, repo, 1001, "张伟", 2, true, "{}")
@@ -385,6 +391,7 @@ func TestInFlightCountsExcludesResolved(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestTouchOnDutyOnlyWritesTimestamp(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	repo := technicianFixture(t, db)
 	row := createTech(t, repo, 1001, "张伟", 2, false, `{"resource_types":["camera"]}`)
@@ -431,6 +438,7 @@ func TestTouchOnDutyOnlyWritesTimestamp(t *testing.T) {
 // UpdateTechnician 必须把 on_duty 与 on_duty_updated_at 一起写下去
 // （分两条语句写时，中间崩溃会留下"布尔新、时间戳旧"的谎）。
 func TestUpdateTechnicianWritesDutyPairTogether(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	repo := technicianFixture(t, db)
 	old := time.Now().Add(-13 * time.Hour)
@@ -477,6 +485,7 @@ func TestUpdateTechnicianWritesDutyPairTogether(t *testing.T) {
 
 // 新表必须真的建在库里（与 allModels 的数量断言互补：那条只数个数）。
 func TestTechnicianTableExistsAfterMigrate(t *testing.T) {
+	t.Parallel()
 	db := technicianDB(t)
 	if !db.Migrator().HasTable("mechops_technicians") {
 		t.Fatal("mechops_technicians 没被 AutoMigrate 建出来")
