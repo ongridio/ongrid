@@ -28,19 +28,65 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
-// isFieldScopeSites 是 §4.7.1 分类表在代码里的唯一形态：**函数级**白名单。
+// isFieldScopeSites 是 R-12 ③ 点名表在代码里的唯一形态：**函数级**白名单。
 //
 // 为什么按 "文件:函数" 而不是行号：行号每次重构都会漂，漂完之后门禁只剩
-// "6 == 6"，那种断言能被"删一处、加一处"蒙过去。函数名不会。
+// "6 == 6"，那种断言能被"删一处、加一处"蒙过去。函数名不会。设计 v1.2 的
+// 点名表按「文件 + 分类」比对（行号只做导航），这一份是它的**严格细化**：
+// 六处、同一分类，粒度到函数，于是"同一个文件里删一处、加一处"也拦得住。
 var isFieldScopeSites = map[string]int{
-	// A 类：身份守卫（"这个会话必须是现场身份"）
-	"h5_uc.go:BindH5Device":             1,
-	"report_uc.go:ReportFaultFromField": 1,
-	"report_uc.go:PreviewFieldReport":   1,
-	"permissions_uc.go:PermissionsMe":   1,
-	// C 类：写面守卫（"纯现场会话不能做这个写"）
-	"spare_stock_uc.go:checkIssueActor": 1,
-	"technician_uc.go:CreateTechnician": 1,
+	// A 类：身份守卫（"这个会话必须是现场身份"）—— 4 处
+	"h5_uc.go:BindH5Device":             1, // A:h5
+	"report_uc.go:ReportFaultFromField": 1, // A:report
+	"report_uc.go:PreviewFieldReport":   1, // A:report
+	"permissions_uc.go:PermissionsMe":   1, // A:menu
+	// B 类：双守卫的"纯 F 一半"—— 2 处（另一半点名表在 §4.7.1 #9/#10）
+	"spare_stock_uc.go:checkIssueActor": 1, // B:issue-dual
+	"technician_uc.go:CreateTechnician": 1, // B:tech-create-dual
+}
+
+// isFieldScopeKinds 与上表**同键**，把分类写成数据。
+//
+// 为什么另开一张表而不是塞进结构体：两张表要能被"键集合相等"断言对上，于是
+// 任何一处"删了又加"都必须两张都改 —— 一次改动要过两道手，比过一道难蒙。
+var isFieldScopeKinds = map[string]string{
+	"h5_uc.go:BindH5Device":             "A:h5",
+	"report_uc.go:ReportFaultFromField": "A:report",
+	"report_uc.go:PreviewFieldReport":   "A:report",
+	"permissions_uc.go:PermissionsMe":   "A:menu",
+	"spare_stock_uc.go:checkIssueActor": "B:issue-dual",
+	"technician_uc.go:CreateTechnician": "B:tech-create-dual",
+}
+
+// TestIsFieldScopeClassificationTableIsConsistent 保证上面两张表说的是同一件事，
+// 并钉住 R-12 ③ 的形状：4 处 A 类 + 2 处 B 类。
+func TestIsFieldScopeClassificationTableIsConsistent(t *testing.T) {
+	if len(isFieldScopeSites) != len(isFieldScopeKinds) {
+		t.Fatalf("两张点名表行数不一致：sites=%d kinds=%d", len(isFieldScopeSites), len(isFieldScopeKinds))
+	}
+	kinds := map[string]int{}
+	total := 0
+	for site, kind := range isFieldScopeKinds {
+		if _, ok := isFieldScopeSites[site]; !ok {
+			t.Errorf("分类表里的 %s 不在位置表里", site)
+		}
+		kinds[kind]++
+	}
+	for _, n := range isFieldScopeSites {
+		total += n
+	}
+	for site := range isFieldScopeSites {
+		if _, ok := isFieldScopeKinds[site]; !ok {
+			t.Errorf("位置表里的 %s 没有分类（R-12 ③ 要求 4 处 A 类 + 2 处 B 类）", site)
+		}
+	}
+	if total != 6 {
+		t.Fatalf("点名表共 %d 处，want 6", total)
+	}
+	if kinds["A:h5"]+kinds["A:report"]+kinds["A:menu"] != 4 ||
+		kinds["B:issue-dual"]+kinds["B:tech-create-dual"] != 2 {
+		t.Fatalf("分类形状 = %v，want 4 处 A 类 + 2 处 B 类", kinds)
+	}
 }
 
 // TestIsFieldScopeHasExactlySixProductionSites 是 R-12 ③ 的门禁。
