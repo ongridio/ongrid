@@ -1089,6 +1089,14 @@ func TestQAS3DKnowledgeHitsRecomputedTwoDirections(t *testing.T) {
 //	源码级：biz 层写行的调用点恰好 2 处（都在 ai_eval_uc.go），且写的 subject_type
 //	        是两个 *_day 之一 —— 找不到任何往 eval 写的路径。
 //	行为级：跑完两个 worker，写下的行里没有一行 subject_type='eval'。
+//
+// ⚠️ T-48 之后这条断言的**措辞**已变窄（由 QA 在本文件原样保留、另立新版）：
+// 评测台（ai_eval_gate_uc.go）现在**必须**写 eval / eval_case 行。本用例守的
+// 仍是"产品路径（ai_eval_uc.go / diagnosis_uc.go）写不出 eval 行"，而"只有
+// 评测台能写 eval"这条新不变量由 qa_s3d_t48_gate_test.go 的
+// TestQAT48OnlyTheEvalBenchWritesEvalRows 守（源码级）+ 工程师 store 侧的
+// TestT48OnlyTheGateEndpointsCanWriteEval（行为级）。两条合起来才等于原来的
+// 那句话，单独看任何一条都不行。
 func TestQAS3DNoPathWritesEvalSubject(t *testing.T) {
 	src, err := os.ReadFile("ai_eval_uc.go")
 	if err != nil {

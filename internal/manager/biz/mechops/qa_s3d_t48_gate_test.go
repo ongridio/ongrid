@@ -29,6 +29,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -1294,5 +1296,67 @@ func TestQAT48KnowledgeQAGoldenNeverLeaksIntoRootCauseCases(t *testing.T) {
 	}
 	if view.Facets[0].Verdict != mechops.VerdictFail {
 		t.Errorf("1 条 = %s，want fail", view.Facets[0].Verdict)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// K. T-47 那条护栏的改写版：只有评测台能写 eval / eval_case 行
+// ---------------------------------------------------------------------------
+
+// TestQAT48OnlyTheEvalBenchWritesEvalRows 守「写 eval 的地方只有评测台」。
+//
+// T-47 的原文是「没有任何路径能写 `subject_type='eval'` 的行」（见
+// TestQAS3DNoPathWritesEvalSubject）—— T-48 之后那句话不再成立（评测台必须
+// 写金标集与证据卡）。所以不变量**改写**成新的那一条：
+//
+//	产品路径（MergeShadowOnce / RootCauseQualityOnce）仍写不出 eval 行；
+//	写 eval 行的**源文件**只能是 ai_eval_gate_uc.go（评测台）。
+//
+// 判别式是源码级的：把每个非测试文件里 `buildResult(anomalyResultInput{`
+// 之后的入参块切出来，看谁把 subject_type 设成了 eval / eval_case。
+// 期望集合恰好 = {ai_eval_gate_uc.go} —— 多一个文件就是"顺手加了第三条写
+// eval 的路"，少一个文件（比如改名）说明这条断言失去判别对象。
+func TestQAT48OnlyTheEvalBenchWritesEvalRows(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("读包目录: %v", err)
+	}
+	writers := map[string]bool{}
+	scanned := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, rerr := os.ReadFile(name)
+		if rerr != nil {
+			t.Fatalf("读 %s: %v", name, rerr)
+		}
+		lines := strings.Split(string(src), "\n")
+		for i, ln := range lines {
+			if !strings.Contains(ln, "buildResult(anomalyResultInput{") {
+				continue
+			}
+			scanned++
+			end := i + 14
+			if end > len(lines) {
+				end = len(lines)
+			}
+			block := strings.Join(lines[i:end], "\n")
+			if strings.Contains(block, "AnomalySubjectEval") {
+				writers[name] = true
+			}
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("一个 buildResult(anomalyResultInput{) 都没扫到 —— 这条断言失去判别对象")
+	}
+	if !writers["ai_eval_gate_uc.go"] {
+		t.Errorf("评测台（ai_eval_gate_uc.go）没被扫出来 —— 断言的对象不在了：%v", writers)
+	}
+	for name := range writers {
+		if name != "ai_eval_gate_uc.go" {
+			t.Errorf("%s 也在往 eval / eval_case 写行 —— T-48 之后写 eval 的地方只能是评测台", name)
+		}
 	}
 }
