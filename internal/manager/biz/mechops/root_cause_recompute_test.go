@@ -437,12 +437,17 @@ func TestFactorAllowedValuesCoverProductionValues(t *testing.T) {
 //
 // 缺陷（改之前）：`mergeKnowledge` 返回的是截断**前**的命中数。一条 Score=1 的
 // 知识候选 → raw = 25*1/100 = 0 → 排在最后 → 被 Top-1 截掉 → 但 mode 已经是
-// `knowledge`（score=100）。结果是"声称有知识依据，却没有任何一行带知识出处"，
-// 而且预算给的是 100 分档。
+// `knowledge`。结果是"声称有知识依据，却没有任何一行带知识出处"。
+//
+// ⚠️ **变的是 retrieval_mode，不是 score**：`rootCauseBudget` 里 knowledge 与
+// matched_topology **同为 100**（两档同属「有证据上榜」，区别在证据来源不在
+// 分值），所以重算之后 `score` 仍然是 100。这条用例把"分数不变"也钉住 ——
+// 否则下一个人会以为这里有个"降档扣分"，然后去改 T-31 已冻结的预算表。
 //
 // 两个方向都必须钉住（防止有人把 mode=knowledge 一刀砍死）：
 //
-//	① 知识候选被截掉 → mode **不是** knowledge，score <= 80
+//	① 知识候选被截掉 → mode **不是** knowledge，且榜上无 knowledge 出处；
+//	   **score 不变（仍 100）**
 //	② 知识候选进了榜 → 仍然是 knowledge，score == 100
 func TestKnowledgeHitsRecomputedAfterTruncation(t *testing.T) {
 	newSvc := func(t *testing.T) *rootCauseFixture {
@@ -462,8 +467,16 @@ func TestKnowledgeHitsRecomputedAfterTruncation(t *testing.T) {
 		t.Fatalf("score=1 的知识候选被截掉了，mode 却还是 knowledge（score=%d）—— "+
 			"这就是「声称有知识依据、却没有任何一行带知识出处」", v.Score)
 	}
-	if v.Score > RootCauseBudgetOf(ModeMatchedTopology) {
-		t.Fatalf("mode=%s 的 score=%d，want <= 100（knowledge 档才是 100）", v.RetrievalMode, v.Score)
+	// 预算表事实：knowledge 与 matched_topology **同为 100**。所以这次重算
+	// 改的是 mode 与榜上出处，**分数一分不变**。这两条断言一起守住"没人把
+	// 预算表改掉"，也守住"没人以为这是个降档扣分的改动"。
+	if RootCauseBudgetOf(ModeKnowledge) != RootCauseBudgetOf(ModeMatchedTopology) {
+		t.Fatalf("预算表变了：knowledge=%d matched_topology=%d（两档应该同为 100）",
+			RootCauseBudgetOf(ModeKnowledge), RootCauseBudgetOf(ModeMatchedTopology))
+	}
+	if v.Score != RootCauseBudgetOf(ModeMatchedTopology) {
+		t.Fatalf("mode=%s 的 score=%d，want %d（重算不改 score，两档预算同为 100）",
+			v.RetrievalMode, v.Score, RootCauseBudgetOf(ModeMatchedTopology))
 	}
 	for i, c := range v.Candidates {
 		if c.Basis == BasisKnowledge {

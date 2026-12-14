@@ -293,9 +293,21 @@ func (s *Service) RootCauses(ctx context.Context, sc Scope, incidentID uint64, l
 	//
 	// 为什么必须改（这是一个**可达缺陷**，不是记性问题）：mergeKnowledge 返回的
 	// 是截断**前**的命中数。一条 Score=1 的知识候选 → raw = 25*1/100 = 0 → 排在
-	// 最后 → **被 Top-5 截掉**，但 mode 已经是 knowledge（score=100）。结果是
-	// "声称有知识依据，却没有任何一行带知识出处"，而且预算给的是 100 分档。
-	// 方向是收紧（score 从 100 降到 <= 80），不会让任何数字变好看。
+	// 最后 → **被 Top-5 截掉**，但 mode 已经是 knowledge。结果是"声称有知识依据，
+	// 却没有任何一行带知识出处"—— 这正是「不生成无出处结论」的反面。
+	//
+	// ⚠️ **变的是什么、不变的是什么**（改之前先读，别把它当成"降档"）：
+	//
+	//	变   retrieval_mode 不再是 knowledge（降级到下一档）＋ 榜上确实没有
+	//	     knowledge 出处的候选
+	//	不变 **score 不变（仍然是 100）** —— rootCauseBudget 里 knowledge 与
+	//	     matched_topology **同为 100**，所以这一改没有动分数
+	//
+	// 为什么两档预算相同：它们同属「有证据上榜」这一档，区别在**证据来源**
+	// （知识条目 vs 同轴历史 + 拓扑），不在证据的价值。分级的意义是让
+	// retrieval_mode / degraded 说得准（"这批候选是按什么找出来的"），而不是
+	// 让分数随口径抖动 —— 分数随口径抖动会让 Top-5 的金标集没法按
+	// scoring_version 分批。**改预算表 = 动 T-31 已冻结的验收刻度**，不在本期。
 	knowledgeHits = countBasis(candidates, BasisKnowledge)
 
 	// ---- 定级（七级阶梯，命中即止）----

@@ -419,8 +419,11 @@ func assertEveryCandidateHasEvidence(list []*RootCauseCandidate) {
 // 它存在的唯一理由：`decideMode` 需要"截断**之后**榜上还剩几条知识候选"
 // （见 root_cause_uc.go 的那一行）。`mergeKnowledge` 返回的是**截断前**的命中
 // 数，用它定级会造出"声称有知识依据、却没有任何一行带知识出处"的响应 ——
-// 那正是 T-47「不生成无出处结论」要防的形状，而方向是收紧（分数从 100 降到
-// <= 80），不会让任何数字变好看。
+// 那正是 T-47「不生成无出处结论」要防的形状。
+//
+// ⚠️ 它**不改 score**：`rootCauseBudget` 里 knowledge 与 matched_topology 同为
+// 100（两档同属「有证据上榜」，区别在证据来源不在分值）。这一改动的产出是
+// retrieval_mode 与榜上出处相符，不是"降档扣分"。
 func countBasis(list []*RootCauseCandidate, basis string) int {
 	n := 0
 	for _, c := range list {
