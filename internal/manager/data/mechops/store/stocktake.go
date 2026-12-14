@@ -230,6 +230,9 @@ func (r *Repo) ListStocktakes(ctx context.Context, q biz.StocktakeQuery) ([]biz.
 		if q.To != nil {
 			db = db.Where("t.created_at < ?", q.To.UTC())
 		}
+		// T-51 P1-2：盘点单**没有 dom 列**，中心从明细行的库位派生
+		// （与 biz.requireStocktakeInCentre 同一个口径，见 dom_scope.go）。
+		db = stocktakeInCentre(db, "t.id", q.Doms)
 		return db
 	}
 	var total int64
@@ -335,6 +338,9 @@ func (r *Repo) ListStocktakeItems(ctx context.Context, q biz.StocktakeItemQuery)
 		if q.State != "" {
 			db = db.Where("i.state = ?", q.State)
 		}
+		// T-51 P1-2：明细行经 location_id 派生中心。它同时是
+		// biz.requireStocktakeInCentre 的判据来源（PageSize:1 的 total）。
+		db = applyDomSubquery(db, "i.location_id", q.Doms)
 		return db
 	}
 	var total int64
@@ -1106,6 +1112,8 @@ func (r *Repo) StocktakeSummary(ctx context.Context, q biz.StocktakeSummaryQuery
 		db = db.Where(`EXISTS (SELECT 1 FROM mechops_stocktake_items x
 			WHERE x.stocktake_id = t.id AND x.delete_marker = 0 AND x.diff_reason = ?)`, q.Reason)
 	}
+	// T-51 P1-2：差异台账与列表同一口径（同一条派生：明细行的库位 dom）。
+	db = stocktakeInCentre(db, "t.id", q.Doms)
 	type raw struct {
 		StocktakeID    uint64     `gorm:"column:stocktake_id"`
 		TakeCode       string     `gorm:"column:take_code"`
@@ -1226,4 +1234,35 @@ func (r *Repo) HasOpenStocktake(ctx context.Context, sectionCodes []string) (*bi
 		return nil, nil
 	}
 	return &row, nil
+}
+
+// stocktakeInCentre 把"盘点单的中心"谓词加到任意以 `mechops_stocktakes` 为
+// 外层的查询上（列表 / 差异台账 / 详情同一条）。
+//
+// 派生口径（T-51 P1-2，与 biz.requireStocktakeInCentre 逐条相同）：
+//
+//	一张盘点单属于哪些中心 = 它的明细行所在库位的 dom 集合
+//
+// 为什么按明细而不是单据上的 section_code：section_code 是路段码，与 dom 之间
+// 没有函数依赖（设计 §3.4 的第一行结论）。
+//
+// 三态（见 dom_scope.go 对"派生一侧"的说明）：
+//
+//	doms == nil          → EXISTS(明细 ⋈ 库位 WHERE dom <> '')      （超管：不限中心，未归属仍不可见）
+//	doms 非 nil 且为空   → 1 = 0（一个中心都没有 → 匹配不到）
+//	doms 非 nil 且有元素 → EXISTS(明细 ⋈ 库位 WHERE dom <> '' AND dom IN (...))
+func stocktakeInCentre(db *gorm.DB, idColumn string, doms []string) *gorm.DB {
+	if doms == nil {
+		// 超管：不限中心，但明细落在未归属库位上的单仍然匹配不到（D-6）。
+		return db.Where("EXISTS (SELECT 1 FROM mechops_stocktake_items AS ci " +
+			"WHERE ci.stocktake_id = " + idColumn + " AND ci.delete_marker = 0 " +
+			"AND ci.location_id IN (SELECT id FROM mechops_stock_locations WHERE dom <> ''))")
+	}
+	if len(doms) == 0 {
+		return db.Where("1 = 0")
+	}
+	return db.Where("EXISTS (SELECT 1 FROM mechops_stocktake_items AS ci "+
+		"WHERE ci.stocktake_id = "+idColumn+" AND ci.delete_marker = 0 "+
+		"AND ci.location_id IN (SELECT id FROM mechops_stock_locations "+
+		"WHERE dom <> '' AND dom IN ?))", doms)
 }

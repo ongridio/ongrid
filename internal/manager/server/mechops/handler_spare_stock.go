@@ -58,7 +58,7 @@ func (h *Handler) listStockLocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	items, total, err := h.svc.Domain().ListStockLocations(r.Context(), sc, biz.LocationQuery{
+	items, total, err := h.svc.Domain().ListStockLocations(r.Context(), sc, biz.StockLocationFilter{
 		Page:        svc.Page(q.Get("page"), q.Get("page_size")),
 		SectionCode: q.Get("section_code"),
 		Type:        q.Get("type"),
@@ -168,7 +168,7 @@ func (h *Handler) listStockLevels(w http.ResponseWriter, r *http.Request) {
 	if locationID != nil {
 		lid = *locationID
 	}
-	items, total, err := h.svc.Domain().ListStockLevels(r.Context(), sc, biz.LevelQuery{
+	items, total, err := h.svc.Domain().ListStockLevels(r.Context(), sc, biz.StockLevelFilter{
 		Page:        svc.Page(q.Get("page"), q.Get("page_size")),
 		PartID:      pid,
 		LocationID:  lid,
@@ -311,7 +311,7 @@ func (h *Handler) listReplenishments(w http.ResponseWriter, r *http.Request) {
 	if toID != nil {
 		lid = *toID
 	}
-	items, total, err := h.svc.Domain().ListReplenishments(r.Context(), sc, biz.ReplenishmentQuery{
+	items, total, err := h.svc.Domain().ListReplenishments(r.Context(), sc, biz.ReplenishmentFilter{
 		Page:         svc.Page(q.Get("page"), q.Get("page_size")),
 		State:        q.Get("state"),
 		PartID:       pid,
@@ -456,7 +456,7 @@ func (h *Handler) listStockMovements(w http.ResponseWriter, r *http.Request) {
 	if locationID != nil {
 		lid = *locationID
 	}
-	items, total, err := h.svc.Domain().ListStockMovements(r.Context(), sc, biz.MovementQuery{
+	items, total, err := h.svc.Domain().ListStockMovements(r.Context(), sc, biz.MovementFilter{
 		Page:         svc.Page(q.Get("page"), q.Get("page_size")),
 		PartID:       pid,
 		LocationID:   lid,

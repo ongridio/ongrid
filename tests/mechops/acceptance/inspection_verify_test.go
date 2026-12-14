@@ -234,11 +234,13 @@ func (s *inspStack) insertRawPlan(code, cron, scope, items string, enabled bool)
 	if enabled {
 		en = 1
 	}
+	// dom 必须显式写：T-51 P1-3 起 `dom=''` 是「未归属」= 对任何人不可见（D-6），
+	// 而这条用例要验的是"停用+坏配置在**列表里看得出来**"，看不见就没法验。
 	err := s.DB.Exec(`INSERT INTO mechops_inspection_plans
 		(plan_code, name, cron_spec, scope_json, check_items_json, enabled,
-		 write_verify_enabled, created_by, created_at, updated_at, delete_marker)
-		VALUES (?,?,?,?,?,?,0,0,?,?,0)`,
-		code, "脏数据 "+code, cron, scope, items, en, now, now).Error
+		 write_verify_enabled, dom, created_by, created_at, updated_at, delete_marker)
+		VALUES (?,?,?,?,?,?,0,?,0,?,?,0)`,
+		code, "脏数据 "+code, cron, scope, items, en, fixtures.DomA, now, now).Error
 	if err != nil {
 		s.t.Fatalf("raw insert plan %s: %v", code, err)
 	}

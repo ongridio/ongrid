@@ -204,7 +204,21 @@ type FieldVisibilityRepo interface {
 	// FieldVisibleResourceID reports whether ONE resource is inside the field
 	// scope of userID. userID is biz.FieldUserID(sc)'s decimal string — the
 	// same spelling the write side stores.
-	FieldVisibleResourceID(ctx context.Context, resourceID uint64, userID string) (bool, error)
+	//
+	// doms 是 T-51 P1-4 加的**中心维度**（与列表同一个第三个参数）：
+	//
+	//	nil        → 不限中心（AllDomains：超管 + F，行为与今天一致）
+	//	非 nil     → 只在这些中心里判可见（**含空切片**：匹配不到任何行）
+	//
+	// 为什么单行判定也必须带中心：`last_scanned_by` 是**跨中心**的 —— 一个
+	// 在 A 中心是 F 的人，如果曾在 C 中心扫过一台设备，单靠"我扫过"这一条
+	// 就能打开 C 中心的设备卡。列表早就被 `dom IN Domains` 挡住了，单行却
+	// 没挡住，那正是"列表看不到、详情能打开"的越权形态（P1-4 第一条验收）。
+	//
+	// 调用点已经把中心级判定放在前面（biz.requireResourceVisible 先判
+	// domAllowed → out_of_center），所以这里的 doms 是**第二道**保险；
+	// 写在同一句 SQL 里是为了让"两个入口同一个谓词"这条约束不靠纪律。
+	FieldVisibleResourceID(ctx context.Context, resourceID uint64, userID string, doms []string) (bool, error)
 }
 
 // ContractRepo owns mechops_data_contracts (FR-101).
@@ -1667,6 +1681,20 @@ type ForecastQuery struct {
 	FromPeriod  string // YYYY-MM，含；空 = 不限
 	ToPeriod    string // YYYY-MM，含；空 = 不限
 	Limit       int    // 0 → 2000
+	// Doms 是 T-51 P1-2 给聚合报表加的最后一个维度。
+	//
+	// 事实行 `mechops_spare_forecasts` 只有 (备件, section_code, 月份)，没有 dom
+	// 列 —— 而 section_code 与 dom 之间没有函数依赖（§3.4 第一行）。所以这里
+	// 与备件主数据同一个思路：用库位表当"路段 → 中心"的映射来源，
+	//
+	//	可见的事实行 = section_code IN (SELECT DISTINCT section_code
+	//	                               FROM mechops_stock_locations
+	//	                               WHERE dom <> '' [AND dom IN (?)])
+	//
+	// 取舍说清：**没有库位的路段**对受限调用者不可见（它在库位表里映射不到
+	// 任何中心）。这是 fail-closed：宁可让 S 少看一个没有库位的路段，也不能
+	// 把别中心的路段消耗聚合给他。超管（Doms==nil）不加这个谓词。
+	Doms []string
 }
 
 // ---------------------------------------------------------------------------
@@ -1803,6 +1831,32 @@ type SparePartQuery struct {
 	Q            string
 	Discontinued *bool
 	Enabled      *bool
+	// Doms 是 T-51 P1-2 的**存储侧**中心维度（见 dom_scope.go）：
+	//   nil        → 不限中心（超管）
+	//   非 nil     → 只看这些中心（空切片 = 匹配不到任何行）
+	//
+	// 备件主数据**没有 dom 列**（它是全局目录），所以这个维度是派生的：
+	// "这件备件在我授权中心（库位 dom）里有水位行" —— 见 store.ListParts。
+	Doms []string
+}
+
+// SparePartFilter 是 GET /spare-parts 的**调用方意图**（handler 只能传它）。
+//
+// 与 SparePartQuery 分开是为了让"handler 不能传 Doms"成为**类型**约束而不是
+// 纪律（设计 §8.2 P1-2 的验收原文、§十 11）。同 OrderListFilter/OrderListQuery 先例。
+type SparePartFilter struct {
+	Page         Page
+	Q            string
+	Discontinued *bool
+	Enabled      *bool
+}
+
+// SparePartQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+func SparePartQueryFor(sc Scope, f SparePartFilter) SparePartQuery {
+	return SparePartQuery{
+		Page: f.Page, Q: f.Q, Discontinued: f.Discontinued, Enabled: f.Enabled,
+		Doms: domPushdown(sc),
+	}
 }
 
 // FaultQuery 是 GET /fault-bindings 的过滤集。
@@ -2001,6 +2055,29 @@ type LocationQuery struct {
 	SectionCode string
 	Type        string
 	Enabled     *bool
+	// Doms 是 T-51 P1-1/P1-2 的中心维度（直接落在 `mechops_stock_locations.dom`
+	// 这一列上，见 dom_scope.go）。nil = 不限（超管），非 nil = 只看这些中心；
+	// 两种形态下 `dom=''` 的行都不出现。
+	//
+	// ⚠️ 内部调用（locationParents）也要传：父节点索引漏了它就是"父节点在别的
+	// 中心"这种半截不一致。
+	Doms []string
+}
+
+// StockLocationFilter 是 GET /stock-locations 的调用方意图（不含 Doms）。
+type StockLocationFilter struct {
+	Page
+	SectionCode string
+	Type        string
+	Enabled     *bool
+}
+
+// StockLocationQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+func StockLocationQueryFor(sc Scope, f StockLocationFilter) LocationQuery {
+	return LocationQuery{
+		Page: f.Page, SectionCode: f.SectionCode, Type: f.Type, Enabled: f.Enabled,
+		Doms: domPushdown(sc),
+	}
 }
 
 // LevelQuery 是 GET /stock-levels 的过滤集。
@@ -2012,6 +2089,27 @@ type LevelQuery struct {
 	LocationID  uint64
 	SectionCode string
 	BelowMin    *bool
+	// Doms 走"备件→库位 (location_id)"下推（设计 §3.4）：store.ListLevels 已有
+	// `LEFT JOIN mechops_stock_locations AS s`，谓词落在 s.dom 上。
+	Doms []string
+}
+
+// StockLevelFilter 是 GET /stock-levels 的调用方意图（不含 Doms）。
+type StockLevelFilter struct {
+	Page
+	PartID      uint64
+	LocationID  uint64
+	SectionCode string
+	BelowMin    *bool
+}
+
+// StockLevelQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+func StockLevelQueryFor(sc Scope, f StockLevelFilter) LevelQuery {
+	return LevelQuery{
+		Page: f.Page, PartID: f.PartID, LocationID: f.LocationID,
+		SectionCode: f.SectionCode, BelowMin: f.BelowMin,
+		Doms: domPushdown(sc),
+	}
 }
 
 // LevelRow 是一条分地点水位的读投影（含备件与库位的展示列）。
@@ -2181,6 +2279,29 @@ type ReplenishmentQuery struct {
 	PartID              uint64
 	ToLocationID        uint64
 	ExcludeRetiredParts bool
+	// Doms 走**去向库位**（`to_location_id`）下推：一条补货单属于"货要去的那
+	// 个柜子"所在中心。来源库位（集团库是全域的）不参与判定 —— 用 from 判的话，
+	// 从集团库发往 A 中心的单会因为"集团库属于谁"而反复横跳。
+	Doms []string
+}
+
+// ReplenishmentFilter 是 GET /replenishments 的调用方意图（不含 Doms）。
+type ReplenishmentFilter struct {
+	Page
+	State        string
+	PartID       uint64
+	ToLocationID uint64
+}
+
+// ReplenishmentQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+//
+// ExcludeRetiredParts 不在这里设：它是"只看 open"时由用例推导出来的**业务**
+// 条件（D-3），与中心维度无关。
+func ReplenishmentQueryFor(sc Scope, f ReplenishmentFilter) ReplenishmentQuery {
+	return ReplenishmentQuery{
+		Page: f.Page, State: f.State, PartID: f.PartID, ToLocationID: f.ToLocationID,
+		Doms: domPushdown(sc),
+	}
 }
 
 // ReplenishmentRow 是补货单的读投影。
@@ -2224,6 +2345,31 @@ type MovementQuery struct {
 	Unreplaced   *bool
 	From         *time.Time
 	To           *time.Time
+	// Doms 走流水的库位（`location_id` → `mechops_stock_locations.dom`）。
+	// 流水是 append-only 的事实行，没有软删、也没有自己的中心列。
+	Doms []string
+}
+
+// MovementFilter 是 GET /stock-movements 的调用方意图（不含 Doms）。
+type MovementFilter struct {
+	Page
+	PartID       uint64
+	LocationID   uint64
+	MovementType string
+	SourceNo     string
+	Unreplaced   *bool
+	From         *time.Time
+	To           *time.Time
+}
+
+// MovementQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+func MovementQueryFor(sc Scope, f MovementFilter) MovementQuery {
+	return MovementQuery{
+		Page: f.Page, PartID: f.PartID, LocationID: f.LocationID,
+		MovementType: f.MovementType, SourceNo: f.SourceNo, Unreplaced: f.Unreplaced,
+		From: f.From, To: f.To,
+		Doms: domPushdown(sc),
+	}
 }
 
 // MovementRow 是一条库存流水的读投影（含备件与库位的展示列）。
@@ -2366,6 +2512,38 @@ type StocktakeQuery struct {
 	State       string
 	From        *time.Time
 	To          *time.Time
+	// Doms 是派生的中心维度：盘点单**没有 dom 列**（只有 section_code，而与
+	// dom 之间没有函数依赖）。派生口径（写死在这里，实现与测试都照它）：
+	//
+	//	一张盘点单属于哪些中心 = 它的**明细行所在库位**（`mechops_stocktake_items.
+	//	location_id` → `mechops_stock_locations.dom`）的集合。
+	//
+	// 为什么是明细而不是建单时的 section_code：明细才是"这次盘了哪几个柜子"的
+	// 事实，而 section_code 是路段码（一个路段可能跨中心、也可能没有中心）。
+	// 代价：**还没有明细的草稿单**对受限调用者不可见（它还没有任何库位）——
+	// 这是 fail-closed 的那个方向，且新建草稿单的响应来自 CreateStocktake 的
+	// 返回值（不走列表），所以不影响"建完就看得见"。
+	Doms []string
+}
+
+// StocktakeFilter 是 GET /stocktakes 的调用方意图（不含 Doms）。
+//
+// 原名 StocktakeQueryInput：T-51 P1-2 把它改成 Filter，与库存/流水同一套两层
+// 分离（handler 只能传 Filter，Doms 由 StocktakeQueryFor 注入）。
+type StocktakeFilter struct {
+	Page
+	SectionCode string
+	State       string
+	From        *time.Time
+	To          *time.Time
+}
+
+// StocktakeQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+func StocktakeQueryFor(sc Scope, f StocktakeFilter) StocktakeQuery {
+	return StocktakeQuery{
+		Page: f.Page, SectionCode: f.SectionCode, State: f.State, From: f.From, To: f.To,
+		Doms: domPushdown(sc),
+	}
 }
 
 // StocktakeRow 是盘点单的列表投影。
@@ -2408,6 +2586,11 @@ type StocktakeItemQuery struct {
 	Page
 	StocktakeID uint64
 	State       string
+	// Doms 与 StocktakeQuery 同一个派生口径（明细行的库位 dom）。它有两个用处：
+	//   ① 列表侧（`GET /stocktakes/{id}/items`）与单据详情同一条判据；
+	//   ② biz.requireStocktakeInCentre 用 `PageSize:1` 的 total 回答"这张单
+	//      有没有一条明细落在我的中心里"—— 单行判定与列表共用同一句 SQL。
+	Doms []string
 }
 
 // StocktakeItemRow 是明细的读投影。
@@ -2499,6 +2682,26 @@ type StocktakeSummaryQuery struct {
 	From        *time.Time
 	To          *time.Time
 	Reason      string
+	// Doms 与 StocktakeQuery 同一个派生口径（按明细行的库位 dom 判）：
+	// 差异台账是同一批盘点单的另一种投影，两处口径不同就等于"列表看不见的
+	// 单据在台账里能查到"。
+	Doms []string
+}
+
+// StocktakeSummaryFilter 是 GET /stocktakes/summary 的调用方意图（不含 Doms）。
+type StocktakeSummaryFilter struct {
+	SectionCode string
+	Reason      string
+	From        *time.Time
+	To          *time.Time
+}
+
+// StocktakeSummaryQueryFor 把 handler 的过滤意图 + Scope 合成存储查询。
+func StocktakeSummaryQueryFor(sc Scope, f StocktakeSummaryFilter) StocktakeSummaryQuery {
+	return StocktakeSummaryQuery{
+		SectionCode: f.SectionCode, Reason: f.Reason, From: f.From, To: f.To,
+		Doms: domPushdown(sc),
+	}
 }
 
 // StocktakeSummaryRow 是一行台账（按盘点单聚合，附差异原因分布）。

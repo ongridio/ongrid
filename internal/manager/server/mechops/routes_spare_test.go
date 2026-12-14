@@ -110,7 +110,8 @@ func newRouteSpareRepo(orders *routeOrderRepo) *routeSpareRepo {
 			7: {ID: 7, PartCode: "SP-0007", Name: "摄像机电源", Unit: "个", Enabled: true},
 		},
 		locations: map[uint64]*mechops.StockLocation{
-			3: {ID: 3, LocationCode: "LOC-S01-C", SectionCode: "S01", LocationType: mechops.LocationTypeCenter, Enabled: true},
+			// T-51 P1-1：库位必有中心归属（dom='' 的未归属行对任何人不可见）。
+			3: {ID: 3, LocationCode: "LOC-S01-C", SectionCode: "S01", LocationType: mechops.LocationTypeCenter, Enabled: true, Dom: "dom:1"},
 		},
 		orders: orders,
 	}

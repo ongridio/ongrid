@@ -519,7 +519,7 @@ func (r *Repo) UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) er
 //	② 用 `Select("1")` + `Limit(1)` 而不是 Count：Count 会走全表扫描的次优
 //	   计划（MySQL 对子查询 OR 的 Count 优化很差），而我们只要一个布尔。
 //	③ userID 是 biz.FieldUserID 的十进制串，写侧读侧同一个写法（见 TouchScan）。
-func (r *Repo) FieldVisibleResourceID(ctx context.Context, resourceID uint64, userID string) (bool, error) {
+func (r *Repo) FieldVisibleResourceID(ctx context.Context, resourceID uint64, userID string, doms []string) (bool, error) {
 	if resourceID == 0 {
 		return false, nil
 	}
@@ -530,13 +530,24 @@ func (r *Repo) FieldVisibleResourceID(ctx context.Context, resourceID uint64, us
 		// 这里只可能是空串兜底，不该因此回 400。
 		return false, nil
 	}
-	var one []int
-	err := r.ctx(ctx).Model(&mechops.Resource{}).
+	db := r.ctx(ctx).Model(&mechops.Resource{}).
 		Select("1").
 		Where("id = ? AND delete_marker = 0", resourceID).
-		Where(biz.FieldVisibleResourceIDsClause, biz.FieldVisibleResourceArgs(userID)...).
-		Limit(1).
-		Find(&one).Error
+		Where(biz.FieldVisibleResourceIDsClause, biz.FieldVisibleResourceArgs(userID)...)
+	// T-51 P1-4 ①：授权中心集合下推到单行判定。
+	//
+	// 为什么列表有、单行也必须补：`last_scanned_by` 是**跨中心**的列 —— 一个
+	// 在 A 中心是 F 的人，只要曾在 C 中心扫过一台设备，"我扫过"这一条就能让
+	// 单行判定返回 true，于是 C 中心的设备卡/状态/变更历史全部可读。列表被
+	// `dom IN Domains` 挡住了，单行没挡 —— 那正是"列表看不到、详情能打开"。
+	//
+	// 三态（与 resourceScopeClauses 同一个口径）：
+	//   doms == nil（超管 + F）→ 不加谓词（P1 之前的行为）
+	//   doms 非 nil 为空         → 匹配不到任何行
+	//   doms 非 nil 有元素       → `dom <> '' AND dom IN (?)`
+	db = applyDomColumn(db, "dom", doms)
+	var one []int
+	err := db.Limit(1).Find(&one).Error
 	if err != nil {
 		return false, err
 	}

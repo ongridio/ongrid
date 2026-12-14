@@ -102,7 +102,9 @@ func newH5FieldServer(
 		SpareMaster: &routeStockMasterRepo{spares: spares, stock: stock},
 		Log:         inspectionQuietLogger(),
 	})
-	handler := New(svc.New(domain, nil))
+	// T-51 P1：巡检计划/run 是中心维度的对象 —— 零中心的现场会话会在建 run
+	// 时被 403（不是 bug，是 fail-closed）。给夹具一个真中心。
+	handler := New(svc.New(domain, &routeIAM{doms: []string{"dom:1"}}))
 	recorder := &auditRowRecorder{}
 
 	pc := chi.NewRouter()
@@ -141,7 +143,7 @@ func (s *h5FieldServer) seedRunningRun(t *testing.T, items []biz.CheckItem) *mec
 	p := &mechops.InspectionPlan{
 		PlanCode: "TUN-A-DAILY", Name: "隧道A日巡", CronSpec: "0 9 * * *",
 		ScopeJSON: `{"resource_ids":[]}`, CheckItemsJSON: marshalJSONForTest(t, items),
-		Enabled: true, CreatedAt: time.Now().Add(-time.Hour), UpdatedAt: time.Now().Add(-time.Hour),
+		Enabled: true, Dom: "dom:1", CreatedAt: time.Now().Add(-time.Hour), UpdatedAt: time.Now().Add(-time.Hour),
 	}
 	p.ID = s.insp.nextID
 	s.insp.nextID++

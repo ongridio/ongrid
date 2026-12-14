@@ -364,11 +364,14 @@ const (
 // 表空时**必须**返回 200 + state=accumulating：这是验收项「表空时报表显示
 // 数据积累中而不是报错」。所以这里对空结果不返回任何错误，也不返回 nil。
 //
-// sc 目前不参与过滤：spare_forecasts 没有 dom 列，section_code 也不是 casbin
-// 的 dom（后者形如 "dom:<orgID>"），硬把两者比较会把报表清空 —— 那种
-// "查不到数据"比"多看到几个中心"更难排查。与 GET /collect/quality 的处理
-// 一致；dom 级隔离要等 T-36 给备件/库位加上中心归属之后再下推。
-func (s *Service) SpareConsumptionReport(ctx context.Context, _ Scope, q SpareConsumptionQuery) (*SpareConsumptionReport, error) {
+// sc 的中心维度（T-51 P1-2）：事实行没有 dom 列，section_code 也不是 casbin
+// 的 dom（后者形如 "dom:<orgID>"），所以按"路段 → 中心"用库位表当映射来源
+// （见 ForecastQuery.Doms 的说明）。超管（Doms==nil）不加这个谓词。
+//
+// `CountForecastMonths` **不按中心过滤**：它回答的是"这套基线累计了几个月"，
+// 是数据集成熟度而不是某个中心的业务数据（一个标量，且它只影响 accumulation
+// 那一栏的文案）。真要按中心算，得给 12 个月窗口再造一套分母 —— 那不是本期的事。
+func (s *Service) SpareConsumptionReport(ctx context.Context, sc Scope, q SpareConsumptionQuery) (*SpareConsumptionReport, error) {
 	if s.dep.Spares == nil {
 		return nil, fmt.Errorf("%w: mechops.spare_not_wired", errs.ErrNotWiredYet)
 	}
@@ -392,6 +395,7 @@ func (s *Service) SpareConsumptionReport(ctx context.Context, _ Scope, q SpareCo
 		FromPeriod:  q.FromPeriod,
 		ToPeriod:    q.ToPeriod,
 		Limit:       spareReportRowLimit,
+		Doms:        domPushdown(sc),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("mechops: list spare forecasts: %w", err)

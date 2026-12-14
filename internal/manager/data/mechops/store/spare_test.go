@@ -48,7 +48,7 @@ func newSpareFixture(t *testing.T) *spareFixture {
 	}
 	f.loc = &mechops.StockLocation{
 		LocationCode: "LOC-S01-C", LocationType: mechops.LocationTypeCenter,
-		SectionCode: "S01", Name: "S01 中心库", Enabled: true,
+		SectionCode: "S01", Name: "S01 中心库", Enabled: true, Dom: p1TestDom,
 	}
 	if err := db.Create(f.loc).Error; err != nil {
 		t.Fatalf("seed location: %v", err)

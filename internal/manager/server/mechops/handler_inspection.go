@@ -44,7 +44,7 @@ func (h *Handler) listInspectionPlans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	items, total, err := h.svc.Domain().ListInspectionPlans(r.Context(), sc, biz.InspectionPlanQuery{
+	items, total, err := h.svc.Domain().ListInspectionPlans(r.Context(), sc, biz.InspectionPlanFilter{
 		Enabled:     svc.Bool(q.Get("enabled")),
 		SectionCode: q.Get("section_code"),
 	})
@@ -189,7 +189,7 @@ func (h *Handler) listInspectionRuns(w http.ResponseWriter, r *http.Request) {
 	if planID != nil {
 		pid = *planID
 	}
-	items, total, err := h.svc.Domain().ListInspectionRuns(r.Context(), sc, biz.InspectionRunQuery{
+	items, total, err := h.svc.Domain().ListInspectionRuns(r.Context(), sc, biz.InspectionRunFilter{
 		Page:   svc.Page(q.Get("page"), q.Get("page_size")),
 		PlanID: pid,
 		State:  q.Get("state"),

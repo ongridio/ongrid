@@ -422,7 +422,7 @@ func (s *Service) ListH5InspectionTasks(ctx context.Context, sc Scope) (*H5Inspe
 		return nil, err
 	}
 	enabled := true
-	plans, _, err := s.ListInspectionPlans(ctx, sc, InspectionPlanQuery{Enabled: &enabled})
+	plans, _, err := s.ListInspectionPlans(ctx, sc, InspectionPlanFilter{Enabled: &enabled})
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +452,7 @@ func (s *Service) ListH5InspectionTasks(ctx context.Context, sc Scope) (*H5Inspe
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	page := Page{Page: 1, PageSize: inspectionH5TaskRunLimit}
 	page.Normalize()
-	runs, _, err := s.ListInspectionRuns(ctx, sc, InspectionRunQuery{
+	runs, _, err := s.ListInspectionRuns(ctx, sc, InspectionRunFilter{
 		Page: page, State: mechops.InspectionRunning, From: &dayStart,
 	})
 	if err != nil {

@@ -148,6 +148,31 @@ func (f *spareStockFake) ListLevels(_ context.Context, q LevelQuery) ([]LevelRow
 		if q.LocationID > 0 && l.LocationID != q.LocationID {
 			continue
 		}
+		// T-51 P1-2 的中心维度（替身按同一语义实现，否则 biz 的
+		// 「跨中心备件详情 403」在 fake 上是假绿）：
+		//   q.Doms == nil → 不限中心，但 dom='' 的未归属库位仍然匹配不到（D-6）
+		//   q.Doms 非 nil → 只匹配这些中心（空切片 = 匹配不到）
+		{
+			dom := ""
+			if loc := f.locs[l.LocationID]; loc != nil {
+				dom = loc.Dom
+			}
+			if dom == "" {
+				continue
+			}
+			if q.Doms != nil {
+				hit := false
+				for _, d := range q.Doms {
+					if d == dom {
+						hit = true
+						break
+					}
+				}
+				if !hit {
+					continue
+				}
+			}
+		}
 		part := f.parts[l.PartID]
 		loc := f.locs[l.LocationID]
 		row := LevelRow{
@@ -586,10 +611,12 @@ func newStockHarness(t *testing.T) *stockHarness {
 	parts.parts[9] = &mechops.SparePart{
 		ID: 9, PartCode: "SP-0009", Name: "通用电源（替代）", Unit: "个", Enabled: true,
 	}
+	// T-51 P1-1：库位夹具都带中心归属（`dom=''` 的未归属行对任何人不可见，
+	// 水位也会跟着查不出来 —— 见 dom_scope.go）。断言一条没动。
 	locs := map[uint64]*mechops.StockLocation{
-		1: {ID: 1, LocationCode: "LOC-GRP", LocationType: mechops.LocationTypeGroup, Enabled: true},
-		2: {ID: 2, LocationCode: "LOC-S01-C", LocationType: mechops.LocationTypeCenter, SectionCode: "S01", Enabled: true},
-		3: {ID: 3, LocationCode: "LOC-S01-01", LocationType: mechops.LocationTypeStation, SectionCode: "S01", Enabled: true},
+		1: {ID: 1, LocationCode: "LOC-GRP", LocationType: mechops.LocationTypeGroup, Enabled: true, Dom: "dom:1"},
+		2: {ID: 2, LocationCode: "LOC-S01-C", LocationType: mechops.LocationTypeCenter, SectionCode: "S01", Enabled: true, Dom: "dom:1"},
+		3: {ID: 3, LocationCode: "LOC-S01-01", LocationType: mechops.LocationTypeStation, SectionCode: "S01", Enabled: true, Dom: "dom:1"},
 	}
 	// 共用同一个 map：扫码/调拨的"上级库位"推导与 exists 判定都走
 	// SpareMaster.GetLocation，两张表分开会让测试里新加的库位只在一侧可见。
@@ -1174,13 +1201,13 @@ func TestLocationSiteConflict(t *testing.T) {
 	ctx := context.Background()
 	if _, err := h.svc.CreateStockLocation(ctx, spareTestScope, &LocationInput{
 		LocationCode: "LOC-S01-02", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "第二个柜子", SiteID: &siteID,
+		SectionCode: "S01", Name: "第二个柜子", SiteID: &siteID, Dom: "dom-a",
 	}); err != nil {
 		t.Fatalf("第一个点位柜 → %v", err)
 	}
 	_, err := h.svc.CreateStockLocation(ctx, spareTestScope, &LocationInput{
 		LocationCode: "LOC-S01-03", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "同点位的第二个柜子", SiteID: &siteID,
+		SectionCode: "S01", Name: "同点位的第二个柜子", SiteID: &siteID, Dom: "dom-a",
 	})
 	if !errors.Is(err, ErrLocationSiteConflict) {
 		t.Fatalf("同点位第二个在用站级柜 → %v, want ErrLocationSiteConflict", err)
@@ -1202,7 +1229,7 @@ func TestLocationSiteConflict(t *testing.T) {
 	// 旧柜停用后，同一个点位可以建新柜（换柜的唯一可行路径）。
 	if _, err := h.svc.CreateStockLocation(ctx, spareTestScope, &LocationInput{
 		LocationCode: "LOC-S01-03", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "换柜后的站级柜", SiteID: &siteID,
+		SectionCode: "S01", Name: "换柜后的站级柜", SiteID: &siteID, Dom: "dom-a",
 	}); err != nil {
 		t.Fatalf("旧柜停用后应允许建新柜，got %v", err)
 	}
@@ -1293,7 +1320,7 @@ func TestLocationTypeClosedSet(t *testing.T) {
 	for _, typ := range mechops.AllLocationTypes() {
 		if _, err := h.svc.CreateStockLocation(ctx, spareTestScope, &LocationInput{
 			LocationCode: "LOC-" + typ, LocationType: strings.ToUpper(typ),
-			SectionCode: "S01", Name: "库位 " + typ,
+			SectionCode: "S01", Name: "库位 " + typ, Dom: "dom-a",
 		}); err != nil {
 			t.Fatalf("type=%q 应该合法，got %v", typ, err)
 		}

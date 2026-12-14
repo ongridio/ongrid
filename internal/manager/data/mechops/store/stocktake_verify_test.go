@@ -792,7 +792,7 @@ func TestCreateStocktakeRejectsEmptyScope(t *testing.T) {
 	// 一个没有任何水位行的库位。
 	empty := &mechops.StockLocation{
 		LocationCode: "LOC-EMPTY", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "空柜", Enabled: true,
+		SectionCode: "S01", Name: "空柜", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.db.Create(empty).Error; err != nil {
 		t.Fatalf("seed empty location: %v", err)

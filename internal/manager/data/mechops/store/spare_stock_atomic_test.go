@@ -54,15 +54,15 @@ func newStockFixture(t *testing.T) *stockFixture {
 	}
 	f.group = &mechops.StockLocation{
 		LocationCode: "LOC-GRP", LocationType: mechops.LocationTypeGroup,
-		Name: "集团库", Enabled: true,
+		Name: "集团库", Enabled: true, Dom: p1TestDom,
 	}
 	f.hub = &mechops.StockLocation{
 		LocationCode: "LOC-S01-C", LocationType: mechops.LocationTypeCenter,
-		SectionCode: "S01", Name: "S01 中心库", Enabled: true,
+		SectionCode: "S01", Name: "S01 中心库", Enabled: true, Dom: p1TestDom,
 	}
 	f.柜 = &mechops.StockLocation{
 		LocationCode: "LOC-S01-01", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "S01-01 站级柜", Enabled: true,
+		SectionCode: "S01", Name: "S01-01 站级柜", Enabled: true, Dom: p1TestDom,
 	}
 	for _, l := range []*mechops.StockLocation{f.group, f.hub, f.柜} {
 		if err := db.Create(l).Error; err != nil {

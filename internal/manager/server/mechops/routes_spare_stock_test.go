@@ -552,13 +552,14 @@ func newStockServerWith(t *testing.T, role string, superuser bool) *stockServer 
 	orders := newRouteOrderRepo()
 	spares := newRouteSpareRepo(orders)
 	// 站级柜 + 中心库：补货链条的最小形状（S01 中心 ← S01 站级柜）。
+	// T-51 P1-1：库位夹具都带中心归属（dom='' 的未归属行对任何人不可见）。
 	spares.locations[2] = &mechops.StockLocation{
 		ID: 2, LocationCode: "LOC-S01-C", LocationType: mechops.LocationTypeCenter,
-		SectionCode: "S01", Enabled: true,
+		SectionCode: "S01", Enabled: true, Dom: "dom:1",
 	}
 	spares.locations[4] = &mechops.StockLocation{
 		ID: 4, LocationCode: "LOC-S01-01", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Enabled: true,
+		SectionCode: "S01", Enabled: true, Dom: "dom:1",
 	}
 	stock := newRouteSpareStockRepo(spares, orders)
 	// T-55 的 location 3 是"中心库"，但它在 fixture 里没有 Enabled 标记 ——
@@ -571,7 +572,10 @@ func newStockServerWith(t *testing.T, role string, superuser bool) *stockServer 
 	router := chi.NewRouter()
 	router.Use(auditmw.AuditMiddleware(audit.New(recorder, nil)))
 	router.Use(withStockRole(role, superuser))
-	New(svc.New(domain, nil)).Register(router)
+	// T-51 P1：库位/计划是中心维度的对象 —— 零中心的调用者新建库位会 400
+	// 「dom is required」（派生不出中心）。给夹具一个真中心（单中心 → 请求体
+	// 不带 dom 时自动派生）。
+	New(svc.New(domain, &routeIAM{doms: []string{"dom:1"}})).Register(router)
 	return &stockServer{router: router, stock: stock, spares: spares, orders: orders, audit: recorder}
 }
 

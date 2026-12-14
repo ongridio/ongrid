@@ -34,6 +34,99 @@ import (
 // 200"是最难查的一类错。分页循环在 listScopeResourceIDs 里。
 const inspectionScopePageSize = 200
 
+// ErrInspectionCrossSection 是"计划 scope 解析出的设备跨了中心"的 409（T-51 P1-3）。
+//
+// 为什么是 409 而不是 403：与 T-37 的 ErrStockCrossSection 同一条裁定 ——
+// 调用方有权限、能改的是**请求本身**（把 scope 收窄到本中心，或把计划建在
+// 设备所在的中心）。它同时 Is(errs.ErrConflict)，所以 mapError 里的分支必须
+// 排在 errs.ErrConflict 之前（否则前端只看到通用冲突，拿不到
+// mechops.inspection_cross_section 这个可区分的码）。
+var ErrInspectionCrossSection = errors.New("mechops.inspection_cross_section")
+
+// requireScopeInsideDom 校验"这份 scope 解析出的设备全部落在 dom 内"。
+//
+// 为什么必须在写入时校验而不是执行时：执行时才发现跨中心，后果是"一条 B 中心
+// 设备的巡检结论被记在 A 中心的计划下"，而 run 与报告是按 plan 继承中心的
+// （p1 的读侧隔离建立在 dom 上）—— 数据一旦落库，越权就已经发生了。
+//
+// 四种边界，逐个说：
+//
+//	资源端口没装配（单测只装了 Inspections）→ **不拦**。既有的 degraded 语义是
+//	  "解析不了就记 degraded 继续跑"，这里若改成 409，会让所有只装 Inspections
+//	  的既有用例与部署形态直接建不出计划。
+//	scope 解析出 0 台设备 → **放行**（空集合平凡满足 ∀）。
+//	设备 dom 为空（未归属）→ **拒**：它不是"属于这个中心"，而是一条谁都不该
+//	  被巡检到的设备 —— 与 D-6 同一个方向。
+//	设备 dom != 计划的 dom → 拒。
+func (s *Service) requireScopeInsideDom(ctx context.Context, scope InspectionScope, dom string) error {
+	if s.dep.Resources == nil {
+		return nil
+	}
+	res, err := s.ResolveInspectionScope(ctx, scope)
+	if err != nil {
+		return err
+	}
+	if len(res.ResourceIDs) == 0 {
+		return nil
+	}
+	// 按 id 批量取回这几台设备的 dom。**不带中心过滤**（Domains 留空）：我们要
+	// 判的正是"有没有别的中心的设备混进来"，带上过滤就永远判不出越界。
+	// 分批 200（Page.Normalize 的上限）而不是逐台 GetResource：scope 上限是
+	// InspectionScopeMaxResources，逐台查会把一次建计划变成几百次往返。
+	domByID := make(map[uint64]string, len(res.ResourceIDs))
+	for start := 0; start < len(res.ResourceIDs); start += inspectionScopePageSize {
+		end := start + inspectionScopePageSize
+		if end > len(res.ResourceIDs) {
+			end = len(res.ResourceIDs)
+		}
+		chunk := res.ResourceIDs[start:end]
+		rows, _, lerr := s.dep.Resources.ListResources(ctx, ResourceQuery{
+			Page: Page{Page: 1, PageSize: len(chunk)}, IDs: chunk,
+		})
+		if lerr != nil {
+			return lerr
+		}
+		for _, r := range rows {
+			if r != nil {
+				domByID[r.ID] = r.Dom
+			}
+		}
+	}
+	outside := make([]uint64, 0, 4)
+	for _, id := range res.ResourceIDs {
+		d, ok := domByID[id]
+		if !ok {
+			// 解析到却取不到（并发删了）：跳过 —— 它已经不在这份 scope 里了，
+			// 不该让一次删除把建计划变成 500。
+			continue
+		}
+		if d == "" || d != dom {
+			outside = append(outside, id)
+		}
+	}
+	if len(outside) == 0 {
+		return nil
+	}
+	sort.Slice(outside, func(i, j int) bool { return outside[i] < outside[j] })
+	if len(outside) > 20 {
+		outside = outside[:20]
+	}
+	return conflictRule(ErrInspectionCrossSection, map[string]any{
+		"dom":          dom,
+		"resource_ids": outside,
+		"actions": []ErrorAction{{
+			Action: "narrow_scope", Label: "把 scope 收窄到本中心的设备",
+			Method: "PATCH", Path: "/v1/mechops/inspection/plans/{id}",
+		}, {
+			Action: "change_centre", Label: "把计划的 dom 改成这些设备所在的中心",
+			Method: "PATCH", Path: "/v1/mechops/inspection/plans/{id}",
+		}},
+	}, "计划 scope 解析出的设备里有 %d 台不在中心 %q 内（如 %v）：一份计划只能覆盖"+
+		"一个中心的设备，否则 A 中心的人会看到 B 中心的巡检结论。"+
+		"请收窄 scope，或把计划建在设备所在的中心",
+		len(outside), dom, outside)
+}
+
 // ---------------------------------------------------------------------------
 // 入参
 // ---------------------------------------------------------------------------
@@ -51,6 +144,12 @@ type InspectionPlanCreateInput struct {
 	CheckItems         []CheckItem      `json:"check_items"`
 	Enabled            *bool            `json:"enabled"`
 	WriteVerifyEnabled *bool            `json:"write_verify_enabled"`
+	// Dom 是计划的中心归属（T-51 P1-3）。与库位同一条规则（见 resolveWriteDom）：
+	// 省略时按"唯一中心"派生，派生不出 → 400；显式传就必须在自己授权范围内。
+	// 另外 scope 解析出的设备集合必须**全部**落在这个 dom 内，否则 409
+	// mechops.inspection_cross_section（跨中心的计划会把 B 中心的设备巡检结果
+	// 写给 A 中心的人看）。
+	Dom string `json:"dom,omitempty"`
 }
 
 // InspectionPlanPatch 是 PATCH /inspection/plans/{id} 的请求体（指针语义：缺键
@@ -67,6 +166,9 @@ type InspectionPlanPatch struct {
 	Enabled            *bool            `json:"enabled"`
 	WriteVerifyEnabled *bool            `json:"write_verify_enabled"`
 	LastScheduledAt    json.RawMessage  `json:"last_scheduled_at"`
+	// Dom 缺键 = 不改中心。改了就必须重新做同样的校验（授权范围 + scope 设备
+	// 全在新 dom 内），见 UpdateInspectionPlan。
+	Dom *string `json:"dom,omitempty"`
 }
 
 // InspectionPlanQuery 是 GET /inspection/plans 的白名单过滤。
@@ -74,18 +176,57 @@ type InspectionPlanPatch struct {
 // SectionCode 过滤的是**计划 scope 里的 section_code 选择器**（计划表没有
 // section_code 列：一份计划由它的选择器定义，而设备集合在路段的归属会变）。
 // 计划是十级，列表不分页，所以在 biz 里过滤是够的。
-type InspectionPlanQuery struct {
+type InspectionPlanFilter struct {
 	Enabled     *bool
 	SectionCode string
 }
 
-// InspectionRunQuery 是 GET /inspection/runs 的白名单过滤。
+// InspectionPlanQuery 是计划列表的**存储**查询（handler 不能直接构造它：
+// Doms 由 InspectionPlanQueryFor 按 Scope 注入，T-51 P1-3 / 设计 §十 11）。
+type InspectionPlanQuery struct {
+	Enabled     *bool
+	SectionCode string
+	// Doms 落在 `mechops_inspection_plans.dom` 这一列上（见 dom_scope.go）：
+	// nil = 不限中心（超管），非 nil = 只看这些中心；两种形态下 `dom=''`
+	// （未归属）的计划都不出现（D-6）。
+	Doms []string
+}
+
+// InspectionPlanQueryFor 把调用方意图 + Scope 合成存储查询。
+func InspectionPlanQueryFor(sc Scope, f InspectionPlanFilter) InspectionPlanQuery {
+	return InspectionPlanQuery{
+		Enabled: f.Enabled, SectionCode: f.SectionCode, Doms: domPushdown(sc),
+	}
+}
+
+// InspectionRunFilter 是 GET /inspection/runs 的白名单过滤。
+type InspectionRunFilter struct {
+	Page
+	PlanID uint64
+	State  string
+	From   *time.Time
+	To     *time.Time
+}
+
+// InspectionRunQuery 是执行历史的存储查询：比 Filter 多一个 Doms。
+//
+// run **没有 dom 列**，中心从计划继承（`plan_id` → `mechops_inspection_plans.dom`）。
+// 计划被软删不影响：一条 run 是既已发生的事实，历史照样按计划当时的 dom 判。
 type InspectionRunQuery struct {
 	Page
 	PlanID uint64
 	State  string
 	From   *time.Time
 	To     *time.Time
+	Doms   []string
+}
+
+// InspectionRunQueryFor 把调用方意图 + Scope 合成存储查询。
+func InspectionRunQueryFor(sc Scope, f InspectionRunFilter) InspectionRunQuery {
+	return InspectionRunQuery{
+		Page: f.Page, PlanID: f.PlanID, State: f.State, From: f.From, To: f.To,
+		Doms: domPushdown(sc),
+	}
 }
 
 // InspectionRunInput 是 POST /inspection/runs 的请求体（创建 + 补传同一条）。
@@ -126,6 +267,9 @@ type InspectionPlanView struct {
 	Runnable           bool            `json:"runnable"`
 	Reason             string          `json:"reason,omitempty"`
 	SectionCode        string          `json:"section_code,omitempty"`
+	// Dom 是计划的中心归属（T-51 P1-3）。带出去让前端能解释"这份计划属于哪个
+	// 中心"、也让 H5 的任务包能按中心分组。
+	Dom                string          `json:"dom,omitempty"`
 	CreatedBy          uint64          `json:"created_by"`
 	CreatedAt          time.Time       `json:"created_at"`
 	UpdatedAt          time.Time       `json:"updated_at"`
@@ -186,10 +330,12 @@ func (s *Service) requireInspections() error {
 }
 
 // ListInspectionPlans 返回计划列表（**不分页**：计划是十级）。
-func (s *Service) ListInspectionPlans(ctx context.Context, sc Scope, q InspectionPlanQuery) ([]InspectionPlanView, int64, error) {
+func (s *Service) ListInspectionPlans(ctx context.Context, sc Scope, f InspectionPlanFilter) ([]InspectionPlanView, int64, error) {
 	if err := s.requireInspections(); err != nil {
 		return nil, 0, err
 	}
+	// 两层分离（T-51 P1-3）：Doms 在这里按 Scope 注入，handler 只能传 Filter。
+	q := InspectionPlanQueryFor(sc, f)
 	plans, err := s.dep.Inspections.ListPlans(ctx, q)
 	if err != nil {
 		return nil, 0, err
@@ -248,6 +394,15 @@ func (s *Service) CreateInspectionPlan(ctx context.Context, sc Scope, in *Inspec
 	if err != nil {
 		return nil, err
 	}
+	// T-51 P1-3 ①：中心归属必填（或由唯一中心派生），并在落库之前校验
+	// "scope 解析出的设备全部在这个中心内"（否则 409 inspection_cross_section）。
+	dom, err := resolveWriteDom(sc, in.Dom)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireScopeInsideDom(ctx, scope, dom); err != nil {
+		return nil, err
+	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
@@ -262,6 +417,7 @@ func (s *Service) CreateInspectionPlan(ctx context.Context, sc Scope, in *Inspec
 		Name:               name,
 		CronSpec:           strings.TrimSpace(in.CronSpec),
 		ScopeJSON:          marshalJSON(scope),
+		Dom:                dom,
 		CheckItemsJSON:     marshalJSON(items),
 		Enabled:            enabled,
 		WriteVerifyEnabled: writeVerify,
@@ -288,6 +444,21 @@ func (s *Service) UpdateInspectionPlan(ctx context.Context, sc Scope, id uint64,
 	if err != nil {
 		return nil, err
 	}
+	// T-51 P1-3：先判中心（跨中心 403 out_of_center；`dom=''` 的未归属计划对
+	// **任何人**不可见，含超管 —— 与 D-6 同一条口径）。
+	if err := requireCentreVisible(sc, plan.Dom, ActionInspectionPlanR, TargetInspectionPlan, uitoa(plan.ID)); err != nil {
+		return nil, err
+	}
+	// 本次改完后计划属于哪个中心：改 dom 要重新过一遍写侧校验（权限范围 +
+	// scope 设备全在新 dom 内），不传 dom 就沿用既有值。
+	newDom := plan.Dom
+	if patch.Dom != nil {
+		dom, derr := resolveWriteDom(sc, *patch.Dom)
+		if derr != nil {
+			return nil, derr
+		}
+		newDom = dom
+	}
 	if patch.Name != nil {
 		name := strings.TrimSpace(*patch.Name)
 		if name == "" {
@@ -311,8 +482,22 @@ func (s *Service) UpdateInspectionPlan(ctx context.Context, sc Scope, id uint64,
 		if err != nil {
 			return nil, err
 		}
+		// 新的 scope 也要过"全部落在（本次生效的）中心内"这一关。
+		if err := s.requireScopeInsideDom(ctx, scope, newDom); err != nil {
+			return nil, err
+		}
 		plan.ScopeJSON = marshalJSON(scope)
 	}
+	// 只改 dom 不改 scope 时，同样要把**既有** scope 重判一次：否则"把计划搬到
+	// 另一个中心"就成了绕过跨中心校验的后门（建计划时校验过，改 dom 后不校验）。
+	if patch.Dom != nil && patch.Scope == nil && newDom != plan.Dom {
+		if scope, perr := ParseInspectionScope(plan.ScopeJSON); perr == nil {
+			if err := s.requireScopeInsideDom(ctx, scope, newDom); err != nil {
+				return nil, err
+			}
+		}
+	}
+	plan.Dom = newDom
 	if patch.CheckItems != nil {
 		items, err := ValidateCheckItems(patch.CheckItems)
 		if err != nil {
@@ -357,6 +542,7 @@ func (s *Service) inspectionPlanView(plan *mechops.InspectionPlan, now time.Time
 		CheckItems:         []CheckItem{},
 		Enabled:            plan.Enabled,
 		WriteVerifyEnabled: plan.WriteVerifyEnabled,
+		Dom:                plan.Dom,
 		LastScheduledAt:    plan.LastScheduledAt,
 		CreatedBy:          plan.CreatedBy,
 		CreatedAt:          plan.CreatedAt,
@@ -393,10 +579,13 @@ func (s *Service) inspectionPlanView(plan *mechops.InspectionPlan, now time.Time
 // ---------------------------------------------------------------------------
 
 // ListInspectionRuns 返回执行历史（列表**不含 report_md**）。
-func (s *Service) ListInspectionRuns(ctx context.Context, sc Scope, q InspectionRunQuery) ([]InspectionRunView, int64, error) {
+func (s *Service) ListInspectionRuns(ctx context.Context, sc Scope, f InspectionRunFilter) ([]InspectionRunView, int64, error) {
 	if err := s.requireInspections(); err != nil {
 		return nil, 0, err
 	}
+	// 两层分离（T-51 P1-3）：Doms 在这里注入（run 没有 dom 列，中心经
+	// plan_id 继承 —— 见 InspectionRunQuery）。
+	q := InspectionRunQueryFor(sc, f)
 	q.Page.Normalize()
 	if q.State != "" && !isKnownRunState(q.State) {
 		return nil, 0, invalid("state %q is not one of running/completed/abnormal/failed/aborted", q.State)
@@ -476,6 +665,12 @@ func (s *Service) CreateInspectionRun(ctx context.Context, sc Scope, in *Inspect
 	}
 	plan, err := s.dep.Inspections.GetPlan(ctx, in.PlanID)
 	if err != nil {
+		return nil, false, err
+	}
+	// T-51 P1-3：不能给一张自己看不见的计划开 run（跨中心 403 out_of_center）。
+	// 用 requireDomain 而不是 requireCentreVisible：run 的中心是从计划继承的
+	// 派生值，超管对 `dom=''` 的历史计划仍可执行（与列表侧派生谓词同一口径）。
+	if err := requireDerivedCentreVisible(sc, plan.Dom, ActionInspectionRunSubmit, TargetInspectionRun, uitoa(plan.ID)); err != nil {
 		return nil, false, err
 	}
 	items, err := ParseCheckItems(plan.CheckItemsJSON)
@@ -582,6 +777,15 @@ func (s *Service) InspectionReport(ctx context.Context, sc Scope, id uint64) (*I
 	run, err := s.dep.Inspections.GetRun(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	// T-51 P1-3：中心从计划继承 —— 跨中心的报告 403 out_of_center（报告里有
+	// 逐项结论与设备清单，比"看到一条 run"信息量大得多）。先判中心、再判行级
+	// （与 T-51 §十 16 的同一条通用规则：先"这个对象是不是你的"，再"这个动作
+	// 合不合规"）。
+	if plan, perr := s.dep.Inspections.GetPlan(ctx, run.PlanID); perr == nil && plan != nil {
+		if err := requireDerivedCentreVisible(sc, plan.Dom, ActionInspectionRunReport, TargetInspectionRun, uitoa(run.ID)); err != nil {
+			return nil, err
+		}
 	}
 	if err := requireInspectionRunAccess(sc, run, ActionInspectionRunReport); err != nil {
 		return nil, err

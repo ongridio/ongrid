@@ -59,7 +59,7 @@ func (h *Handler) listSpareParts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	items, total, err := h.svc.Domain().ListSpareParts(r.Context(), sc, biz.SparePartQuery{
+	items, total, err := h.svc.Domain().ListSpareParts(r.Context(), sc, biz.SparePartFilter{
 		Page:         svc.Page(q.Get("page"), q.Get("page_size")),
 		Q:            q.Get("q"),
 		Discontinued: svc.Bool(q.Get("discontinued")),

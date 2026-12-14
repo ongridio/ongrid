@@ -263,14 +263,14 @@ func TestVehicleUpstreamIsCenterOfItsOwnSection(t *testing.T) {
 	f := newStockFixture(t)
 	second := &mechops.StockLocation{
 		LocationCode: "LOC-S02-C", LocationType: mechops.LocationTypeCenter,
-		SectionCode: "S02", Name: "S02 中心库", Enabled: true,
+		SectionCode: "S02", Name: "S02 中心库", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.db.Create(second).Error; err != nil {
 		t.Fatalf("seed S02 hub: %v", err)
 	}
 	van := &mechops.StockLocation{
 		LocationCode: "LOC-S01-VAN", LocationType: mechops.LocationTypeVehicle,
-		SectionCode: "S01", Name: "S01 工程车", Enabled: true,
+		SectionCode: "S01", Name: "S01 工程车", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.db.Create(van).Error; err != nil {
 		t.Fatalf("seed vehicle: %v", err)
@@ -498,7 +498,7 @@ func TestLocationCodeIsUnique(t *testing.T) {
 	f := newStockFixture(t)
 	dup := &mechops.StockLocation{
 		LocationCode: f.柜.LocationCode, LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "同名柜子", Enabled: true,
+		SectionCode: "S01", Name: "同名柜子", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.repo.CreateLocation(f.ctx, dup); !errIsConflict(err) {
 		t.Fatalf("重复编码建库位 → %v, want ErrConflict（uk_sl_code）", err)
@@ -509,7 +509,7 @@ func TestLocationCodeIsUnique(t *testing.T) {
 	}
 	again := &mechops.StockLocation{
 		LocationCode: f.柜.LocationCode, LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "重开的同名柜子", Enabled: true,
+		SectionCode: "S01", Name: "重开的同名柜子", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.repo.CreateLocation(f.ctx, again); err != nil {
 		t.Fatalf("软删后同编码重建必须成立（uk_sl_code 末列是 delete_marker），got %v", err)

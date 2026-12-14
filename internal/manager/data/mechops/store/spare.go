@@ -209,6 +209,29 @@ func (r *Repo) ListForecasts(ctx context.Context, q biz.ForecastQuery) ([]biz.Sp
 		if q.ToPeriod != "" {
 			db = db.Where("f.period_month <= ?", q.ToPeriod)
 		}
+		// T-51 P1-2：聚合报表的中心维度。事实行只有 (备件, section_code, 月份)，
+		// 没有 dom 列 —— 所以"路段 → 中心"的唯一映射来源是库位表：
+		//
+		//	f.section_code IN (SELECT DISTINCT section_code FROM mechops_stock_locations
+		//	                   WHERE dom <> '' AND dom IN (?))
+		//
+		// 三态：nil = 超管**不加谓词**（见下），空切片 = 匹配不到，否则按路段映射。
+		//
+		// 为什么这一处对超管不加谓词（与库存/流水/盘点不同）：那些行的锚点是
+		// **带 dom 列的表**（库位 / 计划），锚点 dom='' 就是"未归属"，按 D-6
+		// 谁都不该见；而消耗报表的锚点是 `section_code` 一个字符串，行上并没有
+		// dom 列 —— "未归属"这个状态在这张表里根本不存在，硬按 `dom <> ''`
+		// 裁的结果是"没有任何库位的路段，连超管都查不到它的消耗"，
+		// 而那条路段可能正是运维要看的那一段。
+		// 代价写清：**没有库位的路段**对受限调用者不可见（映射不到任何中心）。
+		if q.Doms != nil {
+			if len(q.Doms) == 0 {
+				db = db.Where("1 = 0")
+			} else {
+				db = db.Where("f.section_code IN (SELECT DISTINCT section_code "+
+					"FROM mechops_stock_locations WHERE dom <> '' AND dom IN ?)", q.Doms)
+			}
+		}
 		return db
 	}
 

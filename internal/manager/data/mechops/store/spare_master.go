@@ -151,6 +151,30 @@ func (r *Repo) ListParts(ctx context.Context, q biz.SparePartQuery) ([]*mechops.
 		if q.Enabled != nil {
 			db = db.Where("enabled = ?", *q.Enabled)
 		}
+		// T-51 P1-2：备件主数据**没有 dom 列**（它是全局目录），所以中心维度
+		// 是**派生**的，派生关系取自 schema 里唯一真实存在的那条边：
+		//
+		//	备件 ——(mechops_spare_stock_levels.part_id)——> 水位行
+		//	      ——(mechops_spare_stock_levels.location_id)——> 库位.dom
+		//
+		// 即"这件备件在我授权的某个中心里有货"。口径与 biz 的
+		// requireSparePartInCentre（详情）**逐条相同**，两处必须一起改。
+		//
+		// 两种形态（见 dom_scope.go 对"派生一侧"的说明）：
+		//   q.Doms == nil   → 超管：不加谓词（P1 之前的行为，零回归面）
+		//   q.Doms 非 nil   → 只返回"在这个中心集合里有水位行"的备件
+		//
+		// 代价写清：**没有任何水位的备件对受限调用者不可见**（它在库位表里映射
+		// 不到任何中心）。这是 fail-closed 的那个方向。
+		if q.Doms != nil {
+			if len(q.Doms) == 0 {
+				db = db.Where("1 = 0")
+			} else {
+				db = db.Where("id IN (SELECT l.part_id FROM mechops_spare_stock_levels AS l "+
+					"WHERE l.delete_marker = 0 AND l.location_id IN "+
+					"(SELECT id FROM mechops_stock_locations WHERE dom <> '' AND dom IN ?))", q.Doms)
+			}
+		}
 		return db
 	}
 	var total int64

@@ -137,6 +137,9 @@ func (r *Repo) ListLocations(ctx context.Context, q biz.LocationQuery) ([]*mecho
 		if q.Enabled != nil {
 			db = db.Where("enabled = ?", *q.Enabled)
 		}
+		// T-51 P1-1/P1-2：中心维度直接落在库位自己的 dom 列上。`dom=''` 的
+		// 未归属行对**任何人**不可见（含超管，D-6）—— 见 dom_scope.go。
+		db = applyDomColumn(db, "dom", q.Doms)
 		return db
 	}
 	var total int64
@@ -342,6 +345,8 @@ func (r *Repo) ListLevels(ctx context.Context, q biz.LevelQuery) ([]biz.LevelRow
 				db = db.Where("(l.min_qty <= 0 OR l.qty >= l.min_qty)")
 			}
 		}
+		// T-51 P1-2：水位行经 location_id 派生中心（见 dom_scope.go）。
+		db = applyDomSubquery(db, "l.location_id", q.Doms)
 		return db
 	}
 	var total int64
@@ -1069,6 +1074,12 @@ func (r *Repo) scanReplenishments(db *gorm.DB, q biz.ReplenishmentQuery, id uint
 			// 指向一件查不到的备件的补货建议同样不该出现在待办里。
 			d = d.Where("COALESCE(p.enabled, 0) = ? AND p.discontinued_at IS NULL", true)
 		}
+		// T-51 P1-2：中心从**去向库位**派生（补货单属于"货要去那个柜子"的
+		// 中心；来源可能是全域的集团库）。
+		//
+		// 列表与点查共用这一个函数，所以这里同时是 GET /replenishments 的
+		// 列表过滤与 biz.GetReplenishment 的派生口径 —— 两处不会分叉。
+		d = applyDomSubquery(d, "r.to_location_id", q.Doms)
 		return d
 	}
 	var total int64
@@ -1175,6 +1186,9 @@ func (r *Repo) ListStockMovements(ctx context.Context, q biz.MovementQuery) ([]b
 				db = db.Where("(m.replace_back_due_at IS NULL OR m.replaced_back_at IS NOT NULL)")
 			}
 		}
+		// T-51 P1-2：流水经 m.location_id 派生中心（流水是 append-only 的事实行，
+		// 它自己的列里没有、也不该有 dom —— 库位搬中心时历史流水跟着搬才是对的）。
+		db = applyDomSubquery(db, "m.location_id", q.Doms)
 		return db
 	}
 	var total int64

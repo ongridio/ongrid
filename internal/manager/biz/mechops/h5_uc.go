@@ -136,9 +136,29 @@ func (s *Service) h5ResourceVisible(ctx context.Context, sc Scope, res *mechops.
 	if res == nil {
 		return false, nil
 	}
-	rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
-		Page: Page{Page: 1, PageSize: 1}, ResourceType: res.ResourceType, Subtype: res.Subtype,
-	}))
+	// T-51 P1-4 ①：**扫描可见也必须限制在授权中心内**。
+	//
+	// 这两个查询此前只带 `ResourceQueryForField`（行级谓词），没带中心维度：
+	// 一个在 A 中心是 F 的人，如果曾在 C 中心扫过一台设备，`last_scanned_by = 我`
+	// 就足以让 `GET /h5/devices/{code}` 把 C 中心的设备卡打开 —— 列表被 dom
+	// 谓词挡住了，H5 这条读面没有。补的是同一个维度（`domFilter` 的三态：
+	// AllDomains 不下推、零中心非超管 `dom IN ('')` 匹配不到）。
+	//
+	// 为什么不在函数入口直接拒（"中心不属于我 → device_unbound"）：这条读面
+	// 的既有失败形态是 **409 device_unbound**（不是 403），现场只看得懂那一个
+	// 提示；改成 403 会把"这个设备不归你"变成一个新的契约。让谓词把它筛掉，
+	// 落回原来的 device_unbound 即可。
+	doms, applyDom := domFilter(sc)
+	base := func() ResourceQuery {
+		q := ResourceQuery{}
+		if applyDom {
+			q.Domains = doms
+		}
+		return q
+	}
+	q1 := base()
+	q1.Page, q1.ResourceType, q1.Subtype = Page{Page: 1, PageSize: 1}, res.ResourceType, res.Subtype
+	rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, q1))
 	if err != nil {
 		return false, err
 	}
@@ -147,9 +167,9 @@ func (s *Service) h5ResourceVisible(ctx context.Context, sc Scope, res *mechops.
 			return true, nil
 		}
 	}
-	all, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, ResourceQuery{
-		Page: Page{Page: 1, PageSize: 200},
-	}))
+	q2 := base()
+	q2.Page = Page{Page: 1, PageSize: 200}
+	all, _, err := s.dep.Resources.ListResources(ctx, ResourceQueryForField(sc, q2))
 	if err != nil {
 		return false, err
 	}

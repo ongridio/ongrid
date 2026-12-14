@@ -85,6 +85,7 @@ func (f *routeInspectionRepo) UpdatePlan(_ context.Context, p *mechops.Inspectio
 	cur.Name, cur.CronSpec = p.Name, p.CronSpec
 	cur.ScopeJSON, cur.CheckItemsJSON = p.ScopeJSON, p.CheckItemsJSON
 	cur.Enabled, cur.WriteVerifyEnabled = p.Enabled, p.WriteVerifyEnabled
+	cur.Dom = p.Dom // T-51 P1-3：dom 也在白名单里（store.UpdatePlan 同形）
 	return nil
 }
 
@@ -220,7 +221,11 @@ func newInspectionServer(t *testing.T, role string) *inspectionServer {
 	t.Helper()
 	repo := newRouteInspectionRepo()
 	domain := biz.New(biz.Options{Inspections: repo, Log: inspectionQuietLogger()})
-	handler := New(svc.New(domain, nil))
+	// T-51 P1-3：计划与 run 都是**中心维度**的对象，零中心的调用者是
+	// fail-closed（新建计划会 400「dom is required」）。所以夹具必须给一个真
+	// 中心 —— 复用 routes_label_test.go 的 routeIAM（域解析返回固定 dom）。
+	// 单中心 + 请求体不带 dom 时，create 自动派生为该中心（设计 §3.4）。
+	handler := New(svc.New(domain, &routeIAM{doms: []string{"dom:1"}}))
 	recorder := &auditRowRecorder{}
 
 	router := chi.NewRouter()
@@ -235,6 +240,7 @@ func (s *inspectionServer) seedPlan(code, scope, items string) *mechops.Inspecti
 	p := &mechops.InspectionPlan{
 		PlanCode: code, Name: "计划 " + code, CronSpec: "0 9 * * *",
 		ScopeJSON: scope, CheckItemsJSON: items, Enabled: true,
+		Dom:       "dom:1", // T-51 P1-3：计划必有中心归属
 		CreatedAt: time.Now().Add(-24 * time.Hour),
 	}
 	p.ID = s.repo.nextID

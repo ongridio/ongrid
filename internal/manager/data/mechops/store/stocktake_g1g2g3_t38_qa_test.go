@@ -28,7 +28,7 @@ func seedLocation(t *testing.T, f *stocktakeFixture, code, section string, partI
 	t.Helper()
 	loc := &mechops.StockLocation{
 		LocationCode: code, LocationType: mechops.LocationTypeStation,
-		SectionCode: section, Name: code, Enabled: true,
+		SectionCode: section, Name: code, Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.db.Create(loc).Error; err != nil {
 		t.Fatalf("seed location %s: %v", code, err)

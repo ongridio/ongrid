@@ -301,10 +301,27 @@ func newFakeResourceRepo() *fakeResourceRepo {
 //
 // **故意不是空实现**：空实现（恒 true）会让"未扫过且不在名下 → 403"这条用例
 // 假绿，而它正是本任务唯一的验收点。
-func (f *fakeResourceRepo) FieldVisibleResourceID(_ context.Context, resourceID uint64, userID string) (bool, error) {
+// doms 是 T-51 P1-4 加的中心维度（nil = 不限中心）。替身按同一语义实现：
+// 设备不在授权中心内 → 不可见（与 SQL 里 `dom <> '' AND dom IN (?)` 逐条对应）。
+func (f *fakeResourceRepo) FieldVisibleResourceID(_ context.Context, resourceID uint64, userID string, doms []string) (bool, error) {
 	r, ok := f.byID[resourceID]
 	if !ok {
 		return false, nil
+	}
+	if doms != nil {
+		if r.Dom == "" {
+			return false, nil
+		}
+		in := false
+		for _, d := range doms {
+			if d == r.Dom {
+				in = true
+				break
+			}
+		}
+		if !in {
+			return false, nil
+		}
 	}
 	if userID == "" {
 		return false, nil

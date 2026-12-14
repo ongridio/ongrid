@@ -426,7 +426,7 @@ func TestQAReopenInheritsAllThreeStates(t *testing.T) {
 	// ---------- 乙：unentered 支（在另一张单上验，否则提交会先被 400 拦住）----------
 	柜B := &mechops.StockLocation{
 		LocationCode: "LOC-S01-02", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "S01-02 站级柜", Enabled: true,
+		SectionCode: "S01", Name: "S01-02 站级柜", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.db.Create(柜B).Error; err != nil {
 		t.Fatalf("seed location: %v", err)

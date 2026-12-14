@@ -136,6 +136,16 @@ type InspectionPlan struct {
 	// ParseInspectionScope）。执行时才解析成设备清单 —— 设备会增删，写入时
 	// 固化的清单会立刻过期。
 	ScopeJSON string `gorm:"column:scope_json;type:text;not null" json:"scope_json"`
+	// Dom 是计划的**中心归属**（T-51 P1-3，设计 §3.4）：`scope_json` 的落库
+	// 副本，与 T-38 `scope_all` 同一手法（写一次、读多次，永不与 JSON 打架）。
+	//
+	// 为什么需要一份标量列：计划只有 5 个选择器的并集（TEXT），SQL 里不解析
+	// JSON 是跨方言铁律，所以"这份计划属于哪个中心"在 SQL 里问不出来 ——
+	// 而它恰恰是 runs / 报告 / H5 任务包的唯一过滤维度（runs 通过 plan_id 继承）。
+	//
+	// 写入时校验：scope 解析出的设备集合必须全部落在该 dom 内，否则 409
+	// `mechops.inspection_cross_section`。空串 = 未归属 = 对任何人不可见（D-6）。
+	Dom string `gorm:"column:dom;size:64;not null;default:'';index:idx_insp_plan_dom" json:"dom"`
 	// CheckItemsJSON 是闭集 4 型检查项的数组，计划内 code 唯一、上限 100。
 	CheckItemsJSON string `gorm:"column:check_items_json;type:text;not null" json:"check_items_json"`
 	Enabled        bool   `gorm:"column:enabled;not null;default:true;index:idx_insp_plan_enabled" json:"enabled"`

@@ -276,11 +276,13 @@ func (s *Service) requireSpareMaster() error {
 //
 // 库存与低水位**一次批量查**（两个 GROUP BY），不按行查：一页 20 条就是 40 次
 // 往返，而列表页是运维最常刷的一屏。
-func (s *Service) ListSpareParts(ctx context.Context, sc Scope, q SparePartQuery) ([]SparePartView, int64, error) {
+func (s *Service) ListSpareParts(ctx context.Context, sc Scope, f SparePartFilter) ([]SparePartView, int64, error) {
 	if err := s.requireSpareMaster(); err != nil {
 		return nil, 0, err
 	}
-	q.Page.Normalize()
+	f.Page.Normalize()
+	// 两层分离（T-51 P1-2）：handler 只能填 SparePartFilter，中心维度在这里注入。
+	q := SparePartQueryFor(sc, f)
 	parts, total, err := s.dep.SpareMaster.ListParts(ctx, q)
 	if err != nil {
 		return nil, 0, err
@@ -306,6 +308,10 @@ func (s *Service) ListSpareParts(ctx context.Context, sc Scope, q SparePartQuery
 }
 
 // GetSparePart 返回单件详情（含 stock / stock_cached / stock_mismatch）。
+//
+// T-51 P1-2：详情不能漏数据 —— 跨中心的备件给 403 out_of_center（不是 404：
+// 把越界说成"不存在"会让运维以为主数据被删了）。判据与列表**同一个派生口径**
+// （requireSparePartInCentre），只是换成单行形态。
 func (s *Service) GetSparePart(ctx context.Context, sc Scope, id uint64) (*SparePartView, error) {
 	if err := s.requireSpareMaster(); err != nil {
 		return nil, err
@@ -314,12 +320,47 @@ func (s *Service) GetSparePart(ctx context.Context, sc Scope, id uint64) (*Spare
 	if err != nil {
 		return nil, err
 	}
+	if err := s.requireSparePartInCentre(ctx, sc, part.ID, ActionSparePartRead); err != nil {
+		return nil, err
+	}
 	stock, low, err := s.spareStockSummary(ctx, []uint64{part.ID})
 	if err != nil {
 		return nil, err
 	}
 	v := sparePartView(part, stock[part.ID], low[part.ID])
 	return &v, nil
+}
+
+// requireSparePartInCentre 是备件主数据的**单行**中心判定。
+//
+// 判据与 ListParts 的派生谓词逐条对应（一个口径两处用）：
+//
+//	备件属于哪些中心 = 它在哪些中心的库位上有水位行
+//
+// 超管（AllDomains）直接放行 —— 主数据是全局目录，超管看全部；受限调用者
+// 必须"这件在我授权的某个中心里有货"，否则 403 out_of_center。
+//
+// 为什么用 ListLevels 的 total 而不是新加一个端口方法：加方法要改所有替身
+// （store + 三个 fake），而"一页一条的水位是否存在"这个问题既有端口已经能答，
+// 答案与列表谓词逐条一致（同一个 withDomScopeSubquery）。
+func (s *Service) requireSparePartInCentre(ctx context.Context, sc Scope, partID uint64, business string) error {
+	if sc.AllDomains() {
+		return nil
+	}
+	if s.dep.SpareStock == nil {
+		// 端口没装：判不了中心就必须拒（不能因为缺端口放行）。
+		return fmt.Errorf("%w: mechops.spare_stock_not_wired", errs.ErrNotWiredYet)
+	}
+	_, total, err := s.dep.SpareStock.ListLevels(ctx, LevelQuery{
+		Page: Page{Page: 1, PageSize: 1}, PartID: partID, Doms: domPushdown(sc),
+	})
+	if err != nil {
+		return err
+	}
+	if total > 0 {
+		return nil
+	}
+	return newDeny(DenyOutOfCenter, business, "", TargetSparePart, uitoa(partID))
 }
 
 // spareStockSummary 批量取 (实时合计, 低水位库位数)。

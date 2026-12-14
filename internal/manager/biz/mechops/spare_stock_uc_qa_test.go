@@ -128,7 +128,7 @@ func TestStockLevelLowFlagFollowsMinQty(t *testing.T) {
 	ok.MinQty = 2
 
 	rows, total, err := h.svc.ListStockLevels(context.Background(), spareTestScope,
-		LevelQuery{Page: Page{Page: 1, PageSize: 20}, PartID: 7})
+		StockLevelFilter{Page: Page{Page: 1, PageSize: 20}, PartID: 7})
 	if err != nil {
 		t.Fatalf("list levels: %v", err)
 	}

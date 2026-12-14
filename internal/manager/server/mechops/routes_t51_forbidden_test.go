@@ -80,9 +80,14 @@ func (f *t51ResourceRepo) GetResource(_ context.Context, id uint64) (*mechops.Re
 	return nil, fmt.Errorf("%w: resource", errs.ErrNotFound)
 }
 
-func (f *t51ResourceRepo) FieldVisibleResourceID(_ context.Context, id uint64, userID string) (bool, error) {
+func (f *t51ResourceRepo) FieldVisibleResourceID(_ context.Context, id uint64, userID string, doms []string) (bool, error) {
 	f.calls++
 	if userID == "" {
+		return false, nil
+	}
+	// doms 是 T-51 P1-4 的中心维度（nil = 不限）。替身按同一语义实现，
+	// 但本文件的夹具都是"同中心"的设备，所以只记下它有没有被传进来。
+	if doms != nil && len(doms) == 0 {
 		return false, nil
 	}
 	return f.visible[id], nil

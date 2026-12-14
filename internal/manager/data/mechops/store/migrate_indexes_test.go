@@ -117,6 +117,13 @@ var documentedIndexes = []indexSpec{
 	// idx_sl_section 用 (section_code, location_type)：库位树/领用下拉的
 	// 真实谓词是 `section_code=? AND location_type IN (...)`。
 	{"mechops_stock_locations", "idx_sl_section", []string{"section_code", "location_type"}},
+	// idx_sl_dom 是 T-51 P1-1 加的中心列索引（`AND dom <> '' AND dom IN (...)`）。
+	// 单列：dom 是唯一的等值谓词列，其余（section_code / location_type）在
+	// 列表接口上才出现，而那张列表本来就要按中心先收窄。
+	{"mechops_stock_locations", "idx_sl_dom", []string{"dom"}},
+	// idx_insp_plan_dom 是 T-51 P1-3 的中心列索引（计划列表 / runs 的 plan_id
+	// 子查询都靠它）。同样是单列：dom 等值 + 计划表十级，不需要复合前缀。
+	{"mechops_inspection_plans", "idx_insp_plan_dom", []string{"dom"}},
 	// ---- T-37：库存流水与补货单（FR-504）----
 	//
 	// uk_repl_open 是本切片最容易做错的一条索引，列序与末列都必须钉住：

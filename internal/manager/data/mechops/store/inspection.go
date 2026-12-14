@@ -108,6 +108,10 @@ func (r *Repo) UpdatePlan(ctx context.Context, p *mechops.InspectionPlan) error 
 			"name":                 p.Name,
 			"cron_spec":            p.CronSpec,
 			"scope_json":           p.ScopeJSON,
+			// T-51 P1-3：dom 也在白名单里 —— 中心可以被搬迁（biz 已把"新中心
+			// 必须在授权范围内 + 既有 scope 必须落在新中心内"重判过一次）。
+			// 漏写这一列的症状是"改了 dom 但 PATCH 200 后还是原来的中心"。
+			"dom":                  p.Dom,
 			"check_items_json":     p.CheckItemsJSON,
 			"enabled":              p.Enabled,
 			"write_verify_enabled": p.WriteVerifyEnabled,
@@ -140,6 +144,9 @@ func (r *Repo) ListPlans(ctx context.Context, q biz.InspectionPlanQuery) ([]*mec
 	if q.Enabled != nil {
 		db = db.Where("enabled = ?", *q.Enabled)
 	}
+	// T-51 P1-3：中心维度直接落在计划自己的 dom 列上。`dom=''` 的未归属计划
+	// 对**任何人**不可见（含超管，D-6）—— 见 dom_scope.go 的 applyDomColumn。
+	db = applyDomColumn(db, "dom", q.Doms)
 	var out []*mechops.InspectionPlan
 	if err := db.Order("id asc").Find(&out).Error; err != nil {
 		return nil, err
@@ -297,6 +304,12 @@ func (r *Repo) ListRuns(ctx context.Context, q biz.InspectionRunQuery) ([]*mecho
 	if q.To != nil {
 		db = db.Where("started_at < ?", *q.To)
 	}
+	// T-51 P1-3：run 没有 dom 列，中心从计划继承（plan_id → 计划.dom）。
+	//
+	// 用**子查询**而不是 JOIN：计划被软删时它的 run 仍然是既已发生的事实，
+	// 子查询不带 delete_marker 就没有"计划删了、历史跟着消失"这回事（既有
+	// 语义）。三态与派生一侧一致（超管不加谓词）。
+	db = applyPlanDomSubquery(db, q.Doms)
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -368,4 +381,25 @@ func (r *Repo) ReapStaleRunningRuns(ctx context.Context, cutoff time.Time, reaso
 		return 0, res.Error
 	}
 	return res.RowsAffected, nil
+}
+
+// applyPlanDomSubquery 是"runs 经 plan_id 继承中心"的谓词（T-51 P1-3）。
+//
+//	dom == nil        → plan_id IN (SELECT id FROM ... WHERE dom <> '')（超管：不限中心，未归属仍不可见）
+//	dom 非 nil 且为空 → 1 = 0
+//	dom 非 nil 有元素 → plan_id IN (SELECT id FROM mechops_inspection_plans
+//	                              WHERE dom <> '' AND dom IN (?))
+//
+// 子查询里**不带 delete_marker**：计划被软删不影响它的 run —— run 是既已发生
+// 的事实（与"计划删了、历史跟着消失"相比，这是既有语义）。
+func applyPlanDomSubquery(db *gorm.DB, doms []string) *gorm.DB {
+	if doms == nil {
+		// 超管：不限中心，但未归属计划（dom='')的 run 仍然匹配不到（D-6）。
+		return db.Where("plan_id IN (SELECT id FROM mechops_inspection_plans WHERE dom <> '')")
+	}
+	if len(doms) == 0 {
+		return db.Where("1 = 0")
+	}
+	return db.Where("plan_id IN (SELECT id FROM mechops_inspection_plans "+
+		"WHERE dom <> '' AND dom IN ?)", doms)
 }

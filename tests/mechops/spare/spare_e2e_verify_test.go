@@ -102,6 +102,8 @@ func newStack(t *testing.T) *stack {
 	loc := &mechops.StockLocation{
 		LocationCode: "LOC-S01-C", LocationType: mechops.LocationTypeCenter,
 		SectionCode: "S01", Name: "S01 中心库", Enabled: true,
+		// T-51 P1-1：库位夹具带中心归属（`dom=''` = 未归属 = 对任何人不可见）。
+		Dom: "dom:1",
 	}
 	if err := db.Create(loc).Error; err != nil {
 		t.Fatalf("seed location: %v", err)

@@ -968,6 +968,13 @@ func mapError(err error) (int, string) {
 		// Is(errs.ErrConflict)）：前端要靠这个码区分"等一下重试"与"这条 run
 		// 已经交不进去了、改为新建一条"。
 		return http.StatusConflict, "mechops.inspection_concurrent_submit"
+	case errors.Is(err, biz.ErrInspectionCrossSection):
+		// T-51 P1-3：计划的 scope 解析出的设备跨了中心。**必须排在
+		// errs.ErrConflict 之前**（conflictRule 同时命中两个哨兵，mapError 是
+		// 顺序 switch）：写反了前端只看到 mechops.conflict，拿不到
+		// details 里的 {dom, resource_ids, actions} —— 而"收窄 scope 还是
+		// 换中心"正是这条错误的两个出口。
+		return http.StatusConflict, "mechops.inspection_cross_section"
 	case errors.Is(err, biz.ErrKnowledgeNotDraft):
 		// T-44 状态机：对非 draft 条目做了只允许 draft 的动作（发布 / 重建索引）。
 		// **必须排在 errs.ErrConflict 之前**（*NotDraftError.Is 同时命中两个哨兵，

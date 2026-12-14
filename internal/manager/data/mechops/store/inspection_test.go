@@ -42,6 +42,9 @@ func newTestPlan(code string) *mechops.InspectionPlan {
 		Name:           "计划 " + code,
 		CronSpec:       "0 9 * * *",
 		ScopeJSON:      `{"section_code":"TUN-A"}`,
+		// T-51 P1-3：计划必有中心归属；`dom=''` 的未归属对任何人不可见（D-6），
+		// 所以夹具必须给一个真中心。
+		Dom: "dom-a",
 		CheckItemsJSON: `[{"code":"a","type":"manual","required":true}]`,
 		Enabled:        true,
 	}
@@ -543,6 +546,7 @@ func TestDisabledPlanResponseMatchesRawSQL(t *testing.T) {
 
 	no := false
 	view, err := svc.CreateInspectionPlan(ctx, biz.Scope{UserID: 42, IsSuperuser: true}, &biz.InspectionPlanCreateInput{
+		Dom: "dom-a",
 		PlanCode: "PLAN-DISABLED", Name: "建好先别跑", CronSpec: "0 9 * * *",
 		Scope:      &biz.InspectionScope{SectionCode: "TUN-A"},
 		CheckItems: []biz.CheckItem{{Code: "a", Type: mechops.InspectionItemManual, Required: true}},
@@ -595,6 +599,7 @@ func TestDisabledPlanResponseMatchesRawSQL(t *testing.T) {
 		enabled *bool
 	}{{"显式 true", &yes}, {"不传", nil}} {
 		v, cerr := svc.CreateInspectionPlan(ctx, biz.Scope{UserID: 42, IsSuperuser: true}, &biz.InspectionPlanCreateInput{
+			Dom: "dom-a",
 			PlanCode: "PLAN-ON-" + tc.name, Name: "对照组 " + tc.name, CronSpec: "0 9 * * *",
 			Scope:      &biz.InspectionScope{SectionCode: "TUN-A"},
 			CheckItems: []biz.CheckItem{{Code: "a", Type: mechops.InspectionItemManual}},

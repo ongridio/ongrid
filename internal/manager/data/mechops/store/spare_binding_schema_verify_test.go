@@ -331,7 +331,7 @@ func TestSpareMasterQueriesAgainstRealSchema(t *testing.T) {
 	// 库存：两个库位各一行，其中一个低于下限。
 	loc2 := &mechops.StockLocation{
 		LocationCode: "LOC-S01-S1", LocationType: mechops.LocationTypeStation,
-		SectionCode: "S01", Name: "S01 站级柜", Enabled: true,
+		SectionCode: "S01", Name: "S01 站级柜", Enabled: true, Dom: p1TestDom,
 	}
 	if err := f.db.Create(loc2).Error; err != nil {
 		t.Fatalf("seed second location: %v", err)

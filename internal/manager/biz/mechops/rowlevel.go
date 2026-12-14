@@ -129,6 +129,22 @@ func (s *Service) requireResourceVisible(
 	if res == nil {
 		return nil
 	}
+	// T-51 P1-4 ②：**中心级优先于行级**，且这一句是唯一兜底。
+	//
+	// 顺序不能反（设计 §十 16 的通用规则：先"这个对象是不是你的"，再"这个动作
+	// 合不合规"）：out_of_center 更特异、更可统计。反过来写的后果是一台**别的
+	// 中心**的设备在 F 眼里落成 out_of_scan_scope —— 而那是"他在自己中心越界
+	// 扫了别人的设备"的意思，处置完全不同。
+	//
+	// 为什么放在这里而不是只靠调用点：调用点（resource_uc / status_uc /
+	// asset_change_uc / permissions_uc）今天都先调了 requireDomain，但这条
+	// 判据若只存在于调用点，下一条新读面忘了写就是一条"列表看不到、详情能打开"
+	// 的越权（A 中心 S + B 中心 F 的人在 C 中心扫过的设备）。所以这里重复一次，
+	// 位置在 `RoleIn(res.Dom) != RoleField` 的早退**之前** —— 早退那条正是
+	// "我在这个中心不是 F，所以不判"的捷径，跨中心的设备恰好会从那里溜走。
+	if !domAllowed(sc, res.Dom) || res.Dom == "" {
+		return newDeny(DenyOutOfCenter, business, res.Dom, TargetResource, uitoa(res.ID))
+	}
 	if sc.RoleIn(res.Dom) != RoleField {
 		return nil
 	}
@@ -144,7 +160,11 @@ func (s *Service) requireResourceVisible(
 		// 在联调期就暴露，而不是上线后变成一条越权。
 		return fmt.Errorf("%w: mechops.field_visibility_not_wired", errs.ErrNotWiredYet)
 	}
-	visible, err := repo.FieldVisibleResourceID(ctx, res.ID, userID)
+	// T-51 P1-4 ①：单行判定也把授权中心集合下推（doms 为 nil = 超管，不限）。
+	// 这一句防的是"F 在非授权中心扫过的设备"：`last_scanned_by` 是跨中心的，
+	// 只靠"我扫过"这一条就能打开 C 中心的设备卡 —— 列表被 dom 谓词挡住了，
+	// 单行没有的话就是"列表看不到、详情能打开"。
+	visible, err := repo.FieldVisibleResourceID(ctx, res.ID, userID, domPushdown(sc))
 	if err != nil {
 		return err
 	}

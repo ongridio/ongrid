@@ -107,6 +107,17 @@ const (
 	ActionStockIssueWrite        = "stock.issue.write"
 	ActionInspectionRunSubmit    = "inspection.run.submit"
 	ActionTechnicianProfileWrite = "technician.profile.write"
+
+	// ---- T-51 P1：备件线 / 巡检线的中心级拒绝（同样走 `<domain>.<object>.<verb>`）----
+	//
+	// 为什么 P1 的读侧也要有业务动作名：跨中心详情被拒时 audit_logs 要能回答
+	// "他在看哪一类东西"，而 `spare.part.read` / `stocktake.read` 与
+	// `order.detail.read` 是同样粒度的词。
+	ActionSparePartRead   = "spare.part.read"
+	ActionReplenishmentRd = "spare.replenishment.read"
+	ActionStocktakeRead   = "stocktake.read"
+	ActionStocktakeItemRd = "stocktake.items.read"
+	ActionInspectionPlanR = "inspection.plan.read"
 )
 
 // 目标对象类型闭集（audit_logs.resource_type 的取值）。
@@ -118,6 +129,11 @@ const (
 	TargetResource      = "resource"
 	TargetInspectionRun = "inspection_run"
 	TargetStockLevel    = "stock_level"
+	// T-51 P1 的三个新目标类型（跨中心详情被拒时落 audit_logs.resource_type）。
+	TargetSparePart     = "spare_part"
+	TargetReplenishment = "replenishment"
+	TargetStocktake     = "stocktake"
+	TargetInspectionPlan = "inspection_plan"
 )
 
 // ---------------------------------------------------------------------------

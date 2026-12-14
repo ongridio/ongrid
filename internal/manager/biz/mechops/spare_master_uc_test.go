@@ -1041,7 +1041,7 @@ func TestRecountSparePartStockReportsChange(t *testing.T) {
 // 不返回空列表（空列表长得像"还没录主数据"）。
 func TestSpareMasterNotWiredIs501(t *testing.T) {
 	svc := New(Options{})
-	items, total, err := svc.ListSpareParts(context.Background(), Scope{}, SparePartQuery{})
+	items, total, err := svc.ListSpareParts(context.Background(), Scope{}, SparePartFilter{})
 	if !errors.Is(err, errs.ErrNotWiredYet) {
 		t.Fatalf("nil 端口必须 ErrNotWiredYet（501），got %v", err)
 	}

@@ -299,22 +299,10 @@ type CreateStocktakeItemInput struct {
 	Note       string  `json:"note,omitempty"`
 }
 
-// StocktakeQueryInput 是 GET /stocktakes 的过滤集。
-type StocktakeQueryInput struct {
-	Page
-	SectionCode string
-	State       string
-	From        *time.Time
-	To          *time.Time
-}
-
-// StocktakeSummaryInput 是 GET /stocktakes/summary 的过滤集。
-type StocktakeSummaryInput struct {
-	SectionCode string
-	Reason      string
-	From        *time.Time
-	To          *time.Time
-}
+// GET /stocktakes 与 /stocktakes/summary 的过滤集定义在 ports.go（StocktakeFilter /
+// StocktakeSummaryFilter），与它们各自的存储查询（StocktakeQuery / StocktakeSummaryQuery）
+// 放在一起 —— 两层分离的可读性要求"Filter 与 Query 并排"，分在两个字文件里
+// 会让人只改一处。
 
 // ---------------------------------------------------------------------------
 // 装配断言
@@ -439,31 +427,40 @@ func scopeJSON(scope StocktakeScope) map[string]any {
 // ---------------------------------------------------------------------------
 
 // ListStocktakes 是 GET /stocktakes。
-func (s *Service) ListStocktakes(ctx context.Context, sc Scope, q StocktakeQueryInput) ([]StocktakeRow, int64, error) {
+func (s *Service) ListStocktakes(ctx context.Context, sc Scope, f StocktakeFilter) ([]StocktakeRow, int64, error) {
 	if err := s.requireStocktakes(); err != nil {
 		return nil, 0, err
 	}
-	state := strings.TrimSpace(strings.ToLower(q.State))
+	state := strings.TrimSpace(strings.ToLower(f.State))
 	if state != "" && !mechops.IsValidStocktakeState(state) {
-		return nil, 0, invalid("state %q 不在闭集里（%s）", q.State,
+		return nil, 0, invalid("state %q 不在闭集里（%s）", f.State,
 			strings.Join(mechops.AllStocktakeStates(), " / "))
 	}
 	// 分页参数**不能静默忽略**：接口文档上写了 `?page=`，忽略它会让前端翻页
 	// 永远拿到第一页，而调用方看不出是被忽略还是"没有更多数据"。
-	q.Page.Normalize()
+	f.Page.Normalize()
 	// 时间段必须有序：反过来的区间会查出 0 行，看起来像"这段时间没盘过"。
-	if q.From != nil && q.To != nil && q.From.After(*q.To) {
+	if f.From != nil && f.To != nil && f.From.After(*f.To) {
 		return nil, 0, invalid("from 不能晚于 to（%s > %s）",
-			q.From.Format(time.RFC3339), q.To.Format(time.RFC3339))
+			f.From.Format(time.RFC3339), f.To.Format(time.RFC3339))
 	}
-	return s.dep.Stocktakes.ListStocktakes(ctx, StocktakeQuery{
-		Page: q.Page, SectionCode: q.SectionCode, State: state, From: q.From, To: q.To,
-	})
+	// 两层分离（T-51 P1-2）：state 的规范化留在用例（它是业务闭集校验），
+	// Doms 由 StocktakeQueryFor 注入（handler 传不进来）。
+	q := StocktakeQueryFor(sc, f)
+	q.State = state
+	return s.dep.Stocktakes.ListStocktakes(ctx, q)
 }
 
 // GetStocktake 读单据详情（含统计与相符率）。
+//
+// T-51 P1-2：跨中心详情 **403** out_of_center（不是 404）。单据没有自己的
+// dom 列，中心从**明细行的库位**派生（与列表同一个口径）—— 所以这里问一次
+// "这张单有没有一条明细落在我的中心里"。没有明细则不可见（fail-closed）。
 func (s *Service) GetStocktake(ctx context.Context, sc Scope, id uint64) (*StocktakeDetail, error) {
 	if err := s.requireStocktakes(); err != nil {
+		return nil, err
+	}
+	if err := s.requireStocktakeInCentre(ctx, sc, id); err != nil {
 		return nil, err
 	}
 	return s.dep.Stocktakes.GetStocktake(ctx, id)
@@ -479,9 +476,41 @@ func (s *Service) ListStocktakeItems(ctx context.Context, sc Scope, id uint64, s
 		return nil, 0, invalid("state %q 不在闭集里（%s）", state,
 			strings.Join(mechops.AllStocktakeItemStates(), " / "))
 	}
+	// 明细是单据的子资源：单据看不见，明细一条也不能给（否则"详情 403、
+	// 明细 200"等于把整张单摊开）。同一判据、同一个 403。
+	if err := s.requireStocktakeInCentre(ctx, sc, id); err != nil {
+		return nil, 0, err
+	}
 	return s.dep.Stocktakes.ListStocktakeItems(ctx, StocktakeItemQuery{
 		Page: page, StocktakeID: id, State: state,
 	})
+}
+
+// requireStocktakeInCentre 是盘点单（及其明细）的**单行**中心判定。
+//
+// 判据与列表的派生谓词逐条对应：这张单有明细落在我的中心里吗？
+// 用量明细分页接口答这个问题（PageSize=1 的 total）：比分页读整单便宜，
+// 而且不需要给端口加方法。
+//
+// 超管也受"未归属不可见"约束吗？—— 这里的答案是**不受**：盘点单没有 dom 列，
+// 派生集合为空（没有明细 / 明细都在未归属库位）在超管眼里就是"一张还没录明细
+// 的草稿单"，把它 403 掉会让"建完单立刻看详情"对管理员也失败。受限调用者
+// 才被派生集合挡住（那是唯一有隔离意义的一侧）。
+func (s *Service) requireStocktakeInCentre(ctx context.Context, sc Scope, id uint64) error {
+	if sc.AllDomains() {
+		return nil
+	}
+	_, total, err := s.dep.Stocktakes.ListStocktakeItems(ctx, StocktakeItemQuery{
+		Page: Page{Page: 1, PageSize: 1}, StocktakeID: id,
+		Doms: domPushdown(sc),
+	})
+	if err != nil {
+		return err
+	}
+	if total > 0 {
+		return nil
+	}
+	return newDeny(DenyOutOfCenter, ActionStocktakeRead, "", TargetStocktake, uitoa(id))
 }
 
 // ---------------------------------------------------------------------------
@@ -898,7 +927,7 @@ func (s *Service) DeleteStocktake(ctx context.Context, sc Scope, id uint64) erro
 }
 
 // StocktakeSummary 是差异台账（R-38-9）。
-func (s *Service) StocktakeSummary(ctx context.Context, sc Scope, in StocktakeSummaryInput) ([]StocktakeSummaryRow, error) {
+func (s *Service) StocktakeSummary(ctx context.Context, sc Scope, in StocktakeSummaryFilter) ([]StocktakeSummaryRow, error) {
 	if err := s.requireStocktakes(); err != nil {
 		return nil, err
 	}
@@ -909,9 +938,10 @@ func (s *Service) StocktakeSummary(ctx context.Context, sc Scope, in StocktakeSu
 	if in.From != nil && in.To != nil && in.From.After(*in.To) {
 		return nil, invalid("from 不能晚于 to")
 	}
-	return s.dep.Stocktakes.StocktakeSummary(ctx, StocktakeSummaryQuery{
-		SectionCode: in.SectionCode, Reason: reason, From: in.From, To: in.To,
-	})
+	// 两层分离（T-51 P1-2）：Doms 按 Scope 注入，与 ListStocktakes 同一个派生口径。
+	q := StocktakeSummaryQueryFor(sc, in)
+	q.Reason = reason
+	return s.dep.Stocktakes.StocktakeSummary(ctx, q)
 }
 
 // newStocktakeCode 生成盘点单号（"ST" + 秒级时间 + 8 位随机）。

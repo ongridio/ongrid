@@ -213,6 +213,16 @@ type StockLocation struct {
 	Name         string `gorm:"column:name;size:128;not null;default:''" json:"name"`
 	// SiteID 非空 = 站级柜绑定了点位。
 	SiteID *uint64 `gorm:"column:site_id" json:"site_id,omitempty"`
+	// Dom 是库位的**中心归属**（T-51 P1-1，设计 §3.4）。
+	//
+	// 为什么必须加这一列而不是拿 section_code 去比：section_code 是路段码，
+	// 与授权域 `dom:<orgID>` 之间没有函数依赖 —— 段码 S01 属于哪个中心是
+	// 组织配置，SQL 里推不出来（§3.4 的第一行结论）。
+	//
+	// 空串 = **未归属**，按 D-6 对任何人不可见（含超管）：滚动发布期间老行
+	// 都是空串，把"空串"读成"全局可见"会让灰度期所有存量库位裸奔。
+	// not null + default '' 是为了滚动安全：旧进程 INSERT 时会省略这一列。
+	Dom string `gorm:"column:dom;size:64;not null;default:'';index:idx_sl_dom" json:"dom"`
 	// Enabled 的写路径必须走 store.createHonoringEnabled（见 write_guards.go）：
 	// GORM 会把 bool 零值从 INSERT 列表里去掉，让 DDL 的 DEFAULT 1 盖掉"停用"。
 	Enabled      bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`

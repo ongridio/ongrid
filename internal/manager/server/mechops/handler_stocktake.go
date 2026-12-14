@@ -60,7 +60,7 @@ func (h *Handler) listStocktakes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	items, total, err := h.svc.Domain().ListStocktakes(r.Context(), sc, biz.StocktakeQueryInput{
+	items, total, err := h.svc.Domain().ListStocktakes(r.Context(), sc, biz.StocktakeFilter{
 		Page:        svc.Page(q.Get("page"), q.Get("page_size")),
 		SectionCode: q.Get("section_code"),
 		State:       q.Get("state"),
@@ -484,7 +484,7 @@ func (h *Handler) stocktakeSummary(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	rows, err := h.svc.Domain().StocktakeSummary(r.Context(), sc, biz.StocktakeSummaryInput{
+	rows, err := h.svc.Domain().StocktakeSummary(r.Context(), sc, biz.StocktakeSummaryFilter{
 		SectionCode: q.Get("section_code"), Reason: q.Get("reason"), From: from, To: to,
 	})
 	if err != nil {

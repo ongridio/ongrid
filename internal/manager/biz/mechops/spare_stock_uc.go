@@ -244,9 +244,16 @@ type LocationInput struct {
 	Name         string  `json:"name"`
 	SiteID       *uint64 `json:"site_id,omitempty"`
 	Enabled      *bool   `json:"enabled,omitempty"`
+	// Dom 是库位的中心归属（T-51 P1-1）。**必填**，但"必填"由用例判定：
+	// 调用者只有唯一中心时可以省略（自动派生），多中心/无中心必须显式传，
+	// 传了就必须在自己授权范围内。三条规则见 resolveWriteDom。
+	Dom string `json:"dom,omitempty"`
 }
 
 // LocationPatch 是 PATCH /stock-locations/{id} 的请求体（指针语义：缺键 = 不动）。
+//
+// Dom 用指针：缺键 = 不改中心（绝不能把"没传"当成"改成空串"—— 那会把一条
+// 库位变成未归属，而它的水位/流水会跟着所有人一起消失）。
 type LocationPatch struct {
 	LocationCode *string `json:"location_code,omitempty"`
 	LocationType *string `json:"location_type,omitempty"`
@@ -254,6 +261,7 @@ type LocationPatch struct {
 	Name         *string `json:"name,omitempty"`
 	SiteID       *uint64 `json:"site_id,omitempty"`
 	Enabled      *bool   `json:"enabled,omitempty"`
+	Dom          *string `json:"dom,omitempty"`
 }
 
 // LocationView 是库位的可读形态。
@@ -269,6 +277,9 @@ type LocationView struct {
 	Name             string    `json:"name"`
 	SiteID           *uint64   `json:"site_id,omitempty"`
 	Enabled          bool      `json:"enabled"`
+	// Dom 是中心归属（T-51 P1-1）。列表/详情都带出去：前端要能解释"这条库位
+	// 属于哪个中心"，而只有后端知道派生结果。
+	Dom              string    `json:"dom"`
 	ParentLocationID uint64    `json:"parent_location_id"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
@@ -458,6 +469,12 @@ func (s *Service) CreateStockLocation(ctx context.Context, sc Scope, in *Locatio
 	if err := s.checkSiteBinding(ctx, locType, in.SiteID, 0); err != nil {
 		return nil, err
 	}
+	// T-51 P1-1：新写入**必须**有 dom（未归属的库位落库后对所有人都不可见，
+	// 那种"建成功但再也看不见"是最难查的失败形态，所以在写入口就拒）。
+	dom, err := resolveWriteDom(sc, in.Dom)
+	if err != nil {
+		return nil, err
+	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
@@ -466,6 +483,7 @@ func (s *Service) CreateStockLocation(ctx context.Context, sc Scope, in *Locatio
 		LocationCode: code,
 		LocationType: locType,
 		SectionCode:  strings.TrimSpace(in.SectionCode),
+		Dom:          dom,
 		Name:         name,
 		SiteID:       normalizeSiteID(in.SiteID),
 		Enabled:      enabled,
@@ -500,6 +518,11 @@ func (s *Service) UpdateStockLocation(ctx context.Context, sc Scope, id uint64, 
 	}
 	cur, err := s.mustLocation(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	// T-51 P1-1：改一个我看不见的库位要拒（老行可能是 dom='' 的未归属行 ——
+	// 那对任何人都不可见，所以连超管也拒，与 D-6 同一条口径）。
+	if err := requireCentreVisible(sc, cur.Dom, ActionSparePartRead, TargetStockLevel, uitoa(cur.ID)); err != nil {
 		return nil, err
 	}
 	loc := *cur
@@ -542,6 +565,18 @@ func (s *Service) UpdateStockLocation(ctx context.Context, sc Scope, id uint64, 
 		// "历史记录仍正常显示"），这里只改这一个标志。
 		loc.Enabled = *patch.Enabled
 	}
+	if patch.Dom != nil {
+		// T-51 P1-1：**允许**改中心归属（库位搬迁/建错中心是真实运维动作），
+		// 但必须重新过一遍写侧的三条校验：新 dom 要在授权范围内（否则 403），
+		// 留空则按"唯一中心派生"处理（派生不出 → 400）。改完这条库位连带
+		// 它的水位/流水/补货/盘点明细一起换中心 —— 那些行没有自己的 dom 列，
+		// 全部经由 location_id 派生，所以不改它们才是正确的一致性。
+		dom, err := resolveWriteDom(sc, *patch.Dom)
+		if err != nil {
+			return nil, err
+		}
+		loc.Dom = dom
+	}
 	if err := s.checkSiteBinding(ctx, loc.LocationType, loc.SiteID, loc.ID); err != nil {
 		return nil, err
 	}
@@ -555,16 +590,18 @@ func (s *Service) UpdateStockLocation(ctx context.Context, sc Scope, id uint64, 
 	if err != nil {
 		return nil, err
 	}
-	parents := s.locationParents(ctx, refreshed.SectionCode)
+	parents := s.locationParents(ctx, sc, refreshed.SectionCode)
 	v := locationView(refreshed, parents)
 	return &v, nil
 }
 
 // ListStockLocations 返回库位列表（含推导出的 parent_location_id）。
-func (s *Service) ListStockLocations(ctx context.Context, sc Scope, q LocationQuery) ([]LocationView, int64, error) {
+func (s *Service) ListStockLocations(ctx context.Context, sc Scope, f StockLocationFilter) ([]LocationView, int64, error) {
 	if err := s.requireSpareStock(); err != nil {
 		return nil, 0, err
 	}
+	// 两层分离（T-51 P1-2）：handler 只传 StockLocationFilter，Doms 在这里注入。
+	q := StockLocationQueryFor(sc, f)
 	q.Page.Normalize()
 	if q.Type != "" && !mechops.IsValidLocationType(strings.ToLower(q.Type)) {
 		return nil, 0, invalid("type %q 不在闭集里（%s）", q.Type, strings.Join(mechops.AllLocationTypes(), " / "))
@@ -577,7 +614,7 @@ func (s *Service) ListStockLocations(ctx context.Context, sc Scope, q LocationQu
 	// 父节点在一次响应内自洽：用**本次返回的集合**推导，而不是再查一次库。
 	// 只有一个例外：分页可能把父节点切到别的页，那时 parent 会缺失 ——
 	// 所以这里按 section 再补一次"最小 id 的上级候选"，代价是一条轻查询。
-	parents := s.locationParents(ctx, q.SectionCode)
+	parents := s.locationParents(ctx, sc, q.SectionCode)
 	out := make([]LocationView, 0, len(locs))
 	for _, l := range locs {
 		out = append(out, locationView(l, parents))
@@ -588,14 +625,17 @@ func (s *Service) ListStockLocations(ctx context.Context, sc Scope, q LocationQu
 // locationParents 返回"上级库位"的候选索引：section → 类型 → 最小 id。
 //
 // 空 section 的查询（列表未按中心过滤）只索引 group（集团库是全域的）。
-func (s *Service) locationParents(ctx context.Context, sectionCode string) map[string]uint64 {
+func (s *Service) locationParents(ctx context.Context, sc Scope, sectionCode string) map[string]uint64 {
 	out := make(map[string]uint64, 4)
+	// 中心维度：父节点索引也要按 Scope 收窄 —— 否则"父节点是别的中心的库位"
+	// 会让列表里的 parent_location_id 指向一条自己看不到的行（T-51 P1-2）。
+	doms := domPushdown(sc)
 	// 两次查询而不是一次：集团库是**全域**的（section_code 常为空串），
 	// 一次只按 center 过滤的查询会让"中心库的上级"永远是 0，于是库位树在
 	// 中心库这一层断掉 —— 而页面上表现为"集团库下面什么都没有"。
 	queries := []LocationQuery{
-		{Page: Page{Page: 1, PageSize: 200}, SectionCode: sectionCode},
-		{Page: Page{Page: 1, PageSize: 200}, Type: mechops.LocationTypeGroup},
+		{Page: Page{Page: 1, PageSize: 200}, SectionCode: sectionCode, Doms: doms},
+		{Page: Page{Page: 1, PageSize: 200}, Type: mechops.LocationTypeGroup, Doms: doms},
 	}
 	for _, q := range queries {
 		locs, _, err := s.dep.SpareStock.ListLocations(ctx, q)
@@ -623,7 +663,7 @@ func locationView(l *mechops.StockLocation, parents map[string]uint64) LocationV
 	v := LocationView{
 		ID: l.ID, LocationCode: l.LocationCode, LocationType: l.LocationType,
 		SectionCode: l.SectionCode, Name: l.Name, SiteID: l.SiteID,
-		Enabled: l.Enabled, CreatedAt: l.CreatedAt, UpdatedAt: l.UpdatedAt,
+		Enabled: l.Enabled, Dom: l.Dom, CreatedAt: l.CreatedAt, UpdatedAt: l.UpdatedAt,
 	}
 	if parentType := upstreamTypeOf(l.LocationType); parentType != "" && parents != nil {
 		v.ParentLocationID = parents[parentType]
@@ -811,10 +851,12 @@ func (s *Service) UpdateStockLevel(ctx context.Context, sc Scope, id uint64, pat
 }
 
 // ListStockLevels 是 GET /stock-levels（分地点明细）。
-func (s *Service) ListStockLevels(ctx context.Context, sc Scope, q LevelQuery) ([]LevelRow, int64, error) {
+func (s *Service) ListStockLevels(ctx context.Context, sc Scope, f StockLevelFilter) ([]LevelRow, int64, error) {
 	if err := s.requireSpareStock(); err != nil {
 		return nil, 0, err
 	}
+	// 两层分离（T-51 P1-2）：Doms 在这里注入，handler 传不进来。
+	q := StockLevelQueryFor(sc, f)
 	q.Page.Normalize()
 	rows, total, err := s.dep.SpareStock.ListLevels(ctx, q)
 	if err != nil {
@@ -1160,10 +1202,12 @@ func (s *Service) ReceiveReplenishment(ctx context.Context, sc Scope, replID uin
 //
 // 只看 open 时**排除停用/停产的件**（D-3：补货建议列表的口径），历史单据
 // 照常返回 —— 停用/停产件的既有补货记录仍然是真实的履约事实。
-func (s *Service) ListReplenishments(ctx context.Context, sc Scope, q ReplenishmentQuery) ([]ReplenishmentRow, int64, error) {
+func (s *Service) ListReplenishments(ctx context.Context, sc Scope, f ReplenishmentFilter) ([]ReplenishmentRow, int64, error) {
 	if err := s.requireSpareStock(); err != nil {
 		return nil, 0, err
 	}
+	// 两层分离（T-51 P1-2）：Doms 由这里注入。
+	q := ReplenishmentQueryFor(sc, f)
 	q.Page.Normalize()
 	state := strings.TrimSpace(strings.ToLower(q.State))
 	if state != "" && !mechops.IsValidReplenishmentState(state) {
@@ -1177,11 +1221,26 @@ func (s *Service) ListReplenishments(ctx context.Context, sc Scope, q Replenishm
 }
 
 // GetReplenishment 点查一条补货单。
+//
+// T-51 P1-2：详情不能漏数据。中心从**去向库位**取（与列表同一个口径），
+// 跨中心 403 out_of_center；去向库位是未归属（dom=''）时同样 403 —— 对任何人
+// 都不可见（含超管，D-6）。
 func (s *Service) GetReplenishment(ctx context.Context, sc Scope, id uint64) (*ReplenishmentRow, error) {
 	if err := s.requireSpareStock(); err != nil {
 		return nil, err
 	}
-	return s.dep.SpareStock.GetReplenishment(ctx, id)
+	row, err := s.dep.SpareStock.GetReplenishment(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	loc, err := s.mustLocation(ctx, row.ToLocationID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDerivedCentreVisible(sc, loc.Dom, ActionReplenishmentRd, TargetReplenishment, uitoa(row.ID)); err != nil {
+		return nil, err
+	}
+	return row, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,10 +1248,12 @@ func (s *Service) GetReplenishment(ctx context.Context, sc Scope, id uint64) (*R
 // ---------------------------------------------------------------------------
 
 // ListStockMovements 是 GET /stock-movements。
-func (s *Service) ListStockMovements(ctx context.Context, sc Scope, q MovementQuery) ([]MovementRow, int64, error) {
+func (s *Service) ListStockMovements(ctx context.Context, sc Scope, f MovementFilter) ([]MovementRow, int64, error) {
 	if err := s.requireSpareStock(); err != nil {
 		return nil, 0, err
 	}
+	// 两层分离（T-51 P1-2）：Doms 在这里注入。
+	q := MovementQueryFor(sc, f)
 	q.Page.Normalize()
 	if q.MovementType != "" && !mechops.IsValidMovementType(strings.ToLower(q.MovementType)) {
 		return nil, 0, invalid("movement_type %q 不在闭集里（%s）",

@@ -100,7 +100,7 @@ func TestQAStocktakeUseCasesAreNotWired(t *testing.T) {
 			return err
 		}(),
 		"ListStocktakes": func() error {
-			_, _, err := h.svc.ListStocktakes(ctx, spareTestScope, StocktakeQueryInput{})
+			_, _, err := h.svc.ListStocktakes(ctx, spareTestScope, StocktakeFilter{})
 			return err
 		}(),
 		"GetStocktake": func() error {
@@ -139,7 +139,7 @@ func TestQAStocktakeUseCasesAreNotWired(t *testing.T) {
 			return h.svc.DeleteStocktake(ctx, spareTestScope, 1)
 		}(),
 		"StocktakeSummary": func() error {
-			_, err := h.svc.StocktakeSummary(ctx, spareTestScope, StocktakeSummaryInput{})
+			_, err := h.svc.StocktakeSummary(ctx, spareTestScope, StocktakeSummaryFilter{})
 			return err
 		}(),
 	}

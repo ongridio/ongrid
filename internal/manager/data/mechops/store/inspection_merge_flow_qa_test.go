@@ -257,7 +257,9 @@ func TestListH5InspectionTasksRealDayBoundary(t *testing.T) {
 	mk("IR-1-TODAY-COMPLETED", mechops.InspectionCompleted, now)
 	mk("IR-1-TODAY-ABORTED", mechops.InspectionAborted, now)
 
-	out, err := svc.ListH5InspectionTasks(ctx, biz.Scope{})
+	// T-51 P1-3：任务包按中心过滤（计划的 dom 全是夹具里的 dom-a）。
+	// 零中心的非超管是 fail-closed（一条都看不到），所以这里给一个真中心。
+	out, err := svc.ListH5InspectionTasks(ctx, biz.Scope{Domains: []string{"dom-a"}})
 	if err != nil {
 		t.Fatalf("tasks: %v", err)
 	}

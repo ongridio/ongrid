@@ -39,6 +39,7 @@ func seedPlan(t *testing.T, repo *fakeInspectionRepo, items []CheckItem, scope I
 		Name:           "隧道 A 日巡",
 		CronSpec:       "0 9 * * *",
 		ScopeJSON:      marshalJSON(validatedScope),
+		Dom:            "dom-a", // T-51 P1-3：计划必有中心归属（dom='' 对任何人不可见）
 		CheckItemsJSON: marshalJSON(validatedItems),
 		Enabled:        true,
 		CreatedAt:      time.Now().Add(-24 * time.Hour),
@@ -57,6 +58,7 @@ func TestCreateInspectionPlanDefaultsAndValidation(t *testing.T) {
 
 	t.Run("默认值：enabled=true、write_verify_enabled=false", func(t *testing.T) {
 		out, err := svc.CreateInspectionPlan(ctx, sc, &InspectionPlanCreateInput{
+			Dom: "dom-a",
 			PlanCode:   "P-DEFAULT",
 			Name:       "默认值计划",
 			CronSpec:   "0 9 * * *",
@@ -82,6 +84,7 @@ func TestCreateInspectionPlanDefaultsAndValidation(t *testing.T) {
 
 	t.Run("空 scope → 400（mechops.empty_scope）", func(t *testing.T) {
 		_, err := svc.CreateInspectionPlan(ctx, sc, &InspectionPlanCreateInput{
+			Dom: "dom-a",
 			PlanCode:   "P-EMPTY",
 			Name:       "空范围",
 			CronSpec:   "0 9 * * *",
@@ -98,6 +101,7 @@ func TestCreateInspectionPlanDefaultsAndValidation(t *testing.T) {
 
 	t.Run("scope 缺省（nil）也按空处理", func(t *testing.T) {
 		_, err := svc.CreateInspectionPlan(ctx, sc, &InspectionPlanCreateInput{
+			Dom: "dom-a",
 			PlanCode:   "P-NIL",
 			Name:       "没有 scope",
 			CronSpec:   "0 9 * * *",
@@ -110,6 +114,7 @@ func TestCreateInspectionPlanDefaultsAndValidation(t *testing.T) {
 
 	t.Run("cron 非法 → 400", func(t *testing.T) {
 		_, err := svc.CreateInspectionPlan(ctx, sc, &InspectionPlanCreateInput{
+			Dom: "dom-a",
 			PlanCode:   "P-CRON",
 			Name:       "坏 cron",
 			CronSpec:   "0 0 31 2 *",
@@ -123,6 +128,7 @@ func TestCreateInspectionPlanDefaultsAndValidation(t *testing.T) {
 
 	t.Run("plan_code 重复 → 409", func(t *testing.T) {
 		_, err := svc.CreateInspectionPlan(ctx, sc, &InspectionPlanCreateInput{
+			Dom: "dom-a",
 			PlanCode:   "P-DEFAULT", // 上面刚建过
 			Name:       "重名",
 			CronSpec:   "0 9 * * *",
@@ -167,14 +173,14 @@ func TestListInspectionPlansFiltersBySection(t *testing.T) {
 			p.Name = "隧道 B 日巡"
 		})
 
-	all, total, err := svc.ListInspectionPlans(ctx, Scope{IsSuperuser: true}, InspectionPlanQuery{})
+	all, total, err := svc.ListInspectionPlans(ctx, Scope{IsSuperuser: true}, InspectionPlanFilter{})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	if len(all) != 2 || total != 2 {
 		t.Fatalf("应返回 2 份计划，got %d / total %d", len(all), total)
 	}
-	one, _, err := svc.ListInspectionPlans(ctx, Scope{IsSuperuser: true}, InspectionPlanQuery{SectionCode: "TUN-B"})
+	one, _, err := svc.ListInspectionPlans(ctx, Scope{IsSuperuser: true}, InspectionPlanFilter{SectionCode: "TUN-B"})
 	if err != nil {
 		t.Fatalf("list by section: %v", err)
 	}
@@ -190,7 +196,7 @@ func TestCreateInspectionRunRejectsDryRunFalse(t *testing.T) {
 		InspectionScope{SectionCode: "TUN-A"}, nil)
 
 	no := false
-	_, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	_, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID: plan.ID, DryRun: &no,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
 	})
@@ -211,7 +217,7 @@ func TestCreateInspectionRunDefaultsDryRunTrue(t *testing.T) {
 	plan := seedPlan(t, repo, []CheckItem{{Code: "a", Type: mechops.InspectionItemManual}},
 		InspectionScope{SectionCode: "TUN-A"}, nil)
 
-	view, replayed, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	view, replayed, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID:  plan.ID,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
 	})
@@ -241,7 +247,7 @@ func TestCreateInspectionRunRejectsSchedulerSource(t *testing.T) {
 	plan := seedPlan(t, repo, []CheckItem{{Code: "a", Type: mechops.InspectionItemManual}},
 		InspectionScope{SectionCode: "TUN-A"}, nil)
 
-	_, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	_, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID:  plan.ID,
 		Source:  mechops.InspectionSourceScheduler,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
@@ -264,14 +270,14 @@ func TestCreateInspectionRunIdempotentReplay(t *testing.T) {
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultAbnormal, Detail: "3 号机离线"}},
 	}
 
-	first, replayed, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, in)
+	first, replayed, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, in)
 	if err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	if replayed {
 		t.Fatal("首次提交不该是 replay")
 	}
-	second, replayed, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, in)
+	second, replayed, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, in)
 	if err != nil {
 		t.Fatalf("second（补传必须成功，不能 409）: %v", err)
 	}
@@ -297,7 +303,7 @@ func TestCreateInspectionRunMissingRequiredIsFailed(t *testing.T) {
 		{Code: "nice", Type: mechops.InspectionItemManual, Required: false},
 	}, InspectionScope{SectionCode: "TUN-A"}, nil)
 
-	view, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	view, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID:  plan.ID,
 		Results: []CheckResult{{Code: "nice", State: mechops.InspectionResultOK}},
 	})
@@ -319,7 +325,7 @@ func TestCreateInspectionRunIgnoresClientState(t *testing.T) {
 		InspectionScope{SectionCode: "TUN-A"}, nil)
 
 	// 客户端谎报"全 ok"，但同时有一条 abnormal 项 —— 服务端必须自己算。
-	view, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	view, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID: plan.ID,
 		Results: []CheckResult{
 			{Code: "a", State: mechops.InspectionResultAbnormal},
@@ -344,7 +350,7 @@ func TestCreateInspectionRunRejectsBadTimes(t *testing.T) {
 		InspectionScope{SectionCode: "TUN-A"}, nil)
 
 	future := time.Now().Add(30 * time.Minute)
-	if _, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	if _, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID: plan.ID, FinishedAt: &future,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
 	}); err == nil {
@@ -353,7 +359,7 @@ func TestCreateInspectionRunRejectsBadTimes(t *testing.T) {
 
 	start := time.Now()
 	end := start.Add(-time.Hour)
-	if _, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	if _, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID: plan.ID, StartedAt: &start, FinishedAt: &end,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
 	}); err == nil {
@@ -362,7 +368,7 @@ func TestCreateInspectionRunRejectsBadTimes(t *testing.T) {
 
 	// 5 分钟以内的时钟漂移要容忍 —— 现场手机时钟常常快几分钟。
 	drift := time.Now().Add(3 * time.Minute)
-	if _, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	if _, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID: plan.ID, FinishedAt: &drift,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
 	}); err != nil {
@@ -377,7 +383,7 @@ func TestListInspectionRunsOmitsReportMd(t *testing.T) {
 	plan := seedPlan(t, repo, []CheckItem{{Code: "a", Type: mechops.InspectionItemManual}},
 		InspectionScope{SectionCode: "TUN-A"}, nil)
 
-	created, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9}, &InspectionRunInput{
+	created, _, err := svc.CreateInspectionRun(context.Background(), Scope{UserID: 9, Domains: []string{"dom-a"}}, &InspectionRunInput{
 		PlanID:  plan.ID,
 		Results: []CheckResult{{Code: "a", State: mechops.InspectionResultOK}},
 	})
@@ -385,7 +391,7 @@ func TestListInspectionRunsOmitsReportMd(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	views, total, err := svc.ListInspectionRuns(context.Background(), Scope{IsSuperuser: true}, InspectionRunQuery{})
+	views, total, err := svc.ListInspectionRuns(context.Background(), Scope{IsSuperuser: true}, InspectionRunFilter{})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -421,7 +427,7 @@ func TestListInspectionRunsRejectsUnknownStateFilter(t *testing.T) {
 	svc := newInspectionService(func(o *Options) { o.Inspections = repo })
 
 	if _, _, err := svc.ListInspectionRuns(context.Background(), Scope{IsSuperuser: true},
-		InspectionRunQuery{State: "paused"}); err == nil {
+		InspectionRunFilter{State: "paused"}); err == nil {
 		t.Fatal("闭集外的 state 过滤必须 400（否则返回空列表看起来像「没有这种记录」）")
 	}
 	for _, state := range []string{
@@ -429,7 +435,7 @@ func TestListInspectionRunsRejectsUnknownStateFilter(t *testing.T) {
 		mechops.InspectionFailed, mechops.InspectionAborted,
 	} {
 		if _, _, err := svc.ListInspectionRuns(context.Background(), Scope{IsSuperuser: true},
-			InspectionRunQuery{State: state}); err != nil {
+			InspectionRunFilter{State: state}); err != nil {
 			t.Fatalf("state %q 应被接受：%v", state, err)
 		}
 	}
@@ -440,10 +446,10 @@ func TestInspectionUseCasesReportNotWired(t *testing.T) {
 	ctx := context.Background()
 	sc := Scope{IsSuperuser: true}
 
-	if _, _, err := svc.ListInspectionPlans(ctx, sc, InspectionPlanQuery{}); !strings.Contains(err.Error(), errs.ErrNotWiredYet.Error()) {
+	if _, _, err := svc.ListInspectionPlans(ctx, sc, InspectionPlanFilter{}); !strings.Contains(err.Error(), errs.ErrNotWiredYet.Error()) {
 		t.Fatalf("端口未装配必须报 not-wired（501），got %v", err)
 	}
-	if _, _, err := svc.ListInspectionRuns(ctx, sc, InspectionRunQuery{}); !strings.Contains(err.Error(), errs.ErrNotWiredYet.Error()) {
+	if _, _, err := svc.ListInspectionRuns(ctx, sc, InspectionRunFilter{}); !strings.Contains(err.Error(), errs.ErrNotWiredYet.Error()) {
 		t.Fatalf("端口未装配必须报 not-wired（501），got %v", err)
 	}
 	if _, _, err := svc.CreateInspectionRun(ctx, sc, &InspectionRunInput{PlanID: 1}); !strings.Contains(err.Error(), errs.ErrNotWiredYet.Error()) {
