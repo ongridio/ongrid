@@ -42,6 +42,8 @@ import {
   ClipboardCheck,
   Component,
   Warehouse,
+  Gauge,
+  FileBarChart,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { OngridLogo } from './OngridLogo';
@@ -341,6 +343,15 @@ export function Sidebar() {
     // F 虽然也持该键，但被侧栏白名单裁掉（现场端在手机上，"F 只留三件事"是
     // 既有裁定），他仍能直连这个 URL。
     { key: 'mechops-knowledge', to: '/mechops/knowledge', icon: BookOpen, label: tr('知识库', 'Knowledge') },
+    // T-54：绩效评价（FR-704）与周期报表（FR-705）。
+    //
+    // 两条入口的可见性都由 **mechops:performance:list** 决定 —— 与 13 条绩效/
+    // 报表路由的守卫同键（键面冻结 45，没有 performance:write；这个键事实上是
+    // A/S 专属，D/V/F 都没有）。所以「入口可见 == 页面打得开」在两条上都成立，
+    // 而 V 看不到入口、直连 URL 也会被整页守卫判成 403（PRD P0-3.1/3.2：
+    // V 不能看绩效）。
+    { key: 'mechops-performance', to: '/mechops/performance', icon: Gauge, label: tr('绩效评价', 'Performance') },
+    { key: 'mechops-reports', to: '/mechops/reports', icon: FileBarChart, label: tr('周期报表', 'Periodic reports') },
   ].filter((item) => menuCanRead(mechopsView, item.to));
 
   return (

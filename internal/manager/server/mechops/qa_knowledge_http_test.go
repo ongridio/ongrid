@@ -1089,8 +1089,8 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	if err != nil {
 		t.Fatalf("permissions me: %v", err)
 	}
-	if len(view.Menu) != 20 {
-		t.Fatalf("菜单 = %d 条，want 20（19 条侧栏 + h5）", len(view.Menu))
+	if len(view.Menu) != 22 {
+		t.Fatalf("菜单 = %d 条，want 22（21 条侧栏 + h5；T-54 加了绩效评价与周期报表）", len(view.Menu))
 	}
 	routeKeys := mechopsperm.RouteKeySet()
 	hasKnowledge := false

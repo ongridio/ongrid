@@ -74,6 +74,12 @@ const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
 // 它的读端点自己就挂 mechops:settings:write（settings 域没有读键）。
 const MeChOpsSettingsPage = lazy(() => import('@/pages/mechops/Settings'));
 const MeChOpsKnowledgePage = lazy(() => import('@/pages/mechops/Knowledge'));
+// T-54：知识库的完整页（检索 + 条目 CRUD + 审核发布 + 候选队列）替换了 T-45 的
+// 最小检索页；引用 URL 仍是 /mechops/knowledge?code=KB-...#anchor。
+// 绩效五维与周期报表同样只有 mechops:performance:list（A/S 专属）—— V/D/F 会
+// 走 MechopsPageGuard 的整页 403 空态，这是 PRD P0-3.1/3.2 的界面落点。
+const MeChOpsPerformancePage = lazy(() => import('@/pages/mechops/Performance'));
+const MeChOpsReportsPage = lazy(() => import('@/pages/mechops/Reports'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -250,6 +256,11 @@ export default function App() {
               同时承担"详情"—— 没有它，点引用只会跳到空页面，而 FR-602 的
               验收原文就是"引用可点击"。 */}
           <Route path="/mechops/knowledge" element={<MeChOpsKnowledgePage />} />
+          {/* T-54：绩效五维（FR-704）与周期报表（FR-705）。两条都在 menu[] 里
+              （key=performance / reports），所以 V 直连 URL 会被整页守卫画成
+              403 空态，而不是"页面正常渲染 + 十三条红报错"（PRD P0-3.1/3.2）。 */}
+          <Route path="/mechops/performance" element={<MeChOpsPerformancePage />} />
+          <Route path="/mechops/reports" element={<MeChOpsReportsPage />} />
         </Route>
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the

@@ -49,6 +49,11 @@ var sidebarMechopsPaths = []string{
 	"/mechops/settings",
 	// T-45：知识库（检索框 + 引用 + 拒答态）。
 	"/mechops/knowledge",
+	// T-54：绩效评价（五维矩阵 / 锁定 / 导出）与周期报表（排期 / 跑批 / 重发）。
+	// 两条都只有 mechops:performance:list（A/S 专属），所以 V/D/F 的侧栏不显示
+	// 入口、直连 URL 由 MechopsPageGuard 画整页 403。
+	"/mechops/performance",
+	"/mechops/reports",
 }
 
 // menuPathsWithoutSidebar 是"在后端菜单里、但不在桌面侧栏里"的那几条。

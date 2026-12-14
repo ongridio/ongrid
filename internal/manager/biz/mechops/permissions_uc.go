@@ -209,6 +209,25 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// 验收项"引用可点击"必须有一个能点的界面 —— 没有菜单项，验收人只能自己
 		// 拼 URL。
 		{Key: "knowledge", Path: "/mechops/knowledge", ObjAct: "mechops:knowledge:list"},
+		// T-54：绩效评价（FR-704）与周期报表（FR-705）。
+		//
+		// 两条的门禁键都是 **mechops:performance:list** —— 与 13 条绩效/报表路由
+		// 的守卫同键（routes.go 的 ① .. ⑬：**含 5 条写路由**）。为什么写路由能挂
+		// 在读键上：键面冻结在 45、没有 performance:write，而这个键事实上是
+		// A/S 专属（roles.go 三段逐一核过：D / V / F 都没有）。所以"入口可见 ==
+		// 页面打得开"在两条上都是字面成立的。
+		//
+		// 这一条同时是 **PRD P0-3.1/3.2（V 不能看绩效、不能导出）的界面落点**：
+		// V 的 objs 里没有这个键 → CanRead=false → 侧栏不显示入口；直连
+		// /mechops/performance 会被 MechopsPageGuard 判成整页 403 空态
+		// （而不是"页面正常 + 十三条红报错"）。
+		//
+		// 为什么现在才加菜单（T-49/T-50 的 §3.8-① 曾裁定"不加菜单"，理由是页面
+		// 还不存在 = 死入口）：T-54 把两个页面做出来了，菜单才有落点。两条都是
+		// 独立页面，所以各占一条菜单项 —— 与 alerts/rules 两项共用一个键的现状
+		// 同一形状。
+		{Key: "performance", Path: "/mechops/performance", ObjAct: "mechops:performance:list"},
+		{Key: "reports", Path: "/mechops/reports", ObjAct: "mechops:performance:list"},
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)

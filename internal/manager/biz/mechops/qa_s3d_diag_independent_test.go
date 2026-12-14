@@ -1529,18 +1529,24 @@ func TestQAS3DRowLevelOfIsShared(t *testing.T) {
 	}
 }
 
-// TestQAS3DMenuUnchangedAndNoNewEntries 守「无菜单（仍 20 条）」。
+// TestQAS3DMenuUnchangedAndNoNewEntries 守「AI 评测不进菜单」。
 //
 // 两条新端点是**报表**（不是页面入口）：它们进菜单会让侧栏多出两个没人设计的
 // 入口，也会让 menuCanRead 的 fail-open 缝隙变宽。
+//
+// T-54 的例外：菜单从 20 条变成 22 条 —— 多出来的两条是**绩效评价**与**周期
+// 报表**（/mechops/performance、/mechops/reports），它们是 T-54 交付的两个页面
+// （T-49/T-50 当时裁定"不加菜单"的理由是"页面还不存在 = 死入口"，页面做出来了，
+// 菜单才有落点）。本条断言真正守的东西没变：**不许出现 AI 评测 / 异常检测入口**
+// —— 所以下面的 ai:eval / ai-eval / anomaly 逐条检查原样保留。
 func TestQAS3DMenuUnchangedAndNoNewEntries(t *testing.T) {
 	svc := New(Options{})
 	view, err := svc.PermissionsMe(context.Background(), superScope())
 	if err != nil {
 		t.Fatalf("PermissionsMe: %v", err)
 	}
-	if len(view.Menu) != 20 {
-		t.Fatalf("菜单条数 = %d，want 20（本期无新菜单）", len(view.Menu))
+	if len(view.Menu) != 22 {
+		t.Fatalf("菜单条数 = %d，want 22（20 + T-54 的绩效评价与周期报表）", len(view.Menu))
 	}
 	for _, item := range view.Menu {
 		if strings.Contains(item.Path, "ai-eval") {
