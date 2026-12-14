@@ -77,7 +77,16 @@ const GoldenImportMaxBatch = 200
 // unverified（T-46 的立场：截断后的比率只是下界，下界不能判达标）。
 const EvidenceCardMaxSamples = 200
 
-// EvidenceCardDefaultDue 是到期复核日的缺省值（出卡 + 90 天）。
+// EvidenceCardDefaultDue 是到期复核日的**建议值**（出卡 + 90 天）。
+//
+// ⚠️ 它是建议，**不是缺省值**：`review_due_at` 缺失时出卡端点返回 400，并把
+// `now + EvidenceCardDefaultDue` 这个 RFC3339 算给调用方（details/message 里），
+// **不会**静默套用它。（常量名里的 Default 是历史命名，行为以本注释为准。）
+//
+// 为什么不静默默认：到期日是「谁在什么时候把这张卡重看一遍」的**责任落点**。
+// 给它一个默认值等于没人认领 —— 卡会在半年后悄悄过期，而没有任何人做过
+// "我确认过它"这个动作。产品设计 §4.2 写的"缺省 = 出卡 + 90 天"在 §3 的错误表
+// 里被"review_due_at 缺失 → 400"覆盖，两处冲突时取 API 契约。
 const EvidenceCardDefaultDue = 90 * 24 * time.Hour
 
 // EvidenceCardMaxSamplesInPayload 是卡里 `case_readings[]` 的条数上限（与
