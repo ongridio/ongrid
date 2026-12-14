@@ -515,3 +515,66 @@ func TestQAUnknownKeyIsRefusedWithoutTouchingTheStore(t *testing.T) {
 	}
 }
 
+
+// TestQAViewerPrintIsForbidden 覆盖 P0-3.3：打印复用 resources:write，V 没有它。
+func TestQAViewerPrintIsForbidden(t *testing.T) {
+	s := newQAEnforceServer(t, "viewer", []string{qaDomA},
+		map[string]string{qaDomA: biz.RoleViewer})
+	rec := s.do(t, http.MethodPost, "/v1/mechops/resources/701/qrcode-print")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("V 打印 = %d, want 403（body=%s）", rec.Code, rec.Body.String())
+	}
+	s.oneDeniedWithCode(t, biz.DenyNoKey)
+}
+
+// TestQAViewerPermissionView 是 P0-3.2 的**可验一半**：绩效端点本期不存在
+// （PendingEndpoints 登记给 T-49），所以"直接请求绩效端点 403"无从测起；
+// 能测也必须测的是 /permissions/me 的 objs 不含 performance:list 与三个导出键。
+func TestQAViewerPermissionView(t *testing.T) {
+	s := newQAEnforceServer(t, "viewer", []string{qaDomA},
+		map[string]string{qaDomA: biz.RoleViewer})
+	rec := s.do(t, http.MethodGet, "/v1/mechops/permissions/me")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/permissions/me = %d, want 200（body=%s）", rec.Code, rec.Body.String())
+	}
+	var view struct {
+		Doms  []string          `json:"doms"`
+		Objs  []string          `json:"objs"`
+		Role  string            `json:"role"`
+		Roles map[string]string `json:"roles"`
+		Menu  []struct {
+			ObjAct string `json:"obj_act"`
+		} `json:"menu"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	denied := []string{
+		"mechops:resources:export", "mechops:status:export",
+		"mechops:audit:export", "mechops:performance:list",
+	}
+	have := map[string]bool{}
+	for _, k := range view.Objs {
+		have[k] = true
+	}
+	for _, k := range denied {
+		if have[k] {
+			t.Fatalf("V 的 objs 里出现了 %q（P0-3.1/P0-3.2 的唯一载体就是这几个键不在 V 列）", k)
+		}
+	}
+	if len(view.Objs) != 15 {
+		t.Fatalf("V 的 objs = %d 键，want 15（矩阵 V 列）", len(view.Objs))
+	}
+	if view.Role != biz.RoleViewer {
+		t.Fatalf("role = %q, want %q", view.Role, biz.RoleViewer)
+	}
+	if view.Roles[qaDomA] != biz.RoleViewer {
+		t.Fatalf("roles = %v, want {dom:1: mechops_viewer}", view.Roles)
+	}
+	// D-2：无端点键永不进 menu（否则侧栏出现死入口）。
+	for _, item := range view.Menu {
+		if _, pending := mechopsperm.PendingEndpoints[item.ObjAct]; pending {
+			t.Fatalf("菜单项 %q 挂在无端点键 %q 上", item.ObjAct, item.ObjAct)
+		}
+	}
+}
