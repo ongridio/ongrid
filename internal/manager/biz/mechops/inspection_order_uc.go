@@ -74,6 +74,23 @@ func (s *Service) CreateOrderFromInspectionRun(
 	if run == nil {
 		return nil, false, notFound("inspection run")
 	}
+	// T-51 P1-3（收尾）：中心守卫也要在写路径上，且**先中心、再其它**
+	// （设计 §十 16：先判"这个对象是不是你的"，再判"你这个动作合不合规"）。
+	//
+	// run 的中心从 plan_id 继承。转单会拿一条 run 的结论去建工单，跨中心转单等于
+	// 让 A 中心的人把 B 中心的巡检发现派成自己中心的活（工单的 dom 由锚点设备
+	// 决定，见下面的 requireDomain）—— 那两张单的中心会不一致，而这张单的来源
+	// 记录指向别人中心的 run。所以这里必须先拦。
+	//
+	// 计划取不到时不在这里报错（转单本身不读计划的字段，只在标题里用计划号；
+	// 计划缺失是另一条更早就会被别的用例撞到的装配问题）。判不了中心 → 交回
+	// 既有的后续校验，不新增一条 500 路径。
+	if plan, perr := s.dep.Inspections.GetPlan(ctx, run.PlanID); perr == nil && plan != nil {
+		if err := requireDerivedCentreVisible(sc, plan.Dom,
+			ActionInspectionOrderWrite, TargetInspectionRun, uitoa(run.ID)); err != nil {
+			return nil, false, err
+		}
+	}
 	// running 的 run 还没有结论（结果是提交时一次写进来的），转单会转出一张
 	// "不知道要修什么"的空单。等它终态再来。
 	if run.State == mechops.InspectionRunning {

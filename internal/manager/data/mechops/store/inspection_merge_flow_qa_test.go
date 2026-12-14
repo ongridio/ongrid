@@ -50,6 +50,14 @@ func twoRequiredPlan(t *testing.T, repo *Repo) *mechops.InspectionPlan {
 	return p
 }
 
+// p1MergeScope 是这些用例的调用方身份：只授 A 中心。
+//
+// T-51 P1-3（收尾）起 `MergeInspectionRunResults` 也有中心守卫（与读面的
+// InspectionReport 对齐）。夹具里的计划由 newTestPlan 建，dom 是 "dom-a"，
+// 所以调用方必须带着 dom-a —— 零中心的 Scope 会被 403，那是**正确**行为，
+// 所以这里只补夹具数据，断言一条没改。
+var p1MergeScope = biz.Scope{Domains: []string{"dom-a"}}
+
 // mergedRun 起一条**调度器建的** running run（空 results_json）——只有
 // scheduler / h5_offline 两个来源可合并，manual 不可（见 biz 的 409）。
 func mergedRun(t *testing.T, repo *Repo, planID uint64) *mechops.InspectionRun {
@@ -76,7 +84,7 @@ func TestMergeThreeBatchesTrajectoryFromDB(t *testing.T) {
 	// writeBatch 提交一批并返回响应。
 	writeBatch := func(results ...biz.CheckResult) *biz.InspectionMergeResult {
 		t.Helper()
-		out, err := svc.MergeInspectionRunResults(ctx, biz.Scope{}, run.ID,
+		out, err := svc.MergeInspectionRunResults(ctx, p1MergeScope, run.ID,
 			&biz.InspectionMergeInput{Results: results})
 		if err != nil {
 			t.Fatalf("合并 %v: %v", results, err)
@@ -164,7 +172,7 @@ func TestMergeThreeBatchesTrajectoryFromDB(t *testing.T) {
 	}
 
 	// ---- 第四批：终态不可写入 → 409（不是并发那个码）----
-	if _, err := svc.MergeInspectionRunResults(ctx, biz.Scope{}, run.ID,
+	if _, err := svc.MergeInspectionRunResults(ctx, p1MergeScope, run.ID,
 		&biz.InspectionMergeInput{Results: []biz.CheckResult{{Code: "cam_online", State: mechops.InspectionResultOK}}}); err == nil {
 		t.Fatal("终态 run 仍然接受合并：run 是事实，不是可编辑对象")
 	}
@@ -192,12 +200,12 @@ func TestMergeReapplyingIdenticalSkippedIsNotAConflict(t *testing.T) {
 	svc := biz.New(biz.Options{Inspections: repo})
 
 	batch := []biz.CheckResult{{Code: "cam_online", State: mechops.InspectionResultSkipped}}
-	if _, err := svc.MergeInspectionRunResults(ctx, biz.Scope{}, run.ID,
+	if _, err := svc.MergeInspectionRunResults(ctx, p1MergeScope, run.ID,
 		&biz.InspectionMergeInput{Results: batch}); err != nil {
 		t.Fatalf("第一次交 skipped: %v", err)
 	}
 	// 逐字节相同的第二次（离线队列重放 / 现场双击）。
-	out, err := svc.MergeInspectionRunResults(ctx, biz.Scope{}, run.ID,
+	out, err := svc.MergeInspectionRunResults(ctx, p1MergeScope, run.ID,
 		&biz.InspectionMergeInput{Results: batch})
 	if err != nil {
 		t.Fatalf("重放一批完全相同的 skipped → %v，want 200。"+

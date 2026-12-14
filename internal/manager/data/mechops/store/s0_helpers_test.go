@@ -23,10 +23,10 @@ var isolatedDBCounter atomic.Uint64
 // newIsolatedDB opens a SQLite in-memory database that is private to one test
 // **invocation**.
 //
-// The package-wide testDB() helper shares one cache ("file::memory:?cache=shared"),
-// which is fine for read-only catalog assertions but lets a test that inserts
-// rows be seen by the next one. The S0 tests below all write, so they get their
-// own database per call.
+// testDB() used to share one cache ("file::memory:?cache=shared") across the
+// whole package, which let a test that inserts rows be seen by the next one.
+// Since the parallelisation round (dd368763) it is per-test as well, so both
+// helpers are isolated now; this one differs only in that it is per CALL.
 //
 // 全包**没有任何一处**在同一测试函数里调用它两次，所以"每次调用一个新库"是
 // 安全的（若有，那些句子会各自看到空库 —— 那是调用方的问题，不是这里的）。

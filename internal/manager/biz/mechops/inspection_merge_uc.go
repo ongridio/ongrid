@@ -260,6 +260,26 @@ func (s *Service) MergeInspectionRunResults(
 		if err != nil {
 			return nil, err
 		}
+		// T-51 P1-3（收尾）：**中心守卫也要在写路径上**。
+		//
+		// run 的中心是从 plan_id 继承的。读面（`InspectionReport`）与建面
+		// （`CreateInspectionRun`）都判了，合并却没判 —— 那句"B 中心的人拿 A 中心
+		// run 的 id 能合并结果"就是"读 403、写 200"最糟的那一半，而合并会**改
+		// 结论**（谁能把 abnormal 改成 ok，谁就能把巡检报表做平）。
+		//
+		// 顺序：中心 → 行级（设计 §十 16 的通用规则，先判"这个对象是不是你的"，
+		// 再判"你这个动作合不合规"）。中心更特异、也更要紧，所以放在
+		// requireInspectionRunAccess 之前。
+		//
+		// 计划取不到时**不在这里报错**：下面还会严格取一次（`plan, err :=`），
+		// 让那句报错保持原来的位置与顺序（先 409 状态冲突、后 plan not found 的
+		// 既有次序不翻过来）。这里只是"能判就判"。
+		if plan, perr := s.dep.Inspections.GetPlan(ctx, run.PlanID); perr == nil && plan != nil {
+			if err := requireDerivedCentreVisible(sc, plan.Dom,
+				ActionInspectionRunMerge, TargetInspectionRun, uitoa(run.ID)); err != nil {
+				return nil, err
+			}
+		}
 		// T51-11：**合并路径的越界**。合并会改结论（谁能把 abnormal 改成 ok，
 		// 谁就能把巡检报表做平），所以它比读更严：只要调用者在任何中心是 F，
 		// 就只能合并自己执行的那条 run。

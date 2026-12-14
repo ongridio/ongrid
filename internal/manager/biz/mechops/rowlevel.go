@@ -142,7 +142,22 @@ func (s *Service) requireResourceVisible(
 	// 的越权（A 中心 S + B 中心 F 的人在 C 中心扫过的设备）。所以这里重复一次，
 	// 位置在 `RoleIn(res.Dom) != RoleField` 的早退**之前** —— 早退那条正是
 	// "我在这个中心不是 F，所以不判"的捷径，跨中心的设备恰好会从那里溜走。
-	if !domAllowed(sc, res.Dom) || res.Dom == "" {
+	// ⚠️ `res.Dom == ""` 这一条**只对非超管**生效（QA 的 F-1，2026-12-14 修）。
+	//
+	// 为什么：超管的列表 `ListResources(ResourceQuery{})` 根本不下推 dom 谓词
+	// （AllDomains → 无 dom 条件），所以一条 `dom=''` 的资源**在列表里是可见的**。
+	// 若详情对超管判 403，就正好造出 rowlevel.go 自己开头说要避免的那个矛盾：
+	// "列表看得到、详情 403"。P1 之前超管能打开它。
+	//
+	// 为什么 D-6（"dom='' 对任何人不可见，含超管"）不延伸到这一列：
+	// `mechops_resources.dom` 是 NOT NULL 无默认值的**既有列**（建表就有，不存在
+	// "灰度期老行全是空串"那种形态），不是 P1 新加的两张表（库位 / 巡检计划）。
+	// D-6 约束的是 P1 的 dom 列 —— 那两处的严格判定在 `requireCentreVisible` /
+	// `applyDomColumn`，**没有动**。
+	//
+	// 受限调用者这一侧不变：`domAllowed(sc, "")` 对非超管恒 false（Domains 里
+	// 永远不会有空串，见 domPushdown），所以跨中心与未归属仍然是 out_of_center。
+	if !domAllowed(sc, res.Dom) || (res.Dom == "" && !sc.AllDomains()) {
 		return newDeny(DenyOutOfCenter, business, res.Dom, TargetResource, uitoa(res.ID))
 	}
 	if sc.RoleIn(res.Dom) != RoleField {

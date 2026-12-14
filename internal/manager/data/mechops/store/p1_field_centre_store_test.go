@@ -14,10 +14,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // p1ResourceFixture 铺四台设备：A 中心两台、B 中心两台、C 中心一台。
@@ -129,5 +131,96 @@ func TestP1MixedRoleResourceListMergesPredicates(t *testing.T) {
 	}
 	if got[ids["CAM-C-MINE"]] {
 		t.Fatal("看到了 C 中心的设备（不在授权范围，即使我扫过）")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F-1（QA 复验发现的低 sever，P1 引入）：列表与详情必须一致
+//
+// 起因：P1-4 在 requireResourceVisible 里加的那句把 `dom=''` 的设备对**超管**
+// 也判成 403，而超管的 `ListResources` 根本不下推 dom 谓词 —— 同一条资源
+// "列表里在、详情 403"，正好是 rowlevel.go 注释自己说要避免的矛盾。
+//
+// 裁定（2026-12-14）：`res.Dom == ""` 这条只对**非超管**生效。
+// `mechops_resources.dom` 是 NOT NULL 无默认值的既有列，不是 P1 新加的那两张表，
+// D-6 的"对超管也不可见"不延伸到它；库位 / 计划的严格判定在 requireCentreVisible
+// 与 applyDomColumn，没有动。
+//
+// 这条用例钉住的是**两者一致**，而不是"谁该赢"：
+//
+//	超管        列表里有 dom='' 的设备 → 详情必须能打开（不能 403）
+//	非超管      列表里没有它           → 详情也必须 403（不能 200）
+//
+// 两侧都用真 SQL 的 ListResources 与真 biz 的 GetResource，不喂替身。
+// ---------------------------------------------------------------------------
+
+// p1StatusStub 只为让 GetResource 走到行级判据：详情里的状态段取不到就留空。
+type p1StatusStub struct{ biz.StatusRepo }
+
+func (p1StatusStub) GetCurrent(_ context.Context, _ uint64) (*mechops.StatusCurrent, error) {
+	return nil, errs.ErrNotFound
+}
+
+func TestP1F1ListAndDetailAgreeOnUnassignedResource(t *testing.T) {
+	t.Parallel()
+	db := newIsolatedDB(t)
+	if err := Migrate(db, false); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	repo := New(db)
+	ctx := context.Background()
+
+	// 一条 dom='' 的设备（既有列的合法形态：NOT NULL 无默认值，历史数据里可能有）。
+	unassigned := &mechops.Resource{
+		ResourceCode: "CAM-NIL", Name: "CAM-NIL", ResourceType: "camera",
+		Status: mechops.StatusOnline, Dom: "", SectionCode: "SEC-1", SiteCode: "SITE-1",
+		LifecycleState: mechops.LifecycleInService,
+	}
+	if err := repo.CreateResource(ctx, unassigned); err != nil {
+		t.Fatalf("seed resource: %v", err)
+	}
+
+	svc := biz.New(biz.Options{Config: biz.Config{Enabled: true}, Resources: repo, Status: p1StatusStub{}})
+	page := biz.Page{Page: 1, PageSize: 50}
+
+	// ---- 超管：列表里有它 → 详情必须能打开（否则就是 list 有 / detail 403）----
+	super := biz.Scope{UserID: 1, IsSuperuser: true}
+	rows, total, err := repo.ListResources(ctx, biz.ResourceQuery{Page: page})
+	if err != nil {
+		t.Fatalf("超管 list: %v", err)
+	}
+	listed := false
+	for _, r := range rows {
+		if r.ID == unassigned.ID {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatalf("超管列表里没有 dom='' 的设备（total=%d）：本用例的前提不成立，"+
+			"若超管列表从此也不给它，那详情也该一起禁（那是另一个裁定）", total)
+	}
+	if _, err := svc.GetResource(ctx, super, unassigned.ID); err != nil {
+		t.Fatalf("超管：列表里有这条 dom='' 的设备，详情却拒绝了（%v）—— "+
+			"「列表看得到、详情 403」正是 F-1 要消灭的矛盾", err)
+	}
+
+	// ---- 非超管：列表里没有它（dom 谓词），详情也必须 403 out_of_center ----
+	narrow := biz.Scope{UserID: 7, Role: biz.RoleSection, Domains: []string{"dom-a"}}
+	rows, _, err = repo.ListResources(ctx, biz.ResourceQuery{Page: page, Domains: narrow.Domains})
+	if err != nil {
+		t.Fatalf("受限 list: %v", err)
+	}
+	for _, r := range rows {
+		if r.ID == unassigned.ID {
+			t.Fatal("受限调用者的列表里出现了 dom='' 的设备（dom 谓词失效）")
+		}
+	}
+	_, err = svc.GetResource(ctx, narrow, unassigned.ID)
+	if err == nil {
+		t.Fatal("受限调用者对 dom='' 的设备必须被拒（fail-closed）")
+	}
+	var de *biz.DenyError
+	if !errors.As(err, &de) || de.Code != biz.DenyOutOfCenter {
+		t.Fatalf("err = %v, want *DenyError{out_of_center}", err)
 	}
 }

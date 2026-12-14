@@ -118,6 +118,11 @@ const (
 	ActionStocktakeRead   = "stocktake.read"
 	ActionStocktakeItemRd = "stocktake.items.read"
 	ActionInspectionPlanR = "inspection.plan.read"
+	// ActionInspectionOrderWrite 是"巡检失败项转单"这条写路径的中心级拒绝
+	// （T-35 的 `POST /inspection/runs/{id}/orders`）。它建的是**工单**，但被拒时
+	// 判的是**这条 run 的中心** —— 所以动作名取 inspection.order.write 而不是
+	// order.*：审计按 action 分组要能看出"哪条路径上的越界"。
+	ActionInspectionOrderWrite = "inspection.order.write"
 )
 
 // 目标对象类型闭集（audit_logs.resource_type 的取值）。
@@ -130,9 +135,9 @@ const (
 	TargetInspectionRun = "inspection_run"
 	TargetStockLevel    = "stock_level"
 	// T-51 P1 的三个新目标类型（跨中心详情被拒时落 audit_logs.resource_type）。
-	TargetSparePart     = "spare_part"
-	TargetReplenishment = "replenishment"
-	TargetStocktake     = "stocktake"
+	TargetSparePart      = "spare_part"
+	TargetReplenishment  = "replenishment"
+	TargetStocktake      = "stocktake"
 	TargetInspectionPlan = "inspection_plan"
 )
 

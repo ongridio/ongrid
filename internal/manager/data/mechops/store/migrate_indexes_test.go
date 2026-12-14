@@ -220,10 +220,13 @@ var documentedIndexes = []indexSpec{
 // 漂移后两边的列不再一一对应。所以断言读的是真实列序，不是索引名是否存在。
 func TestMigrateCreatesDocumentedCompositeIndexes(t *testing.T) {
 	t.Parallel()
-	// 用**隔离**库而不是 testDB(t)：本用例现在要 AutoMigrate alert 表，而
-	// testDB(t) 是包级共享的 `file::memory:?cache=shared`，把 alert_incidents
-	// 建进共享库会让同包其它用例看见一张它们没打算建的表（在并行跑多个包时
-	// 表现为一次未复现的偶发红）。索引断言本身与被谁共享无关。
+	// 直接用 newIsolatedDB(t) 而不是 testDB(t)：本用例要 AutoMigrate alert 表，
+	// 而 testDB 的语义在 T-51 P1 那一轮之后**也是**每测试一个独立库（dd368763：
+	// 并行化之前它是包级共享的 `file::memory:?cache=shared`，靠每测试 DropTable
+	// 清理 —— 把 alert_incidents 建进共享库会让同包其它用例看见一张它们没打算
+	// 建的表）。这一句以前是"共享库 vs 隔离库"的分界，现在两者隔离性相同，
+	// 保留 newIsolatedDB 只是因为这条用例从不依赖 testDB 的"同一测试取多次句柄
+	// 同库"那层语义。索引断言本身与库从哪来无关。
 	db := newIsolatedDB(t)
 	// alert_incidents 由 alert 模块自己的 migrator 建（本域不拥有它），
 	// 但 T-31 的两条读路径依赖它的 idx_alert_incidents_rule —— 所以这里先把

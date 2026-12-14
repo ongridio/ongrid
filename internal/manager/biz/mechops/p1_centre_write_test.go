@@ -420,3 +420,74 @@ func TestP1FiltersCarryNoScopeDimension(t *testing.T) {
 		}
 	}
 }
+
+// 收尾（QA 建议，2026-12-14）：巡检 run 的**两条写入口**也要有中心守卫。
+//
+// 读面（InspectionReport）与建面（CreateInspectionRun）在 P1-3 就判了 plan.Dom，
+// 但合并与转单这两条写入口漏了 —— 于是 B 中心的人拿 A 中心 run 的 id 能改结论、
+// 能派单，而同一份数据读却是 403。这就是"读 403、写 200"的不对称。
+//
+// 顺序：中心 → 行级（设计 §十 16：先判"这个对象是不是你的"，再判"你这个动作
+// 合不合规"），所以断言不仅要求被拒，还要求 deny_code 是 out_of_center。
+
+func TestP1MergeInspectionRunCrossCentreIsOutOfCenter(t *testing.T) {
+	ctx := context.Background()
+	h := newMergeHarness(t, []CheckItem{manualItem("cam_online", true)})
+	// 夹具：这份计划属于 B 中心（P1-3 起计划必有 dom）。
+	h.plan.Dom = "dom-b"
+	in := &InspectionMergeInput{Results: []CheckResult{{Code: "cam_online", State: mechops.InspectionResultOK}}}
+
+	// ① 跨中心：A 中心的人合并 B 中心计划的 run → 403 out_of_center。
+	scA := Scope{UserID: 7, Role: RoleSection, Domains: []string{"dom-a"}}
+	_, err := h.svc.MergeInspectionRunResults(ctx, scA, 9, in)
+	if err == nil {
+		t.Fatal("跨中心合并必须被拒（读面 403、写面 200 是最糟的不对称）")
+	}
+	if code := p1DenyCode(t, err); code != DenyOutOfCenter {
+		t.Fatalf("deny_code = %q, want out_of_center", code)
+	}
+	// 被拒的请求不能改库里的东西。
+	if got := h.insp.runs[9]; got != nil && got.State != mechops.InspectionRunning {
+		t.Fatalf("被拒的合并改动了 run：state=%q", got.State)
+	}
+
+	// ② 正对照：B 中心的人合并它 → 200（防"一刀切 403"的假绿）。
+	scB := Scope{UserID: 8, Role: RoleSection, Domains: []string{"dom-b"}}
+	out, err := h.svc.MergeInspectionRunResults(ctx, scB, 9, in)
+	if err != nil {
+		t.Fatalf("同中心合并应成功: %v", err)
+	}
+	if len(out.AppliedCodes) != 1 {
+		t.Fatalf("applied = %v, want [cam_online]", out.AppliedCodes)
+	}
+}
+
+func TestP1CreateOrderFromInspectionRunCrossCentreIsOutOfCenter(t *testing.T) {
+	ctx := context.Background()
+	h := newInspectOrderHarness(t, sampleRun(mechops.InspectionAbnormal, failedResults()...))
+	// 夹具：计划与锚点设备同中心（设备夹具是 dom:1，见 newInspectOrderHarness）。
+	h.insp.plans[1].Dom = "dom:1"
+
+	// ① 跨中心：外中心的人拿这条 run 转单 → 403 out_of_center。
+	scA := Scope{UserID: 7, Role: RoleSection, Domains: []string{"dom:2"}}
+	_, _, err := h.svc.CreateOrderFromInspectionRun(ctx, scA, 9, &InspectionOrderInput{ResourceID: h.resource.ID})
+	if err == nil {
+		t.Fatal("跨中心转单必须被拒")
+	}
+	if code := p1DenyCode(t, err); code != DenyOutOfCenter {
+		t.Fatalf("deny_code = %q, want out_of_center", code)
+	}
+	if len(h.orders.orders) != 0 {
+		t.Fatalf("被拒的转单建出了 %d 张单", len(h.orders.orders))
+	}
+
+	// ② 正对照：本中心的人转单 → 建出单。
+	scB := Scope{UserID: 8, Role: RoleSection, Domains: []string{"dom:1"}}
+	order, replayed, err := h.svc.CreateOrderFromInspectionRun(ctx, scB, 9, &InspectionOrderInput{ResourceID: h.resource.ID})
+	if err != nil {
+		t.Fatalf("同中心转单应成功: %v", err)
+	}
+	if order == nil || replayed {
+		t.Fatalf("order=%v replayed=%v, want 新建的一张单", order, replayed)
+	}
+}
