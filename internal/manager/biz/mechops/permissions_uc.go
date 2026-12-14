@@ -449,13 +449,12 @@ func (s *Service) allowedByCentre(ctx context.Context, sc Scope, objAct string) 
 		return true, ""
 	}
 	if len(sc.MechopsRoles) == 0 {
-		// No per-centre role information: fall back to the single Role value so
-		// that off-stage-shaped callers and H5 sessions are not blanket-denied.
-		// (In enforce mode the service layer always fills MechopsRoles, so this
-		// branch is the degraded path, not the normal one.)
-		if roleAllows(sc.Role, objAct) {
-			return true, ""
-		}
+		// No per-centre role information at all. In enforce mode this is a
+		// REFUSAL, not a reason to trust sc.Role: falling back to the platform
+		// role here would hand every backfill-missed "member" the operator column
+		// (i.e. keep the 14 keys the closure exists to take away), and it would
+		// hide the one backfill step that matters most — the H5 field accounts
+		// (§十二 12.1 ③: "漏了这一步 = 灰度当天现场端全黑"). Fail closed and say why.
 		return false, DenyRoleUnresolved
 	}
 	for _, dom := range sortedMechopsDoms(sc.MechopsRoles) {

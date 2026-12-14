@@ -210,6 +210,18 @@ func TestAllowedReasonDenyCodes(t *testing.T) {
 	if ok, code := svc.AllowedReason(context.Background(), none, "mechops:resources:list"); ok || code != DenyRoleUnresolved {
 		t.Fatalf("无角色 = (%v,%q), want (false,role_unresolved)", ok, code)
 	}
+	// ⚠️ 关键的一条：enforce 档下"没有 mechops g 行"不许退回平台角色。
+	// 平台 member 若在这里拿到 operator 列，收口就白做了（member 保住 25 键）。
+	// 同理，H5 会话（FieldScopeFor 构造的 Scope 恒无 MechopsRoles）在回填之前
+	// 会被整片 403 —— 这是设计 §零⑨ / §十二 12.1 ③ 的已知门禁，不是 bug。
+	member := enforce(Scope{UserID: 42, Role: "member", Domains: []string{"dom:a"}})
+	if ok, code := svc.AllowedReason(context.Background(), member, "mechops:orders:list"); ok || code != DenyRoleUnresolved {
+		t.Fatalf("平台 member（无 mechops 角色）= (%v,%q), want (false,role_unresolved)", ok, code)
+	}
+	h5 := enforce(FieldScopeFor(&H5Identity{UserID: 7}))
+	if ok, code := svc.AllowedReason(context.Background(), h5, "mechops:h5:use"); ok || code != DenyRoleUnresolved {
+		t.Fatalf("H5 会话（未回填）= (%v,%q), want (false,role_unresolved)", ok, code)
+	}
 	// 每个出口的 code 都必须在闭集里，且不得为空。
 	for _, c := range []DenyCode{DenyNoKey, DenyOutOfCenter, DenyOutOfAssignee, DenyOutOfScanScope, DenyRoleUnresolved} {
 		if !IsDenyCode(string(c)) {
