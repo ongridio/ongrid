@@ -1972,3 +1972,101 @@ export const excludeStocktakeItem = (id: number, itemId: number) =>
 /** submitStocktake 是唯一会改库存的盘点端点（409 = 账面已变，整单拒绝）。 */
 export const submitStocktake = (id: number) =>
   request<StocktakeDetail>('POST', `${base}/stocktakes/${id}/submit`);
+
+// ---------------------------------------------------------------------------
+// T-52 / T-53：系统设置（运行开关 + 数据保留）与通知可达性
+// ---------------------------------------------------------------------------
+
+/**
+ * OpsSettingItem 是一项运行开关的**当前生效值**与来源。
+ *
+ * `source` 是这一页最有用的字段：db = 有人在库里配了；default = 没配（按默认值
+ * 跑）；stale = 上一轮读库失败、沿用旧快照；invalid = 库里存了个非法值、退回默认。
+ * 没有它，"我改的值没生效"与"我从来没保存过"在界面上长得一模一样。
+ */
+export type OpsSettingItem = {
+  key: string;
+  kind: 'bool' | 'severity' | 'days';
+  value: string;
+  default: string;
+  source: 'db' | 'default' | 'stale' | 'invalid' | string;
+  min?: number;
+  max?: number;
+  unit?: string;
+};
+
+export type NotifyChannelRow = {
+  id: number;
+  name: string;
+  channel_type: string;
+  enabled: boolean;
+  match_severity_min: string;
+};
+
+export type OpsSettingsView = {
+  category: string;
+  items: OpsSettingItem[];
+  /** 热更新的最大延迟（秒）。页面上写死 30 会与实现漂移，所以读后端这个数。 */
+  refresh_within_seconds: number;
+  degraded: boolean;
+  /** false = 后端没接配置库，所有值都是代码默认值。 */
+  wired: boolean;
+  notify: {
+    channels_wired: boolean;
+    channels: NotifyChannelRow[];
+    enabled: boolean;
+    min_severity: string;
+  };
+};
+
+export type OpsSettingsPatch = {
+  notifications_enabled?: boolean;
+  notify_min_severity?: string;
+  retention_status_history_days?: number;
+  retention_fa_state_history_days?: number;
+  retention_alert_labels_days?: number;
+};
+
+export type TestNotificationResult = {
+  sent: number;
+  failed: number;
+  inhibited: boolean;
+  inhibit_reason?: string;
+  channels: NotifyChannelRow[];
+  sent_at: string;
+  /** 总开关的现状：关着的时候测试消息照样能发（那正是它的用处）。 */
+  notifications_enabled: boolean;
+};
+
+export type RetentionTableStatus = {
+  table: string;
+  retention_days: number;
+  enabled: boolean;
+  /** false = 该表的清理端口没装配（≠ "没有过期数据"）。 */
+  wired: boolean;
+  overdue: number;
+  /** false = 没测过。**绝不能当成 0**：验收口径是"数出来 0"。 */
+  overdue_known: boolean;
+  last_pruned: number;
+  last_run_at?: string;
+};
+
+export type RetentionStatus = {
+  tables: RetentionTableStatus[];
+  batch_ceiling: number;
+  pace_millis: number;
+  degraded: boolean;
+  sweep_at?: string;
+  policy_source?: string;
+};
+
+export const getOpsSettings = () => request<OpsSettingsView>('GET', `${base}/settings`);
+export const updateOpsSettings = (patch: OpsSettingsPatch) =>
+  request<OpsSettingsView>('PATCH', `${base}/settings`, patch);
+export const testNotification = (body: {
+  channel_ids?: number[];
+  severity?: string;
+  subject?: string;
+  body?: string;
+} = {}) => request<TestNotificationResult>('POST', `${base}/notifications/test`, body);
+export const getRetentionStatus = () => request<RetentionStatus>('GET', `${base}/retention/status`);

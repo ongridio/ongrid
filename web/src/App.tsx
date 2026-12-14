@@ -70,6 +70,9 @@ const MeChOpsFunctionalAssetsPage = lazy(() => import('@/pages/mechops/Functiona
 const MeChOpsFaDetailPage = lazy(() => import('@/pages/mechops/FaDetail'));
 // 现场端（H5）— T-24。全屏、无 Layout、无 RequireAuth：凭据是 HttpOnly cookie。
 const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
+// T-52：系统设置（功能开关 / 通知渠道 / 数据保留）。只有 mechops_admin 有入口 —
+// 它的读端点自己就挂 mechops:settings:write（settings 域没有读键）。
+const MeChOpsSettingsPage = lazy(() => import('@/pages/mechops/Settings'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -238,6 +241,9 @@ export default function App() {
               已经判过一次（见 PageGuard 的口径 ②）。 */}
           <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
           <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
+          {/* T-52：系统设置。它**在** menu[] 里（key=settings），所以整页守卫对
+              非 admin 会画 403 空态，而不是"页面正常 + 一堆红报错"。 */}
+          <Route path="/mechops/settings" element={<MeChOpsSettingsPage />} />
         </Route>
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the

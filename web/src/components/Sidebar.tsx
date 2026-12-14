@@ -329,6 +329,13 @@ export function Sidebar() {
     { key: 'mechops-ledger-checks', to: '/mechops/ledger-checks', icon: ClipboardCheck, label: tr('台账抽检', 'Ledger checks') },
     { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
     { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },
+    // T-52：系统设置（功能开关 / 通知渠道 / 数据保留）。
+    //
+    // 入口可见由 **mechops:settings:write** 决定 —— settings 域没有读键（T-51
+    // 把键面冻结在 45），这一页的读端点本身也挂在这个键上，所以"入口可见 ==
+    // 页面打得开"仍然成立。只有 mechops_admin 持有它，因此这一项对 D/S/V/F
+    // 恒不可见（menuCanRead → can_read=false）。
+    { key: 'mechops-settings', to: '/mechops/settings', icon: Settings2, label: tr('系统设置', 'Settings') },
   ].filter((item) => menuCanRead(mechopsView, item.to));
 
   return (
