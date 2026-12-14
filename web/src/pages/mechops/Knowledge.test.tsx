@@ -181,3 +181,207 @@ describe('机电运维知识库最小页', () => {
     expect(screen.getByText('关键词检索')).toBeInTheDocument();
   });
 });
+
+// ---------------------------------------------------------------------------
+// T-54：知识页的完整形态（条目 CRUD + 审核发布 + 候选队列）
+//
+// 上面四条是 T-45 的验收，一个字都没改；这一组守的是 T-54 新增的三件事：
+//
+//  ① 条目列表按 `knowledge:write` 给按钮（草稿有「审核」，已发布只有「归档」）
+//  ② **审核意见至少 5 字**（裁决 R-2 的自审留痕）。前端拿不到调用者 id，所以
+//     approve 与 reject 都要求 ≥5 字 —— 提交前的门槛比后端更严，永远不会让一次
+//     本该成功的审核被 400 打回。
+//  ③ 候选队列：**已采纳的候选取不到动作**（一单一知识是索引级不变量，采纳按钮
+//     应该是禁用的，而不是点一下再看 409）。
+// ---------------------------------------------------------------------------
+
+const ENTRIES_URL = '/api/v1/mechops/knowledge/entries';
+const CANDIDATES_URL = '/api/v1/mechops/knowledge/candidates';
+const PUBLISH_URL = '/api/v1/mechops/knowledge/entries/KB-202612-0007/publish';
+
+const draftEntry = {
+  entry_code: 'KB-202612-0007',
+  title: '收费车道栏杆机不落杆',
+  fault_code: 'E-LANE-BARRIER',
+  fault_family: 'unreachable',
+  resource_type: 'lane_barrier',
+  symptom: '车辆通过后栏杆不落下',
+  cause: '栏杆机限位开关失效',
+  actions: ['断电复位栏杆机', '更换限位开关'],
+  conditions: ['适用于直流栏杆机'],
+  tags: ['栏杆机'],
+  status: 'draft',
+  version: 1,
+  self_reviewed: false,
+  created_by: 1,
+  created_by_name: '李管理员',
+  reviewed_by: null,
+  reviewed_by_name: '',
+  reviewed_at: null,
+  published_at: null,
+  archived_at: null,
+  archive_reason: '',
+  source_order_id: null,
+  hit_count: 0,
+  adopt_count: 0,
+  created_at: '2026-12-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z',
+  anchors: ['symptom', 'cause', 'actions', 'conditions'],
+  index: { state: 'pending', attempts: 0, error: '', indexed_at: null },
+};
+
+function permissionWithWrite() {
+  return {
+    doms: ['dom:G3'],
+    objs: ['mechops:knowledge:list', 'mechops:knowledge:write'],
+    menu: [
+      { key: 'knowledge', path: '/mechops/knowledge', obj_act: 'mechops:knowledge:list', can_read: true, can_write: true },
+    ],
+    role: 'mechops_admin',
+    roles: {},
+    mixed_roles: false,
+  };
+}
+
+describe('机电运维知识页（T-54 条目 / 审核 / 候选）', () => {
+  it('条目列表按状态给动作：草稿有「审核」，已发布只有「归档」', async () => {
+    server.use(
+      http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionWithWrite())),
+      http.get(ENTRIES_URL, () =>
+        HttpResponse.json({
+          items: [
+            draftEntry,
+            {
+              ...draftEntry, entry_code: 'KB-202612-0008', title: '费显不亮',
+              status: 'published', version: 2, published_at: '2026-12-02T00:00:00Z',
+              index: { state: 'indexed', attempts: 1, error: '', indexed_at: null },
+            },
+          ],
+          total: 2,
+        }),
+      ),
+    );
+    renderPage();
+
+    await userEvent.click(screen.getByRole('tab', { name: /条目/ }));
+
+    await waitFor(() => expect(screen.getByText('KB-202612-0007')).toBeInTheDocument());
+    expect(screen.getByText('草稿')).toBeInTheDocument();
+    expect(screen.getByText('已发布')).toBeInTheDocument();
+    // 草稿有「审核」，已发布只有「归档 / 重建索引」—— 已发布的条目不提供删除
+    // （删除会绕过归档留痕，后端也是 409 + 给 archive 动作）。
+    expect(screen.getAllByRole('button', { name: '审核' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '归档' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '重建索引' })).toHaveLength(1);
+  });
+
+  it('审核意见少于 5 字时不发请求，够了才发布（自审留痕，裁决 R-2）', async () => {
+    let body: Record<string, unknown> | null = null;
+    server.use(
+      http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionWithWrite())),
+      http.get(ENTRIES_URL, () => HttpResponse.json({ items: [draftEntry], total: 1 })),
+      http.post(PUBLISH_URL, async ({ request }) => {
+        body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          ...draftEntry, status: 'published', version: 2, self_reviewed: true, reviewed_by_name: '李管理员',
+        });
+      }),
+    );
+    renderPage();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: /条目/ }));
+    await user.click(await screen.findByRole('button', { name: '审核' }));
+
+    // 意见太短：按钮不吞请求，而是把"为什么不行"说出来。
+    await user.type(await screen.findByLabelText(/审核意见/), '可以');
+    await user.click(screen.getByRole('button', { name: '通过并发布' }));
+    expect(await screen.findByText(/审核意见至少 5 字（现在 2 字）/)).toBeInTheDocument();
+    expect(body).toBeNull();
+
+    await user.type(screen.getByLabelText(/审核意见/), '现场已验证，处置步骤可复现');
+    await user.click(screen.getByRole('button', { name: '通过并发布' }));
+
+    await waitFor(() => expect(body).not.toBeNull());
+    expect(body).toEqual({ decision: 'approve', note: '可以现场已验证，处置步骤可复现' });
+    expect(await screen.findByText(/已发布 KB-202612-0007 v2（自审，已留痕）/)).toBeInTheDocument();
+  });
+
+  it('候选队列：已采纳的行不给采纳动作，未采纳的能带着来源工单建条目', async () => {
+    let created: Record<string, unknown> | null = null;
+    server.use(
+      http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionWithWrite())),
+      http.get(CANDIDATES_URL, () =>
+        HttpResponse.json({
+          items: [
+            {
+              // 后端没有 json tag，字段名是 PascalCase；前端归一化后按 snake_case 用。
+              OrderID: 8801, OrderNo: 'WO-202612-8801', OrderTitle: '入口栏杆不落杆',
+              ReviewedAt: '2026-12-03T00:00:00Z',
+              Candidates: [
+                { Index: 0, Title: '栏杆机限位开关失效处置', Body: '先断电复位，再换限位开关', Tags: ['栏杆机'], SubmittedBy: 12, SubmittedAt: '2026-12-03T00:00:00Z' },
+              ],
+              PromotedEntryCode: 'KB-202612-0009', PromotedEntryTitle: '栏杆机限位开关失效处置', BlockedReason: '',
+            },
+            {
+              OrderID: 8802, OrderNo: 'WO-202612-8802', OrderTitle: '费显不亮',
+              ReviewedAt: '2026-12-04T00:00:00Z',
+              Candidates: [
+                { Index: 0, Title: '费显电源模块失效', Body: '更换电源模块', Tags: ['费显'], SubmittedBy: 12, SubmittedAt: '2026-12-04T00:00:00Z' },
+              ],
+              PromotedEntryCode: '', PromotedEntryTitle: '', BlockedReason: '',
+            },
+          ],
+          total: 2,
+        }),
+      ),
+      http.post(ENTRIES_URL, async ({ request }) => {
+        created = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({ ...draftEntry, entry_code: 'KB-202612-0010', title: '费显电源模块失效' }, { status: 201 });
+      }),
+    );
+    renderPage();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('tab', { name: /候选队列/ }));
+
+    await waitFor(() => expect(screen.getByText('WO-202612-8801')).toBeInTheDocument());
+    // 已采纳的那一行：只有一个"采纳为条目"按钮（禁用），并且在行里写明已产出条目。
+    const adoptButtons = screen.getAllByRole('button', { name: /采纳为条目/ });
+    expect(adoptButtons).toHaveLength(2);
+    expect(adoptButtons[0]).toBeDisabled();
+    expect(screen.getByText(/这张单已经产出过条目 KB-202612-0009/)).toBeInTheDocument();
+
+    await user.click(adoptButtons[1]);
+    // 采纳 = 带着来源工单建条目（candidate_index 让后端比对 title 防串行）。
+    await waitFor(() => expect(screen.getByLabelText(/标题/)).toHaveValue('费显电源模块失效'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(created).not.toBeNull());
+    expect(created).toMatchObject({
+      title: '费显电源模块失效',
+      source: { order_id: 8802, candidate_index: 0 },
+    });
+    expect(await screen.findByText(/已创建 KB-202612-0010（草稿）/)).toBeInTheDocument();
+  });
+
+  it('新建条目：标题为空时不发请求并把原因说出来', async () => {
+    let posted = 0;
+    server.use(
+      http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionWithWrite())),
+      http.get(ENTRIES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.post(ENTRIES_URL, () => {
+        posted += 1;
+        return HttpResponse.json(draftEntry, { status: 201 });
+      }),
+    );
+    renderPage();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /新建条目/ }));
+    await user.click(await screen.findByRole('button', { name: '保存' }));
+
+    expect(await screen.findByText('标题必填')).toBeInTheDocument();
+    expect(posted).toBe(0);
+  });
+});

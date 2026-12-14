@@ -2167,15 +2167,30 @@ export type KnowledgeEntryView = {
   status: 'draft' | 'published' | 'archived';
   version: number;
   self_reviewed: boolean;
+  /** 投稿人。与审核人（reviewed_by）相同 ⇒ 这次发布是自审（裁决 R-2）。 */
+  created_by: number;
+  created_by_name: string;
+  reviewed_by?: number | null;
   reviewed_by_name: string;
   reviewed_at: string | null;
   published_at: string | null;
+  archived_at?: string | null;
   archive_reason: string;
+  /** 非空 = 这条知识来自某张工单的复盘候选（一单一知识，索引级不变量）。 */
+  source_order_id?: number | null;
   hit_count: number;
+  adopt_count: number;
+  created_at: string;
   updated_at: string;
   /** 四个固定锚点（顺序即正文展示顺序），详情页按它渲染分段标题。 */
   anchors: string[];
   index: { state: 'pending' | 'indexed' | 'failed'; attempts: number; error: string; indexed_at: string | null };
+  /**
+   * 只在**正文变更导致退回 draft** 时为 true。这不是错误，是状态迁移 —— 响应
+   * 必须说清楚，否则前端会把"保存成功但状态变了"渲染成失败。
+   */
+  requires_review?: boolean;
+  review_reset?: boolean;
 };
 
 /**
@@ -2186,3 +2201,450 @@ export type KnowledgeEntryView = {
  */
 export const getKnowledgeEntry = (entryCode: string) =>
   request<KnowledgeEntryView>('GET', `${base}/knowledge/entries/${encodeURIComponent(entryCode)}`);
+
+// ---------------------------------------------------------------------------
+// T-54：知识条目 CRUD / 审核发布 / 候选队列（FR-601）与绩效、周期报表（FR-704/705）
+//
+// 这一段的形状全部按 `internal/manager/server/mechops/routes.go` 与
+// `handler_knowledge.go` / `handler_performance.go` 逐个核对过，四条与语义绑定的
+// 细节写在各自类型旁边（退回 draft 不是失败、驳回不写库、自审要留痕、ad_hoc 的
+// type 只接受 ad_hoc）。前端不在这里做任何授权判断 —— 按钮显不显示由
+// `menuCanWrite` 决定，真正的裁决永远在服务端的 403。
+// ---------------------------------------------------------------------------
+
+/** KnowledgeEntryPatch 是 PATCH /knowledge/entries/{code} 的请求体（全可选）。 */
+export type KnowledgeEntryPatch = {
+  title?: string;
+  symptom?: string;
+  cause?: string;
+  actions?: string[];
+  conditions?: string[];
+  tags?: string[];
+  fault_code?: string;
+  resource_type?: string;
+  fault_family?: string;
+};
+
+/** KnowledgeEntryInput 是 POST /knowledge/entries 的请求体。 */
+export type KnowledgeEntryInput = {
+  title: string;
+  symptom?: string;
+  cause?: string;
+  actions?: string[];
+  conditions?: string[];
+  tags?: string[];
+  fault_code?: string;
+  resource_type?: string;
+  /** 非空 = 这条知识来自某张工单的复盘候选（带 candidate_index 会比对 title 防串行）。 */
+  source?: { order_id: number; candidate_index?: number };
+  /** 非空 = 建完**同一个事务**里直接发布（只接受 approve）。 */
+  review?: { decision: 'approve' | 'reject'; note: string };
+};
+
+export type KnowledgeQuery = {
+  status?: string;
+  fault_code?: string;
+  resource_type?: string;
+  q?: string;
+  /** 'true' / 'false' —— 传布尔会被 qs() 跳过，所以这里是字符串三值。 */
+  self_reviewed?: string;
+  page?: number;
+  page_size?: number;
+};
+
+export const listKnowledgeEntries = (p: KnowledgeQuery = {}) =>
+  request<Page<KnowledgeEntryView>>('GET', `${base}/knowledge/entries${qs(p)}`);
+
+export const createKnowledgeEntry = (body: KnowledgeEntryInput) =>
+  request<KnowledgeEntryView>('POST', `${base}/knowledge/entries`, body);
+
+export const updateKnowledgeEntry = (entryCode: string, body: KnowledgeEntryPatch) =>
+  request<KnowledgeEntryView>(
+    'PATCH',
+    `${base}/knowledge/entries/${encodeURIComponent(entryCode)}`,
+    body,
+  );
+
+export const deleteKnowledgeEntry = (entryCode: string) =>
+  request<{ ok: boolean }>('DELETE', `${base}/knowledge/entries/${encodeURIComponent(entryCode)}`);
+
+/**
+ * publishKnowledgeEntry 是审核动作。
+ *
+ * `decision=approve` 发布（version+1）；`decision=reject` **不写库**，只落审计
+ * （响应的 status 仍是 draft）。自审（created_by == 审核人）时 approve 的 note
+ * 必填 ≥5 字（裁决 R-2）—— 前端拿不到调用者 id，所以对两种 decision 都要求
+ * ≥5 字：那比后端更严格，永远不会让一次本该成功的审核被 400 打回。
+ */
+export const publishKnowledgeEntry = (
+  entryCode: string,
+  body: { decision: 'approve' | 'reject'; note: string },
+) =>
+  request<KnowledgeEntryView>(
+    'POST',
+    `${base}/knowledge/entries/${encodeURIComponent(entryCode)}/publish`,
+    body,
+  );
+
+export const archiveKnowledgeEntry = (entryCode: string, reason: string) =>
+  request<KnowledgeEntryView>(
+    'POST',
+    `${base}/knowledge/entries/${encodeURIComponent(entryCode)}/archive`,
+    { reason },
+  );
+
+/** restoreKnowledgeEntry 恢复到 draft（绝不直接回 published，否则审核可被绕过）。 */
+export const restoreKnowledgeEntry = (entryCode: string) =>
+  request<KnowledgeEntryView>('POST', `${base}/knowledge/entries/${encodeURIComponent(entryCode)}/restore`, {});
+
+/** reindexKnowledgeEntry 是"我马上要重试索引"的逃生门（next_index_at = NULL）。 */
+export const reindexKnowledgeEntry = (entryCode: string) =>
+  request<KnowledgeEntryView>('POST', `${base}/knowledge/entries/${encodeURIComponent(entryCode)}/reindex`, {});
+
+/**
+ * KnowledgeCandidateGroup 是审核队列的一组候选（一张已复盘工单的 review_json）。
+ *
+ * ⚠️ 这两个类型在 Go 侧**没有 json tag**（`ports.go` 的 CandidateGroup /
+ * CandidateItem），所以线上的字段名是 PascalCase（`OrderID` / `Candidates`）。
+ * `listKnowledgeCandidates` 因此做一次键名归一 —— 后端哪天补上 snake_case tag，
+ * 这一页不该静默变成一张全空的队列。
+ */
+export type KnowledgeCandidateItem = {
+  index: number;
+  title: string;
+  body: string;
+  tags: string[];
+  submitted_by: number;
+  submitted_at: string;
+};
+
+export type KnowledgeCandidateGroup = {
+  order_id: number;
+  order_no: string;
+  order_title: string;
+  reviewed_at: string | null;
+  candidates: KnowledgeCandidateItem[];
+  /** 非空 = 这张单已经产出过知识（uk_kb_source 命中），采纳按钮应禁用。 */
+  promoted_entry_code: string;
+  promoted_entry_title: string;
+  /** 为什么这一行暂时不能采纳（空串 = 可以）。 */
+  blocked_reason: string;
+};
+
+type RawCandidateGroup = Partial<{
+  OrderID: number;
+  OrderNo: string;
+  OrderTitle: string;
+  ReviewedAt: string | null;
+  Candidates: RawCandidateItem[];
+  PromotedEntryCode: string;
+  PromotedEntryTitle: string;
+  BlockedReason: string;
+}>;
+
+type RawCandidateItem = Partial<{
+  Index: number;
+  Title: string;
+  Body: string;
+  Tags: string[];
+  SubmittedBy: number;
+  SubmittedAt: string;
+}>;
+
+function normalizeCandidateGroup(raw: RawCandidateGroup): KnowledgeCandidateGroup {
+  return {
+    order_id: Number(raw.OrderID ?? 0),
+    order_no: raw.OrderNo ?? '',
+    order_title: raw.OrderTitle ?? '',
+    reviewed_at: raw.ReviewedAt ?? null,
+    candidates: (raw.Candidates ?? []).map((c) => ({
+      index: Number(c.Index ?? 0),
+      title: c.Title ?? '',
+      body: c.Body ?? '',
+      tags: c.Tags ?? [],
+      submitted_by: Number(c.SubmittedBy ?? 0),
+      submitted_at: c.SubmittedAt ?? '',
+    })),
+    promoted_entry_code: raw.PromotedEntryCode ?? '',
+    promoted_entry_title: raw.PromotedEntryTitle ?? '',
+    blocked_reason: raw.BlockedReason ?? '',
+  };
+}
+
+export async function listKnowledgeCandidates(
+  p: { dom?: string; since?: string; limit?: number } = {},
+): Promise<Page<KnowledgeCandidateGroup>> {
+  const page = await request<Page<RawCandidateGroup>>('GET', `${base}/knowledge/candidates${qs(p)}`);
+  return { items: (page.items ?? []).map(normalizeCandidateGroup), total: page.total ?? 0 };
+}
+
+// --- 绩效五维（FR-704） -----------------------------------------------------
+
+/** PerfRate 是分子 / 分母 / 万分比三件套（rate_bp 在 0 分母时是 null，不是 0）。 */
+export type PerfRate = { num: number; den: number; rate_bp: number | null };
+export type PerfHandle = { num: number; den: number; minutes: number | null };
+export type PerfAvail = { num: number; den: number; rate_bp: number | null; clipped: boolean };
+
+/** PerfMetrics 是六指标的响应形状（FR-704 原文那六个）。 */
+export type PerfMetrics = {
+  received: number;
+  timeliness: PerfRate;
+  repair: PerfRate;
+  rework: PerfRate;
+  handle: PerfHandle;
+  availability: PerfAvail;
+};
+
+/** PerfAdditive 是 14 个可加基数 —— 「五维之和 = 总量」只在这个结构上成立。 */
+export type PerfAdditive = {
+  received: number;
+  cancelled: number;
+  resolved: number;
+  sla_judgeable: number;
+  sla_met: number;
+  labeled: number;
+  rework_yes: number;
+  repair_minutes_sum: number;
+  avail_up_cnt: number;
+  avail_total_cnt: number;
+  cost_complete_n: number;
+  cost_complete_cent: number;
+  cost_closed_n: number;
+  cost_known_cent: number;
+};
+
+export type PerfBucket = {
+  bucket: string;
+  label: string;
+  additive: PerfAdditive;
+  metrics: PerfMetrics;
+};
+
+export type PerfTotal = { additive: PerfAdditive; metrics: PerfMetrics };
+
+export type PerfDimension = {
+  dim: string;
+  label: string;
+  buckets: PerfBucket[];
+  total: PerfTotal;
+};
+
+/**
+ * PerfDrift 是"锁后窗口内又被改动的工单"。
+ *
+ * `since` 为 null = 还没锁（没有口径时刻可对），此时 orders = 0。stale 为 true 表示
+ * 锁后补录落到了已锁窗口的单 —— D-2 的裁决是「单算下一期，但必须看得见」，
+ * 这一页就是它"被看见"的地方。
+ */
+export type PerfDrift = { since: string | null; orders: number; stale: boolean };
+
+export type PerformanceView = {
+  period_key: string;
+  period_from: string;
+  period_to: string;
+  scope_key: string;
+  /** snapshot（已锁 → 读快照）或 live（未锁 → 实时聚合）。 */
+  source: 'live' | 'snapshot';
+  locked: boolean;
+  locked_at: string | null;
+  locked_by: number | null;
+  as_of: string;
+  cohort: { received: number; cancelled: number; effective: number };
+  metrics: PerfMetrics;
+  dimensions: PerfDimension[];
+  labeled_ratio: PerfRate;
+  drift: PerfDrift;
+  availability_clipped: boolean;
+};
+
+export type PerfLockRow = {
+  period_key: string;
+  period_from: string;
+  period_to: string;
+  scope_key: string;
+  locked_at: string | null;
+  locked_by: number;
+  as_of: string | null;
+  buckets: number;
+};
+
+export type LockResult = {
+  period_key: string;
+  scope_key: string;
+  locked: boolean;
+  locked_at: string;
+  locked_by: number;
+  as_of: string;
+  buckets: number;
+};
+
+export type PerformanceQuery = {
+  /** 日历格子：2026-11（月）/ 2026-W46（周）/ 2026-11-10（日）。空 = 缺省周期。 */
+  period?: string;
+  /** all（缺省）或 dom:G3。 */
+  scope?: string;
+  /** 逗号分隔，空 = 五维全给。 */
+  dims?: string;
+  page?: number;
+  page_size?: number;
+};
+
+export const getPerformance = (p: PerformanceQuery = {}) =>
+  request<PerformanceView>('GET', `${base}/performance${qs(p)}`);
+
+export const listPerformanceLocks = (p: { page?: number; page_size?: number } = {}) =>
+  request<Page<PerfLockRow>>('GET', `${base}/performance/locks${qs(p)}`);
+
+/**
+ * lockPerformance 冻结一个周期的快照。
+ *
+ * 锁 = 快照冻结（不是"一个布尔值"）：「锁定后不可改」只有在"读过的那份数被存下来
+ * 了"时才成立。重复锁 → 409（带既有锁信息）。
+ */
+export const lockPerformance = (body: { period: string; scope?: string; note?: string }) =>
+  request<LockResult>('POST', `${base}/performance/locks`, body);
+
+/**
+ * performanceExportUrl 是 CSV 导出地址（FR-704「导出留痕」）。
+ *
+ * 未锁也允许导出（那是最容易被当成"正式结论"带走的一份数，最该留痕），文件名
+ * 会带 `-live` 后缀 —— 所以导出的文件本身就能看出它是实时数还是快照数。
+ */
+export const performanceExportUrl = (p: PerformanceQuery = {}) =>
+  `/api/v1${base}/performance/export${qs({ period: p.period, scope: p.scope, dims: p.dims })}`;
+
+// --- 周期报表（FR-705） -----------------------------------------------------
+
+/** 四类报表名。ad_hoc 只出现在跑批上 —— 它不是排期（没有 cron、没有"下一次"）。 */
+export type ReportType = 'daily' | 'weekly' | 'monthly' | 'ad_hoc';
+
+export type ReportSchedule = {
+  id: number;
+  name: string;
+  kind: ReportType;
+  cron_spec: string;
+  timezone: string;
+  scope_key: string;
+  channel_ids: number[];
+  enabled: boolean;
+  next_fire_at: string | null;
+  last_fire_at: string | null;
+  last_report_id: string;
+  created_by: number;
+  created_at: string;
+};
+
+/** delivery_state 是四态闭集：skipped（排期没配渠道，不是失败）/ sent / partial / failed。 */
+export type ReportDeliveryState = 'skipped' | 'sent' | 'partial' | 'failed' | '';
+
+export type ReportRun = {
+  id: number;
+  report_type: ReportType;
+  period_key: string;
+  period_from: string;
+  period_to: string;
+  scope_key: string;
+  schedule_id?: number;
+  report_id: string;
+  /** pending / generating / ready / failed。 */
+  status: string;
+  error_msg: string;
+  delivery_state: ReportDeliveryState;
+  delivery_json: string;
+  /** 手动重发次数，上限 3（第 4 次会被 409 挡掉）。 */
+  redeliver_count: number;
+  generated_at?: string | null;
+  perf_locked: boolean;
+  avail_clipped: boolean;
+  created_by: number;
+  created_at: string;
+  /** existing=true 承诺"什么都没发生"（同一窗口已经跑过）。 */
+  existing?: boolean;
+  /** retried=true = failed 之后的重跑（仍写在同一行上）。 */
+  retried?: boolean;
+};
+
+export type RedeliverResult = {
+  run_id: number;
+  attempt: number;
+  delivery_state: ReportDeliveryState;
+  delivery_json: string;
+  outcomes: { channel_id: number; channel_type?: string; status: string; sent_at: string; error?: string }[];
+};
+
+export const listReportSchedules = () =>
+  request<Page<ReportSchedule>>('GET', `${base}/reports/schedules`);
+
+export const createReportSchedule = (body: {
+  kind: Exclude<ReportType, 'ad_hoc'>;
+  name?: string;
+  cron_spec?: string;
+  timezone?: string;
+  scope?: string;
+  channel_ids?: number[];
+}) => request<ReportSchedule>('POST', `${base}/reports/schedules`, body);
+
+/**
+ * updateReportSchedule 只发改动过的字段。
+ *
+ * 空 PATCH 会被后端 400 拒绝（"我点了保存但什么都没变"是最常见的客户端 bug），
+ * 所以调用方必须先攒出 diff —— 全量发送既改不到别的字段，也会把"只想停用"误
+ * 写成"顺手清了时区"。
+ */
+export const updateReportSchedule = (
+  id: number,
+  body: { enabled?: boolean; channel_ids?: number[]; timezone?: string; name?: string },
+) => request<ReportSchedule>('PATCH', `${base}/reports/schedules/${id}`, body);
+
+/** runReportScheduleNow 立刻跑"当期"（窗口由平台的 PeriodFor 算，不接受 from/to）。 */
+export const runReportScheduleNow = (id: number) =>
+  request<ReportRun>('POST', `${base}/reports/schedules/${id}/run-now`, {});
+
+/**
+ * triggerReportRun 是 ad_hoc 触发。
+ *
+ * 返回 200 而不是 201：幂等接口的两种结果（新建 / 命中既有）用同一个状态码加一个
+ * `existing` 布尔位 —— 同窗口第二次触发**一次都不调生成**，`reports` 表不会多出
+ * 第二行。type 只接受 'ad_hoc'（其它周期请用排期的 run-now）。
+ */
+export const triggerReportRun = (body: { type?: 'ad_hoc'; from: string; to: string; scope?: string }) =>
+  request<ReportRun>('POST', `${base}/reports/runs`, body);
+
+export const listReportRuns = (p: { type?: string; period?: string; status?: string; page?: number; page_size?: number } = {}) =>
+  request<Page<ReportRun>>('GET', `${base}/reports/runs${qs(p)}`);
+
+export const getReportRun = (id: number) => request<ReportRun>('GET', `${base}/reports/runs/${id}`);
+
+/**
+ * redeliverReportRun 重发（手动、上限 3 次）。
+ *
+ * **不重新生成内容**：重发 ≠ 重算。快照语义下重算会改数，而这条 run 已经是"发出去
+ * 过"的事实。ad_hoc 跑批没有排期也就没有渠道 → 400 mechops.report_no_channels。
+ */
+export const redeliverReportRun = (id: number) =>
+  request<RedeliverResult>('POST', `${base}/reports/runs/${id}/redeliver`, {});
+
+/** REPORT_TYPE_LABELS 是四类报表的中英文名（与后端 reportKindLabel 同口径）。 */
+export const REPORT_TYPE_LABELS: Record<string, [string, string]> = {
+  daily: ['日报', 'Daily'],
+  weekly: ['周报', 'Weekly'],
+  monthly: ['月报', 'Monthly'],
+  ad_hoc: ['专项', 'Ad hoc'],
+};
+
+/** REPORT_STATUS_LABELS 是跑批状态的中英文名。 */
+export const REPORT_STATUS_LABELS: Record<string, [string, string]> = {
+  pending: ['待生成', 'Pending'],
+  generating: ['生成中', 'Generating'],
+  ready: ['已生成', 'Ready'],
+  failed: ['失败', 'Failed'],
+};
+
+/** REPORT_DELIVERY_LABELS 是投递四态的中英文名（skipped 不是失败）。 */
+export const REPORT_DELIVERY_LABELS: Record<string, [string, string]> = {
+  '': ['未投递', 'Not delivered'],
+  skipped: ['未配置渠道', 'No channels'],
+  sent: ['已送达', 'Delivered'],
+  partial: ['部分送达', 'Partly delivered'],
+  failed: ['投递失败', 'Delivery failed'],
+};
