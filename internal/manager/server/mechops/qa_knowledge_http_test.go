@@ -258,10 +258,10 @@ type qaSearchBody struct {
 //
 // 拿到 citations[].url 之后**真的按那个 code 调一次详情端点**，并比对：
 //
-//	- 详情 200 且 entry_code 与引用一致；
-//	- anchor 出现在详情的 anchors 里（前端才定位得到段落）；
-//	- 引用的 snippet 是该段正文的前缀（引用与原文同源，不是拼出来的字符串）；
-//	- answer.sections 与 citations 一一对应。
+//   - 详情 200 且 entry_code 与引用一致；
+//   - anchor 出现在详情的 anchors 里（前端才定位得到段落）；
+//   - 引用的 snippet 是该段正文的前缀（引用与原文同源，不是拼出来的字符串）；
+//   - answer.sections 与 citations 一一对应。
 func TestQACitationURLResolvesThroughDetailEndpoint(t *testing.T) {
 	stack := qaNewKnowStack(t, biz.RoleAdmin, true, nil)
 	code := qaCreateApproved(t, stack)
@@ -810,8 +810,8 @@ func TestQACandidateSelfReviewIsJudgedBySubmittedByOverHTTP(t *testing.T) {
 		order := &mechops.WorkOrder{
 			ID: id, OrderNo: no, Dom: "dom:G3", Title: "栏杆机不落杆",
 			Status: mechops.OrderResolved, LevelCode: mechops.LevelP2,
-			ReviewedAt: &reviewed,
-			ReviewJSON: fmt.Sprintf(`{"knowledge_candidates":[{"title":"栏杆机不落杆处置","body":"车过不过杆","tags":["栏杆机"],"submitted_by":%d}]}`, submittedBy),
+			ReviewedAt:      &reviewed,
+			ReviewJSON:      fmt.Sprintf(`{"knowledge_candidates":[{"title":"栏杆机不落杆处置","body":"车过不过杆","tags":["栏杆机"],"submitted_by":%d}]}`, submittedBy),
 			ResourceIDsJSON: "[]", ImpactScopeJSON: "{}", AttachmentsJSON: "[]", PropsJSON: "{}",
 		}
 		if err := stack.db.Create(order).Error; err != nil {
@@ -1011,7 +1011,7 @@ func TestQAStateMachine409CodesOverHTTP(t *testing.T) {
 
 	// 归档之后归档 ⇒ 409 knowledge_not_published。
 	if rec = stack.do(t, "POST", "/v1/mechops/knowledge/entries/"+code+"/archive",
-		`{"reason":"第二次归档一次看看"}`, ); rec.Code != http.StatusOK {
+		`{"reason":"第二次归档一次看看"}`); rec.Code != http.StatusOK {
 		t.Fatalf("首次归档 = %d，want 200 —— %s", rec.Code, rec.Body.String())
 	}
 	rec = stack.do(t, "POST", "/v1/mechops/knowledge/entries/"+code+"/archive",
@@ -1048,14 +1048,15 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	keys := RouteKeys()
 	mechopsperm.SetRouteKeys(keys)
 
-	if len(mechopsperm.PendingEndpoints) != 2 {
-		t.Fatalf("PendingEndpoints = %d 条，want 2（symptoms:write / performance:list）",
+	// T-49/T-50 又把 performance:list 销掉：欠账 2 → 1、RouteKeys 43 → 44。
+	if len(mechopsperm.PendingEndpoints) != 1 {
+		t.Fatalf("PendingEndpoints = %d 条，want 1（只剩 symptoms:write）",
 			len(mechopsperm.PendingEndpoints))
 	}
-	if mechopsperm.PendingEndpointsMax != 2 {
-		t.Fatalf("PendingEndpointsMax = %d, want 2", mechopsperm.PendingEndpointsMax)
+	if mechopsperm.PendingEndpointsMax != 1 {
+		t.Fatalf("PendingEndpointsMax = %d, want 1", mechopsperm.PendingEndpointsMax)
 	}
-	for _, want := range []string{"mechops:symptoms:write", "mechops:performance:list"} {
+	for _, want := range []string{"mechops:symptoms:write"} {
 		if _, ok := mechopsperm.PendingEndpoints[want]; !ok {
 			t.Errorf("欠账表里少了 %q", want)
 		}
@@ -1063,8 +1064,8 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	if _, ok := mechopsperm.PendingEndpoints["mechops:knowledge:list"]; ok {
 		t.Error("knowledge:list 还在欠账表里 —— 12 条路由已经落地了（TestPendingEndpointsAreHonest 会红）")
 	}
-	if got := len(mechopsperm.RouteKeySet()); got != 43 {
-		t.Fatalf("RouteKeys 覆盖 %d 个键，want 43（45 − 2）", got)
+	if got := len(mechopsperm.RouteKeySet()); got != 44 {
+		t.Fatalf("RouteKeys 覆盖 %d 个键，want 44（45 − 1）", got)
 	}
 	if got := mechopsperm.KeyCount; got != 45 {
 		t.Fatalf("键面 = %d，want 45（D-1 锁定）", got)
@@ -1077,8 +1078,8 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	}
 
 	// 表数 37 + 新表在清单里。
-	if n := store.TableCount(); n != 37 {
-		t.Fatalf("mechopsTableCount = %d, want 37（T-44 知识条目是第 37 张表）", n)
+	if n := store.TableCount(); n != 39 {
+		t.Fatalf("mechopsTableCount = %d, want 39（T-49 绩效快照第 38 张、T-50 跑批第 39 张）", n)
 	}
 
 	// 菜单 20 条（19 条侧栏 + h5），且每条 ObjAct 都被某个路由用着。

@@ -175,13 +175,16 @@ func KeySet() map[string]struct{} {
 // removed in the same commit that added the guards, which is exactly what
 // TestPendingEndpointsAreHonest exists to force ("已挂路由但仍在欠账表里").
 //
-// 剩下的两条不是遗漏：
+// NOTE (as of T-49/T-50): `mechops:performance:list` is **settled** — 13
+// performance/report routes landed on it (4 performance + 9 report). The row was
+// removed here in the same commit that added the guards, which is exactly what
+// TestPendingEndpointsAreHonest exists to force.
 //
-//	symptoms:write    T-26 后续（POST /symptoms/{id}/ack 还没做）
-//	performance:list  T-49（绩效线本身未开工）
+// 剩下的一条不是遗漏：
+//
+//	symptoms:write  T-26 后续（POST /symptoms/{id}/ack 还没做）
 var PendingEndpoints = map[string]string{
-	"mechops:symptoms:write":   "T-26 后续（POST /symptoms/{id}/ack）",
-	"mechops:performance:list": "T-49",
+	"mechops:symptoms:write": "T-26 后续（POST /symptoms/{id}/ack）",
 }
 
 // PendingEndpointsMax is the maximum allowed debt (D-2). It is not "roughly
@@ -191,10 +194,10 @@ var PendingEndpoints = map[string]string{
 // forgot to record it, and neither should pass silently.
 //
 // 5 → 4 at T-52 (settings:write settled), 4 → 2 at T-44/T-45 (the two
-// knowledge keys settled). The number is the *cap*, not "how many are left":
-// it must keep equalling len(PendingEndpoints) or the gate becomes a rubber
-// stamp.
-const PendingEndpointsMax = 2
+// knowledge keys settled), 2 → 1 at T-49/T-50 (performance:list settled).
+// The number is the *cap*, not "how many are left": it must keep equalling
+// len(PendingEndpoints) or the gate becomes a rubber stamp.
+const PendingEndpointsMax = 1
 
 // ---------------------------------------------------------------------------
 // Route keys (the gate's input)

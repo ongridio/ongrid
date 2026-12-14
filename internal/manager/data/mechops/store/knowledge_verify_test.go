@@ -60,8 +60,9 @@ func TestKnowledgeTableRegistered(t *testing.T) {
 	if n := len(allModels()); n != mechopsTableCount {
 		t.Fatalf("allModels() = %d 项, want %d（migrate.go 的 mechopsTableCount）", n, mechopsTableCount)
 	}
-	if mechopsTableCount != 37 {
-		t.Fatalf("mechopsTableCount = %d, want 37（T-44 知识条目是第 37 张表）", mechopsTableCount)
+	// T-49 的绩效快照（第 38 张）与 T-50 的跑批行（第 39 张）之后是 39。
+	if mechopsTableCount != 39 {
+		t.Fatalf("mechopsTableCount = %d, want 39（T-44 是第 37、T-49 第 38、T-50 第 39）", mechopsTableCount)
 	}
 	found := false
 	for _, m := range allModels() {

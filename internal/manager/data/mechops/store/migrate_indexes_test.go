@@ -63,6 +63,15 @@ var documentedIndexes = []indexSpec{
 	// 也**不给 closed_at 加索引**：它只在关单那一刻写一次，之后的查询全部走
 	// review_due_at；两个等价索引会让优化器选错。
 	{"mechops_work_orders", "idx_order_review", []string{"review_due_at"}},
+	// T-49 绩效同期群（`WHERE created_at >= ? AND created_at < ?`）。
+	//
+	// 单列：它是纯范围谓词，也是这条查询的唯一过滤列（软删 delete_marker 的
+	// 选择性太低，当不了前缀）。没有它，每次读绩效 / 锁绩效 / 生成月报都是
+	// mechops_work_orders 的全表扫 —— 而那张表是万级、且是本域最宽的一张表。
+	//
+	// 这是本期**唯一一处对既有表的 schema 变更**（其余是两张新表），且是纯增量
+	// 索引（两种方言都是 CREATE INDEX，无数据改写）。
+	{"mechops_work_orders", "idx_order_created", []string{"created_at"}},
 	// T-55 备件域（§4.2 / §4.4.1）。
 	//
 	// uk_forecast 的四列顺序是全项目最关键的一条断言：业务键

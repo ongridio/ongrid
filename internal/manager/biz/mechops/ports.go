@@ -3483,3 +3483,812 @@ type KnowledgeCitation struct {
 	// 仍然返回线索，但每条都标 weak）。
 	Weak bool `json:"weak"`
 }
+
+// ---------------------------------------------------------------------------
+// T-49：绩效五维评价的端口与读模型（FR-704）
+// ---------------------------------------------------------------------------
+
+// PerformanceRepo 是绩效的唯一存储端口。
+//
+// ⚠️ **它没有 Update、没有 Delete** —— 这不是漏了，是「锁定后不可改」的兑现
+// 方式：快照一旦写入就没有改写路径（表里也没有 delete_marker）。谁想在端口上
+// 加 UpdateSnapshot，先读 model/mechops/performance.go 那三条结构性决定。
+//
+// nil = 装配缺陷（→ 501 mechops.not_wired），**不是"这个周期没有数据"**
+// （空视图会让人以为考核期是空的，而真相是端口没接上）。
+type PerformanceRepo interface {
+	// ListCohortOrders 取窗口内的**整批工单**（一次查询，连三个 LEFT JOIN）。
+	//
+	// 为什么是"取回行"而不是 5 条 GROUP BY：
+	//  ① SLA 判定要读 props_json（跨方言铁律禁止在 SQL 里解析 JSON）与
+	//     `TIMESTAMPDIFF` / `julianday` 两套写法 —— 下推等于两处各写一遍判定；
+	//  ② 5 条查询是 5 个快照，期间有人改一张单，"中心维总量"与"班组维总量"
+	//     就会不等 —— 而那正是我们要防的现象。
+	// 取回一份切片后五个维度是**同一份切片的五次分组**（GroupByDims），
+	// 「五个维度总量逐列相等」因此在结构上不可能不成立。
+	ListCohortOrders(ctx context.Context, q PerfCohortQuery) ([]PerfOrderRow, error)
+
+	// CohortTotal 是"另一条算法路径"的独立总量（不带 GROUP BY 的 COUNT/SUM）。
+	//
+	// 存在的唯一理由是**对账**：A 路径（GroupByDims 的 Go 分组求和）与 B 路径
+	// （这一条 SQL）算法不同，相等才有信息量 —— 它证明"SQL 的 WHERE 与 Go 的
+	// 分组没有漏行"。如果总量也从 A 的桶求和来，对账就是同义反复。
+	//
+	// 只能算 SQL 可表达的列（received / cancelled / resolved / labeled /
+	// rework_yes）：sla_* 与 repair_minutes_sum 需要 props_json 与跨方言时间差，
+	// 下推违反 §4.1；它们由"五维逐列相等"那条更强的断言覆盖。
+	CohortTotal(ctx context.Context, q PerfCohortQuery) (PerfCohortTotal, error)
+
+	// AggregateAvailabilityByDim 返回可用率样本的分组计数。
+	//
+	// **一条 SQL 按五个列分组**（不是 5 条 GROUP BY）：五条查询是五个快照，
+	// 期间写入一条样本就会让两个维度的总量不等，于是不变量会随机报 500。
+	// 一条 cube 查询 + Go 侧按维度累加 → 五个维度的总量结构上必然相等。
+	//
+	// 分母谓词与 `Availability`（store/status.go）**共用同一个常量**
+	// `availBaseWhere` —— 不新写一套谓词（两套写法必然漂）。
+	AggregateAvailabilityByDim(ctx context.Context, q PerfAvailQuery) ([]PerfAvailRow, error)
+
+	// InsertSnapshot 把一个 `(period, scope)` 的全部桶行**在一个事务里**写入。
+	//
+	// 撞 `uk_perf_snapshot` → errs.ErrConflict（调用方据此转 409 并回读既有锁
+	// 信息）。**先查后写挡不住并发**：两个 lock 请求都查到 0 行，然后都 INSERT。
+	InsertSnapshot(ctx context.Context, rows []mechops.PerformanceSnapshot) error
+
+	// GetSnapshot 读一个 `(period, scope)` 的快照行；**0 行 = 未锁**（(nil,nil)，
+	// 不是 not-found）。
+	GetSnapshot(ctx context.Context, periodKey, scopeKey string) ([]mechops.PerformanceSnapshot, error)
+
+	// ListLockedPeriods 列已锁的 `(period, scope)`。scopeKeys 为 nil = 不限
+	// （超管）；空切片不等于不限（fail-closed 见 domFilter）。
+	ListLockedPeriods(ctx context.Context, scopeKeys []string, p Page) ([]PerfLockRow, int64, error)
+
+	// CountDrift 数"窗口内 updated_at > asOf 的工单"。
+	//
+	// 这是「不可改」与「事实还在变」并存的那一半：D-2 的裁决是**锁后补录落已锁
+	// 窗口的单算下一期**（不重开锁、不重算），但必须看得见 —— 否则"月报说 92%"
+	// 与"工单列表里多出 3 张单"之间没有任何解释。
+	CountDrift(ctx context.Context, q PerfDriftQuery) (int64, error)
+
+	// GroupClosedOrderCosts 按一个口径（FA / 中心 / 供应商）返回**已关单的成本
+	// 聚合原料**（T-50 单均成本三张表）。
+	//
+	// 它落在**报表读端口**上而不是 OrderRepo 上：这是一个报表读模型（与
+	// PerfOrderRow 同类），而 OrderRepo 是工单的写入面 —— 往那边加方法会让每个
+	// 实现 OrderRepo 的测试替身都要改（本域有 5 个）。
+	//
+	// 返回 `CostSummaryAggRow` 而不是新造一个结构：那 17 个字段必须与
+	// `OrderRepo.CostSummary` 的**逐字相同**，否则两张报表的单均成本会差几分钱。
+	// `LevelCode` 在这里承载的是分组键（由调用方按 GroupBy 解释）。
+	GroupClosedOrderCosts(ctx context.Context, q PerfCostQuery) ([]CostSummaryAggRow, error)
+}
+
+// 成本分析的分组口径闭集（FR-705 原文「成本分析按 FA/中心/供应商」）。
+const (
+	// CostGroupByFA 按功能体（`mechops_work_orders.fa_id`）。NULL 进「未关联功能体」。
+	CostGroupByFA = "fa"
+	// CostGroupByDom 按中心（`dom`）。空进「未归中心」。
+	CostGroupByDom = "dom"
+	// CostGroupByVendor 按供应商（`mechops_resources.vendor`）。空进「未登记供应商」。
+	CostGroupByVendor = "vendor"
+)
+
+// CostGroupBys 返回三个分组口径的副本（顺序即报表里的三张表顺序）。
+func CostGroupBys() []string { return []string{CostGroupByFA, CostGroupByDom, CostGroupByVendor} }
+
+// IsCostGroupBy 报告 raw 是否属于三个口径之一（拼错的 400，不静默当 fa）。
+func IsCostGroupBy(raw string) bool {
+	return raw == CostGroupByFA || raw == CostGroupByDom || raw == CostGroupByVendor
+}
+
+// PerfCostQuery 是成本分组聚合的入参。
+//
+// 窗口在 `closed_at` 上（半开 [From, To)），与 T-30 的 `/orders/cost-summary`
+// **同一切窗维度** —— 分母必须同源，否则"两个页面的单均成本相等"这条验收
+// 在结构上不成立。
+type PerfCostQuery struct {
+	From    time.Time
+	To      time.Time
+	GroupBy string
+	// Domains 为 nil 表示不限；空切片 ≠ 不限（fail-closed 见 domFilter）。
+	Domains []string
+}
+
+// PerfCohortQuery 是同期群（cohort）的窗口与范围。
+//
+// **所有六指标共用同一批工单** = 窗口内 `created_at ∈ [From, To)` 的单。
+// 不是"接报按 created、修复按 resolved"两套窗口 —— 那样会出现"上月创建的单
+// 本月修复"，修复数能超过接报数，而"总量"必须是唯一的（否则「之和 = 总量」
+// 没有意义）。代价是右删失，用 `as_of` + `resolved < received` 的差额显性化。
+type PerfCohortQuery struct {
+	From time.Time
+	To   time.Time
+	// Domains 为 nil 表示不限；**空切片不等于不限**：fail-closed 由 biz 层用
+	// 固定谓词表达（与 CostSummaryQuery 同口径）。
+	Domains []string
+}
+
+// PerfOrderRow 是一张工单 + 三个 LEFT JOIN 的读模型（工单侧唯一的一条查询）。
+//
+// 三个 LEFT JOIN 的结果全部用**零值**表达"没连上"（`COALESCE(...,”)` /
+// `COALESCE(...,0)`），因为拿 NULL 进 Go 的 string 字段会在某些驱动上报错，
+// 而"空串进哨兵桶"是 biz 纯函数的职责（BucketKey）。
+//
+// `LabelID == 0` 是"这条 incident 没有标注行"的标记（自增主键从 1 开始，0 不
+// 可能是真实 id）；`incident_id IS NULL` 的单（现场报修 / 台账整改）永远没有
+// 标注行 —— 所以返修率的分母必然小于总单数。
+type PerfOrderRow struct {
+	ID           uint64
+	OrderNo      string
+	Dom          string
+	AssigneeTeam string
+	Status       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	ResolvedAt   *time.Time
+	ClosedAt     *time.Time
+	IncidentID   *uint64
+	FaID         *uint64
+
+	// ---- 派生的输入（T-30 的两套快照）----
+	FaultStartedAt       *time.Time
+	PropsJSON            string
+	SLAMinutes           *int
+	SLADueAt             *time.Time
+	SLAEscalatedAt       *time.Time
+	LaborMinutes         *int
+	LaborRateCent        *int64
+	PartsCostCent        *int64
+	ContractorCostCent   *int64
+	DowntimeMinutes      *int
+	DowntimeLossRateCent *int64
+
+	// ---- LEFT JOIN mechops_resources（缺行时全为空串 → 哨兵桶）----
+	Vendor            string
+	Manufacturer      string
+	MaintenanceVendor string
+	OwnerTeam         string
+	RDom              string
+
+	// ---- LEFT JOIN mechops_alert_labels ----
+	Rework  string
+	LabelID uint64
+}
+
+// PerfCohortTotal 是 B 路径（独立 SQL）算出来的总量。
+//
+// 只含 SQL 可表达的列，理由见 PerformanceRepo.CohortTotal。字段全是整数。
+type PerfCohortTotal struct {
+	Received  int
+	Cancelled int
+	Resolved  int
+	Labeled   int
+	ReworkYes int
+}
+
+// PerfAvailQuery 是可用率侧聚合的窗口与范围。
+type PerfAvailQuery struct {
+	From    time.Time
+	To      time.Time
+	Domains []string
+}
+
+// PerfAvailRow 是可用率侧的一个 (维度, 桶) 计数。
+//
+// 不复用 `mechops.AvailabilityPoint`：它的 `AvailabilityPct` 是 float64 且
+// **不可加**（model/mechops/status.go）。比率只能由分子分母现算，而"把一堆
+// 四舍五入过的百分比加权平均"会引入取整残留 —— 那正是我们全链路禁 float 的
+// 理由。这里只出分子分母两个整数。
+type PerfAvailRow struct {
+	Dim      string
+	Bucket   string
+	UpCnt    int64
+	TotalCnt int64
+}
+
+// PerfDriftQuery 是 drift 计数的入参。
+type PerfDriftQuery struct {
+	From    time.Time
+	To      time.Time
+	Domains []string
+	// AsOf 是快照的数据口径时刻：数 `updated_at > AsOf` 的工单。
+	AsOf time.Time
+}
+
+// PerfLockRow 是"已锁周期"列表的一行（一个 `(period, scope)` 一行）。
+type PerfLockRow struct {
+	PeriodKey  string     `json:"period_key"`
+	PeriodFrom time.Time  `json:"period_from"`
+	PeriodTo   time.Time  `json:"period_to"`
+	ScopeKey   string     `json:"scope_key"`
+	LockedAt   *time.Time `json:"locked_at"`
+	LockedBy   uint64     `json:"locked_by"`
+	AsOf       *time.Time `json:"as_of"`
+	// Buckets 是这个锁写下的快照行数（5 维 × 桶数）。
+	Buckets int `json:"buckets"`
+}
+
+// PerfAdditive 是 **14 个可加基数** 的固定集合（全部整数，零 float）。
+//
+// 「五维之和 = 总量」**只在这个结构上成立**：比率不参与求和（总量比率是
+// `Σnum / Σden`（加权），不是 `Σrate`）。所以响应里同时给 num / den / rate_bp，
+// 而**绝不返回"五维比率之和"这种字段**（那不是不变量，是错的数学）。
+//
+// 计数器用 int、金额用 int64 分、时长用 int64 分钟 —— 与 order_cost.go 的
+// 口径 1/2 逐字一致。
+type PerfAdditive struct {
+	Received         int   `json:"received"`
+	Cancelled        int   `json:"cancelled"`
+	Resolved         int   `json:"resolved"`
+	SLAJudgeable     int   `json:"sla_judgeable"`
+	SLAMet           int   `json:"sla_met"`
+	Labeled          int   `json:"labeled"`
+	ReworkYes        int   `json:"rework_yes"`
+	RepairMinutesSum int64 `json:"repair_minutes_sum"`
+	AvailUpCnt       int64 `json:"avail_up_cnt"`
+	AvailTotalCnt    int64 `json:"avail_total_cnt"`
+	CostCompleteN    int   `json:"cost_complete_n"`
+	CostCompleteCent int64 `json:"cost_complete_cent"`
+	CostClosedN      int   `json:"cost_closed_n"`
+	CostKnownCent    int64 `json:"cost_known_cent"`
+}
+
+// PerfAdditiveFields 是 14 个可加列的名字（顺序即 CSV 列序 / 断言顺序）。
+var PerfAdditiveFields = []string{
+	"received", "cancelled", "resolved", "sla_judgeable", "sla_met", "labeled",
+	"rework_yes", "repair_minutes_sum", "avail_up_cnt", "avail_total_cnt",
+	"cost_complete_n", "cost_complete_cent", "cost_closed_n", "cost_known_cent",
+}
+
+// Field 按名字取一列的值（未知列名返回 0, false —— 调用方必须当闭集违例）。
+//
+// 为什么需要"按名字取值"：不变量断言的报错要能说出"是哪一列对不上"，
+// 而 `foreach field in additive_fields` 这种写法必然要按名字索引。
+func (a PerfAdditive) Field(name string) (int64, bool) {
+	switch name {
+	case "received":
+		return int64(a.Received), true
+	case "cancelled":
+		return int64(a.Cancelled), true
+	case "resolved":
+		return int64(a.Resolved), true
+	case "sla_judgeable":
+		return int64(a.SLAJudgeable), true
+	case "sla_met":
+		return int64(a.SLAMet), true
+	case "labeled":
+		return int64(a.Labeled), true
+	case "rework_yes":
+		return int64(a.ReworkYes), true
+	case "repair_minutes_sum":
+		return a.RepairMinutesSum, true
+	case "avail_up_cnt":
+		return a.AvailUpCnt, true
+	case "avail_total_cnt":
+		return a.AvailTotalCnt, true
+	case "cost_complete_n":
+		return int64(a.CostCompleteN), true
+	case "cost_complete_cent":
+		return a.CostCompleteCent, true
+	case "cost_closed_n":
+		return int64(a.CostClosedN), true
+	case "cost_known_cent":
+		return a.CostKnownCent, true
+	default:
+		return 0, false
+	}
+}
+
+// Add 把 other 累加进自己（逐列整数加法 —— 结合律在 Go 与 SQL 两侧一致，
+// 所以"数据库算一遍、Go 再算一遍"的对账是有意义的）。
+func (a *PerfAdditive) Add(other PerfAdditive) {
+	a.Received += other.Received
+	a.Cancelled += other.Cancelled
+	a.Resolved += other.Resolved
+	a.SLAJudgeable += other.SLAJudgeable
+	a.SLAMet += other.SLAMet
+	a.Labeled += other.Labeled
+	a.ReworkYes += other.ReworkYes
+	a.RepairMinutesSum += other.RepairMinutesSum
+	a.AvailUpCnt += other.AvailUpCnt
+	a.AvailTotalCnt += other.AvailTotalCnt
+	a.CostCompleteN += other.CostCompleteN
+	a.CostCompleteCent += other.CostCompleteCent
+	a.CostClosedN += other.CostClosedN
+	a.CostKnownCent += other.CostKnownCent
+}
+
+// PerfRate 是一个比率的三件套（分子 / 分母 / 万分比）。
+//
+// `rate_bp` 是 `*int`：**分母为 0 → null 而不是 0**。0 会被读成"0%"，而真相
+// 是"没有样本"（同 costAverage 的 nil）。任何人可用响应里的 num/den 复算
+// rate_bp（`(num*10000 + den/2) / den`）。
+type PerfRate struct {
+	Num    int64 `json:"num"`
+	Den    int64 `json:"den"`
+	RateBp *int  `json:"rate_bp"`
+}
+
+// PerfHandle 是 ⑤ 平均处置时长：`num` 是分钟之和、`den` 是已处置单数。
+//
+// `minutes` 与 `rate_bp` 一样在 0 分母时为 null。**不做花式取整**：整数除法
+// 向下取整，Go 与 SQL 两侧行为一致。
+type PerfHandle struct {
+	Num     int64  `json:"num"`
+	Den     int64  `json:"den"`
+	Minutes *int64 `json:"minutes"`
+}
+
+// PerfAvail 是 ⑥ 可用率（分子/分母/万分比 + 是否被保留期截断）。
+type PerfAvail struct {
+	Num     int64 `json:"num"`
+	Den     int64 `json:"den"`
+	RateBp  *int  `json:"rate_bp"`
+	Clipped bool  `json:"clipped"`
+}
+
+// PerfMetrics 是六指标的响应形状（PRD FR-704 原文那六个）。
+type PerfMetrics struct {
+	Received     int64      `json:"received"`
+	Timeliness   PerfRate   `json:"timeliness"`
+	Repair       PerfRate   `json:"repair"`
+	Rework       PerfRate   `json:"rework"`
+	Handle       PerfHandle `json:"handle"`
+	Availability PerfAvail  `json:"availability"`
+}
+
+// PerfBucket 是一个桶的冻结基数 + 派生指标。
+type PerfBucket struct {
+	Bucket   string       `json:"bucket"`
+	Label    string       `json:"label"`
+	Additive PerfAdditive `json:"additive"`
+	Metrics  PerfMetrics  `json:"metrics"`
+}
+
+// PerfTotal 是一个维度的合计 —— **它就是该维度五个桶之和，不单独落库、
+// 不单独计算**（所以「之和 = 总量」在数据层是恒等式）。
+type PerfTotal struct {
+	Additive PerfAdditive `json:"additive"`
+	Metrics  PerfMetrics  `json:"metrics"`
+}
+
+// PerfDimension 是一个维度的完整切片（桶 + 合计）。
+type PerfDimension struct {
+	Dim     string       `json:"dim"`
+	Label   string       `json:"label"`
+	Buckets []PerfBucket `json:"buckets"`
+	Total   PerfTotal    `json:"total"`
+}
+
+// PerfCohort 是同期群的三件套（接报 / 取消 / 有效）。
+//
+// `effective = received - cancelled` 是"有效总量"：`received` 含取消单
+// （"接报过"是事实），但**所有比率的分母剔除取消单**。
+type PerfCohort struct {
+	Received  int64 `json:"received"`
+	Cancelled int64 `json:"cancelled"`
+	Effective int64 `json:"effective"`
+}
+
+// PerfDrift 是"锁后窗口内又被改动的工单"。
+//
+// `Since` 为 nil = 还没锁（没有口径时刻可对），此时 `Orders = 0, Stale = false`。
+type PerfDrift struct {
+	Since  *time.Time `json:"since"`
+	Orders int64      `json:"orders"`
+	Stale  bool       `json:"stale"`
+}
+
+// PerformanceView 是 GET /v1/mechops/performance 的响应体。
+//
+// **不返回"总量"的单独副本**（总量 = 五个桶之和）；`Metrics` 这一层是六指标
+// 的读面，它的数取自"五个维度逐列相等"之后的公共总量 —— 只有五维真的相等，
+// 它才有定义。
+type PerformanceView struct {
+	PeriodKey  string    `json:"period_key"`
+	PeriodFrom time.Time `json:"period_from"`
+	PeriodTo   time.Time `json:"period_to"`
+	ScopeKey   string    `json:"scope_key"`
+
+	// Source 是 `snapshot`（已锁 → 读快照）或 `live`（未锁 → 实时聚合）。
+	// 绩效页与报表**同源**（都走 AssemblePerformance），否则"报表说 92%、
+	// 绩效页说 91%"就会成为可能。
+	Source   string     `json:"source"`
+	Locked   bool       `json:"locked"`
+	LockedAt *time.Time `json:"locked_at"`
+	LockedBy *uint64    `json:"locked_by"`
+	AsOf     time.Time  `json:"as_of"`
+
+	Cohort     PerfCohort      `json:"cohort"`
+	Metrics    PerfMetrics     `json:"metrics"`
+	Dimensions []PerfDimension `json:"dimensions"`
+
+	// LabeledRatio 是"有标注的单 / 有效单"（返修率的分母覆盖率）。
+	//
+	// 必须一起返回：没有告警的单永远没有标注行 → 返修率分母必然小于总单数，
+	// 且遗漏**集中在"无告警的现场报修"**。所以"返修率变好"可能是"现场报修
+	// 变多"，读者要能看出分母覆盖率（登记 R-3）。
+	LabeledRatio PerfRate `json:"labeled_ratio"`
+
+	Drift               PerfDrift `json:"drift"`
+	AvailabilityClipped bool      `json:"availability_clipped"`
+}
+
+// PerformanceQuery 是 GET /performance 与 /performance/export 的入参。
+type PerformanceQuery struct {
+	// Period 是日历格子：`2026-11`（月）/ `2026-W46`（周）/ `2026-11-10`（日）。
+	Period string
+	// Scope 是 `all`（缺省）或 `dom:G3`。
+	Scope string
+	// Dims 为空 = 五维全给；非空时每一项必须在五维闭集内（拼错的 400）。
+	Dims []string
+}
+
+// PerformanceLocksQuery 是 GET /performance/locks 的入参。
+type PerformanceLocksQuery struct {
+	Page Page
+}
+
+// LockPerformanceInput 是 POST /performance/locks 的入参。
+type LockPerformanceInput struct {
+	Period string
+	Scope  string
+	// Note 是可选备注（进审计 payload，不落快照：快照只存数）。
+	Note string
+}
+
+// LockResult 是 POST /performance/locks 的响应。
+type LockResult struct {
+	PeriodKey string    `json:"period_key"`
+	ScopeKey  string    `json:"scope_key"`
+	Locked    bool      `json:"locked"`
+	LockedAt  time.Time `json:"locked_at"`
+	LockedBy  uint64    `json:"locked_by"`
+	AsOf      time.Time `json:"as_of"`
+	// Buckets 是这次锁写下的快照行数（5 维 × 桶数）。
+	Buckets int `json:"buckets"`
+}
+
+// PerformanceExport 是导出用例的结果（CSV 渲染在 service 层）。
+//
+// `Source` 与 `Rows` 一起给：**未锁也允许导出**（那是最容易被当成"正式结论"
+// 带走的一份数，最该留痕），所以文件里必须能看出它是实时数还是快照数。
+type PerformanceExport struct {
+	PeriodKey string
+	ScopeKey  string
+	Source    string
+	AsOf      time.Time
+	Dims      []string
+	Rows      []PerfExportRow
+}
+
+// PerfExportRow 是导出的一行（维度 × 桶）。
+type PerfExportRow struct {
+	Dim      string
+	Bucket   string
+	Label    string
+	Additive PerfAdditive
+	Metrics  PerfMetrics
+}
+
+// ---------------------------------------------------------------------------
+// T-50：周期报表与成本分析（FR-705）的端口与读模型
+// ---------------------------------------------------------------------------
+
+// ReportRunRepo 是跑批行（第 39 张表）的唯一存储端口。
+//
+// ⚠️ **它没有 Delete** —— 跑批行不提供删除（"重来一次"的出口是手动重发，
+// 而重发不重算）。
+//
+// nil = 装配缺陷（→ 501 mechops.not_wired）。
+type ReportRunRepo interface {
+	// InsertRun 插入一条跑批行。**撞 uk_mrrun_period → errs.ErrConflict** ——
+	// 这条唯一索引是「同周期不产生第二行」的幂等锚点，调用方靠"插入失败再回读"
+	// 判定幂等，**不靠先查后写**（后者有并发窗口）。
+	InsertReportRun(ctx context.Context, run *mechops.ReportRun) error
+	// UpdateRun 回填状态 / 产物 id / 投递结果（唯一有 UPDATE 路径的报表表 ——
+	// 跑批是一次**过程**，状态会前进；快照表相反，它是结论）。
+	UpdateReportRun(ctx context.Context, run *mechops.ReportRun) error
+	// GetRun 点查。找不到 → errs.ErrNotFound。
+	GetReportRun(ctx context.Context, id uint64) (*mechops.ReportRun, error)
+	// ListRuns 分页列表（过滤见 ReportRunQuery）。
+	ListReportRuns(ctx context.Context, q ReportRunQuery) ([]*mechops.ReportRun, int64, error)
+	// LatestRun 按唯一键点查。**没找到返回 (nil, nil)** —— 调用方在
+	// "插入撞唯一"之后回读它来回答"那一条是谁"，把 not-found 当错误会把幂等
+	// 分支变成 500。
+	LatestReportRun(ctx context.Context, reportType, periodKey, scopeKey string) (*mechops.ReportRun, error)
+}
+
+// ReportRunQuery 是跑批列表的过滤集（零值 = 不过滤）。
+type ReportRunQuery struct {
+	ReportType string
+	PeriodKey  string
+	Status     string
+	// ScopeKeys 为 nil = 不限（超管）；空切片 = match nothing（fail-closed）。
+	ScopeKeys []string
+	Page      Page
+}
+
+// PeriodReportPort 是**平台 report 域**在本域的窄缝（唯一允许碰平台排期器的地方）。
+//
+// 三条纪律：
+//
+//  1. **实现只在 cmd/ongrid/mechops_report.go**。`biz/mechops` 至今 0 个跨
+//     biz import（`.go-arch-lint.yml` 允许但项目惯例不允许），本期不破例 ——
+//     沿用 `cmd/ongrid/mechops_knowledge.go` 的先例。
+//  2. **排期复用平台的 `report_schedules`**（C-04 冻结）：本域写的每一行都带
+//     `scope_json.kind="mechops"`，那是**唯一的域标记**。读列表时在 Go 侧过滤
+//     （跨方言铁律：SQL 里不解析 JSON）。
+//  3. **`scope_json` 不能落进平台采集器**：平台的 `FactsCollector` 的 Scope 只有
+//     fleet_tags / edge_ids / severity_min 三个字段，`ParseScope` 对未知键**静默
+//     忽略** —— 于是它会把 mechops 的范围读成零值（= 全域）并生成一份**平台
+//     车队报告**。所以生成端必须按 `scope_json.kind` 分流（`mechopsReportRouter`），
+//     不是"顺手复用平台生成器"。
+//
+// nil = 装配缺陷（→ 501 mechops.not_wired）。
+type PeriodReportPort interface {
+	// CreateSchedule 建一条平台排期行（kind=type、scope_json 写 kind=mechops）。
+	CreateSchedule(ctx context.Context, in ReportScheduleCreate) (ReportScheduleView, error)
+	// UpdateSchedule 启停 / 改渠道 / 改时区。**只允许改本域排期**：不是本域的行
+	// 一律 not-found（不许改到平台排期上 —— 那是跨域写）。
+	UpdateSchedule(ctx context.Context, in ReportSchedulePatch) (ReportScheduleView, error)
+	// GetSchedule 按 id 取一条（同样只认本域行）。
+	GetSchedule(ctx context.Context, id uint64) (ReportScheduleView, error)
+	// ListSchedules 列本域的全部排期。
+	//
+	// **adapter 不做范围过滤**：哪些中心可见是 biz 的行级逻辑（sc.Domains），
+	// 放在适配器里会让同一份规则出现两个实现。
+	ListSchedules(ctx context.Context) ([]ReportScheduleView, error)
+	// SchedulePeriod 算一个排期"当期"的窗口。
+	//
+	// 为什么要过端口：窗口必须由**平台那个 `PeriodFor`** 算（daily/weekly/
+	// monthly 的边界定义只有一处），本域再写一遍就是第二份口径 —— 于是"排期
+	// 说这是上周、报表说这是前 7 天"迟早发生。
+	SchedulePeriod(ctx context.Context, scheduleID uint64, fireAt time.Time) (ReportPeriod, error)
+	// TriggerNow 让平台为 (窗口, scope) 建一份 `reports` 行并异步生成。
+	TriggerNow(ctx context.Context, in ReportTrigger) (ReportTriggerResult, error)
+	// GetReport 读平台产物（标题 / 状态 / 内容）。
+	GetReport(ctx context.Context, reportID string) (ReportArtifact, error)
+	// Redeliver 用**同一批渠道**重发一份已生成的内容。
+	//
+	// **不重新生成内容**：重发 ≠ 重算。快照语义下重算会改数，而这条 run 已经是
+	// "发出去过"的事实。
+	Redeliver(ctx context.Context, reportID string, channelIDs []uint64) ([]DeliveryOutcome, error)
+}
+
+// ReportScheduleView 是一条本域报表排期的对外形状。
+type ReportScheduleView struct {
+	ID         uint64     `json:"id"`
+	Name       string     `json:"name"`
+	Kind       string     `json:"kind"`
+	CronSpec   string     `json:"cron_spec"`
+	Timezone   string     `json:"timezone"`
+	ScopeKey   string     `json:"scope_key"`
+	ChannelIDs []uint64   `json:"channel_ids"`
+	Enabled    bool       `json:"enabled"`
+	NextFireAt *time.Time `json:"next_fire_at"`
+	LastFireAt *time.Time `json:"last_fire_at"`
+	LastReport string     `json:"last_report_id"`
+	CreatedBy  uint64     `json:"created_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// ReportScheduleCreate 是建排期的入参。
+//
+// `Type` 只允许 daily/weekly/monthly —— **ad_hoc 不是排期**（它没有 cron，
+// 也没有"下一次"）。handler 用它挡 400。
+type ReportScheduleCreate struct {
+	Name string
+	Kind string
+	// CronSpec 为空 = 按 kind 取平台默认 cron（平台 CreateSchedule 会补齐）。
+	CronSpec   string
+	Timezone   string
+	ScopeKey   string
+	ChannelIDs []uint64
+	CreatedBy  uint64
+}
+
+// ReportSchedulePatch 是改排期的入参（指针 = "这次不改这一列"）。
+type ReportSchedulePatch struct {
+	ID         uint64
+	Name       *string
+	Timezone   *string
+	ChannelIDs []uint64
+	Enabled    *bool
+}
+
+// ReportPeriod 是一段 `[Start, End)` 窗口（平台 Period 的过端口形状）。
+type ReportPeriod struct {
+	Start time.Time
+	End   time.Time
+}
+
+// ReportTrigger 是"让平台生成一份报表"的入参。
+type ReportTrigger struct {
+	// Kind 是**平台**的 reports.kind：daily / weekly / monthly / custom。
+	// 注意与四类报表名的差别：ad_hoc 在平台侧是 custom。
+	Kind       string
+	ScheduleID *uint64
+	CreatedBy  uint64
+	Timezone   string
+	ScopeKey   string
+	PeriodFrom time.Time
+	PeriodTo   time.Time
+	TaskRef    string
+	Locale     string
+}
+
+// ReportTriggerResult 是 TriggerNow 的返回（平台刚建出来的那一行）。
+type ReportTriggerResult struct {
+	ReportID    string
+	Title       string
+	PeriodStart time.Time
+	PeriodEnd   time.Time
+}
+
+// ReportArtifact 是平台 `reports` 行在本域的只读投影。
+type ReportArtifact struct {
+	ID           string
+	Title        string
+	Kind         string
+	Status       string
+	ErrorMsg     string
+	ContentMD    string
+	ContentJSON  string
+	SummaryText  string
+	PeriodStart  time.Time
+	PeriodEnd    time.Time
+	GeneratedAt  *time.Time
+	DeliveryJSON string
+}
+
+// DeliveryOutcome 是一个渠道的投递结果（与平台 DeliveryRecord 同构）。
+type DeliveryOutcome struct {
+	ChannelID   uint64    `json:"channel_id"`
+	ChannelType string    `json:"channel_type,omitempty"`
+	Status      string    `json:"status"`
+	SentAt      time.Time `json:"sent_at"`
+	Error       string    `json:"error,omitempty"`
+}
+
+// ReportRunClaim 是幂等锚点（ClaimReportRun）的入参。
+//
+// `ReportID` 的两种取值决定语义：
+//   - 空（ad_hoc 事先插 run 的那一步：产物还不存在）→ 插入成功即"我拿到了"；
+//   - 非空（平台排期器 / 路由器的生成入口：产物已建好）→ 插入成功即"我拿到了"，
+//     而撞唯一时**只有当既有行的 report_id 等于它**才算"我自己那一行"（采纳），
+//     否则是真重复（不生成，落一条 failed(duplicate_period) 可见行）。
+type ReportRunClaim struct {
+	ReportType string
+	PeriodKey  string
+	PeriodFrom time.Time
+	PeriodTo   time.Time
+	ScopeKey   string
+	ScheduleID *uint64
+	ReportID   string
+	CreatedBy  uint64
+}
+
+// ReportRunView 是跑批的对外形状（列表 / 详情 / 触发响应共用）。
+type ReportRunView struct {
+	ID             uint64     `json:"id"`
+	ReportType     string     `json:"report_type"`
+	PeriodKey      string     `json:"period_key"`
+	PeriodFrom     time.Time  `json:"period_from"`
+	PeriodTo       time.Time  `json:"period_to"`
+	ScopeKey       string     `json:"scope_key"`
+	ScheduleID     *uint64    `json:"schedule_id,omitempty"`
+	ReportID       string     `json:"report_id"`
+	Status         string     `json:"status"`
+	ErrorMsg       string     `json:"error_msg"`
+	DeliveryState  string     `json:"delivery_state"`
+	DeliveryJSON   string     `json:"delivery_json"`
+	RedeliverCount int        `json:"redeliver_count"`
+	GeneratedAt    *time.Time `json:"generated_at,omitempty"`
+	PerfLocked     bool       `json:"perf_locked"`
+	AvailClipped   bool       `json:"avail_clipped"`
+	CreatedBy      uint64     `json:"created_by"`
+	CreatedAt      time.Time  `json:"created_at"`
+	// Existing 只在"幂等命中"的响应里为 true（同一窗口已经跑过）。
+	Existing bool `json:"existing,omitempty"`
+}
+
+// ReportTriggerInput 是 POST /reports/runs 与 POST /reports/schedules/{id}/run-now
+// 的公共入参。
+//
+// 两条路径共用一个用例，靠 **ScheduleID 是否为 nil** 分流：
+//   - ScheduleID == nil → ad_hoc（必须给 From/To）；
+//   - ScheduleID != nil → run-now（窗口由平台的 PeriodFor 算，忽略 From/To）。
+type ReportTriggerInput struct {
+	Type       string
+	From       time.Time
+	To         time.Time
+	Scope      string
+	ScheduleID *uint64
+}
+
+// PeriodReportContent 是 BuildPeriodReport 的产物（**纯计算 + 纯渲染，不写库**）。
+type PeriodReportContent struct {
+	// Markdown 是渲染结果（写平台 reports.content_md）。
+	Markdown string
+	// JSON 是同一份结构化的数（写 reports.content_json，供 T-54 渲染）。
+	// 两者由同一个纯渲染函数产出 —— 同 content.go 的 MustJSON + RenderMarkdown
+	// 双出模式，所以不可能出现"页面上是 92%、Markdown 里是 91%"。
+	JSON string
+	// Facts 是渲染用的事实（六指标 + 五维 + 成本 + 口径与缺口）。
+	Facts PeriodReportFacts
+	// PerfLocked / AvailClipped 会被写进跑批行（决定报表的口径脚注）。
+	PerfLocked   bool
+	AvailClipped bool
+}
+
+// PeriodReportFacts 是报表渲染用的事实集合。
+type PeriodReportFacts struct {
+	Title               string          `json:"title"`
+	ReportType          string          `json:"report_type"`
+	PeriodKey           string          `json:"period_key"`
+	PeriodFrom          time.Time       `json:"period_from"`
+	PeriodTo            time.Time       `json:"period_to"`
+	ScopeKey            string          `json:"scope_key"`
+	Source              string          `json:"source"`
+	LockedAt            *time.Time      `json:"locked_at,omitempty"`
+	AsOf                time.Time       `json:"as_of"`
+	Cohort              PerfCohort      `json:"cohort"`
+	Metrics             PerfMetrics     `json:"metrics"`
+	Dimensions          []PerfDimension `json:"dimensions"`
+	LabeledRatio        PerfRate        `json:"labeled_ratio"`
+	Drift               PerfDrift       `json:"drift"`
+	AvailabilityClipped bool            `json:"availability_clipped"`
+	// Costs 是三张成本表（fa / dom / vendor）。
+	Costs []CostGroupTable `json:"costs"`
+}
+
+// CostGroupTable 是一张成本分组表（一个 group_by 口径）。
+//
+// `Rows` 是 Top N（默认 10）+ 一行「其余 N 项合并」，所以 **Σ Rows 仍然等于
+// Overall**（截断之后不变量还成立 —— 这是"Top N"能进报表而不破坏可复算的前提）。
+type CostGroupTable struct {
+	GroupBy string         `json:"group_by"`
+	Label   string         `json:"label"`
+	Rows    []CostGroupRow `json:"rows"`
+	Overall CostSummaryRow `json:"overall"`
+}
+
+// CostGroupRow 是分组表的一行（分组键 + 成本汇总行）。
+type CostGroupRow struct {
+	Key  string `json:"key"`
+	Note string `json:"note,omitempty"`
+	CostSummaryRow
+}
+
+// CostAnalysisView 是 GET /v1/mechops/reports/cost-analysis 的响应体。
+//
+// `Overall` 是**窗口全域**的一行（与 `GET /orders/cost-summary` 的 overall
+// **逐字段相等**）—— 这是 FR-705 验收「单均成本可复算」的直接判据。
+type CostAnalysisView struct {
+	From              time.Time      `json:"from"`
+	To                time.Time      `json:"to"`
+	GroupBy           string         `json:"group_by"`
+	RateConfigured    bool           `json:"rate_configured"`
+	OrdersRateMissing int            `json:"orders_rate_missing"`
+	Overall           CostSummaryRow `json:"overall"`
+	Rows              []CostGroupRow `json:"rows"`
+}
+
+// CostAnalysisQuery 是成本分析的入参。
+type CostAnalysisQuery struct {
+	From    time.Time
+	To      time.Time
+	GroupBy string // fa | dom | vendor
+	Domains []string
+	TopN    int
+}
+
+// RedeliverResult 是手动重发的响应。
+type RedeliverResult struct {
+	RunID         uint64            `json:"run_id"`
+	Attempt       int               `json:"attempt"`
+	DeliveryState string            `json:"delivery_state"`
+	DeliveryJSON  string            `json:"delivery_json"`
+	Outcomes      []DeliveryOutcome `json:"outcomes"`
+}

@@ -325,6 +325,10 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 		orderBy = "bucket ASC, grp ASC"
 	}
 
+	// 分母谓词用 store/performance.go 的 `availBaseWhere`（T-49 抽出的共享常量）：
+	// 绩效的 `AggregateAvailabilityByDim` 与这里必须**逐字同口径** —— 两套写法
+	// 必然漂，而漂了之后"看板说 99%、绩效说 97%"没有任何报错。行为逐字不变，
+	// 只是那四行 WHERE 子句从此只有一处定义。
 	sql := `SELECT ` + selectCols + `
 		SUM(CASE WHEN h.to_status IN ('online','degraded') THEN 1 ELSE 0 END) AS up_cnt,
 		SUM(CASE WHEN h.to_status = 'offline' THEN 1 ELSE 0 END) AS down_cnt,
@@ -332,9 +336,7 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 		COUNT(*) AS total_cnt
 		FROM mechops_status_history h
 		JOIN mechops_resources r ON r.id = h.resource_id AND r.delete_marker = 0
-		WHERE h.observed_at >= ? AND h.observed_at <= ?
-		  AND r.lifecycle_state NOT IN ('retired','maintenance')
-		  AND h.to_status <> 'maintenance'`
+		WHERE ` + availBaseWhere
 	args := []any{q.From, q.To}
 	if q.SectionCode != "" {
 		sql += " AND r.section_code = ?"

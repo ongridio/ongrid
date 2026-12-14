@@ -768,26 +768,28 @@ func TestQA_SettingsMenuGrantsWriteSoSaveButtonsShow(t *testing.T) {
 // 强制的形状）：
 //
 //	T-51 建账 5 条 → T-52 销 settings:write（4 条）→ T-44/T-45 销两条 knowledge 键（2 条）
+//	→ T-49/T-50 销 performance:list（1 条）
 func TestQA_T51GateNumbersAfterOneSettlement(t *testing.T) {
 	if mechopsperm.KeyCount != 45 {
 		t.Fatalf("KeyCount = %d, want 45（T-51 D-2 冻结的键面）", mechopsperm.KeyCount)
 	}
-	if got := len(mechopsperm.PendingEndpoints); got != 2 {
-		t.Fatalf("PendingEndpoints = %d 条, want 2（settings:write 在 T-52、两条 knowledge 键在 T-44/T-45 销账）: %v",
+	if got := len(mechopsperm.PendingEndpoints); got != 1 {
+		t.Fatalf("PendingEndpoints = %d 条, want 1（settings:write 在 T-52、两条 knowledge 键在 T-44/T-45、performance:list 在 T-49/T-50 销账）: %v",
 			got, mechopsperm.PendingEndpoints)
 	}
 	if mechopsperm.PendingEndpointsMax != len(mechopsperm.PendingEndpoints) {
 		t.Fatalf("PendingEndpointsMax = %d, len(PendingEndpoints) = %d：两者必须相等，否则上限失去意义",
 			mechopsperm.PendingEndpointsMax, len(mechopsperm.PendingEndpoints))
 	}
-	if want := 43; mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints) != want {
-		t.Fatalf("45 − 2 = %d, want 43", mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints))
+	if want := 44; mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints) != want {
+		t.Fatalf("45 − 1 = %d, want 44", mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints))
 	}
 	// 销账的两面：settled 的键必须已从欠账表移除，且仍在键面里。
 	for _, key := range []string{
 		"mechops:settings:write",
 		"mechops:knowledge:list",
 		"mechops:knowledge:write",
+		"mechops:performance:list",
 	} {
 		if _, still := mechopsperm.PendingEndpoints[key]; still {
 			t.Fatalf("%s 还在欠账表里：它的端点已经落了，账没销", key)
@@ -796,10 +798,14 @@ func TestQA_T51GateNumbersAfterOneSettlement(t *testing.T) {
 			t.Fatalf("%s 不在 45 键面里：路由守卫会拒掉所有人", key)
 		}
 	}
-	// 剩下的两条必须是 T-26 后续与 T-49 —— 不是"随便两条"。
-	for _, key := range []string{"mechops:symptoms:write", "mechops:performance:list"} {
+	// 剩下的那一条必须是 T-26 后续 —— 不是"随便一条"。
+	// （T-49/T-50 已把 performance:list 销掉：13 条绩效/报表路由都挂在它上面。）
+	for _, key := range []string{"mechops:symptoms:write"} {
 		if _, ok := mechopsperm.PendingEndpoints[key]; !ok {
-			t.Fatalf("欠账表里缺 %s：剩下这两条是已知的、有 owner 的欠账", key)
+			t.Fatalf("欠账表里缺 %s：剩下这一条是已知的、有 owner 的欠账", key)
 		}
+	}
+	if _, ok := mechopsperm.PendingEndpoints["mechops:performance:list"]; ok {
+		t.Fatal("performance:list 还在欠账表里：13 条绩效/报表路由已经落地（TestPendingEndpointsAreHonest 会红）")
 	}
 }

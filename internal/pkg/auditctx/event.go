@@ -319,6 +319,29 @@ const (
 	ActionMechopsKnowledgePublish = "mechops_knowledge_publish"
 	ActionMechopsKnowledgeArchive = "mechops_knowledge_archive"
 	ActionMechopsKnowledgeReindex = "mechops_knowledge_reindex"
+
+	// T-49 / T-50 绩效与周期报表（FR-704 / FR-705）：5 个动作覆盖 7 个写端点，
+	// 折叠规则同前四个切片（动词 + 资源，子品类进 payload）。
+	//
+	//	performance_lock    锁定一个 (周期, 范围) 的绩效快照。
+	//	                    必须留痕：这一行是"五维之和 = 总量**曾被证明过**"的
+	//	                    唯一外部证据（details 里的 dim/field 只在失败时出现，
+	//	                    成功时是一句"我算过、对得上"）。
+	//	performance_export  导出绩效 CSV。**FR-704 的验收原文就是「导出留痕」** ——
+	//	                    它不是一个可选项，是这条验收本身。未锁时的导出（实时数）
+	//	                    同样留痕：那是最容易被当成正式结论带走的一份数。
+	//	report_schedule     建 / 改报表排期（含启停与改渠道，payload.op 分开）。
+	//	                    必须留痕：一份排期决定"以后每周谁会收到什么"，把渠道
+	//	                    悄悄改到别人那里在报表上只表现为"我没收到"。
+	//	report_trigger      立即生成一次（ad_hoc / run-now）。payload 带窗口与
+	//	                    scope —— "这份报表是谁什么时候点的"必须能回答。
+	//	report_redeliver    重发（上限 3 次，D-3 手动重试）。payload 带 attempt 与
+	//	                    结果 —— 第 4 次会被 409 挡掉，那一次也要有痕迹。
+	ActionMechopsPerformanceLock   = "mechops_performance_lock"
+	ActionMechopsPerformanceExport = "mechops_performance_export"
+	ActionMechopsReportSchedule    = "mechops_report_schedule"
+	ActionMechopsReportTrigger     = "mechops_report_trigger"
+	ActionMechopsReportRedeliver   = "mechops_report_redeliver"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

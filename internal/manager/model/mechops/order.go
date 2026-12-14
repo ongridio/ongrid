@@ -144,17 +144,23 @@ type WorkOrder struct {
 	// 它必须留在行上、且**永不清理**：人把单从 escalated 推回 processing 之后
 	// 单子仍然超时，如果幂等只靠状态判断就会二次升级。同时它是 T-49 绩效的
 	// 输入（"曾经超时"是一个要长期保留的事实）。
-	SLAEscalatedAt  *time.Time            `gorm:"column:sla_escalated_at;index:idx_order_sla,priority:1" json:"sla_escalated_at,omitempty"`
-	RootCause       string                `gorm:"column:root_cause;size:512;not null;default:''" json:"root_cause"`
-	Resolution      string                `gorm:"column:resolution;size:1024;not null;default:''" json:"resolution"`
-	ImpactScopeJSON string                `gorm:"column:impact_scope_json;type:text;not null" json:"impact_scope_json"`
-	AttachmentsJSON string                `gorm:"column:attachments_json;type:text;not null" json:"attachments_json"`
-	PropsJSON       string                `gorm:"column:props_json;type:text;not null" json:"props_json"`
-	ReviewJSON      string                `gorm:"column:review_json;type:text;not null" json:"review_json"`
-	CreatedAt       time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
-	UpdatedAt       time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
-	DeletedAt       *time.Time            `gorm:"column:deleted_at" json:"-"`
-	DeleteMarker    soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_order_no,priority:2" json:"-"`
+	SLAEscalatedAt  *time.Time `gorm:"column:sla_escalated_at;index:idx_order_sla,priority:1" json:"sla_escalated_at,omitempty"`
+	RootCause       string     `gorm:"column:root_cause;size:512;not null;default:''" json:"root_cause"`
+	Resolution      string     `gorm:"column:resolution;size:1024;not null;default:''" json:"resolution"`
+	ImpactScopeJSON string     `gorm:"column:impact_scope_json;type:text;not null" json:"impact_scope_json"`
+	AttachmentsJSON string     `gorm:"column:attachments_json;type:text;not null" json:"attachments_json"`
+	PropsJSON       string     `gorm:"column:props_json;type:text;not null" json:"props_json"`
+	ReviewJSON      string     `gorm:"column:review_json;type:text;not null" json:"review_json"`
+	// CreatedAt 带 idx_order_created（T-49）：绩效的同期群（cohort）是
+	// `WHERE created_at >= ? AND created_at < ?` 的窗口扫描。没有这条索引时
+	// 每次读绩效 / 锁绩效 / 生成月报都要全表扫 mechops_work_orders。
+	//
+	// 索引是**纯增量**（两种方言都是 CREATE INDEX，无数据改写），所以它是本期
+	// 唯一一处对既有表的 schema 变更 —— 除此之外 38/39 两张表都是"只加表"。
+	CreatedAt    time.Time             `gorm:"column:created_at;autoCreateTime;index:idx_order_created" json:"created_at"`
+	UpdatedAt    time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt    *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_order_no,priority:2" json:"-"`
 }
 
 func (WorkOrder) TableName() string { return "mechops_work_orders" }

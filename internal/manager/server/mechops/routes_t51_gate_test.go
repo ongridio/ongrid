@@ -65,9 +65,9 @@ func TestRouteKeysInjectedAndSettled(t *testing.T) {
 	// 再独立钉一次字面量：KeyCount 与 PendingEndpoints 一起被人改动时，
 	// 上面那条仍然自洽，这一条不会。T-51 的验收原文是「45 − 5 = 40」，
 	// T-52 结算一条欠账后是「45 − 4 = 41」，T-44/T-45 再结算两条后是
-	// 「45 − 2 = 43」。
-	if len(got) != 43 {
-		t.Fatalf("RouteKeys 覆盖 %d 个键, want the frozen 43", len(got))
+	// 「45 − 2 = 43」，T-49/T-50 结算 performance:list 后是「45 − 1 = 44」。
+	if len(got) != 44 {
+		t.Fatalf("RouteKeys 覆盖 %d 个键, want the frozen 44", len(got))
 	}
 }
 

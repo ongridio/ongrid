@@ -353,3 +353,81 @@ func UintPtr(raw string) (*uint64, error) {
 
 // ObjActs is re-exported for the server layer's route table.
 func ObjActs() []string { return biz.AllObjActs() }
+
+// ---------------------------------------------------------------------------
+// T-49 绩效五维导出（FR-704 验收「导出留痕」）
+// ---------------------------------------------------------------------------
+
+// PerformanceExportHeader 是绩效导出的固定表头。
+//
+// 列序：标识 3 列 + **14 个可加基数** + 5 个派生指标。三条理由：
+//
+//  1. **可加列全出、一个不少**：一份 CSV 如果不带基数，收件人就没法复算比率，
+//     而"可复算"是本域对外的唯一承诺（同 T-30 的成本快照）。
+//  2. **`bucket` 这一列不能省**：`bucket_label` 是中文展示名，哨兵桶的
+//     label（未登记供应商）与真实桶的 label（桶值本身）不在一个词表里 ——
+//     没有原始桶键，这份 CSV 没法与接口响应 join 回去。
+//  3. **比率的空值留空单元格，不写 0**：0 会被读成"0%"，而真相是没有样本
+//     （同 LabelExportCSV 的四条单元格规则）。
+var PerformanceExportHeader = []string{
+	"dim", "bucket", "bucket_label",
+	"received", "cancelled", "resolved", "sla_judgeable", "sla_met",
+	"labeled", "rework_yes", "repair_minutes_sum", "avail_up_cnt", "avail_total_cnt",
+	"cost_complete_n", "cost_complete_cent", "cost_closed_n", "cost_known_cent",
+	"timeliness_rate_bp", "repair_rate_bp", "rework_rate_bp",
+	"avg_handle_minutes", "availability_rate_bp",
+}
+
+// PerformanceExportCSV 渲染绩效导出行（一个桶一行）。
+//
+// 只做渲染：取数与口径全在 biz（ExportPerformance → AssemblePerformance），
+// 所以这份 CSV 与 `GET /performance` 是同一份数 —— 导出不带"第二套算法"。
+func (s *Service) PerformanceExportCSV(ctx context.Context, sc biz.Scope, q biz.PerformanceQuery) (biz.PerformanceExport, [][]string, error) {
+	exp, err := s.domain.ExportPerformance(ctx, sc, q)
+	if err != nil {
+		return biz.PerformanceExport{}, nil, err
+	}
+	out := make([][]string, 0, len(exp.Rows))
+	for _, r := range exp.Rows {
+		a := r.Additive
+		out = append(out, []string{
+			r.Dim, r.Bucket, r.Label,
+			strconv.Itoa(a.Received),
+			strconv.Itoa(a.Cancelled),
+			strconv.Itoa(a.Resolved),
+			strconv.Itoa(a.SLAJudgeable),
+			strconv.Itoa(a.SLAMet),
+			strconv.Itoa(a.Labeled),
+			strconv.Itoa(a.ReworkYes),
+			strconv.FormatInt(a.RepairMinutesSum, 10),
+			strconv.FormatInt(a.AvailUpCnt, 10),
+			strconv.FormatInt(a.AvailTotalCnt, 10),
+			strconv.Itoa(a.CostCompleteN),
+			strconv.FormatInt(a.CostCompleteCent, 10),
+			strconv.Itoa(a.CostClosedN),
+			strconv.FormatInt(a.CostKnownCent, 10),
+			formatRateBp(r.Metrics.Timeliness.RateBp),
+			formatRateBp(r.Metrics.Repair.RateBp),
+			formatRateBp(r.Metrics.Rework.RateBp),
+			formatOptionalInt64(r.Metrics.Handle.Minutes),
+			formatRateBp(r.Metrics.Availability.RateBp),
+		})
+	}
+	return exp, out, nil
+}
+
+// formatRateBp 把万分比渲染成整数，**nil → 空单元格**（不是 0）。
+func formatRateBp(v *int) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.Itoa(*v)
+}
+
+// formatOptionalInt64 把 nil 渲染成空单元格（同 formatOptionalTime）。
+func formatOptionalInt64(v *int64) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatInt(*v, 10)
+}

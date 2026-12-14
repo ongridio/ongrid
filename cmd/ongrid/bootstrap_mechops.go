@@ -152,6 +152,20 @@ func bootstrapMechOps(
 		// 不可领件"门禁不受影响**（它走 SpareStock.HasOpenStocktake）——
 		// 所以这个装配缺陷不会伪装成"盘点功能没上线"，它只会让盘点做不了。
 		Stocktakes: repo,
+		// T-49：绩效五维评价（mechops_performance_snapshots，第 38 张表）。
+		// 同一个 *store.Repo。
+		//
+		// 漏了这一行的后果：绩效四个端点全部 501 mechops.not_wired（**不返回空
+		// 视图** —— 空视图长得像"这个周期没有工单"，而真相是装配缺陷；而那四个
+		// 端点里有一个是**锁定**，空视图会让"锁了但没数据"和"没锁"无法区分）。
+		Performance: repo,
+		// T-50：周期报表的跑批行（mechops_report_runs，第 39 张表）。同一个 *store.Repo。
+		//
+		// 漏了这一行：报表 9 个端点全部 501。注意它 not-wired **不影响平台报表**
+		// （平台 biz/report 一行不改）：机电报表只是少了一个域。
+		// PeriodReport（平台 report 域的适配器）由 bootstrapAutomation 在构造之后
+		// 通过 SetPeriodReportPort 挂上 —— 它要回调本域用例，有装配环。
+		ReportRuns: repo,
 		// T-44：知识条目（mechops_knowledge_entries，第 37 张表）。同一个 *store.Repo。
 		//
 		// 漏了这一行的后果是确定的：T-44/T-45 的 12 条端点全部 501

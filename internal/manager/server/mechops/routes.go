@@ -485,6 +485,45 @@ func (h *Handler) Register(r chi.Router) {
 	// 检索：`retrieval_mode` + `degraded` + 拒答 + 引用（§6.1）。拒答也是 200。
 	h.r(r, "GET", "/knowledge/search", "mechops:knowledge:list", h.searchKnowledge)
 
+	// K. 绩效与周期报表（T-49 / T-50，FR-704 / FR-705）。十三条路由，**零新增
+	// 权限键**，全部挂既有的 `mechops:performance:list`。
+	//
+	// 四条规矩：
+	//
+	//  ① **为什么 5 条写路由能挂在一个"读键"上**：键面冻结（D-1 锁定 45 键，
+	//     里面没有 performance:write），而 `performance:list` 事实上是 A/S 专属键
+	//     （D/V/F 都没有，`roles.go` 三段逐一核过）—— 所以"读键承载写路由"不扩大
+	//     任何授权面。真正要保的是 **V 不能看绩效、不能导出**（P0-3.1/3.2）：
+	//     V 没有这个键 → 键级 403 + 一条 denied 审计。代价登记为 R-1。
+	//  ② **`/performance/locks` 必须排在 `/performance` 之后注册不影响匹配**
+	//     （chi 按整段字面匹配，`/performance` 只有 1 段），但两条路都是静态段，
+	//     不存在被通配段吃掉的风险。
+	//  ③ **`/reports/runs` 与 `/reports/schedules` 是 2 段静态段**，与
+	//     `/reports/runs/{id}`（3 段）、`/reports/cost-analysis`（2 段静态）都不
+	//     冲突：chi 按整段匹配，`cost-analysis` 与 `runs` 是不同的字面。
+	//  ④ **权限销账**：`mechops:performance:list` 此前在
+	//     mechopsperm.PendingEndpoints 里（T-51 的 D-2 记账），这十三条路由落地后
+	//     该行删除，欠账 2 → 1、RouteKeys 43 → 44 —— **一个提交里做完**，否则
+	//     TestPendingEndpointsAreHonest 会红（"已挂路由但仍在欠账表里"）。
+	//     注意 `RouteKeys` 记的是"守卫键集合"不是"路由条数"：13 条路由只新增
+	//     1 个键，所以它只长 1（43 → 44），不是 +13。
+	h.r(r, "GET", "/performance", "mechops:performance:list", h.getPerformance)
+	h.r(r, "GET", "/performance/locks", "mechops:performance:list", h.listPerformanceLocks)
+	h.r(r, "POST", "/performance/locks", "mechops:performance:list", h.lockPerformance)
+	// 导出留痕（FR-704 验收原文）：这条路由的**每一次**调用都要留一条
+	// mechops_performance_export 审计，包括未锁时的实时数。
+	h.r(r, "GET", "/performance/export", "mechops:performance:list", h.exportPerformance)
+
+	h.r(r, "GET", "/reports/schedules", "mechops:performance:list", h.listReportSchedules)
+	h.r(r, "POST", "/reports/schedules", "mechops:performance:list", h.createReportSchedule)
+	h.r(r, "PATCH", "/reports/schedules/{id}", "mechops:performance:list", h.updateReportSchedule)
+	h.r(r, "POST", "/reports/schedules/{id}/run-now", "mechops:performance:list", h.runReportScheduleNow)
+	h.r(r, "POST", "/reports/runs", "mechops:performance:list", h.triggerReportRun)
+	h.r(r, "GET", "/reports/runs", "mechops:performance:list", h.listReportRuns)
+	h.r(r, "GET", "/reports/runs/{id}", "mechops:performance:list", h.getReportRun)
+	h.r(r, "POST", "/reports/runs/{id}/redeliver", "mechops:performance:list", h.redeliverReportRun)
+	h.r(r, "GET", "/reports/cost-analysis", "mechops:performance:list", h.costAnalysis)
+
 	// I. extension points
 	h.r(r, "GET", "/extension-points", "mechops:types:list", h.extensionPoints)
 	h.r(r, "GET", "/extension-points/skills", "mechops:orders:list", h.extensionSkills)
@@ -915,6 +954,31 @@ func mapError(err error) (int, string) {
 		// 复盘被修订过，候选 title 已变（候选没有 ID，位置就是身份）。
 		// details 回带**当前**候选列表，让人当场重新选。
 		return http.StatusConflict, "mechops.knowledge_candidate_stale"
+	case errors.Is(err, biz.ErrPeriodLocked):
+		// T-49 重复锁（周期已锁）。**必须排在 errs.ErrConflict 之前**
+		// （*PeriodLockedError.Is 同时命中两个哨兵）：写反了前端只看到
+		// mechops.conflict，拿不到 details 里的 {locked_at, locked_by, as_of} ——
+		// 而"谁什么时候锁的"正是用户唯一的下一步动作（同 ErrOrderDuplicate）。
+		return http.StatusConflict, "mechops.period_locked"
+	case errors.Is(err, biz.ErrPerfInvariantBroken):
+		// T-49 「五维之和 = 总量」在**锁定时**被证明不成立 → 拒绝锁定。
+		// details 给 {dim, field, sum_of_buckets, total}（哪一维的哪一列少了多少）。
+		return http.StatusConflict, "mechops.performance_invariant_broken"
+	case errors.Is(err, biz.ErrReportPeriodDuplicate):
+		// T-50 同周期已有跑批。幂等命中走的是 200 existing=true，走到这里说明
+		// 调用绕过了幂等分支 —— details 给既有 run id/status。
+		return http.StatusConflict, "mechops.report_period_duplicate"
+	case errors.Is(err, biz.ErrReportScheduleDuplicate):
+		// T-50 同 type + 同 scope 已有启用排期。details 给既有 id：只说重复会让人
+		// 去列表里翻，而他要的动作是**去改那一条**。
+		return http.StatusConflict, "mechops.report_schedule_duplicate"
+	case errors.Is(err, biz.ErrReportRedeliverExhausted):
+		// T-50 重发次数用尽（上限 3，D-3）。**排在 errs.ErrConflict 之前**。
+		return http.StatusConflict, "mechops.report_redeliver_exhausted"
+	case errors.Is(err, biz.ErrReportNotReady):
+		// T-50 重发一份还没有产物的跑批（status 不是 ready 或 report_id 为空）。
+		// 409 而不是 400：请求没错，错的是**时序**（内容还没生成出来）。
+		return http.StatusConflict, "mechops.report_not_ready"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, biz.ErrInvalidCron):
@@ -944,6 +1008,23 @@ func mapError(err error) (int, string) {
 	case errors.Is(err, biz.ErrReplaceBackRequired):
 		// T-37 「仅应急」的替代件缺预计换回日期（R-36-4）。
 		return http.StatusBadRequest, "mechops.replace_back_required"
+	case errors.Is(err, biz.ErrWindowTooLarge):
+		// T-49 同期群超过上限（20000 张单）。400 而不是 413：能改的是**请求**
+		// （缩小 period 或按中心分次看），而 413 会让客户端去研究上传体积。
+		// **不截断**：截断会给出一个看起来正常、实际漏了单的结论。
+		return http.StatusBadRequest, "mechops.window_too_large"
+	case errors.Is(err, biz.ErrNothingToLock):
+		// T-49 空窗口不能锁：0 个桶 = 0 行，「已锁」就没有载体（第二次锁会再
+		// 成功一次，"锁定后不可改"消失）。details 给 period/scope 让人核对是否
+		// 选错了周期。
+		return http.StatusBadRequest, "mechops.performance_nothing_to_lock"
+	case errors.Is(err, biz.ErrReportWindowTooWide):
+		// T-50 ad_hoc 窗口超过 366 天（与 T-30 的成本窗口上限同一个常量）。
+		return http.StatusBadRequest, "mechops.report_window_too_wide"
+	case errors.Is(err, biz.ErrReportNoChannels):
+		// T-50 没有可用渠道（ad_hoc 无排期 → 无渠道；或排期没配渠道）。
+		// 400：请求要补的是一个**配置**（先配渠道、或改用排期），不是重试。
+		return http.StatusBadRequest, "mechops.report_no_channels"
 	case errors.Is(err, errs.ErrInvalid):
 		return http.StatusBadRequest, "mechops.invalid_argument"
 	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):
@@ -958,6 +1039,18 @@ func mapError(err error) (int, string) {
 		return http.StatusServiceUnavailable, "mechops.dependency_unavailable"
 	case errors.Is(err, errs.ErrNotWiredYet):
 		return http.StatusNotImplemented, "mechops.not_wired"
+	case errors.Is(err, biz.ErrPerfInvariantOnRead):
+		// T-49 「五维之和 = 总量」在**读**路径上不成立 → 500。
+		//
+		// 为什么是 500 而不是 409：这个不变量破了说明**代码错了**（两个维度漏了
+		// 同一批行），不是"这次请求不允许"。静默取一边会让错的那边永远发现不了
+		// （同 T-31「无出处结论不生成」的立场）。
+		//
+		// 同一个 code 字符串（`mechops.performance_invariant_broken`）与锁定时的
+		// 409 一致：对客户端来说这是同一件事，只是一个"拒绝"、一个"我们算错了"。
+		// 排在 default 之前：default 会给 mechops.internal，那会把这个可诊断的
+		// 信号退化成一句"内部错误"。
+		return http.StatusInternalServerError, "mechops.performance_invariant_broken"
 	default:
 		if errors.Is(err, biz.ErrStaleVersion) {
 			return http.StatusConflict, "mechops.stale_version"

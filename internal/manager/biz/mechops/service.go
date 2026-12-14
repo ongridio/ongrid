@@ -268,6 +268,30 @@ type Options struct {
 	// 而非 dry-run 路径本期被 HTTP 400 挡住 —— 两道锁，去掉任何一道都等于把真
 	// 下发打开了。nil 时非 dry-run 路径 failed(action_not_wired)，绝不静默成功。
 	InspectionActions InspectionActionPort
+	// Performance 拥有 mechops_performance_snapshots（T-49 / FR-704，第 38 张表）。
+	//
+	// nil = 绩效四个端点报 not-wired（→ 501 mechops.not_wired），**不返回空
+	// 视图**：空视图长得像"这个周期没有工单"，而真相是装配缺陷 —— 而这四个
+	// 端点里有一个是**锁定**，空视图会让"锁了但没数据"和"没锁"无法区分。
+	//
+	// 端口只有 Insert/Get/List，**没有 Update、没有 Delete** —— 那是「锁定后
+	// 不可改」在类型系统上的兑现（不是约定）。
+	Performance PerformanceRepo
+	// ReportRuns 拥有 mechops_report_runs（T-50 / FR-705，第 39 张表）。
+	//
+	// nil = 报表端点报 not-wired（501）。注意**它 not-wired 时不影响平台报表**
+	// （平台 `biz/report` 一行不改）：机电报表只是少了一个域，而不是把平台的
+	// 报表功能一起关掉。
+	ReportRuns ReportRunRepo
+	// PeriodReport 是**平台 report 域**的窄缝（排期 CRUD / 立即生成 / 重发）。
+	//
+	// nil = 报表的 9 个端点报 not-wired（501），**不返回空列表**：空列表长得像
+	// "还没配任何排期"，而装配缺陷会被当成"运维还没开始用"（同 Inspections
+	// 的 nil 语义）。
+	//
+	// 实现只在 cmd/ongrid/mechops_report.go —— biz/mechops 至今 0 个跨 biz
+	// import，本期不破例（S-8）。
+	PeriodReport PeriodReportPort
 	// Tuning injects the S-12 time knobs. Zero value = production defaults.
 	Tuning TuningConfig
 	Log    *slog.Logger
@@ -395,6 +419,19 @@ func (s *Service) SetKnowledgeIndex(p KnowledgeIndex) {
 // root_cause_uc.go 一个字符不用改。
 func (s *Service) SetKnowledgePort(p RootCauseKnowledgePort) {
 	s.dep.Knowledge = p
+}
+
+// SetPeriodReportPort wires the platform report adapter after construction (T-50).
+//
+// 为什么是 setter 而不是只在 Options 里给：适配器要回调本域用例
+// （ClaimReportRun / BuildPeriodReport），而它自己也必须在平台 report.Usecase
+// **构造之前**就位（Usecase 持有的 generator 就是这个适配器）。于是两边的装配
+// 有一个环，只能在构造之后挂 —— 与 SetKnowledgePort / SetKnowledgeIndex 同一
+// 形状、同一理由。
+//
+// nil 的语义不变：报表端点报 501 mechops.not_wired（不是空列表）。
+func (s *Service) SetPeriodReportPort(p PeriodReportPort) {
+	s.dep.PeriodReport = p
 }
 
 // defaultMaxSiteFilterIDs bounds a site_code filter's subtree expansion.

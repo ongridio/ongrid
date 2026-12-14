@@ -18,11 +18,12 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **37 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **39 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
 // alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34,
 // the 2 spare-relation tables of T-36, the 2 stock tables of T-37, the
-// 2 stocktake tables of T-38 and knowledge_entries (T-44):
+// 2 stocktake tables of T-38, knowledge_entries (T-44), performance_snapshots
+// (T-49) and report_runs (T-50):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -185,6 +186,32 @@ func allModels() []any {
 		// （index_state 三态记录投影是否一致）。所以"向量库挂了"不影响写知识，
 		// 只影响能不能按语义搜到它。
 		&mechops.KnowledgeEntry{},
+		// T-49 的第 38 张表：绩效五维评价（FR-704）。
+		//
+		// **没有 delete_marker**：快照是"考核结论"，删它等于抹掉历史结论 ——
+		// 与「锁定后不可改」直接冲突。表里也没有 UPDATE 路径（端口只有
+		// Insert/Get/List）。项目铁律「唯一索引收尾 delete_marker」的例外正是
+		// "没有删除动作的表"（同 stock_movements / inspection_runs）。
+		//
+		// `uk_perf_snapshot(period_key, scope_key, dim, bucket)` 是**幂等锚点**：
+		// 两个并发的 lock 请求，一个 INSERT 成功、另一个撞索引 → 409。不靠
+		// "先查后写"（那有并发窗口）。
+		&mechops.PerformanceSnapshot{},
+		// T-50 的第 39 张表：周期报表跑批（FR-705，C-04 要求的薄表）。
+		//
+		// **只记跑批，不存产物** —— 产物（Markdown / JSON）在平台的 `reports`
+		// 表（C-04 冻结：`report_schedules` 与 `reports` 两个实体名在 mechops 再建
+		// 一份，MySQL 直接建表失败）。
+		//
+		// 它存在的**唯一硬理由**：平台 `reports` 的同周期唯一索引是
+		// `uniq_report_sched_period(schedule_id, period_start, delete_marker)`，
+		// 而 ad_hoc 触发时 `schedule_id` 是 NULL，唯一索引对 NULL 不去重 ——
+		// 「同周期不产生第二行」在 ad_hoc 路径上结构上不成立。
+		// `uk_mrrun_period(report_type, period_key, scope_key)` 是它的唯一载体。
+		//
+		// 同样**没有 delete_marker**：跑批行不提供删除（出口是手动重发，而重发
+		// 不重算）。
+		&mechops.ReportRun{},
 	}
 }
 
@@ -199,11 +226,20 @@ func allModels() []any {
 // 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
 // 任务"。
 //
-// 现状：**37**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37）。
-// S2 备件线三个切片已全部合入；T-44 的知识条目是第 37 张，它带来两条唯一索引
-// uk_kb_code(entry_code, delete_marker) 与 uk_kb_source(source_order_id,
-// delete_marker) —— 后者承载"同一工单最多 1 条"这条验收。
-const mechopsTableCount = 37
+// 现状：**39**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
+// T-49 = 38、T-50 = 39）。
+// S2 备件线三个切片与 S3 的知识线已合入；T-44 的知识条目是第 37 张，它带来
+// 两条唯一索引 uk_kb_code(entry_code, delete_marker) 与 uk_kb_source(
+// source_order_id, delete_marker) —— 后者承载"同一工单最多 1 条"这条验收。
+//
+// T-49 的 mechops_performance_snapshots（第 38 张）与 T-50 的 mechops_report_runs
+// （第 39 张）都**没有 delete_marker**：前者是"考核结论"，后者是"跑批事实" ——
+// 两张表都没有删除端点，所以两件事（无唯一索引收尾、无删除动作）一起例外。
+//
+// ⚠️ 设计文档写的是"37 → 38（T-49）→ 39（T-50）"两个递增步骤；两条切片在同一个
+// 提交里落地，所以常量一次到 39，测试里的两处字面量也一次到 39（分两次改会让
+// 中间态的红灯与本次改动无关）。
+const mechopsTableCount = 39
 
 // TableCount exposes mechopsTableCount to callers outside this package.
 //
@@ -217,7 +253,7 @@ const mechopsTableCount = 37
 // 只读、无副作用：它的用途就是让两个包从同一个源头取数。
 func TableCount() int { return mechopsTableCount }
 
-// Migrate creates / patches the 37 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 39 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

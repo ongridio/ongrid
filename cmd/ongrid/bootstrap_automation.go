@@ -13,6 +13,7 @@ import (
 	managerbizalert "github.com/ongridio/ongrid/internal/manager/biz/alert"
 	"github.com/ongridio/ongrid/internal/manager/biz/alert/investigator"
 	managerbizflow "github.com/ongridio/ongrid/internal/manager/biz/flow"
+	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	managerbizreport "github.com/ongridio/ongrid/internal/manager/biz/report"
 	manageralertdata "github.com/ongridio/ongrid/internal/manager/data/alert/store"
 	managerflowdata "github.com/ongridio/ongrid/internal/manager/data/flow/store"
@@ -35,7 +36,10 @@ type automationModule struct {
 	flowHandler    *managerserverflow.Handler
 }
 
-func bootstrapAutomation(rootCtx context.Context, cfg *config.Config, log *slog.Logger, reg *prometheus.Registry, notifyRouter *notify.Router, cleanup *startupCleanup, storage *storageModule, settings *settingsModule, models *modelsModule, alerts *alertsModule, telemetry *telemetryModule, aiops *aiopsModule, runtime *runtimeModule) *automationModule {
+// T-50：多收一个 mechops 参数 —— 机电周期报表的生成端要回调本域服务
+// （ClaimReportRun / BuildPeriodReport / FinishReportRun / MarkRunDelivered）。
+// mechops 模块在 automation 之前装配（main.go），所以这里拿得到。
+func bootstrapAutomation(rootCtx context.Context, cfg *config.Config, log *slog.Logger, reg *prometheus.Registry, notifyRouter *notify.Router, cleanup *startupCleanup, storage *storageModule, settings *settingsModule, models *modelsModule, alerts *alertsModule, telemetry *telemetryModule, aiops *aiopsModule, runtime *runtimeModule, mechops *mechopsModule) *automationModule {
 	// Two-tier proactive investigation wiring:
 	//
 	//   1. The ai_initial_diagnosis emitter (~3 paragraphs on
@@ -154,6 +158,9 @@ func bootstrapAutomation(rootCtx context.Context, cfg *config.Config, log *slog.
 	// UI can list existing reports and surface a clear not-configured
 	// error on generate instead of a route-level 404.
 	reportRepo := managerreportdata.NewRepo(storage.db)
+	// T-50：投递器建在 LLM 分支**外面** —— 机电报表不需要 LLM，但它要推送
+	// （FR-705 的「定时推送」）。建在分支里会让"没配 LLM 的部署"连推送都没有了。
+	reportDeliverer := managerreportdelivery.NewNotificationDeliverer(alerts.alertRepo, notifyRouter)
 	var reportGen managerbizreport.Generator
 	reportSchedulerReady := false
 	if reportRT := runtime.aiopsRuntime; reportRT != nil {
@@ -175,7 +182,7 @@ func bootstrapAutomation(rootCtx context.Context, cfg *config.Config, log *slog.
 			},
 			log,
 		).
-			WithDeliverer(managerreportdelivery.NewNotificationDeliverer(alerts.alertRepo, notifyRouter)).
+			WithDeliverer(reportDeliverer).
 			WithReadyCheck(models.llmSettingsResolver.CheckReady)
 		reportSchedulerReady = true
 		log.Info("report: generator wired")
@@ -183,9 +190,51 @@ func bootstrapAutomation(rootCtx context.Context, cfg *config.Config, log *slog.
 		reportGen = managerbizreport.NewUnavailableGenerator("LLM provider not configured")
 		log.Info("report: API wired without generator", slog.String("reason", "LLM provider not configured"))
 	}
-	reportUC := managerbizreport.NewUsecase(reportRepo, reportGen, uuid.NewString).
+	// ---- T-50：机电周期报表的生成端（按 scope_json.kind 分流）----
+	//
+	// **这个装饰器替换上面那个生成器**，因为生成端必须按 scope_json.kind 分流：
+	// 平台的 FactsCollector 只认 fleet_tags / edge_ids / severity_min，
+	// `ParseScope` 对未知键静默忽略 —— 直接把 mechops 的 scope_json 丢进去会生成
+	// 一份**平台车队报告**（不是报错，是一份看起来正常的错报告）。
+	//
+	// 它**不实现** `Ready(ctx) error` → 平台的 ensureGeneratorReady 放行，于是
+	// 没配 LLM 的部署里机电报表也能跑（机电报表是纯 SQL + 模板 Markdown）。
+	// 非 mechops 报表的 ready 检查在装饰器内部显式做，失败落一条 failed 行。
+	var mechopsDomain *bizmechops.Service
+	if mechops != nil {
+		mechopsDomain = mechops.domainSvc
+	}
+	reportRouter := newMechopsReportAdapter(mechopsReportDeps{
+		Repo:      reportRepo,
+		ReadRepo:  reportRepo,
+		Delegate:  reportGen,
+		Deliverer: reportDeliverer,
+		Svc:       mechopsDomain,
+		PublicURL: cfg.PublicURL,
+		Log:       log,
+	})
+	// 环在这里合上：适配器要回调本域用例，而它自己也得在平台 Usecase 构造之前
+	// 就位（Usecase 持有的 generator 就是它）。所以端口在构造之后挂。
+	if mechopsDomain != nil {
+		mechopsDomain.SetPeriodReportPort(reportRouter)
+	}
+	reportUC := managerbizreport.NewUsecase(reportRepo, reportRouter, uuid.NewString).
 		WithReadRepo(reportRepo).
 		WithDefaultLocale(firstNonEmpty(os.Getenv("ONGRID_DEFAULT_LOCALE"), "en"))
+	// ---- T-50 D-1 的**保守替代**：只在确实存在 kind=mechops 排期时放行排期器 ----
+	//
+	// 不无条件置 true：那会让平台自己的报表在无 LLM 时从"报错不落行"变成"落一条
+	// failed 行" —— 这是平台域的行为变化，而本任务只该改机电域。
+	// 代价：启动期多一次查询（本域排期是"每周期 × 每范围一条"的量级，可忽略）。
+	//
+	// 回滚：把下面这一段去掉、恢复 `reportSchedulerReady = reportRT != nil` 的
+	// 那一行判断即可（`bootstrap_automation.go` 这一处是唯一回滚点）。
+	if !reportSchedulerReady {
+		if n := countMechopsSchedules(rootCtx, reportRepo, log); n > 0 {
+			reportSchedulerReady = true
+			log.Info("report: scheduler armed for mechops schedules", slog.Int("count", n))
+		}
+	}
 	if reportSchedulerReady {
 		managerbizreport.NewScheduler(reportUC, log).Start(rootCtx)
 		log.Info("report: scheduler wired")
