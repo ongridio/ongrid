@@ -47,6 +47,8 @@ var sidebarMechopsPaths = []string{
 	"/mechops/views",
 	// T-52：系统设置页（运行开关 / 通知渠道 / 数据保留）。
 	"/mechops/settings",
+	// T-45：知识库（检索框 + 引用 + 拒答态）。
+	"/mechops/knowledge",
 }
 
 // menuPathsWithoutSidebar 是"在后端菜单里、但不在桌面侧栏里"的那几条。

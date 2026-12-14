@@ -196,6 +196,20 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// worker 不争表（对 mechops_resources / _metric_defs / _fa_members
 			// 只做读，解析 scope 用）。
 			wg.Go(func() error { return mechops.domainSvc.RunInspectionLoop(wctx) })
+			// T-45：知识索引（mechops → Qdrant ongrid_mechops_kb）。
+			//
+			// 必须在这一组（advisory lock 内）：两条理由都不是性能。
+			//   ① **清理与索引并发会删掉刚发布的内容** —— 一个实例的清理轮看到
+			//      "draft 且 index_state=indexed"，同时另一个实例刚把它发布并写完
+			//      索引，于是 point 被删掉、index_state 被改成 pending，而条目在
+			//      库里的 status 已是 published。表现是"刚发布的知识搜不到，且
+			//      反复重建索引也没用"。
+			//   ② index_state 的两次 UPDATE 会互相覆盖，`index_attempts` 的退避
+			//      档位因此不可信（退避的意义就是"别把 Qdrant 打爆"）。
+			//
+			// 端口未装配（没配 embedding 密钥）时它**不返回 not-wired**：循环照常
+			// 起，只是每拍都不做事并记一条 info（"entries stay keyword-searchable"）。
+			wg.Go(func() error { return mechops.domainSvc.RunKnowledgeIndexLoop(wctx) })
 			return wg.Wait()
 		})
 	}

@@ -112,6 +112,26 @@ func run() (runErr error) {
 		mechops.domainSvc.SetSkillPort(newSkillAdapter(aiops.skillSvc))
 	}
 	knowledge := bootstrapKnowledge(rootCtx, cfg, log, storage, settings, telemetry, aiops)
+	// T-44/T-45 知识线：向量索引端口 + 根因知识端口。
+	//
+	// 与上面 SetSkillPort 同一形状、同一理由 —— knowledge 模块在 mechops 之后
+	// 装配（mechops 是 tunnel 的前置），所以端口只能在构造之后挂。
+	//
+	// 两处 nil 保护都是**必须**的：
+	//   · domainSvc 在 ONGRID_MECHOPS_ENABLED=false 时是 nil（默认配置），
+	//     无条件解引用会在启动时 panic（10.7.30.47 那次rollout 踩过）；
+	//   · newKnowledgeIndexAdapter 在 embedder 为 nil（没配
+	//     ONGRID_EMBEDDING_API_KEY）时返回 nil，而 nil 端口在 biz 侧就是
+	//     "degraded=embedder_unconfigured" —— 不挂比挂一个空实现更诚实。
+	if mechops.domainSvc != nil {
+		if idx := newKnowledgeIndexAdapter(knowledge.embedder, knowledge.qdrantClient,
+			log.With(slog.String("comp", "mechops-knowledge"))); idx != nil {
+			mechops.domainSvc.SetKnowledgeIndex(idx)
+		}
+		// 根因端口：实现方就是本域自己（Options.Knowledge 的契约由 T-31 冻结），
+		// 所以这里挂的是同一个对象 —— root_cause_uc.go 一个字符不用改。
+		mechops.domainSvc.SetKnowledgePort(mechops.domainSvc)
+	}
 	runtime := bootstrapRuntime(rootCtx, cfg, log, reg, tracing, models, devices, telemetry, tunnel, aiops, settings)
 	automation := bootstrapAutomation(rootCtx, cfg, log, reg, notifyRouter, &cleanup, storage, settings, models, alerts, telemetry, aiops, runtime)
 	system := bootstrapSystem(cfg, storage, iam, settings, models, telemetry, aiops, knowledge, automation)

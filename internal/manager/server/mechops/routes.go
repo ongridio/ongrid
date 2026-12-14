@@ -446,6 +446,45 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/views/overview", "mechops:views:list", h.viewsOverview)
 	h.r(r, "GET", "/views/panels", "mechops:views:list", h.panels)
 
+	// J. 知识库（T-44 / T-45，FR-601/602）。十二条路由，**零新增权限键**。
+	//
+	// 四条规矩：
+	//
+	//  ① 读用 `knowledge:list`（五角色全给）、写用 `knowledge:write`
+	//     （**只有 A** —— roles.go 里 D/S/V/F 都只有 list）。这条事实决定了
+	//     「发布需审核」在单管理员部署里只能靠**自审留痕**（note 必填 +
+	//     self_reviewed=1 + 审计带该标记），硬性四眼原则会让发布功能直接不可用。
+	//  ② **两个静态段必须排在 `{code}` 通配段之前**：`/knowledge/candidates` 与
+	//     `/knowledge/search` 都是 2 段静态路径，而 `/knowledge/entries/{code}`
+	//     是 3 段 —— 段数不同，chi 按整段匹配不冲突。但把 `search` / `candidates`
+	//     写成 `/knowledge/entries/search` 就会被 `{code}` 吃掉（那就是"检索
+	//     接口报 404 说找不到 code=search 的知识"）。设计上它们**不在** entries
+	//     下面，正是为了连这种可能都不存在。
+	//  ③ `POST .../hits` 用 **list** 而不是 write：语义是"我读了这条"，任何能读
+	//     的人都能触发。用 write 会把它变成"只有管理员能承认自己读过"。
+	//  ④ 十二条里有 **1 条 GET 带"副作用"争议**：`GET /knowledge/search` 不写库
+	//     （`hit_count` 由 `/hits` 端点累加），所以它仍然是纯读。
+	//
+	// 权限销账：`knowledge:list` 与 `knowledge:write` 此前在
+	// mechopsperm.PendingEndpoints 里（T-51 的 D-2 记账），本任务落端点后
+	// 两行同时删除，欠账 4 → 2、RouteKeys 41 → 43 —— 一个提交里做完，否则
+	// TestPendingEndpointsAreHonest 会红（"已挂路由但仍在欠账表里"）。
+	h.r(r, "GET", "/knowledge/entries", "mechops:knowledge:list", h.listKnowledgeEntries)
+	h.r(r, "POST", "/knowledge/entries", "mechops:knowledge:write", h.createKnowledgeEntry)
+	h.r(r, "GET", "/knowledge/entries/{code}", "mechops:knowledge:list", h.getKnowledgeEntry)
+	h.r(r, "PATCH", "/knowledge/entries/{code}", "mechops:knowledge:write", h.updateKnowledgeEntry)
+	h.r(r, "DELETE", "/knowledge/entries/{code}", "mechops:knowledge:write", h.deleteKnowledgeEntry)
+	h.r(r, "POST", "/knowledge/entries/{code}/publish", "mechops:knowledge:write", h.publishKnowledgeEntry)
+	h.r(r, "POST", "/knowledge/entries/{code}/archive", "mechops:knowledge:write", h.archiveKnowledgeEntry)
+	h.r(r, "POST", "/knowledge/entries/{code}/restore", "mechops:knowledge:write", h.restoreKnowledgeEntry)
+	h.r(r, "POST", "/knowledge/entries/{code}/reindex", "mechops:knowledge:write", h.reindexKnowledgeEntry)
+	// 引用被点开时累加（读语义，用 list 键）。
+	h.r(r, "POST", "/knowledge/entries/{code}/hits", "mechops:knowledge:list", h.incKnowledgeHit)
+	// 审核队列：读工单的 review_json（候选不是行，解析在 Go 侧）。
+	h.r(r, "GET", "/knowledge/candidates", "mechops:knowledge:list", h.listKnowledgeCandidates)
+	// 检索：`retrieval_mode` + `degraded` + 拒答 + 引用（§6.1）。拒答也是 200。
+	h.r(r, "GET", "/knowledge/search", "mechops:knowledge:list", h.searchKnowledge)
+
 	// I. extension points
 	h.r(r, "GET", "/extension-points", "mechops:types:list", h.extensionPoints)
 	h.r(r, "GET", "/extension-points/skills", "mechops:orders:list", h.extensionSkills)
@@ -849,6 +888,33 @@ func mapError(err error) (int, string) {
 		// Is(errs.ErrConflict)）：前端要靠这个码区分"等一下重试"与"这条 run
 		// 已经交不进去了、改为新建一条"。
 		return http.StatusConflict, "mechops.inspection_concurrent_submit"
+	case errors.Is(err, biz.ErrKnowledgeNotDraft):
+		// T-44 状态机：对非 draft 条目做了只允许 draft 的动作（发布 / 重建索引）。
+		// **必须排在 errs.ErrConflict 之前**（*NotDraftError.Is 同时命中两个哨兵，
+		// mapError 是顺序 switch）：写反了前端只看到 mechops.conflict，拿不到
+		// details 里的 {status, actions} —— 而"现在是什么状态、能做什么"正是
+		// 这条错误唯一的出口。
+		return http.StatusConflict, "mechops.knowledge_not_draft"
+	case errors.Is(err, biz.ErrKnowledgeNotPublished):
+		// 归档一个非 published 条目。排在 ErrConflict 之前（同一理由）。
+		return http.StatusConflict, "mechops.knowledge_not_published"
+	case errors.Is(err, biz.ErrKnowledgePublished):
+		// 直接删一条已发布的知识。details 给 archive 动作 —— 已发布的知识可能
+		// 正被别的工单的根因候选引用（引用带 entry_code + version），删掉之后
+		// 那些引用指向空气。
+		return http.StatusConflict, "mechops.knowledge_published"
+	case errors.Is(err, biz.ErrKnowledgeOrderTaken):
+		// 同一工单最多 1 条（uk_kb_source）。details 给既有 entry_code：
+		// 只说"重复"会让人去翻列表，而他要的动作是**去改那一条**。
+		return http.StatusConflict, "mechops.knowledge_order_taken"
+	case errors.Is(err, biz.ErrKnowledgeSourceNotReviewed):
+		// 来源工单还没复盘。409 而不是 400：请求内容没错，错的是**时序**
+		// （先复盘再投稿），而人能做的只有"先去把复盘交掉"。
+		return http.StatusConflict, "mechops.knowledge_source_not_reviewed"
+	case errors.Is(err, biz.ErrKnowledgeCandidateStale):
+		// 复盘被修订过，候选 title 已变（候选没有 ID，位置就是身份）。
+		// details 回带**当前**候选列表，让人当场重新选。
+		return http.StatusConflict, "mechops.knowledge_candidate_stale"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, biz.ErrInvalidCron):

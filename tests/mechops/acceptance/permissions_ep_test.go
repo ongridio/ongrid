@@ -248,8 +248,17 @@ func TestPermissionsMePayload(t *testing.T) {
 			// always a read-bucket key", which is why the entry is registered in
 			// menuWriteKeyAsReadKey (biz/mechops/permissions_uc.go) with a reason.
 			// Only mechops_admin holds the key, so no role loses a readable page.
-			if len(p.Menu) != 19 {
-				t.Fatalf("menu items = %d, want 19", len(p.Menu))
+			//
+			// T-45 adds the 20th: /mechops/knowledge. 与备件线"不加菜单"的结论
+			// 相反，理由不同 —— 备件线没有页面，加了就是死入口；知识线有最小页
+			// （检索框 + 引用 + 拒答态），而 FR-602 的验收项「引用可点击」必须有
+			// 一个能点的界面，否则验收人只能自己拼 URL。
+			//
+			// 门禁键是 mechops:knowledge:list（五角色全给）：D/S/V 直接可见可
+			// 打开，A 额外看得到写按钮；F 被侧栏白名单裁掉（现场端在手机上），
+			// 但仍能直连该 URL。
+			if len(p.Menu) != 20 {
+				t.Fatalf("menu items = %d, want 20", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {

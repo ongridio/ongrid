@@ -168,10 +168,19 @@ func KeySet() map[string]struct{} {
 // (four routes, one key: the key surface is frozen at 45 and the settings domain
 // has no read key). The row was removed here in the same commit that added the
 // guards, which is what TestPendingEndpointsAreHonest exists to force.
+// NOTE (as of T-44/T-45): `mechops:knowledge:list` and
+// `mechops:knowledge:write` are **settled** — the 12 knowledge routes landed
+// (GET/POST /knowledge/entries, GET/PATCH/DELETE /knowledge/entries/{code},
+// the four lifecycle actions, /hits, /candidates and /search). Both rows were
+// removed in the same commit that added the guards, which is exactly what
+// TestPendingEndpointsAreHonest exists to force ("已挂路由但仍在欠账表里").
+//
+// 剩下的两条不是遗漏：
+//
+//	symptoms:write    T-26 后续（POST /symptoms/{id}/ack 还没做）
+//	performance:list  T-49（绩效线本身未开工）
 var PendingEndpoints = map[string]string{
 	"mechops:symptoms:write":   "T-26 后续（POST /symptoms/{id}/ack）",
-	"mechops:knowledge:list":   "T-44",
-	"mechops:knowledge:write":  "T-44",
 	"mechops:performance:list": "T-49",
 }
 
@@ -181,10 +190,11 @@ var PendingEndpoints = map[string]string{
 // either — fewer rows means somebody built a key and forgot the route, or
 // forgot to record it, and neither should pass silently.
 //
-// 5 → 4 at T-52 (settings:write settled). The number is the *cap*, not "how
-// many are left": it must keep equalling len(PendingEndpoints) or the gate
-// becomes a rubber stamp.
-const PendingEndpointsMax = 4
+// 5 → 4 at T-52 (settings:write settled), 4 → 2 at T-44/T-45 (the two
+// knowledge keys settled). The number is the *cap*, not "how many are left":
+// it must keep equalling len(PendingEndpoints) or the gate becomes a rubber
+// stamp.
+const PendingEndpointsMax = 2
 
 // ---------------------------------------------------------------------------
 // Route keys (the gate's input)

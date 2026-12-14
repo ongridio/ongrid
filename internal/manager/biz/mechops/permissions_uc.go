@@ -192,6 +192,23 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// 看不到入口，直连 URL 也会被 MechopsPageGuard 判成整页 403（而不是
 		// "页面正常渲染 + 六条红报错"）。
 		{Key: "settings", Path: "/mechops/settings", ObjAct: "mechops:settings:write"},
+		// T-45：知识库（FR-601/602 的检索面）。
+		//
+		// 门禁键是 **mechops:knowledge:list**，与 `GET /knowledge/entries` /
+		// `GET /knowledge/search` 的守卫同键 —— 五角色都持有它，所以 D/S/V 直接
+		// 可见可打开，A 额外看到写按钮（CanWrite 由 menuWriteKey 推导到
+		// knowledge:write，只有 A 持有）。
+		//
+		// **F 被侧栏白名单裁掉**（下方 allow 只有 h5/orders/inspection）：F 持有
+		// knowledge:list，但没有桌面侧栏入口。理由是现场端在手机上，
+		// "F 的菜单只留三件事"是既有裁定（T-44/45 设计 §7.3）；他仍能直连
+		// /mechops/knowledge（页面守卫按 knowledge:list 放行）。
+		//
+		// 为什么这一页**有**菜单（与备件线"不加菜单"的结论相反）：备件线没页面，
+		// 加了就是死入口；知识线有最小页（检索框 + 引用 + 拒答态），而 T-45 的
+		// 验收项"引用可点击"必须有一个能点的界面 —— 没有菜单项，验收人只能自己
+		// 拼 URL。
+		{Key: "knowledge", Path: "/mechops/knowledge", ObjAct: "mechops:knowledge:list"},
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)

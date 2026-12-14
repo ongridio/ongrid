@@ -297,6 +297,28 @@ const (
 	// 点过保存"而不记改成什么，等于没审计。
 	ActionMechopsSettingsUpdate   = "mechops_settings_update"
 	ActionMechopsNotificationTest = "mechops_notification_test"
+
+	// T-44 知识条目（FR-601）：**4 个动作**覆盖 9 个写端点，折叠规则同前三个切片。
+	//
+	//	knowledge_create   建（含"从复盘候选采纳"）
+	//	knowledge_publish  发布 / **驳回**。驳回必须留痕：候选的"已处理"标记
+	//	                   不能写回 review_json（那里每次覆写，见 review_state.go
+	//	                   的"同一候选被采纳两次"缺陷），所以"审过但没通过"的
+	//	                   唯一证据就是这一行审计。payload 带 decision 与 note。
+	//	knowledge_archive  归档（下架）。下架理由进 payload —— 半年后要能回答
+	//	                   "这条为什么不能用"。
+	//	knowledge_reindex  手动重建索引。它不改内容，但"我按了重试"这件事在
+	//	                   排障时必须可见（否则"索引一直失败"与"没人重试过"
+	//	                   无法区分）。
+	//
+	// delete 与 update 不在这里：软删与改正文的产物仍然是同一条知识，`_publish`
+	// 的行已经能回答"谁让它上线的"；而**正文变更是最需要留痕的一次编辑**，
+	// 所以它复用 `knowledge_publish`（payload.review_reset=true 表示这次编辑把
+	// 条目打回了 draft）。少开两个几乎同名的动作，审计下拉框才有用。
+	ActionMechopsKnowledgeCreate  = "mechops_knowledge_create"
+	ActionMechopsKnowledgePublish = "mechops_knowledge_publish"
+	ActionMechopsKnowledgeArchive = "mechops_knowledge_archive"
+	ActionMechopsKnowledgeReindex = "mechops_knowledge_reindex"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list
