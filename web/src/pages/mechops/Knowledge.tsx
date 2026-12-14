@@ -196,6 +196,18 @@ export default function MeChopsKnowledge() {
   // ---- 只读详情（引用与"查看"的共同落点） -------------------------------
   const [entry, setEntry] = useState<KnowledgeEntryView | null>(null);
   const [entryError, setEntryError] = useState<unknown>(null);
+  /**
+   * pendingAnchor 是"这次引用点的是哪一段"，等条目渲染出来再滚（O-2）。
+   *
+   * 以前这里是一个 `setTimeout(…, 120)`：真实网络里条目请求 >120ms 时，
+   * `getElementById(anchor)` 拿到的是 null —— 引用能打开详情，但滚不到那一段。
+   * 而 jsdom 里 MSW 是瞬时的，所以任何单测都看不见这个坑（"引用可点击"这条
+   * 验收只成立了一半）。固定延时不是解法（改成 300ms 只是把概率调小），
+   * 正确做法是**等数据到了再滚**：见下面的 anchor effect。
+   */
+  const [pendingAnchor, setPendingAnchor] = useState('');
+  /** anchorHit 是"刚刚落到的那一段"，用于给那一段加一层可辨认的底色。 */
+  const [anchorHit, setAnchorHit] = useState('');
 
   // ---- 条目列表 ---------------------------------------------------------
   const [entries, setEntries] = useState<KnowledgeEntryView[]>([]);
@@ -237,8 +249,12 @@ export default function MeChopsKnowledge() {
     if (!selectedCode) {
       setEntry(null);
       setEntryError(null);
+      setAnchorHit('');
       return;
     }
+    // 换条目时先把上一条清掉：不清的话，新的一条还在路上时详情面板里显示的是
+    // **上一条的正文**，而下面的 anchor effect 也会把锚点算到错的那一条上。
+    setEntry((cur) => (cur && cur.entry_code === selectedCode ? cur : null));
     let cancelled = false;
     void getKnowledgeEntry(selectedCode)
       .then((data) => {
@@ -256,6 +272,33 @@ export default function MeChopsKnowledge() {
       cancelled = true;
     };
   }, [selectedCode]);
+
+  /**
+   * 落到引用那一段：**等 entry 真的到齐了再滚**（O-2）。
+   *
+   * 三个条件逐条都是必要的：
+   *   · `pendingAnchor` 为空 = 这次不是引用（是"查看"/"编辑后刷新"），不该滚；
+   *   · `entry` 还没到 / 到的不是 `selectedCode` 那一条 = 段落元素还不存在；
+   *   · 段落没文本时 `Section` 会 return null（那一段是空的）—— 找不到就放弃，
+   *     并把 pendingAnchor 清掉，免得留下一个"以后每次渲染都重试"的悬挂状态。
+   *
+   * `typeof scrollIntoView === 'function'` 是给 jsdom 的：那里没有这个方法，
+   * 少这个判断会在测试里抛未捕获异常（不会红，但污染运行结果）。
+   */
+  useEffect(() => {
+    if (!pendingAnchor) return;
+    if (!entry || entry.entry_code !== selectedCode) return;
+    const el = document.getElementById(pendingAnchor);
+    if (!el) {
+      setPendingAnchor('');
+      return;
+    }
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setAnchorHit(pendingAnchor);
+    setPendingAnchor('');
+  }, [pendingAnchor, entry, selectedCode]);
 
   const runSearch = useCallback(async () => {
     const keyword = q.trim();
@@ -277,21 +320,26 @@ export default function MeChopsKnowledge() {
    *
    * `hit_count` 只在**点开**时累加（不是检索时）：一条好知识每分钟被搜到几十次，
    * 在检索路径上 UPDATE 会让热点行变成写放大，而"被点开"也更接近"被采纳"。
+   *
+   * 滚动**不在这里做**：这里只记下 anchor，等 entry 到齐之后由上面的 anchor
+   * effect 滚（旧实现在这里 `setTimeout(…,120)` 等元素出现，慢网络下必然落空）。
    */
   const openCitation = useCallback(
     (code: string, anchor: string) => {
       void incKnowledgeHit(code);
+      setAnchorHit('');
+      setPendingAnchor(anchor);
       setSearchParams({ code, _: String(Date.now()) }, { replace: false });
-      // 详情面板的内容由上面的 effect 拉取；anchor 用于滚动到具体段落。
-      // 两个判断都不是防御性噪音：jsdom 没有 scrollIntoView，而详情面板在
-      // 请求回来之前还没有那个 id —— 少任何一个判断都会在测试里抛未捕获异常
-      // （它不会让用例变红，只会污染运行结果）。
-      window.setTimeout(() => {
-        const el = document.getElementById(anchor);
-        if (el && typeof el.scrollIntoView === 'function') {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }, 120);
+    },
+    [setSearchParams],
+  );
+
+  /** openDetail 只开详情、不滚段落（条目列表的"查看"走这条）。 */
+  const openDetail = useCallback(
+    (code: string) => {
+      setPendingAnchor('');
+      setAnchorHit('');
+      setSearchParams({ code, _: String(Date.now()) }, { replace: false });
     },
     [setSearchParams],
   );
@@ -836,7 +884,7 @@ export default function MeChopsKnowledge() {
                     tr={tr}
                     canWrite={canWrite}
                     busy={busy}
-                    onOpen={() => setSearchParams({ code: row.entry_code, _: String(Date.now()) })}
+                    onOpen={() => openDetail(row.entry_code)}
                     onEdit={() => openEdit(row)}
                     onReview={() => {
                       setReviewError('');
@@ -1102,17 +1150,29 @@ export default function MeChopsKnowledge() {
                     {tr('审核人', 'Reviewer')}: {entry.reviewed_by_name || '—'}
                   </span>
                 </div>
-                <Section id="symptom" heading={tr('典型症状', 'Symptom')} text={entry.symptom} />
-                <Section id="cause" heading={tr('原因判断', 'Cause')} text={entry.cause} />
+                <Section
+                  id="symptom"
+                  heading={tr('典型症状', 'Symptom')}
+                  text={entry.symptom}
+                  highlighted={anchorHit === 'symptom'}
+                />
+                <Section
+                  id="cause"
+                  heading={tr('原因判断', 'Cause')}
+                  text={entry.cause}
+                  highlighted={anchorHit === 'cause'}
+                />
                 <Section
                   id="actions"
                   heading={tr('处置步骤', 'Actions')}
                   text={(entry.actions ?? []).map((a, i) => `${i + 1}. ${a}`).join('\n')}
+                  highlighted={anchorHit === 'actions'}
                 />
                 <Section
                   id="conditions"
                   heading={tr('适用条件', 'Conditions')}
                   text={(entry.conditions ?? []).join('\n')}
+                  highlighted={anchorHit === 'conditions'}
                 />
               </div>
             ) : (
@@ -1572,11 +1632,28 @@ function ReviewModal({
  *
  * 锚点 id 必须与后端 `KnowledgeAnchor*` 常量逐字相同：引用 URL 就是
  * `/mechops/knowledge?code=...#cause`，id 一旦漂了，点开引用只会停在页首。
+ *
+ * `highlighted` 是"刚才落到的那一段"：只加一层淡底与细边框（没有发光、没有
+ * 动效 —— 设计语言不欢迎会抢业务信息的东西），目的是让"滚到哪一段"看得见。
  */
-function Section({ id, heading, text }: { id: string; heading: string; text: string }) {
+function Section({
+  id,
+  heading,
+  text,
+  highlighted,
+}: {
+  id: string;
+  heading: string;
+  text: string;
+  highlighted?: boolean;
+}) {
   if (!text) return null;
   return (
-    <div id={id}>
+    <div
+      id={id}
+      data-anchor-hit={highlighted ? 'true' : undefined}
+      className={highlighted ? 'rounded border border-sky-500/30 bg-sky-500/5 px-2 py-1' : undefined}
+    >
       <div className="text-[11px] uppercase tracking-wide text-zinc-500">{heading}</div>
       <p className="whitespace-pre-wrap text-sm text-zinc-300">{text}</p>
     </div>

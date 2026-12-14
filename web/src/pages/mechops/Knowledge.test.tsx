@@ -1,5 +1,5 @@
 import { http, HttpResponse } from 'msw';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -383,5 +383,121 @@ describe('机电运维知识页（T-54 条目 / 审核 / 候选）', () => {
 
     expect(await screen.findByText('标题必填')).toBeInTheDocument();
     expect(posted).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// O-2：引用落点**不能靠固定延时**
+//
+// 旧实现在点引用的那一刻 `setTimeout(…, 120)` 去找 `getElementById(anchor)`。
+// 真实网络里条目请求常常 >120ms，那时段落还没渲染 —— 引用能打开详情，但滚不到
+// 那一段。jsdom 里 MSW 是瞬时的，所以 T-45 的四条用例一个都看不见这个坑：
+// 「引用可点击」这条验收**只成立了一半**。
+//
+// 这条用例的构造就是为了让旧实现在这里变红：
+//   · entry 响应被一道**可控闸门**挡住（先不 resolve），因此"滚没滚"与
+//     "谁比 120ms 快"无关 —— 旧实现在那 120ms 里找到的只有 null；
+//   · 先断言"数据没到时不滚"（旧实现这段时间里确实不滚，所以这一半它也能过）；
+//   · 再放行 entry，断言**滚的是 citation 说的那一段**，而且那一段被标出来。
+//     旧实现此刻没有任何待办的回调，于是在这一条上超时变红。
+// ---------------------------------------------------------------------------
+
+describe('机电运维知识页 —— 引用落点（O-2）', () => {
+  it('条目延迟到达时仍然落到引用那一段，且只有那一段被标出来', async () => {
+    // 闸门用显式类型的对象持有：`let release = null` 会被 TS 的控制流分析收成
+    // `null`（闭包里的赋值它看不见），于是 `release?.()` 报"never 不可调用"。
+    const gate: { release: (() => void) | null } = { release: null };
+    const scrolled: string[] = [];
+    const scrollSpy = vi.fn(function (this: Element) {
+      scrolled.push(this.id);
+    });
+    // jsdom 没有实现 scrollIntoView（T-45 的注释记着这件事），这里装一个探针；
+    // 结束时按原样还原，免得把痕迹留给同文件后面的用例。
+    const hadOwn = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      value: scrollSpy,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      server.use(
+        http.get(SEARCH_URL, () => HttpResponse.json(okResult)),
+        http.post(HITS_URL, () => HttpResponse.json({ hit_count: 1 })),
+        http.get(`${ENTRIES_URL}/KB-202612-0007`, async () => {
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+          return HttpResponse.json({
+            ...draftEntry,
+            symptom: '车辆通过后栏杆不落下',
+            cause: '栏杆机限位开关失效',
+            status: 'published',
+          });
+        }),
+      );
+      renderPage();
+
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText('检索词'), '栏杆机');
+      await user.click(screen.getByRole('button', { name: /检索/ }));
+      await waitFor(() => expect(screen.getByText('收费车道栏杆机不落杆')).toBeInTheDocument());
+
+      await user.click(screen.getByText('收费车道栏杆机不落杆'));
+
+      // ① 条目还在路上：不许滚（旧实现的 120ms 定时器就在这段时间里烧掉）。
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(screen.queryByText('栏杆机限位开关失效')).not.toBeInTheDocument();
+      expect(scrolled).toEqual([]);
+
+      // ② 放行条目：详情渲染出来之后才滚，且滚的是 citation 说的那一段（#symptom）。
+      gate.release?.();
+      await waitFor(() => expect(scrolled).toEqual(['symptom']));
+      // "滚到哪一段"要看得见：只有落点那一段带标记。
+      expect(document.getElementById('symptom')).toHaveAttribute('data-anchor-hit', 'true');
+      expect(document.getElementById('cause')).not.toHaveAttribute('data-anchor-hit');
+      // 详情确实打开了（"引用可点击"的另一半）。
+      expect(screen.getByText('栏杆机限位开关失效')).toBeInTheDocument();
+    } finally {
+      if (hadOwn) Object.defineProperty(Element.prototype, 'scrollIntoView', hadOwn);
+      else delete (Element.prototype as unknown as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
+  it('只开详情不点引用（"查看"）时不滚 —— 落点只在引用路径上', async () => {
+    const scrolled: string[] = [];
+    const hadOwn = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      value: vi.fn(function (this: Element) {
+        scrolled.push(this.id);
+      }),
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      server.use(
+        http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionWithWrite())),
+        http.get(ENTRIES_URL, () =>
+          HttpResponse.json({ items: [{ ...draftEntry, status: 'published' }], total: 1 }),
+        ),
+        http.get(`${ENTRIES_URL}/KB-202612-0007`, () =>
+          HttpResponse.json({ ...draftEntry, status: 'published', cause: '栏杆机限位开关失效' }),
+        ),
+      );
+      renderPage();
+
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('tab', { name: /条目/ }));
+      await user.click(await screen.findByRole('button', { name: '查看' }));
+
+      expect(await screen.findByText('栏杆机限位开关失效')).toBeInTheDocument();
+      // 等一个 tick 再断言：万一有人把滚动塞回"详情一开就滚"，这里会抓到。
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(scrolled).toEqual([]);
+    } finally {
+      if (hadOwn) Object.defineProperty(Element.prototype, 'scrollIntoView', hadOwn);
+      else delete (Element.prototype as unknown as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 });
