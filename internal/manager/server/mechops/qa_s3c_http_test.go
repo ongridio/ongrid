@@ -1186,3 +1186,77 @@ func TestQAS3cMapErrorStatusesForNewSentinels(t *testing.T) {
 		t.Fatalf("未分类错误 code = %q，want mechops.internal", code)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// ⑨ D-2：锁定后不可改，但事实还在变 —— drift 必须看得见
+// ---------------------------------------------------------------------------
+
+// TestQAS3cLockedSnapshotUnchangedButDriftVisible
+//
+// D-2 的裁决是「锁后补录落已锁窗口的单算下一期：不重开锁、不重算」。这条裁决
+// 能成立的前提是**它能被看见**：快照的数不变（不可改），同时响应里有一个
+// drift 告诉读者"这个窗口之后又被改动了几张单"。
+//
+// 少了 drift，月报说 92%、工单列表里却多出几张单，两个数之间没有任何解释。
+func TestQAS3cLockedSnapshotUnchangedButDriftVisible(t *testing.T) {
+	stack := newQAS3cStack(t, biz.RoleAdmin, true)
+	created := time.Date(2026, 11, 7, 3, 0, 0, 0, time.UTC)
+
+	// updated_at 显式摆成 UTC：GORM 的 autoUpdateTime 写的是**宿主本地时区**的
+	// 时间串，而 CountDrift 传的参数是 UTC —— 在 SQLite（时间列按字符串比较）上
+	// 两者混用会让 `updated_at > as_of` 恒真（偏移量当成了时间差）。这条用例
+	// 只验 D-2 的可见性，把两边都摆成 UTC 以免被测到那个**既有**的方言坑
+	// （已作为平台级观察项上报，不是本次切片引入的）。
+	stack.seedOrder(t, &mechops.WorkOrder{
+		PrimaryResourceID: 4_242, Dom: "dom:G3", AssigneeTeam: "养护一班",
+		Status: mechops.OrderPending, CreatedAt: created, UpdatedAt: created,
+	})
+	rec := stack.do(t, "POST", "/v1/mechops/performance/locks",
+		`{"period":"2026-11","scope":"all"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lock = %d：%s", rec.Code, rec.Body.String())
+	}
+	before := qaS3cDecodePerf(t, stack.do(t, "GET",
+		"/v1/mechops/performance?period=2026-11&scope=all", ""))
+	if before.Source != "snapshot" || before.Cohort.Received != 1 {
+		t.Fatalf("锁定后 source=%q received=%d，want snapshot/1", before.Source, before.Cohort.Received)
+	}
+	if before.Drift.Orders != 0 || before.Drift.Stale {
+		t.Fatalf("刚锁定时 drift = %+v，want 0 / false", before.Drift)
+	}
+
+	// 锁后补录一张单（落已锁窗口），并把 updated_at 推到口径时刻之后 ——
+	// 显式推是为了不依赖 Windows 约 15ms 的时钟粒度（否则可能相等而不算 drift）。
+	added := stack.seedOrder(t, &mechops.WorkOrder{
+		PrimaryResourceID: 4_242, Dom: "dom:G3", AssigneeTeam: "养护一班",
+		Status: mechops.OrderPending, CreatedAt: created.Add(time.Hour),
+		UpdatedAt: created.Add(time.Hour),
+	})
+	later := time.Now().UTC().Add(24 * time.Hour) // 明显晚于口径时刻，且是 UTC
+	if err := stack.db.Model(&mechops.WorkOrder{}).Where("id = ?", added.ID).
+		UpdateColumn("updated_at", later).Error; err != nil {
+		t.Fatalf("bump updated_at: %v", err)
+	}
+
+	after := qaS3cDecodePerf(t, stack.do(t, "GET",
+		"/v1/mechops/performance?period=2026-11&scope=all", ""))
+	if after.Source != "snapshot" {
+		t.Fatalf("补录之后 source = %q，want snapshot（不重开锁）", after.Source)
+	}
+	if after.Cohort.Received != 1 {
+		t.Fatalf("补录之后快照的 received = %d，want 1 —— 快照被重算了（「锁定后不可改」被破坏）",
+			after.Cohort.Received)
+	}
+	if after.Drift.Orders != 1 || !after.Drift.Stale {
+		t.Fatalf("drift = %+v，want orders=1 stale=true（补录的单必须看得见）", after.Drift)
+	}
+	// 快照仍然满足不变量（读路径的那条护栏在快照上也要成立）。
+	qaS3cAssertFiveDimInvariant(t, after)
+
+	// 未锁的**另一个**窗口仍然能锁（drift 不阻塞后续周期）。
+	rec = stack.do(t, "POST", "/v1/mechops/performance/locks",
+		`{"period":"2026-12","scope":"all"}`)
+	if rec.Code == http.StatusConflict {
+		t.Fatalf("另一个周期被挡成 409：%s", rec.Body.String())
+	}
+}
