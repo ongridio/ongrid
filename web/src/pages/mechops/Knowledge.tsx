@@ -95,8 +95,14 @@ export default function MeChopsKnowledge() {
       void incKnowledgeHit(code);
       setSearchParams({ code, _: String(Date.now()) }, { replace: false });
       // 详情面板的内容由上面的 effect 拉取；anchor 用于滚动到具体段落。
+      // 两个判断都不是防御性噪音：jsdom 没有 scrollIntoView，而详情面板在
+      // 请求回来之前还没有那个 id —— 少任何一个判断都会在测试里抛未捕获异常
+      // （它不会让用例变红，只会污染运行结果）。
       window.setTimeout(() => {
-        document.getElementById(anchor)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const el = document.getElementById(anchor);
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
       }, 120);
     },
     [setSearchParams],
