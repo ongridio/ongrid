@@ -284,6 +284,23 @@ func (s *Service) AssignOrder(ctx context.Context, sc Scope, orderID, targetUser
 	if err := requireDomain(sc, o.Dom); err != nil {
 		return nil, err
 	}
+	// 行级：派单是**写面**，与候选（ActionOrderCandidatesRead）同一条判据 ——
+	// "先能读候选，才谈得上派"。T-51 之前这里只有 requireDomain，于是 F
+	// （持有 orders:write）能给同中心**任何人**的工单改派，包括把别人名下的
+	// 单改派给自己（= 抢单）。下面那条"F 只能派给自己"挡的是**收单人**，挡不住
+	// 抢别人已经接下的单。
+	//
+	// 两条守卫是不同层次，别合并：
+	//
+	//	requireOrderAccess  —— 这张单**轮到谁碰**（单的行归属）
+	//	下面那条 RoleIn 判据 —— 你**能派给谁**（收单人的选择范围）
+	//
+	// 顺序也重要：行级在前，则"别人名下的单"无论派给谁都是 out_of_assignee
+	// 一条码；把 F 派单限制放前面会让它变成裸 403（deny_code 落兜底值），
+	// 审计里从此分不出"抢单"与"想派给别人"。
+	if err := requireOrderAccess(sc, o, ActionOrderAssign); err != nil {
+		return nil, err
+	}
 	// F（现场技师）只能把单派给自己（= 自领）；派给别人是 403。
 	//
 	// 判据必须是**这张工单所在中心**的角色（T-51 §4.7.1 #1）：在 A 中心是 S 的

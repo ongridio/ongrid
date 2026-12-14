@@ -93,7 +93,9 @@ func DenyCodeOrFallback(code DenyCode) DenyCode {
 const (
 	ActionOrderDetailRead        = "order.detail.read"
 	ActionOrderCostRead          = "order.cost.read"
+	ActionOrderCostWrite         = "order.cost.write"
 	ActionOrderCandidatesRead    = "order.candidates.read"
+	ActionOrderAssign            = "order.assign.write"
 	ActionOrderReviewWrite       = "order.review.write"
 	ActionResourceDetailRead     = "resource.detail.read"
 	ActionResourceScanRead       = "resource.scan.read"

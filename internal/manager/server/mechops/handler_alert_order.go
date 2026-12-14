@@ -799,6 +799,9 @@ func (h *Handler) assignCandidates(w http.ResponseWriter, r *http.Request) {
 // 四种拒绝，前端要能分开处理：
 //
 //	403 `mechops.forbidden`                     F 派给别人（只能自领）
+//	    —— 同一个 403 还覆盖"F 碰别人名下的单"（T51-20 的行级守卫）。两者靠
+//	    audit_logs.deny_code 区分：前者是兜底码（收单人越权），后者是
+//	    out_of_assignee（对象越界）。响应体一字节不差，前端仍只需处理 403。
 //	404 `mechops.technician_not_found`          该 user_id 没有技术员档案
 //	409 `mechops.dispatch_cross_section`        技术员不在本路段，details 带两侧
 //	409 `mechops.dispatch_not_allowed`          状态不是 pending / assigned

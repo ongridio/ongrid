@@ -457,6 +457,49 @@ func TestAssignByFieldToSelfIsSelfClaim(t *testing.T) {
 	}
 }
 
+// TestAssignByFieldOnOthersOrderForbidden 是 T51-20 的**行级**一半。
+//
+// 上面那条只挡"派给别人"（收单人维度的规则）。别人**已经接下**的单是另一个
+// 维度：F 把别人名下的单改派给自己，收单人就是他自己，那条规则一句都拦不住
+// —— 这正是 T-51 之前真实存在的抢单路径（orders:write + 同中心 = 放行）。
+//
+// 所以本用例的收单人**故意选自己**：这样只有 requireOrderAccess 能拒。
+func TestAssignByFieldOnOthersOrderForbidden(t *testing.T) {
+	h := newDispatchHarness(t)
+	other := techLi
+	h.order.AssigneeID = &other
+
+	_, err := h.svc.AssignOrder(context.Background(), fieldAs(techZhang), h.order.ID, techZhang, "")
+	if !errsIsForbidden(err) {
+		t.Fatalf("F 抢别人名下的单 err = %v, want 403", err)
+	}
+	var deny *DenyError
+	if !errors.As(err, &deny) {
+		t.Fatalf("err = %T，want *DenyError（行级越界必须带 deny_code 进审计）", err)
+	}
+	if deny.Code != DenyOutOfAssignee {
+		t.Fatalf("deny_code = %q, want %q", deny.Code, DenyOutOfAssignee)
+	}
+	if deny.Business != ActionOrderAssign {
+		t.Fatalf("business = %q, want %q（写面与候选读面各有一个动作名）", deny.Business, ActionOrderAssign)
+	}
+	if h.order.AssigneeID == nil || *h.order.AssigneeID != other {
+		t.Fatalf("403 时改动了 assignee_id：%v（越界请求一行都不许写）", h.order.AssigneeID)
+	}
+}
+
+// TestAssignByFieldOnOwnOrderStaysOpen 是上一条的反方向：行级守卫不许顺手把
+// "我名下的单"也锁死（那会让现场端在自领之后不能再调整自己的单）。
+func TestAssignByFieldOnOwnOrderStaysOpen(t *testing.T) {
+	h := newDispatchHarness(t)
+	mine := techZhang
+	h.order.AssigneeID = &mine
+
+	if _, err := h.svc.AssignOrder(context.Background(), fieldAs(techZhang), h.order.ID, techZhang, "还是我"); err != nil {
+		t.Fatalf("F 在自己名下的单上派给自己 err = %v, want nil", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // ⑥ 目录三态 + 确定性
 // ---------------------------------------------------------------------------

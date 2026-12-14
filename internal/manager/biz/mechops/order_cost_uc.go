@@ -305,7 +305,8 @@ func (s *Service) costRatesConfigured(ctx context.Context) (bool, error) {
 //
 // 流程（顺序即理由）：
 //  1. 校验入参（不该为了"至少带一列"去查两次库）；
-//  2. 读单 + 域校验（跨域的单不该因为"命中费率门禁"而暴露存在性）；
+//  2. 读单 + 域校验 + **行校验**（跨域的单不该因为"命中费率门禁"而暴露存在性；
+//     别人名下的单同样不该因为"费率没配"先回 409 —— 越界一律 403 在前）；
 //  3. 行上缺费率快照时才读 settings —— 已有快照就沿用，**不重新读**；
 //  4. 一个事务里写成本列 + 快照 + 留痕事件；
 //  5. 重新读整单返回（响应里的 cost 段必须是从库里读回来的派生值，不是内存里
@@ -343,6 +344,17 @@ func (s *Service) UpdateOrderCost(ctx context.Context, sc Scope, id uint64, patc
 		return nil, err
 	}
 	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, err
+	}
+	// 行级：成本是**写面**，与读面（GetOrderCost / GetOrderDetail）同一条判据。
+	//
+	// T-51 之前这里只有 requireDomain —— 于是 F（持有 orders:write）能给同中心
+	// **任何人**的工单改工时、备件金额、外委金额。键级（orders:write）与中心级
+	// （requireDomain）都过了，缺的正是"这张单是不是我的"。
+	//
+	// 为什么 F 仍然能补录：requireOrderAccess 放行"我名下的单"与"未派单"两种
+	// （见 rowlevel.go 的口径 ②），现场自领后填工时这条路一个字节都没变。
+	if err := requireOrderAccess(sc, o, ActionOrderCostWrite); err != nil {
 		return nil, err
 	}
 

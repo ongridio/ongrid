@@ -354,7 +354,93 @@ func TestOwnOrderStaysOpenAndWritesNoDeniedRow(t *testing.T) {
 	}
 }
 
-// --- ③ 行级：设备 -----------------------------------------------------------
+// --- ②b 行级：工单的**写面**（T51-20） -------------------------------------
+
+// TestOrderWriteSurfaceDeniesAsOutOfAssignee 是 T51-20 的 HTTP 一半。
+//
+// 两条写面（成本补录 / 代派）在 T-51 之前只有 requireDomain：F 持有
+// `mechops:orders:write`（roles.go 的 F 列），于是他能给同中心**任何人**的
+// 工单改成本、改派单。读面守住了、写面漏了 —— 这是 T-51 第二批的真实缺口。
+//
+// 两条探针的设计要点（否则测不出东西）：
+//
+//	成本 —— 用「别人名下的单」+ 合法的 patch 体。若只是键级/中心级拦截，
+//	        这里会变成 501（settings 没装配）或 200，而不是 403。
+//	代派 —— 收单人**故意填自己**。这样"F 只能派给自己"那条规则必然放行，
+//	        唯一能拒的就是行级守卫；如果哪天有人把行级守卫删了，这条会以
+//	        「200 / 409」变红，而不是被另一条规则掩盖成 403。
+func TestOrderWriteSurfaceDeniesAsOutOfAssignee(t *testing.T) {
+	cases := []struct {
+		name     string
+		method   string
+		path     string
+		body     string
+		business string
+	}{
+		{
+			"成本补录",
+			http.MethodPatch,
+			"/v1/mechops/orders/" + strconv.FormatUint(t51OrderOther, 10) + "/cost",
+			`{"labor_minutes":90}`,
+			biz.ActionOrderCostWrite,
+		},
+		{
+			"代派（派给自己也算抢单）",
+			http.MethodPost,
+			"/v1/mechops/orders/" + strconv.FormatUint(t51OrderOther, 10) + "/assign",
+			`{"user_id":` + strconv.FormatUint(t51OwnUserID, 10) + `}`,
+			biz.ActionOrderAssign,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newT51Server(t, "mechops_field")
+			rec := s.do(t, c.method, c.path, c.body)
+			assertForbiddenContract(t, rec)
+
+			row := s.oneDeniedRow(t)
+			if row.DenyCode != string(biz.DenyOutOfAssignee) {
+				t.Fatalf("deny_code = %q, want %q（写面越界与读面同码：都是「碰了别人的单」）",
+					row.DenyCode, biz.DenyOutOfAssignee)
+			}
+			if row.Center != "dom:1" {
+				t.Fatalf("center = %q, want dom:1", row.Center)
+			}
+			if row.ResourceType != biz.TargetWorkOrder ||
+				row.ResourceID != strconv.FormatUint(t51OrderOther, 10) {
+				t.Fatalf("target = %s/%s, want %s/%d",
+					row.ResourceType, row.ResourceID, biz.TargetWorkOrder, t51OrderOther)
+			}
+			if got := payloadOf(t, row)["action"]; got != c.business {
+				t.Fatalf("payload.action = %v, want %q（写面的业务动作必须与读面分开）", got, c.business)
+			}
+			// obj_act 列仍是键名：写面两条都挂在 orders:write 上。
+			if row.Action != "mechops:orders:write" {
+				t.Fatalf("action = %q, want mechops:orders:write", row.Action)
+			}
+		})
+	}
+}
+
+// TestOwnOrderWriteSurfaceStaysOpen 反向断言：行级守卫不许把"我名下的单"锁死
+// （F 自领后补录工时、改派给自己都是日常动作）。
+//
+// 断言方式与 TestFieldCrewKeepsExecution 一致：只要**不是 403 且不留 denied 行**，
+// 就说明守卫放行了。成本这条会走到 settings 未装配的 501 —— 那是与权限无关的
+// 装配结果，正好证明请求已经越过守卫。
+func TestOwnOrderWriteSurfaceStaysOpen(t *testing.T) {
+	s := newT51Server(t, "mechops_field")
+	rec := s.do(t, http.MethodPatch,
+		"/v1/mechops/orders/"+strconv.FormatUint(t51OrderOwn, 10)+"/cost", `{"labor_minutes":90}`)
+	if rec.Code == http.StatusForbidden {
+		t.Fatalf("F 补录自己名下工单的成本被 403 拦了：行级守卫收错了范围（body=%s）", rec.Body.String())
+	}
+	if len(s.audit.rows) != 0 {
+		t.Fatalf("放行的请求不该留 denied 行，rows = %d", len(s.audit.rows))
+	}
+}
+
+
 
 func TestResourceRowLevelDeniesAsOutOfScanScope(t *testing.T) {
 	s := newT51Server(t, "mechops_field")

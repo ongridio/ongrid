@@ -460,6 +460,58 @@ func TestUpdateOrderCostRecordsNoteEvent(t *testing.T) {
 	}
 }
 
+// TestUpdateOrderCostRowGateForField 是 T51-20 的另一半：成本补录是**写面**，
+// 与 GET /cost（T51-09 的读面）同一条行级判据。
+//
+// T-51 之前 F 能给同中心任何人的单改工时 / 备件金额 / 外委金额 —— orders:write
+// 他有、requireDomain 也过，缺的只是"这张单是不是我的"。
+//
+// 两个方向都要断言：只写"越界 403"很容易把"我名下的单也 403"一起实现出来，
+// 那会让现场补录（自领 → 填工时）整条链死掉。
+func TestUpdateOrderCostRowGateForField(t *testing.T) {
+	svc, orders, settings, _ := newCostService(t)
+	settings.setCostRates(12000, 500)
+
+	mineAssignee := uint64(9001)
+	mine := alertOrder(1, mechops.LevelP2)
+	mine.AssigneeID = &mineAssignee
+	orders.orders[mine.ID] = mine
+
+	otherAssignee := uint64(9002)
+	other := alertOrder(2, mechops.LevelP2)
+	other.AssigneeID = &otherAssignee
+	orders.orders[other.ID] = other
+
+	// ① 别人名下的单 → 403 out_of_assignee，且一个列都没写。
+	_, err := svc.UpdateOrderCost(context.Background(), fieldAs(mineAssignee), other.ID,
+		CostPatch{LaborMinutes: i32(90)})
+	if !errsIsForbidden(err) {
+		t.Fatalf("F 改别人单的成本 err = %v, want 403", err)
+	}
+	var deny *DenyError
+	if !errors.As(err, &deny) {
+		t.Fatalf("err = %T，want *DenyError（行级越界必须带 deny_code 进审计）", err)
+	}
+	if deny.Code != DenyOutOfAssignee {
+		t.Fatalf("deny_code = %q, want %q", deny.Code, DenyOutOfAssignee)
+	}
+	if deny.Business != ActionOrderCostWrite {
+		t.Fatalf("business = %q, want %q（写面与 GET /cost 的读面各有一个动作名）", deny.Business, ActionOrderCostWrite)
+	}
+	if len(orders.costWrites) != 0 {
+		t.Fatalf("越界请求写了 %d 次成本，want 0", len(orders.costWrites))
+	}
+
+	// ② 我名下的单 → 放行（现场自领后补录工时这条路不许被一起锁死）。
+	if _, err := svc.UpdateOrderCost(context.Background(), fieldAs(mineAssignee), mine.ID,
+		CostPatch{LaborMinutes: i32(90)}); err != nil {
+		t.Fatalf("F 补录自己名下工单的成本 err = %v, want nil", err)
+	}
+	if len(orders.costWrites) != 1 {
+		t.Fatalf("放行的请求写了 %d 次成本，want 1", len(orders.costWrites))
+	}
+}
+
 // ---------------------------------------------------------------------------
 // ④ 单均成本：两个口径 + 分母为 0 → null
 // ---------------------------------------------------------------------------
