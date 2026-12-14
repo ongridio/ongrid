@@ -256,7 +256,15 @@ func TestMenuObjActsOpenTheirOwnReadRoute(t *testing.T) {
 	}
 	for _, item := range view.Menu {
 		if !mechopsperm.Has(item.ObjAct) {
-			t.Errorf("菜单 %q 的 obj_act %q 不在 44 键闭集里", item.Key, item.ObjAct)
+			t.Errorf("菜单 %q 的 obj_act %q 不在 45 键闭集里", item.Key, item.ObjAct)
+		}
+		// T-52：登记在 menuWriteKeyAsReadKey 里的页面跳过读类分桶（settings 域
+		// 没有读键，GET /settings 自己就挂 settings:write）。例外必须具名 + 有理由。
+		if reason, ok := menuWriteKeyAsReadKey[item.Key]; ok {
+			if reason == "" {
+				t.Errorf("菜单 %q 登记在 menuWriteKeyAsReadKey 里但没写理由", item.Key)
+			}
+			continue
 		}
 		if actFor(item.ObjAct) != "read" {
 			t.Errorf("菜单 %q 的 obj_act %q 不是读类键", item.Key, item.ObjAct)

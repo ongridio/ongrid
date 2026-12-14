@@ -415,6 +415,26 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/permissions/domains", "mechops:iam:list", h.permissionsDomains)
 	h.r(r, "POST", "/permissions/check", "mechops:iam:list", h.permissionsCheck)
 
+	// H. 系统设置（T-52 / T-53）
+	//
+	// **四个端点共用 mechops:settings:write**，因为 T-52 只带来了这一个键
+	// （T-51 的 D-2 拍板：键面冻结在 45，settings 域没有读键）。这不是"借用"：
+	// settings:write 的 owner 任务就是本任务，本任务交付的就是它的端点。
+	//
+	// 为什么不拆一个读键出来：AddOneKey 会让 KeyCount 从 45 变 46，进而让
+	// T-51 的 `45 − 5 = 40` 与 QA 的 `KeyCount != 45` 两条门禁同时变红。而这一页
+	// **没有任何"能读不能写"的角色**（只有 mechops_admin 持 settings:write），
+	// 所以拆键买不到任何授权精度。理由与登记见 permissions_uc.go 的
+	// menuWriteKeyAsReadKey。
+	h.r(r, "GET", "/settings", "mechops:settings:write", h.getOpsSettings)
+	h.r(r, "PATCH", "/settings", "mechops:settings:write", h.updateOpsSettings)
+	// 测试消息不是"发一条告警"：它是**配置验证**动作，所以挂 settings:write
+	// 而不是 alerts:write（后者是"改告警"，D/S 也持有，不该让它们给全员发测试消息）。
+	h.r(r, "POST", "/notifications/test", "mechops:settings:write", h.testNotification)
+	// 保留期现状（过期行计数）。它是"清理后过期数据为 0"的验收观测点，
+	// 挂同一个键：能改保留期的人才需要看它现在删干净了没有。
+	h.r(r, "GET", "/retention/status", "mechops:settings:write", h.getRetentionStatus)
+
 	// H. screen & views
 	h.r(r, "GET", "/views/templates", "mechops:views:list", h.listViews)
 	h.r(r, "POST", "/views/templates", "mechops:views:write", h.createView)

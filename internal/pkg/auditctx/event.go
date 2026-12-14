@@ -286,6 +286,17 @@ const (
 	ActionMechopsStockLevelWrite    = "mechops_stock_level_write"
 	ActionMechopsStockReplenish     = "mechops_stock_replenish"
 	ActionMechopsStockRecount       = "mechops_stock_recount"
+
+	// T-52：系统设置变更与通知渠道测试（FR-904）。
+	//
+	// 两个动作而不是一个：**"改了配置"与"验证了通知链路"是两件事**，审计读者
+	// （与 T-52 要求的"配置变更审计"）问的是前者，而值班问"我上次发测试消息
+	// 到底成功了没有"问的是后者。合并成一个动作会让后一个问题只能靠 payload 猜。
+	//
+	// 设置变更的 payload 里必须带 `changes: [{key, from, to}]` —— 只记"谁进来
+	// 点过保存"而不记改成什么，等于没审计。
+	ActionMechopsSettingsUpdate   = "mechops_settings_update"
+	ActionMechopsNotificationTest = "mechops_notification_test"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

@@ -239,8 +239,17 @@ func TestPermissionsMePayload(t *testing.T) {
 			// T-51 does not add a menu entry: performance/settings have no endpoint
 			// yet, and a menu entry on a key with no endpoint is a dead link
 			// (design §十 15).
-			if len(p.Menu) != 18 {
-				t.Fatalf("menu items = %d, want 18", len(p.Menu))
+			//
+			// T-52 adds the 19th: /mechops/settings. Its key is
+			// `mechops:settings:write` — the settings domain has **no read key**
+			// (the surface is frozen at 45), and the page's own GET /settings is
+			// guarded by that same key. So "entry visible == page opens" still
+			// holds literally; what does not hold is the proxy "a menu obj_act is
+			// always a read-bucket key", which is why the entry is registered in
+			// menuWriteKeyAsReadKey (biz/mechops/permissions_uc.go) with a reason.
+			// Only mechops_admin holds the key, so no role loses a readable page.
+			if len(p.Menu) != 19 {
+				t.Fatalf("menu items = %d, want 19", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {

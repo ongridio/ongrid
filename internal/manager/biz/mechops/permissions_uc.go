@@ -68,6 +68,34 @@ var menuWriteKey = map[string]string{
 	"inspection": "mechops:inspection:plan",
 	// 备件页的写是物账（stock:write），不是台账写。
 	"spare": "mechops:stock:write",
+	// T-52：系统设置页的 obj_act 已经是 settings:write（该域没有读键），
+	// 推导式会算出 "mechops:settings:write:write" —— 一个不存在的键，
+	// 结果是"管理员看得见设置页，但页内所有保存按钮都被隐藏"。
+	"settings": "mechops:settings:write",
+}
+
+// menuWriteKeyAsReadKey 登记"该页只有写键、没有读键"的菜单项（T-52）。
+//
+// # 为什么需要这张表
+//
+// 菜单门禁的诚实性靠一条不变式：**入口可见 == 它的读端点会接受你**。绝大多数
+// 页面的实现方式是"menu.obj_act 就是读端点的守卫键"，于是 permissions_menu_test
+// 的 TestMenuItemsNameARealReadKey 用一个机械代理来钉它：obj_act 必须落在 casbin
+// 的 **read** 分桶里。
+//
+// 系统设置页是这条代理**唯一**覆盖不到的形状：settings 域没有读键（T-51 的
+// D-2 把键面冻结在 45 个，只建了 settings:write），而这一页的读端点
+// （GET /settings）本身就挂在 settings:write 上 —— 整页都是平台配置，A 之外
+// 连只读都不该给。于是"入口可见 == 页面打得开"是**字面成立**的，只是它用写键
+// 表达。
+//
+// 代理失效时正确的做法是**登记例外并留理由**，而不是把断言改松：改松会让
+// 下一个页面真用写键门禁"能读不能写"的角色时不再变红。所以这里与
+// menuPathsWithoutSidebar 同一形状 —— 例外必须逐条具名 + 写清理由。
+var menuWriteKeyAsReadKey = map[string]string{
+	"settings": "T-52：settings 域无读键（键面冻结 45），GET /settings 自身即挂 " +
+		"mechops:settings:write；该页无「能读不能写」的角色（只有 admin 持有该键），" +
+		"用写键门禁不会藏掉任何人的可读页面。",
 }
 
 // PermissionsMe resolves domains and the menu visibility for the caller.
@@ -154,6 +182,16 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// 建计划/启停按钮在页内另按 write 隐藏；F 仍持有 write，所以现场端入口
 		// 不受影响。
 		{Key: "inspection", Path: "/mechops/inspection", ObjAct: "mechops:inspection:list"},
+		// T-52：系统设置（运行开关 / 通知渠道 / 数据保留）。
+		//
+		// 门禁键是 **mechops:settings:write**，不是读键 —— 因为 settings 域
+		// 没有读键（键面冻结在 45），而这一页的读端点 GET /settings 自己就挂
+		// 在这个键上。登记与理由见 menuWriteKeyAsReadKey（上方）。
+		//
+		// 效果：只有 mechops_admin 看得到入口，且看得到就打得开；D/S/V/F 既
+		// 看不到入口，直连 URL 也会被 MechopsPageGuard 判成整页 403（而不是
+		// "页面正常渲染 + 六条红报错"）。
+		{Key: "settings", Path: "/mechops/settings", ObjAct: "mechops:settings:write"},
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)

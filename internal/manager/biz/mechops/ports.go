@@ -2642,6 +2642,16 @@ type EdgeHealthPort interface {
 // 本域只需要两个标量，两个标量不值得一个通用 KV 依赖。
 type SettingsPort interface {
 	Get(ctx context.Context, category, key string) (value string, found bool, err error)
+	// Set upserts one (category, key) row. Added by T-52: the ops switches and
+	// the three retention periods are edited from the Settings page, and the
+	// only honest way to write them is through the settings domain (its cache
+	// invalidation and its validation live there).
+	//
+	// **它不写 mechops_cost**：成本费率是 write-once 快照（见
+	// model/setting 的 CategoryMechopsOps 注释），本域没有任何代码路径会
+	// 用 Set 改费率 —— 费率由运维在通用设置页改，改完只影响**之后**新建的成本
+	// 快照，不会回头改历史单。
+	Set(ctx context.Context, category, key, value string, sensitive bool) error
 }
 
 // MetricWriterPort is the metric-writing seam (D-1). Today the only writer is
@@ -2998,4 +3008,80 @@ type MergeRunResultsWrite struct {
 // **bootstrap_mechops.go 里本期恒为 nil**（第二道锁）。
 type InspectionActionPort interface {
 	Execute(ctx context.Context, resourceID uint64, action string, params map[string]any, dryRun bool) (map[string]any, error)
+}
+
+// ---------------------------------------------------------------------------
+// T-52 通知渠道可达性（FR-904）与 T-53 数据保留（FR-905）
+// ---------------------------------------------------------------------------
+
+// NotifyChannelRow 是一个通知渠道的只读投影（notification_channels）。
+//
+// 只出这五列：**config_json 一个字节都不出**。那张表里的 config_json 存的是
+// webhook URL / 企微 secret / SMTP 口令，"配置页能看渠道"不等于"配置页能读
+// 凭据"。要改凭据走 alert 域自己的渠道管理页（它的 GET 已经做了脱敏）。
+type NotifyChannelRow struct {
+	ID               uint64 `json:"id"`
+	Name             string `json:"name"`
+	ChannelType      string `json:"channel_type"`
+	Enabled          bool   `json:"enabled"`
+	MatchSeverityMin string `json:"match_severity_min"`
+}
+
+// NotifyProbePort 是 T-52「通知可达」的端口：读启用的渠道清单 + 发一条**不
+// 属于任何 incident** 的测试消息。
+//
+// 为什么测试发送必须是一个独立的方法，而不是 `Notify` 带一个假 incident：
+// NotifyChain.Notify 的第一句就是 `req.IncidentID == 0 → 返回空`（它要按
+// incident 解析渠道/抑制/投递行）。伪造一条 incident 去测通知，会在
+// alert_incidents 里留垃圾行 —— 而"清理过期数据"正是同一批验收的另一条。
+// 所以测试发送走渠道层：列出 enabled 渠道 → 逐个 build sender → 发送 →
+// 计数，**一行业务表都不写**。
+//
+// nil = 未装配 → 清单返回空 + wired=false，测试发送报 501 not_wired
+// （"发不出去"绝不能报成 sent=0 —— 那看起来像"渠道都失败了"）。
+type NotifyProbePort interface {
+	ListEnabledNotifyChannels(ctx context.Context) ([]NotifyChannelRow, error)
+	Probe(ctx context.Context, in NotifyProbeInput) (NotifyResult, error)
+}
+
+// NotifyProbeInput is one test message.
+type NotifyProbeInput struct {
+	// ChannelIDs pins the send to specific channels. Empty = every enabled
+	// channel (that is the useful default: "我配的那几个到底通不通").
+	ChannelIDs []uint64
+	// Severity of the probe message; "" → warning.
+	Severity string
+	Subject  string
+	Body     string
+}
+
+// RetentionRepo 是 T-53 数据保留的**写侧**端口：两张表的硬删 + 过期行计数。
+//
+// 为什么是一个**独立的小端口**而不是挂进 LabelRepo / FaStateHistoryRepo：
+//   - LabelRepo 是"标注 CRUD + 标注率 + 评测集导出"，它的每个方法都在读/写
+//     **一条**标注；清理是跨租户的批量硬删，混进去会让那个端口的语义变宽；
+//   - FaStateHistoryRepo 已经有 PruneFAStateHistory（T-13 的流水循环在用），
+//     这里只是复用同一个方法名，不重复实现；
+//   - 测试替身：既有 20+ 个 fake 实现了那两个端口，往它们身上加方法等于让
+//     每个 fake 都写一遍清理逻辑。新端口 = 新的一行装配，旧 fake 零改动。
+//
+// nil = 未装配 → CLEANUP 里这两张表**跳过**（不是 501，也不是"删 0 行"）：
+// 清理循环是后台任务，没有 HTTP 调用方可以收 501；跳过之后
+// RetentionStatus 会如实报 `wired=false`，而不是假装"过期数据为 0"。
+type RetentionRepo interface {
+	// PruneFAStateHistory 删 occurred_at < before 的行，**单次最多 limit 行**，
+	// 返回实际删除行数。实现必须遵守上限 —— 分批是清理循环的骨架。
+	PruneFAStateHistory(ctx context.Context, before time.Time, limit int) (int64, error)
+	// PruneAlertLabels 删 labeled_at < before 的标注，单次最多 limit 行。
+	//
+	// 切 labeled_at 而不是 updated_at：标注是"某个时刻做出的判断"，改一次备注
+	// 不该让它再活一年。风险与取舍写在 store/alert_label.go 的实现注释里。
+	PruneAlertLabels(ctx context.Context, before time.Time, limit int) (int64, error)
+	// CountFAStateHistoryBefore / CountAlertLabelsBefore 数还剩多少**过期**行。
+	//
+	// 它们是验收原文"清理后过期数据为 0"的唯一可观测证据：没有这两个计数，
+	// "清理跑过了"只能靠日志里的行数自证，而"跑过但没删干净"（比如某一批被
+	// 别的条件挡住）看起来一模一样。
+	CountFAStateHistoryBefore(ctx context.Context, before time.Time) (int64, error)
+	CountAlertLabelsBefore(ctx context.Context, before time.Time) (int64, error)
 }

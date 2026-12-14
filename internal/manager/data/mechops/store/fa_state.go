@@ -186,3 +186,14 @@ var (
 	_ biz.FAStateFeed        = (*Repo)(nil)
 	_                        = gorm.ErrRecordNotFound
 )
+
+// CountFAStateHistoryBefore 数还有多少行过期的功能体状态流水（T-53）。
+//
+// 与 CountAlertLabelsBefore 同理：验收原文是"清理后过期数据为 0"，那必须是一次
+// 实测，而不是"上一轮删了 N 行"的推断 —— 删了 N 行之后还剩多少，只有数一遍才知道。
+func (r *Repo) CountFAStateHistoryBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.FaStateHistory{}).
+		Where("occurred_at < ?", before).Count(&n).Error
+	return n, err
+}

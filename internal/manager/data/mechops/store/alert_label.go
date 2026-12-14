@@ -39,6 +39,11 @@ import (
 // 根本打不出来）。
 var _ biz.LabelRepo = (*Repo)(nil)
 
+// T-53：清理端口（两张表的硬删 + 过期行计数）。同一个 *Repo 同时满足它 ——
+// 编译期声明，因为"少一个方法"只会在装机时才暴露，而 manager 二进制在没装
+// cgo 的机器上根本打不出来。
+var _ biz.RetentionRepo = (*Repo)(nil)
+
 // closedOrderSubquery 是"有已关闭工单"的 incident 集合。
 //
 // 为什么是派生表 + DISTINCT 而不是 EXISTS：工单 ↔ incident 是**多对一**
@@ -290,4 +295,51 @@ func (r *Repo) RuleFalsePositive(ctx context.Context, ruleKey string, from, to t
 		return biz.FPCounts{}, err
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// T-53：标注的保留期清理（1 年）
+// ---------------------------------------------------------------------------
+
+// PruneAlertLabels 硬删 labeled_at < before 的标注，**单次最多 limit 行**。
+//
+// 与 PruneHistory / PruneFAStateHistory 同一形状（先取这一批 id 再按 id 删）：
+// 一条 DELETE 扫掉一年的量会把库锁住，分批 + 批间让出是既有约定。调用方用返回
+// 的行数决定"还有没有下一批"，所以**必须**真的按 limit 截断 —— 返回 limit+1
+// 或忽略 limit 都会让清理循环的退出条件失真。
+//
+// 切 `labeled_at` 而不是 `updated_at`：标注是"某个时刻做出的判断"，改一次备注
+// 不该让它再活一年。代价是"一年前标的那条，昨天补了个备注，今天会被删" ——
+// 可以接受，因为评测集（T-48 金标集）导出的窗口最长一年，超期的标注本来就不
+// 在它的取数范围里。
+//
+// 风险与缓解：删掉一条标注会让对应 incident 的"关单门禁"重新变成"未标注"。
+// 实际不可达 —— 标注只在关单时被要求（关单后 incident 已 resolved），而一年前
+// 的 incident 不可能还开着；即便如此，本方法也只在 before（一年前）之后不动，
+// 所以"刚关的单被删标注"这件事的窗口是零。
+func (r *Repo) PruneAlertLabels(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	var ids []uint64
+	if err := r.ctx(ctx).Model(&mechops.AlertLabel{}).
+		Where("labeled_at < ?", before).
+		Order("id asc").Limit(limit).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res := r.ctx(ctx).Where("id IN ?", ids).Delete(&mechops.AlertLabel{})
+	return res.RowsAffected, res.Error
+}
+
+// CountAlertLabelsBefore 数还有多少行过期标注（T-53 验收"清理后过期数据为 0"
+// 的唯一可观测口径：回头数一遍，而不是相信"删了几行"的日志）。
+func (r *Repo) CountAlertLabelsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.AlertLabel{}).
+		Where("labeled_at < ?", before).Count(&n).Error
+	return n, err
 }

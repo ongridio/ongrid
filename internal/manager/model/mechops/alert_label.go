@@ -71,6 +71,19 @@ type AlertLabel struct {
 // silently create a second table and leave the first one orphaned.
 func (AlertLabel) TableName() string { return "mechops_alert_labels" }
 
+// AlertLabelRetentionDays 是标注行的保留期（T-53 验收定「1 年」）。
+//
+// 1 年而不是与功能体流水一样的 180 天：标注是**评测集**的原料（T-48 的金标集
+// 从这里导出，T-19 的误报率用它算规则准入）。半年就删会让"去年同期误报率"
+// 这类问题永远答不出来，而一张标注一天最多几十行 —— 一年的量是万级，
+// 与流水表（分钟级）不是一个量级，留长了不心疼。
+//
+// ⚠️ 它是**默认值**，不是硬事实：运维可以在 system_settings 的
+// `mechops_ops/retention_alert_labels_days` 上改（T-53 要求三个保留期各自可配），
+// 改 0 = 完全禁用清理。这个常量只在"未配置"时生效，所以它出现在这里而不是
+// 散落在 biz 层，是为了让"表定义"和"它的默认保留期"放在一起看得见。
+const AlertLabelRetentionDays = 365
+
 // IsValidIsTrue reports whether v is one of the three is_true answers.
 //
 // "" / "1" / "TRUE" / "null" are all rejected: the empty string is what gorm

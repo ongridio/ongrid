@@ -416,6 +416,28 @@ func (s *Service) notifyIncident(ctx context.Context, row *IncidentRow, resource
 	if s.dep.Notify == nil {
 		return
 	}
+	// T-52：先过一次**热更新**的运行开关（30s TTL 快照，见 service.go 的
+	// OpsSettings）。两道门各自独立：
+	//
+	//	notifications_enabled=false  一个渠道都不发（incident/事件照常写）
+	//	notify_min_severity=critical 只有 critical 及以上才发
+	//
+	// 为什么放在这里而不是 NotifyChain 里：那个链是纯编排（S-4），加一个"读
+	// 配置"的依赖会让它必须知道 system_settings 的存在。开关属于本域的运行
+	// 策略，留在本域。
+	//
+	// ⚠️ 关掉通知**不会**停止告警：incident、alert_events、大屏、工单全都不受影响。
+	// "不发消息"与"不产生告警"是两件事，混起来会让运维以为关掉的是告警本身。
+	ops := s.OpsSettings(ctx)
+	if !ops.NotificationsEnabled {
+		s.log.Debug("mechops: notification suppressed by switch", "incident", row.ID)
+		return
+	}
+	if !severityAtLeast(row.Severity, ops.NotifyMinSeverity) {
+		s.log.Debug("mechops: notification below severity floor",
+			"incident", row.ID, "severity", row.Severity, "floor", ops.NotifyMinSeverity)
+		return
+	}
 	var res *mechops.Resource
 	if resourceID != 0 {
 		res, _ = s.dep.Resources.GetResource(ctx, resourceID)
@@ -432,6 +454,12 @@ func (s *Service) notifyIncident(ctx context.Context, row *IncidentRow, resource
 	})
 	if err != nil {
 		s.log.Warn("mechops: notify failed", "incident", row.ID, "err", err)
+		return
+	}
+	// 下面两处写回是"投递留痕"，不是投递本身。Alerts 未装配时跳过而不是
+	// panic：T-52 的开关用例只需要 Notify 一个端口就能证明"挡住投递"，
+	// 而漏装配 Alerts 的后果已经被别的用例（关单门禁 501）覆盖了。
+	if s.dep.Alerts == nil {
 		return
 	}
 	if result.Inhibited {

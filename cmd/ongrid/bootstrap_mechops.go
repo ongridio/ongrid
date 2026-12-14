@@ -194,6 +194,16 @@ func bootstrapMechOps(
 		// nil 只会在 settings 模块缺失时出现（正常装配不会）：那会让成本补录
 		// 报 501，而**不会**让详情页失败 —— 派生只看行上的快照。
 		Settings: newSettingsAdapter(settings),
+		// T-53：数据保留（mechops_fa_state_history / mechops_alert_labels 的
+		// 硬删 + 过期行计数）。同一个 *store.Repo。
+		//
+		// nil 时清理循环会**跳过**这两张表并如实报 wired=false（不是 501：
+		// 后台任务没有 HTTP 调用方）。装配在这里是为了让"端口漏接"在启动时
+		// 就能从 GET /retention/status 看到，而不是等半年后磁盘满了才发现。
+		Retention: repo,
+		// T-52：通知渠道可达性（清单 + 测试消息）。走 alert 域的渠道表与
+		// 既有的 sender 工厂 —— 见 newNotifyProbeAdapter。
+		NotifyProbe: newNotifyProbeAdapter(alerts, notifyRouter, log),
 		// T-32：技术人员画像（mechops_technicians）。同一个 *store.Repo。
 		//
 		// 漏装配的后果是确定的：候选列表与名录都 501 not_wired，而提示文案还
@@ -1061,4 +1071,157 @@ func (a *settingsAdapter) Get(ctx context.Context, category, key string) (string
 		return "", false, nil
 	}
 	return a.svc.Get(ctx, category, key)
+}
+
+// Set 是 T-52 新增的写侧（运行开关与保留期）。转调 biz/setting.Service.Set，
+// 于是校验、缓存失效与日志都留在那个域里 —— mechops 不自己写 system_settings。
+//
+// sensitive 恒 false：mechops_ops 里的键是开关与天数，没有秘密。把 true 传进来
+// 会让通用设置页把它们当密钥掩码显示（值变成 ****），运维就再也核对不了自己
+// 配了多少天。
+func (a *settingsAdapter) Set(ctx context.Context, category, key, value string, sensitive bool) error {
+	if a == nil || a.svc == nil {
+		return fmt.Errorf("%w: settings module is not wired", errs.ErrNotWiredYet)
+	}
+	return a.svc.Set(ctx, category, key, value, sensitive)
+}
+
+// ---------------------------------------------------------------------------
+// T-52：通知渠道可达性（清单 + 测试消息）
+// ---------------------------------------------------------------------------
+
+// newNotifyProbeAdapter 把 alert 域的渠道表与 sender 工厂适配成
+// bizmechops.NotifyProbePort。
+//
+// 为什么测试发送不走 NotifyPort.Notify：那个方法的第一句是
+// `req.IncidentID == 0 → 返回空`（它要按 incident 解析渠道、抑制与投递行）。
+// 为了让"发一条测试消息"能过那道门，就得伪造一条 incident —— 那会在
+// alert_incidents 里留下一条永远关不掉的垃圾行，而"清理过期数据"正是同一批
+// 验收的另一条。所以测试发送走**渠道层**：列 enabled 渠道 → build sender →
+// 发送 → 计数，**一行业务表都不写**。
+func newNotifyProbeAdapter(alerts *alertsModule, router *notify.Router, log *slog.Logger) bizmechops.NotifyProbePort {
+	if alerts == nil || alerts.alertRepo == nil || router == nil {
+		return nil
+	}
+	return &notifyProbeAdapter{repo: alerts.alertRepo, router: router, log: log.With("comp", "mechops-notify-probe")}
+}
+
+type notifyProbeAdapter struct {
+	repo   *alertstore.Repo
+	router *notify.Router
+	log    *slog.Logger
+}
+
+// ListEnabledNotifyChannels 只出五列，config_json 一个字节都不出
+// （那里是 webhook URL / 企微 secret / SMTP 口令，配置页不需要、也不该看到）。
+func (a *notifyProbeAdapter) ListEnabledNotifyChannels(ctx context.Context) ([]bizmechops.NotifyChannelRow, error) {
+	if a == nil || a.repo == nil {
+		return []bizmechops.NotifyChannelRow{}, nil
+	}
+	rows, err := a.repo.ListEnabledChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]bizmechops.NotifyChannelRow, 0, len(rows))
+	for _, ch := range rows {
+		if ch == nil || !ch.Enabled {
+			continue
+		}
+		out = append(out, bizmechops.NotifyChannelRow{
+			ID:               ch.ID,
+			Name:             ch.Name,
+			ChannelType:      ch.ChannelType,
+			Enabled:          ch.Enabled,
+			MatchSeverityMin: ch.MatchSeverityMin,
+		})
+	}
+	return out, nil
+}
+
+// Probe 逐个渠道发一条测试消息。
+//
+// 统计口径与 NotifyChain 一致（sent / failed 各自 +1，一个渠道失败不影响其它
+// 渠道），因为运维对"3 个渠道里 2 个成功"的理解方式与生产投递必须是同一个。
+// 渠道的 match_severity_min 也照样生效：一个"只收 critical"的渠道收到 warning
+// 级别的测试消息会跳过，跳过**不计入 failed**（它没失败，是没匹配上）——
+// 这一点与生产投递同样一致，否则测试结果会与真实行为不符。
+func (a *notifyProbeAdapter) Probe(ctx context.Context, in bizmechops.NotifyProbeInput) (bizmechops.NotifyResult, error) {
+	out := bizmechops.NotifyResult{}
+	if a == nil || a.repo == nil || a.router == nil {
+		return out, fmt.Errorf("%w: notify probe is not wired", errs.ErrNotWiredYet)
+	}
+	channels, err := a.repo.ListEnabledChannels(ctx)
+	if err != nil {
+		return out, err
+	}
+	severity := notify.Severity(in.Severity)
+	if severity == "" {
+		severity = notify.SeverityWarning
+	}
+	msg := notify.Message{
+		Subject:    in.Subject,
+		Body:       in.Body,
+		Severity:   severity,
+		Source:     "mechops",
+		DedupeKey:  "mechops.test_notification",
+		Labels:     map[string]string{"rule": "mechops.test_notification"},
+		OccurredAt: time.Now(),
+	}
+	pinned := make(map[uint64]struct{}, len(in.ChannelIDs))
+	for _, id := range in.ChannelIDs {
+		pinned[id] = struct{}{}
+	}
+	sent, failed := 0, 0
+	for _, ch := range channels {
+		if ch == nil || !ch.Enabled {
+			continue
+		}
+		if len(pinned) > 0 {
+			if _, ok := pinned[ch.ID]; !ok {
+				continue
+			}
+		}
+		if !probeChannelMatches(ch, in.Severity) {
+			a.log.Info("mechops: probe skipped channel below its severity floor",
+				"channel", ch.Name, "floor", ch.MatchSeverityMin, "severity", in.Severity)
+			continue
+		}
+		sender, buildErr := manageralertbiz.BuildSenderFromChannel(ch)
+		if buildErr != nil {
+			failed++
+			a.log.Warn("mechops: probe build sender failed", "channel", ch.Name, "err", buildErr)
+			continue
+		}
+		if sendErr := a.router.SendVia(ctx, msg, sender); sendErr != nil {
+			failed++
+			a.log.Warn("mechops: probe send failed", "channel", ch.Name, "err", sendErr)
+			continue
+		}
+		sent++
+	}
+	out.Sent = sent
+	out.Failed = failed
+	return out, nil
+}
+
+// probeChannelMatches applies the channel's own severity floor.
+//
+// 空 match_severity_min = 任何级别都收（与 biz/alert 的渠道解析同一语义）。
+// 未知级别一律**不匹配**（fail-closed）：宁可少发一条测试消息，也不要在运维
+// 以为渠道通的时候其实配错了一个级别名。
+func probeChannelMatches(ch *alertmodel.Channel, severity string) bool {
+	floor := strings.TrimSpace(ch.MatchSeverityMin)
+	if floor == "" {
+		return true
+	}
+	rank := map[string]int{"info": 1, "warning": 2, "critical": 3}
+	got, ok := rank[strings.ToLower(strings.TrimSpace(severity))]
+	if !ok {
+		return false
+	}
+	want, ok := rank[strings.ToLower(floor)]
+	if !ok {
+		return false
+	}
+	return got >= want
 }

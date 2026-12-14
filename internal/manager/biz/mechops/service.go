@@ -1,13 +1,16 @@
 package mechops
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	setting "github.com/ongridio/ongrid/internal/manager/model/setting"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -76,6 +79,14 @@ type TuningConfig struct {
 	// 扫描误差（相对 5min）是 10%；60s 就到 20% 了，而一次扫描只是"列几个
 	// enabled 计划 + 算 next-fire"，几乎不花钱。
 	InspectionTick time.Duration
+	// OpsSettingsTTL 覆盖运行开关快照的存活时间（T-52）。0 → 30s。
+	//
+	// 它存在只是为了**测试**能证明"改了配置在 TTL 之内生效、TTL 之外才刷新"，
+	// 不需要真的等 30 秒（与 S-12 的 ProjectionTick / EscalationTick 同一手法：
+	// 时间压缩旋钮走 Tuning，不新增环境变量）。生产恒为 0。
+	//
+	// ⚠️ 把它调大 = 直接违反 T-52 的"功能开关 30s 生效"验收。只有测试会调。
+	OpsSettingsTTL time.Duration
 }
 
 // Options are all collaborators of the domain service.
@@ -199,7 +210,26 @@ type Options struct {
 	// nil = 成本用例报 not-wired（→ 501）：费率读不到就写不了成本，而"写一个
 	// 0 元人工"比写不进去糟得多（R-2）。GET 详情**不依赖它** —— 派生只用行上
 	// 的快照（"可复算 = 不读 settings"），所以端口漏装配不会让详情页 500。
+	//
+	// T-52 起它也承担**运行开关**的读（功能开关 / 通知开关 / 三个保留期）与
+	// 写（Settings 页的保存）。两件事共用端口但**不共用语义**：
+	//   - 成本费率：write-once 快照，冻结在工单行上，改配置不影响历史单；
+	//   - 运行开关：30s TTL 热更新，改了就该按新值跑。
+	// 边界写在 model/setting 的 CategoryMechopsOps 注释里，改之前先读那段。
+	//
+	// nil 时运行开关一律返回**默认值**（不是 501）：开关读不到就"整块功能
+	// 报错"会让漏装配的后果比"按默认值跑"严重得多（保留期默认 180 天，正确）。
 	Settings SettingsPort
+	// Retention 是 T-53 数据保留的写侧（两张表的硬删 + 过期行计数）。
+	//
+	// nil = 清理循环**跳过**这两张表（不是报错、更不是"删 0 行"），
+	// RetentionStatus 如实报 wired=false。
+	Retention RetentionRepo
+	// NotifyProbe 读启用的通知渠道清单 + 发一条测试消息（T-52「通知可达」）。
+	//
+	// nil = 清单返回空 + wired=false，测试发送报 501 —— "发不出去"不能报成
+	// sent=0（那看起来像"渠道都失败了"）。
+	NotifyProbe NotifyProbePort
 	// Scopes is the injectable scope resolver (#62). nil = handlers keep
 	// resolving through service/mechops (production behaviour).
 	Scopes ScopePort
@@ -266,6 +296,18 @@ type Service struct {
 	// bookkeeping above.
 	spareMu         sync.Mutex
 	lastSparePeriod string
+
+	// opsMu guards the hot-reloaded runtime switches (T-52). Everything that
+	// runs per sample (the notify gate) reads through OpsSettings, so this lock
+	// is on a hot path: it is held for a struct copy, never across I/O.
+	opsMu  sync.Mutex
+	ops    *opsSnapshot
+	opsTTL time.Duration
+
+	// retMu guards the last-sweep bookkeeping (T-53). The cleanup loop is the
+	// only writer; RetentionStatus is the reader (Settings page).
+	retMu sync.Mutex
+	ret   *retentionState
 }
 
 // SetH5Ports wires the field (H5) identity chain after construction.
@@ -366,7 +408,7 @@ func newService(opts Options) *Service {
 	// does not change shipped behaviour — it only removes the silent override
 	// that made the injection point unreachable (#12).
 	if cfg.HistoryRetentionDays <= 0 {
-		cfg.HistoryRetentionDays = 90
+		cfg.HistoryRetentionDays = StatusHistoryRetentionDefaultDays
 	}
 	if cfg.StormWindowSeconds <= 0 {
 		cfg.StormWindowSeconds = 60
@@ -402,7 +444,11 @@ func newService(opts Options) *Service {
 	if inspectionTick <= 0 {
 		inspectionTick = 30 * time.Second
 	}
-	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, eval: newEvaluatorState(), quality: newQualityMeter()}
+	opsTTL := opts.Tuning.OpsSettingsTTL
+	if opsTTL <= 0 {
+		opsTTL = DefaultOpsSettingsTTL
+	}
+	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, opsTTL: opsTTL, eval: newEvaluatorState(), quality: newQualityMeter()}
 	// T-20：没有外部注入时把噪声预算接到自身实现上。T-19 的「连续 7 天超
 	// 预算自动降级」依赖这个端口，不接的话那条规则永远不会触发。
 	if s.dep.NoiseBudget == nil && s.dep.Alerts != nil {
@@ -544,3 +590,276 @@ func strPtr(v string) *string { return &v }
 func uint64Ptr(v uint64) *uint64 { return &v }
 
 func timePtr(v time.Time) *time.Time { return &v }
+
+// ---------------------------------------------------------------------------
+// T-52：运行开关的热更新（FR-904）
+//
+// ## 为什么是"带 TTL 的进程内快照"，不是"每次读 DB"，也不是"启动时读一次"
+//
+// 三个方案各自的失败方式：
+//
+//	每次读 DB     告警分发的每个 incident 都要打一次 system_settings。这条路
+//	             是样本热路径（evaluator → notifyIncident），一次 DB 往返会
+//	             把告警投递的 p99 直接绑在 settings 表上。否决。
+//	启动时读一次  运维改开关必须重启 manager。验收原文是"30s 生效"，否决。
+//	TTL 快照      最多落后 TTL。TTL = 30s 就是验收值本身：改完之后**任何**
+//	             一条样本最多在 30s 后按新值走。
+//
+// ## 与 T-30 成本费率的边界（**最容易搞混的一处**）
+//
+// 成本费率是 write-once 快照（`labor_rate_cent` 等四列抄在工单行上），所以它
+// 走的**不是**这里，而是 order_cost_uc.go 里的直接 Settings 读 + 抄快照。
+// 那条路径一旦改成热更新，"半年后复算历史单"就会得出与当时不同的数字，而且
+// 快照已经被覆写、无法回滚。**不要把 retention / 开关塞进那条路径。**
+//
+// 反过来：保留期如果做成快照，改了不生效 —— 运维把 180 天改成 90 天，看到的
+// 是"改了没用"，于是去改环境变量重启。这正是本任务要消灭的动作。
+// ---------------------------------------------------------------------------
+
+// DefaultOpsSettingsTTL is the hard ceiling on how stale a runtime switch may
+// be. It is 30s because that is the acceptance criterion of T-52 ("功能开关
+// 30s 生效") — not a tuning guess. Lowering it only costs settings lookups;
+// raising it breaks the acceptance.
+const DefaultOpsSettingsTTL = 30 * time.Second
+
+// OpsSettings 是一次快照读的结果。它是**值类型**：拿到手之后不会再被后台
+// 刷新改掉，调用方在一次决策里看到的是同一份配置（不会出现"读到一半开关变了"
+// 把一次投递判成两种结果）。
+type OpsSettings struct {
+	// NotificationsEnabled gates the whole notify chain (T-52).
+	NotificationsEnabled bool
+	// NotifyMinSeverity is the severity floor for notification ("" = no floor).
+	NotifyMinSeverity string
+	// Retention holds the three per-table retention periods (T-53).
+	Retention RetentionPolicy
+	// Sources maps a setting key to where its value came from:
+	// "db" / "default" / "stale"（读失败，沿用上一份快照）。
+	Sources map[string]string
+	// Degraded is true when at least one key could not be read. It is surfaced
+	// on the Settings page so "改了不生效"的第一个问题（读不到库）能当场看到。
+	Degraded bool
+	// LoadedAt is when this snapshot was read from the store.
+	LoadedAt time.Time
+}
+
+// opsSnapshot pairs a value with its load time.
+type opsSnapshot struct {
+	cfg OpsSettings
+	at  time.Time
+}
+
+// OpsSettings returns the runtime switches, refreshing the snapshot when it is
+// older than the TTL.
+//
+// Never returns an error: every caller is on a path that must keep working
+// (alarm dispatch, the cleanup loop). A settings outage degrades to the last
+// good snapshot, then to the code defaults, and says so in `Degraded`/`Sources`
+// instead of failing the caller.
+func (s *Service) OpsSettings(ctx context.Context) OpsSettings {
+	now := time.Now()
+	s.opsMu.Lock()
+	if s.ops != nil && now.Sub(s.ops.at) < s.opsTTL {
+		snap := *s.ops
+		s.opsMu.Unlock()
+		return copyOpsSettings(snap.cfg)
+	}
+	prev := OpsSettings{}
+	if s.ops != nil {
+		prev = copyOpsSettings(s.ops.cfg)
+	}
+	s.opsMu.Unlock()
+
+	loaded := s.loadOpsSettings(ctx, prev)
+
+	s.opsMu.Lock()
+	s.ops = &opsSnapshot{cfg: loaded, at: now}
+	s.opsMu.Unlock()
+	return copyOpsSettings(loaded)
+}
+
+// InvalidateOpsSettings drops the cached snapshot so the next read goes to the
+// store. The write path calls it after a successful save, which is what makes
+// "保存后立刻生效" true instead of "保存后 30s 才生效".
+func (s *Service) InvalidateOpsSettings() {
+	s.opsMu.Lock()
+	s.ops = nil
+	s.opsMu.Unlock()
+}
+
+// copyOpsSettings deep-copies the Sources map so a caller cannot mutate the
+// cached snapshot through the map it received.
+func copyOpsSettings(in OpsSettings) OpsSettings {
+	out := in
+	if in.Sources != nil {
+		out.Sources = make(map[string]string, len(in.Sources))
+		for k, v := range in.Sources {
+			out.Sources[k] = v
+		}
+	}
+	return out
+}
+
+// loadOpsSettings reads every runtime switch once.
+//
+// Per-key failure policy: keep the previous value (the snapshot we are about to
+// replace), mark it "stale", and set Degraded. Falling back to the **default**
+// on a read error would silently flip a switch the operator explicitly set
+// (e.g. re-enable notifications after they turned them off for an incident).
+func (s *Service) loadOpsSettings(ctx context.Context, prev OpsSettings) OpsSettings {
+	out := OpsSettings{
+		NotificationsEnabled: DefaultNotificationsEnabled,
+		NotifyMinSeverity:    "",
+		Retention:            DefaultRetentionPolicy(),
+		Sources:              map[string]string{},
+		LoadedAt:             time.Now(),
+	}
+	if s.dep.Settings == nil {
+		// Port not wired (tests / binaries without the settings module). Every
+		// key reports "default" so the Settings page can say "no store" instead
+		// of pretending the operator configured these values.
+		out.Sources[setting.KeyMechopsNotificationsEnabled] = opsSourceDefault
+		out.Sources[setting.KeyMechopsNotifyMinSeverity] = opsSourceDefault
+		out.Sources[setting.KeyMechopsRetentionStatusHistoryDays] = opsSourceDefault
+		out.Sources[setting.KeyMechopsRetentionFAStateHistoryDays] = opsSourceDefault
+		out.Sources[setting.KeyMechopsRetentionAlertLabelsDays] = opsSourceDefault
+		return out
+	}
+
+	// read returns (value, found, ok). ok=false means the row could not be read
+	// at all (as opposed to "not configured"), and the caller then keeps prev.
+	read := func(key string) (string, bool, bool) {
+		v, found, err := s.dep.Settings.Get(ctx, setting.CategoryMechopsOps, key)
+		if err != nil {
+			out.Degraded = true
+			s.log.Warn("mechops: ops setting read failed", "key", key, "err", err)
+			return "", false, false
+		}
+		return v, found, true
+	}
+
+	// keep reports the fallback for one key after a failed read.
+	keep := func(key string, prevVal string) string {
+		out.Sources[key] = opsSourceStale
+		return prevVal
+	}
+
+	// ① 通知总开关。未配置 = 开（合并前的行为就是"有渠道就发"）。
+	if v, found, ok := read(setting.KeyMechopsNotificationsEnabled); !ok {
+		out.NotificationsEnabled = prev.NotificationsEnabled
+		_ = keep(setting.KeyMechopsNotificationsEnabled, "")
+	} else if !found || strings.TrimSpace(v) == "" {
+		out.NotificationsEnabled = DefaultNotificationsEnabled
+		out.Sources[setting.KeyMechopsNotificationsEnabled] = opsSourceDefault
+	} else if b, valid := parseOpsBool(v); valid {
+		out.NotificationsEnabled = b
+		out.Sources[setting.KeyMechopsNotificationsEnabled] = opsSourceDB
+	} else {
+		// 手改库写成了 "yes"/"on"：不是致命错误，但必须留痕并退回默认值。
+		// 静默当成 true 会让"运维以为关掉了"变成一次半夜的电话。
+		s.log.Warn("mechops: ops setting is not a bool, using default",
+			"key", setting.KeyMechopsNotificationsEnabled, "value", v)
+		out.NotificationsEnabled = DefaultNotificationsEnabled
+		out.Sources[setting.KeyMechopsNotificationsEnabled] = opsSourceInvalid
+	}
+
+	// ② 通知级别下限。非法级别同样退回"不限"并留痕。
+	if v, found, ok := read(setting.KeyMechopsNotifyMinSeverity); !ok {
+		out.NotifyMinSeverity = prev.NotifyMinSeverity
+		_ = keep(setting.KeyMechopsNotifyMinSeverity, "")
+	} else if !found || strings.TrimSpace(v) == "" {
+		out.NotifyMinSeverity = ""
+		out.Sources[setting.KeyMechopsNotifyMinSeverity] = opsSourceDefault
+	} else if sev, valid := normalizeSeverityFloor(v); valid {
+		out.NotifyMinSeverity = sev
+		out.Sources[setting.KeyMechopsNotifyMinSeverity] = opsSourceDB
+	} else {
+		s.log.Warn("mechops: notify_min_severity is not a known level, treating as unset",
+			"value", v)
+		out.NotifyMinSeverity = ""
+		out.Sources[setting.KeyMechopsNotifyMinSeverity] = opsSourceInvalid
+	}
+
+	// ③ 三个保留期。`<= 0` 是**有意义的取值**（完全禁用清理，运维可能用外部
+	// 归档代替），所以这里不能像别处那样"<=0 就退回默认值" —— 那会让
+	// "禁用清理"这个动作在下一拍被悄悄改回启用。
+	out.Retention.StatusHistoryDays = s.readRetentionDays(ctx, setting.KeyMechopsRetentionStatusHistoryDays,
+		prev.Retention.StatusHistoryDays, s.cfg.HistoryRetentionDays, &out)
+	out.Retention.FAStateHistoryDays = s.readRetentionDays(ctx, setting.KeyMechopsRetentionFAStateHistoryDays,
+		prev.Retention.FAStateHistoryDays, DefaultRetentionPolicy().FAStateHistoryDays, &out)
+	out.Retention.AlertLabelsDays = s.readRetentionDays(ctx, setting.KeyMechopsRetentionAlertLabelsDays,
+		prev.Retention.AlertLabelsDays, DefaultRetentionPolicy().AlertLabelsDays, &out)
+	return out
+}
+
+// readRetentionDays reads one retention key.
+//
+// `prev` is the value from the snapshot being replaced (used when the read
+// fails); `fallback` is the code default (used when the row is absent).
+func (s *Service) readRetentionDays(ctx context.Context, key string, prev, fallback int, out *OpsSettings) int {
+	v, found, err := s.dep.Settings.Get(ctx, setting.CategoryMechopsOps, key)
+	if err != nil {
+		out.Degraded = true
+		out.Sources[key] = opsSourceStale
+		s.log.Warn("mechops: retention setting read failed", "key", key, "err", err)
+		if prev != 0 {
+			return prev
+		}
+		return fallback
+	}
+	if !found || strings.TrimSpace(v) == "" {
+		out.Sources[key] = opsSourceDefault
+		return fallback
+	}
+	n, valid := parseOpsInt(v)
+	if !valid || n > maxRetentionDays {
+		// 负数、非数字、以及"一万年"都按非法处理：非法值的后果是"清理永不停"
+		// 或"永远不清理"，两者都不该因为一条手改的脏数据而发生。
+		s.log.Warn("mechops: retention setting is out of range, using default",
+			"key", key, "value", v)
+		out.Sources[key] = opsSourceInvalid
+		return fallback
+	}
+	out.Sources[key] = opsSourceDB
+	return n
+}
+
+// Setting source markers surfaced on the Settings page.
+const (
+	opsSourceDB      = "db"
+	opsSourceDefault = "default"
+	opsSourceStale   = "stale"
+	opsSourceInvalid = "invalid"
+)
+
+// maxRetentionDays bounds a retention period. 20 years: past the point where
+// "keep forever" is expressed by 0 (disabled), and small enough that the
+// cutoff computation cannot overflow a time.Time.
+const maxRetentionDays = 365 * 20
+
+// parseOpsBool accepts the forms the UI and a hand-edited row can produce.
+//
+// Unknown strings are reported as invalid rather than coerced: "yes"/"on" is a
+// typo in this deployment's vocabulary, and a typo must leave a trace.
+func parseOpsBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1":
+		return true, true
+	case "false", "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// parseOpsInt parses a non-negative integer. Negative numbers are rejected
+// here (never "accepted as 0") so the "0 = disabled" state stays explicit.
+func parseOpsInt(raw string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, false
+	}
+	if n < 0 {
+		return 0, false
+	}
+	return n, true
+}

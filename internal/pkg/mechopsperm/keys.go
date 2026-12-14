@@ -162,20 +162,29 @@ func KeySet() map[string]struct{} {
 // /inspection/plans, POST /rule-templates/{code}/stage, the 18 spare read
 // routes) but are still guarded by the old key until T51-07 re-hangs them;
 // "has an endpoint" is the criterion here, not "the new key is mounted yet".
+//
+// NOTE (as of T-52): `mechops:settings:write` is **settled** — T-52 mounted
+// GET/PATCH /settings, POST /notifications/test and GET /retention/status on it
+// (four routes, one key: the key surface is frozen at 45 and the settings domain
+// has no read key). The row was removed here in the same commit that added the
+// guards, which is what TestPendingEndpointsAreHonest exists to force.
 var PendingEndpoints = map[string]string{
 	"mechops:symptoms:write":   "T-26 后续（POST /symptoms/{id}/ack）",
 	"mechops:knowledge:list":   "T-44",
 	"mechops:knowledge:write":  "T-44",
 	"mechops:performance:list": "T-49",
-	"mechops:settings:write":   "T-52",
 }
 
 // PendingEndpointsMax is the maximum allowed debt (D-2). It is not "roughly
 // five": len(PendingEndpoints) must equal it. Allowing debt does not mean
-// allowing unlimited debt, and it does not mean allowing *less* than five
+// allowing unlimited debt, and it does not mean allowing *less* than the cap
 // either — fewer rows means somebody built a key and forgot the route, or
 // forgot to record it, and neither should pass silently.
-const PendingEndpointsMax = 5
+//
+// 5 → 4 at T-52 (settings:write settled). The number is the *cap*, not "how
+// many are left": it must keep equalling len(PendingEndpoints) or the gate
+// becomes a rubber stamp.
+const PendingEndpointsMax = 4
 
 // ---------------------------------------------------------------------------
 // Route keys (the gate's input)

@@ -68,6 +68,63 @@ const (
 	KeyMechopsDowntimeLossCentPerMinute = "downtime_loss_cent_per_minute"
 )
 
+// CategoryMechopsOps 是机电运维的**运行开关与数据保留期**（T-52 / T-53，
+// FR-904 / FR-905）。
+//
+// ⚠️ 它与 CategoryMechopsCost 的**语义截然不同，两者不可混用** —— 这条边界是
+// 本类目存在的全部理由，改代码前先读这一段：
+//
+//	mechops_cost（T-30 费率）  **write-once 快照**：工单首次写成本时把费率抄到
+//	                          行上（`labor_rate_cent` 等四列），此后改配置
+//	                          **不影响历史单**。理由：成本要"可复算"——半年后
+//	                          回头看那张单，必须能用**当时的**费率重算出同一个
+//	                          数字。费率热更新会让历史报表集体变形，而且无法
+//	                          回滚（快照已被覆写）。所以那边**故意不**做热更新。
+//
+//	mechops_ops（本类目）      **热更新开关**：功能开关、通知开关、数据保留期
+//	                          这类参数"改了就该立刻按新值跑"，不存在"历史快照"
+//	                          的问题——保留期变短，下一轮清理就该按新值删。
+//	                          读端带 30s TTL 的快照缓存（见 biz/mechops 的
+//	                          opsSettingsTTL），不是每次读 DB，也绝不冻结在行上。
+//
+// 一句话：**要冻结的走 mechops_cost，要生效的走 mechops_ops。** 把某个保留期
+// 塞进 mechops_cost 不会让它"更稳"，只会让它改了不生效。
+const CategoryMechopsOps = "mechops_ops"
+
+// Well-known keys under CategoryMechopsOps.
+//
+// 全部**不 seed**：未配置 = 用代码里的默认值（Default* 常量），而"未配置"与
+// "显式配成默认值"在审计里必须可区分 —— 所以这里只放键名，不放默认值，
+// 默认值只在 biz/mechops 里出现一次。
+const (
+	// KeyMechopsNotificationsEnabled 是**通知总开关**（"true" / "false"）。
+	//
+	// 未配置 = 开（保持合并前的行为：告警照常投递）。只有显式写 "false" 才
+	// 停发，停发时 evaluator 仍会写 incident 与事件，只是不调通知链 ——
+	// "不发消息"绝不等于"不产生告警"。
+	KeyMechopsNotificationsEnabled = "notifications_enabled"
+	// KeyMechopsNotifyMinSeverity 是**通知级别下限**（info / warning / critical）。
+	//
+	// 未配置 / 空串 = 不限（渠道自身还有 match_severity_min，两层是"与"关系）。
+	// 它解决的是"凌晨三点被 warning 吵醒"这类投诉，而不是替代渠道配置。
+	KeyMechopsNotifyMinSeverity = "notify_min_severity"
+	// KeyMechopsRetentionFAStateHistoryDays 功能体状态流水保留天数（PRD 定 180）。
+	//
+	// 默认值**不在这里重复写**：它的唯一来源是 model/mechops 的
+	// FaStateHistoryRetentionDays 常量（T-13 已用它算流水清理）。两处各写一个
+	// 180 迟早会漂，而漂了之后"报表说保留 180 天、实际只留 90 天"没有任何
+	// 测试会红。
+	KeyMechopsRetentionFAStateHistoryDays = "retention_fa_state_history_days"
+	// KeyMechopsRetentionAlertLabelsDays 告警标注保留天数（验收定 1 年）。
+	KeyMechopsRetentionAlertLabelsDays = "retention_alert_labels_days"
+	// KeyMechopsRetentionStatusHistoryDays 资源状态流水保留天数。
+	//
+	// 它替代 ONGRID_MECHOPS_HISTORY_RETENTION_DAYS（T-52 的"不新增环境变量"
+	// 同样的理由）：运维改保留期不该发版重启。环境变量的值仍然是**首次启动
+	// 的默认值**（未配置本键时用它），所以老部署的行为一个字节没变。
+	KeyMechopsRetentionStatusHistoryDays = "retention_status_history_days"
+)
+
 const CategoryObservability = "observability"
 
 // Well-known keys under CategoryObservability. The integration cards persist

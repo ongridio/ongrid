@@ -103,6 +103,16 @@ func (f *routeCostSettings) Get(_ context.Context, category, key string) (string
 	return v, ok, nil
 }
 
+// Set 是 T-52 给 SettingsPort 加的写侧。本文件只测成本路由的读，写路径
+// 由 handler_settings 的用例覆盖，这里老实写入内存即可。
+func (f *routeCostSettings) Set(_ context.Context, category, key, value string, _ bool) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.values[category+"|"+key] = value
+	return nil
+}
+
 type costRouteServer struct {
 	router   chi.Router
 	orders   *routeCostOrders

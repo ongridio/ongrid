@@ -84,6 +84,12 @@ func (p *verifySettingsPort) Get(ctx context.Context, category, key string) (str
 	return p.inner.Get(ctx, category, key)
 }
 
+// Set 是 T-52 给 SettingsPort 加的写侧。**不计入 calls**：这个替身的全部
+// 断言都是"复算不读 settings"，把写也计进读次数会让那条计数失真。
+func (p *verifySettingsPort) Set(ctx context.Context, category, key, value string, sensitive bool) error {
+	return p.inner.Set(ctx, category, key, value, sensitive)
+}
+
 // Calls 返回累计读取次数（含失败的那些）。
 func (p *verifySettingsPort) Calls() int {
 	p.mu.Lock()
@@ -110,6 +116,13 @@ type settingServicePort struct {
 
 func (a settingServicePort) Get(ctx context.Context, category, key string) (string, bool, error) {
 	return a.svc.Get(ctx, category, key)
+}
+
+// Set 是 T-52 给 SettingsPort 加的写侧。这里如实转发（而不是 panic）：本文件
+// 的断言全都关于"复算不读 settings"，没有任何一条会走写路径；实现它只是为了
+// 让这个替身继续满足端口。
+func (a settingServicePort) Set(ctx context.Context, category, key, value string, sensitive bool) error {
+	return a.svc.Set(ctx, category, key, value, sensitive)
 }
 
 // ---------------------------------------------------------------------------

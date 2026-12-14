@@ -308,9 +308,16 @@ func buildScope(inc *IncidentRow, res *mechops.Resource, _ []*mechops.AlertScope
 type CleanupResult struct {
 	PrunedHistory int64
 	PrunedScopes  int64
-	Batches       int
-	PerBatch      []int64
-	Elapsed       time.Duration
+	// T-53：两张新纳入保留期的表。分字段而不是合成一个总数 —— 验收要分别证明
+	// "流水 180 天"和"标注 1 年"，一个合数证明不了任何一边。
+	PrunedFAStateHistory int64
+	PrunedAlertLabels    int64
+	// Skipped records the T-53 tables this pass did not touch and why
+	// ("disabled" / "not_wired"). 空 map 是健康状态。
+	Skipped  map[string]string
+	Batches  int
+	PerBatch []int64
+	Elapsed  time.Duration
 }
 
 const (
@@ -324,9 +331,14 @@ const (
 // CleanupOnce runs exactly one retention pass. RunCleanupLoop calls it on its
 // 6h ticker; exporting it lets SRS 8.1 #67 assert the batch policy without
 // waiting six hours.
+//
+// ⚠️ 这个函数的**分批/节奏骨架是 S2 已验收的**（每批 ≤historyBatchSize、
+// 批间 ≥cleanupPace、删到 0 行才退出）。T-53 只在末尾**追加**了两张表的清理
+// （RunRetentionPass），一行都没有改前面的循环。改前三思：改掉分批 = 让一个
+// 积压大的部署在凌晨被一条 DELETE 锁住；改掉节奏 = 让 S2 的 PerBatch 证据失效。
 func (s *Service) CleanupOnce(ctx context.Context) (CleanupResult, error) {
 	started := time.Now()
-	out := CleanupResult{PerBatch: []int64{}}
+	out := CleanupResult{PerBatch: []int64{}, Skipped: map[string]string{}}
 	before := time.Now().AddDate(0, 0, -s.cfg.HistoryRetentionDays)
 
 	for {
@@ -368,6 +380,36 @@ func (s *Service) CleanupOnce(ctx context.Context) (CleanupResult, error) {
 			return out, nil
 		}
 	}
+
+	// ---- T-53：fa_state_history（180 天）/ alert_labels（1 年）----
+	//
+	// 保留期从**热更新的运行开关**读（OpsSettings，30s TTL），不是从启动时的
+	// cfg 读：运维把 180 天改成 90 天，下一轮清理就该按 90 天删，不该等到重启。
+	// 三个保留期各自可配、且 `<= 0` 表示**完全禁用**（对齐 audit.RunRetention），
+	// 见 retention_uc.go 的 RetentionPolicy。
+	ret, err := s.RunRetentionPass(ctx)
+	out.PrunedFAStateHistory = ret.PrunedFAStateHistory
+	out.PrunedAlertLabels = ret.PrunedAlertLabels
+	out.Batches += ret.Batches
+	out.PerBatch = append(out.PerBatch, ret.LastPerBatch...)
+	for table, reason := range ret.Skipped {
+		out.Skipped[table] = reason
+	}
+	// 记一次"什么时候扫过、每张表删了几行"，供 GET /retention/status 度量
+	// "清理后过期数据为 0"。记的是**实际发生**的，不是配置。
+	// RunRetentionPass 已经记了后两张表，这里补上状态流水那一张（它的删除
+	// 走的是 StatusRepo.PruneHistory，不在 RetentionRepo 上）。
+	s.recordRetention(started, map[string]int64{
+		retentionTableStatusHistory:  out.PrunedHistory,
+		retentionTableFAStateHistory: out.PrunedFAStateHistory,
+		retentionTableAlertLabels:    out.PrunedAlertLabels,
+	}, s.RetentionPolicyNow(ctx))
+	if err != nil {
+		s.log.Warn("mechops: retention pass failed", "err", err)
+		out.Elapsed = time.Since(started)
+		return out, err
+	}
+
 	out.Elapsed = time.Since(started)
 	return out, nil
 }
@@ -384,6 +426,10 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 
 // RunCleanupLoop prunes status history and orphan scope rows on the 6h cadence
 // by delegating to CleanupOnce (same bounded-batch behaviour as before).
+//
+// T-53 起 CleanupOnce 还顺带清 mechops_fa_state_history / mechops_alert_labels。
+// 调度**保持 6h ticker**，不改成 biz/audit 那样的每日 03:00 墙钟 —— 理由写在
+// retention_uc.go 的文件头（幂等、分摊 IO、无报表时序依赖、不擅改已验证行为）。
 func (s *Service) RunCleanupLoop(ctx context.Context) error {
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
@@ -399,6 +445,9 @@ func (s *Service) RunCleanupLoop(ctx context.Context) error {
 			}
 			s.log.Info("mechops: cleanup pass done",
 				"pruned_history", res.PrunedHistory, "pruned_scopes", res.PrunedScopes,
+				"pruned_fa_state_history", res.PrunedFAStateHistory,
+				"pruned_alert_labels", res.PrunedAlertLabels,
+				"skipped", len(res.Skipped),
 				"batches", res.Batches, "elapsed_ms", res.Elapsed.Milliseconds())
 		}
 	}

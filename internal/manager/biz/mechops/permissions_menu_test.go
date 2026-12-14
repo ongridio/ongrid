@@ -45,6 +45,8 @@ var sidebarMechopsPaths = []string{
 	"/mechops/ledger-checks",
 	"/mechops/audit",
 	"/mechops/views",
+	// T-52：系统设置页（运行开关 / 通知渠道 / 数据保留）。
+	"/mechops/settings",
 }
 
 // menuPathsWithoutSidebar 是"在后端菜单里、但不在桌面侧栏里"的那几条。
@@ -120,6 +122,16 @@ func TestMenuItemsNameARealReadKey(t *testing.T) {
 		if !containsString(allObjActs, item.ObjAct) {
 			t.Fatalf("%s 的 obj_act %q 不在闭集里：can_read 会恒为 false，"+
 				"这个入口对谁都不显示", item.Path, item.ObjAct)
+		}
+		// T-52：登记过的"只有写键、没有读键"的页面跳过读类分桶检查。
+		// 例外的判据不是"我懒得改"，而是 permissions_uc.go 的
+		// menuWriteKeyAsReadKey 里逐条写清理由的那张表 —— 与
+		// menuPathsWithoutSidebar 同一形状：例外必须具名 + 有理由。
+		if reason, ok := menuWriteKeyAsReadKey[item.Key]; ok {
+			if reason == "" {
+				t.Fatalf("%s 登记在 menuWriteKeyAsReadKey 里但没写理由", item.Path)
+			}
+			continue
 		}
 		// 菜单门禁必须是**读**类键。判据不自己发明，直接用 actFor 的分桶 ——
 		// 它是"这个 obj:act 在 casbin 里算读还是写"的唯一映射，路由守卫也用它。
