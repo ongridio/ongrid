@@ -213,13 +213,13 @@ func roleHolds(role, key string) bool {
 // stage), never to enforce.
 func TestParseModeIsFailSafe(t *testing.T) {
 	cases := map[string]Mode{
-		"off":     ModeOff,
-		" OFF ":   ModeOff,
-		"shadow":  ModeShadow,
-		"enforce": ModeEnforce,
-		"":        ModeOff,
+		"off":      ModeOff,
+		" OFF ":    ModeOff,
+		"shadow":   ModeShadow,
+		"enforce":  ModeEnforce,
+		"":         ModeOff,
 		"enforce2": ModeOff,
-		"yes":     ModeOff,
+		"yes":      ModeOff,
 	}
 	for raw, want := range cases {
 		if got := ParseMode(raw); got != want {

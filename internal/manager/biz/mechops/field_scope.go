@@ -136,13 +136,13 @@ func FieldUserID(sc Scope) string {
 // 与 Domains 不等时，store 拼复合谓词 `(dom IN (非F) OR (dom IN (F) AND
 // assignee_id = ?))`，一条 SQL 完成逐行判断，分页仍然正确。
 type ListOrdersQuery struct {
-	Page       Page
-	Domains    []string
-	FieldDoms  []string
-	Status     string
-	LevelCode  string
+	Page        Page
+	Domains     []string
+	FieldDoms   []string
+	Status      string
+	LevelCode   string
 	SectionCode string
-	AssigneeID uint64
+	AssigneeID  uint64
 	// PrimaryResourceIDs 非空时只返回主设备落在该集合里的工单（T-26 的
 	// 「同 FA 同故障 24h 提示既有单」用它查同一组设备的在途单）。
 	//

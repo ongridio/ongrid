@@ -19,8 +19,8 @@ import (
 // Allow 恒 false：enforce 档下裁决不应该再走它 —— 如果哪天有人把
 // IAM.Allow 塞回 AllowedReason，本文件的组合用例会大面积变红。
 type fakePermIAM struct {
-	roles map[string]string        // centre → role
-	allowCalls int                 // 记录 Allow 被调用次数（应为 0）
+	roles      map[string]string // centre → role
+	allowCalls int               // 记录 Allow 被调用次数（应为 0）
 }
 
 func (f *fakePermIAM) DomainsOf(context.Context, uint64) ([]string, error) {
