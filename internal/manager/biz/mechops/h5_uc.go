@@ -46,6 +46,12 @@ type H5IdentityPort interface {
 //
 // 角色恒为 F：H5 端点只服务现场技师，身份来自企微，不存在"用 PC 角色访问 H5"
 // 这条路径。Domains 留空 = AllDomains 为假 → 由行级隔离收口（F 只看到自己的）。
+//
+// ⚠️ 这个 Scope 刻意**不填 MechopsRoles**（T-51 D-4）：H5 token 只带一个
+// 角色，没有 per-中心的信息可填。行级判据因此走 fieldDoms() 的单值回落
+// （MechopsRoles 为空 且 Role==mechops_field → 全部可见中心都算 F），
+// 而身份守卫走 IsFieldScope()（同一份回落）。把回落去掉会让现场端立刻裸奔，
+// 也会让 H5 三条主链全 403 —— 这是 T-51 最容易被写错的一处（设计 §十 9.2）。
 func FieldScopeFor(id *H5Identity) Scope {
 	if id == nil {
 		return Scope{}
@@ -67,9 +73,13 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 	if resourceCode == "" {
 		return nil, invalid("resource_code is required")
 	}
-	if !sc.FieldOnly() {
+	if !sc.IsFieldScope() {
 		// H5 只服务 F。非 F 的 scope 走到这里说明接线错了，直接拒，别让它
 		// 用"没有隔离"的身份去读设备。
+		//
+		// 这是**身份**守卫而不是行级谓词（T-51 §4.7.1 A 类）：问的是"这个会话
+		// 是不是现场会话"。混合角色（A 中心 S + B 中心 F）的人是 PC 用户，
+		// 走 H5 就该被拒（设计 R-13，已知限制）。
 		return nil, errs.ErrForbidden
 	}
 	if s.dep.Resources == nil {
@@ -121,7 +131,7 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 // 再去掉类型过滤精确确认 —— 台账里 subtype 填错时，类型过滤会把本该可见的
 // 设备挡在外面，现场表现为"扫了打不开"。
 //
-// 调用方必须先通过 FieldOnly 校验：这个函数不判角色，它假设 sc 已经是 F。
+// 调用方必须先通过 IsFieldScope 校验：这个函数不判角色，它假设 sc 已经是 F。
 func (s *Service) h5ResourceVisible(ctx context.Context, sc Scope, res *mechops.Resource) (bool, error) {
 	if res == nil {
 		return false, nil

@@ -1457,8 +1457,21 @@ func (s *Service) IssueParts(ctx context.Context, sc Scope, orderID uint64, in *
 // 既有实现只做 requireDomain，于是 F 能在别人的工单上领件 —— 领用直接扣库存，
 // 而"谁拿走了件"是要追责的。这里补一条，用 403（不是 409）：他有 orders:write，
 // 缺的是"这张单是不是他的"。
+//
+// T-51 §4.7.1 #9（D-4 的两处实质新增之一）：**两条条件各管一件事**。
+//
+//	① 纯现场会话（IsFieldScope）：整会话一律只认自己的单。身份判据，与今天等价。
+//	② 这张单所在中心我是 F（RoleIn(order.Dom)）：混合角色必须按中心判 ——
+//	   "A 中心 S + B 中心 F"的人在 A 的单上可以领件（他是那段的管理员），
+//	   在 B 的单上只能领自己的。少了这条，D-4 之后 B 中心的件谁都能领。
+//
+// 顺序有意义：① 先短路，纯 F 的行为与今天逐字节相同（包括 order == nil 的
+// 早退）；② 只对"不是纯 F 但有 F 中心"的会话生效。
 func checkIssueActor(sc Scope, order *mechops.WorkOrder) error {
-	if order == nil || !sc.FieldOnly() {
+	if order == nil {
+		return nil
+	}
+	if !sc.IsFieldScope() && sc.RoleIn(order.Dom) != RoleField {
 		return nil
 	}
 	if order.AssigneeID == nil || *order.AssigneeID != sc.UserID {

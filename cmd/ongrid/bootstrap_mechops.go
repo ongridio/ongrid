@@ -295,6 +295,9 @@ type iamDomainAdapter struct {
 type iamAuthzEnforcer interface {
 	Allow(ctx context.Context, userID, orgID uint64, obj, act string) bool
 	UserOrgs(ctx context.Context, userID uint64) ([]uint64, error)
+	// T-51: the two read-only mechops queries the per-centre decision path needs.
+	MechopsRolesOf(ctx context.Context, userID uint64) (map[string]string, error)
+	MechopsGrantsOf(ctx context.Context, role string) (map[string]struct{}, error)
 }
 
 func newIAMDomainAdapter(iam *iamModule) *iamDomainAdapter {
@@ -331,6 +334,33 @@ func (a *iamDomainAdapter) Allow(ctx context.Context, userID uint64, dom, obj, a
 }
 
 func (a *iamDomainAdapter) Domains() ([]string, error) { return nil, nil }
+
+// MechopsRolesOf returns centre → mechops role, keyed by "dom:<orgID>" (the
+// manager-side spelling). It is a READ: no policy is written, so no other BC can
+// observe a difference (T-51 §1.4).
+func (a *iamDomainAdapter) MechopsRolesOf(ctx context.Context, userID uint64) (map[string]string, error) {
+	if a == nil || a.enf == nil {
+		return nil, nil
+	}
+	byOrg, err := a.enf.MechopsRolesOf(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(byOrg))
+	for org, role := range byOrg {
+		out["dom:"+org] = role
+	}
+	return out, nil
+}
+
+// MechopsGrantsOf returns one role's expanded key set (process-cached inside
+// authz, invalidated when the matrix is seeded at boot).
+func (a *iamDomainAdapter) MechopsGrantsOf(ctx context.Context, role string) (map[string]struct{}, error) {
+	if a == nil || a.enf == nil {
+		return map[string]struct{}{}, nil
+	}
+	return a.enf.MechopsGrantsOf(ctx, role)
+}
 
 // ---------------------------------------------------------------------------
 // T-32 账号目录适配器（UserDirectoryPort）

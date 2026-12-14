@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
 // countingMergeRepo 记录合并写库被调用了几次（"不写库"只能这样证明：
@@ -75,15 +76,26 @@ func TestMergeWritesNothingWhenEveryItemWasAlreadyDone(t *testing.T) {
 	}
 }
 
-// TestT39AddedNoPermissionKeys：T-39 的 6 条 H5 路由**复用**既有键，
-// 集合大小必须仍是 36（S1 末：28 + S0 的 4 + T-56/T-24 的 2 + T-34 的 1 +
-// T-36 的 1）。加键必须改这个数字，改数字时必须能在评审里说出来是为哪条路由。
+// TestT39AddedNoPermissionKeys：T-39 的 6 条 H5 路由**复用**既有键。
+//
+// 集合大小由 36 变成 44 是 T-51 有意为之（44 键 = 36 + 8 个新键，D-1/D-2 拍板），
+// 所以这条断言现在守的是"T-39 自己没加键"这件事的另一半：H5 路由用的键必须
+// 落在既有集合里，而不是又造一批 h5:* 键。/permissions/me 与 PC 的回答必须同源。
 func TestT39AddedNoPermissionKeys(t *testing.T) {
-	const t39ObjActs = 36
+	// T-51：44 键闭集（KeyCount），不再写 36。
+	t51ObjActs := mechopsperm.KeyCount
 	acts := AllObjActs()
-	if len(acts) != t39ObjActs {
-		t.Fatalf("AllObjActs() = %d 个键，want %d：T-39 的 6 条 H5 路由应复用既有键"+
-			"（h5:use / inspection:write / orders:list / orders:write / resources:list）", len(acts), t39ObjActs)
+	if len(acts) != t51ObjActs {
+		t.Fatalf("AllObjActs() = %d 个键，want %d（T-51 的 44 键闭集）", len(acts), t51ObjActs)
+	}
+	// T-39 的 6 条 H5 路由必须仍然复用这 5 个既有键。
+	for _, key := range []string{
+		"mechops:h5:use", "mechops:inspection:write", "mechops:orders:list",
+		"mechops:orders:write", "mechops:resources:list",
+	} {
+		if !mechopsperm.Has(key) {
+			t.Fatalf("T-39 使用的键 %q 不在 44 键闭集内", key)
+		}
 	}
 	// H5 专属键只有一个。多出来的 h5:* 键会让 /permissions/me 与 PC 的回答分叉。
 	for _, k := range acts {

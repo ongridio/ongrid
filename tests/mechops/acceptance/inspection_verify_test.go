@@ -1242,12 +1242,17 @@ func TestVerifyInspectionCronUsesProcessLocalTime(t *testing.T) {
 	}
 }
 
-// TestVerifyInspectionPermissionKeyIsOnlyList 钉住"本期唯一新增键是
-// inspection:list"，以及 V 角色的可见对象数同步（35 键 / V 12 个只读对象）。
+// TestVerifyInspectionPermissionKeyIsOnlyList 钉住 inspection 前缀的键面形状，
+// 以及 V 角色在巡检页面上"能读不能写"。
+//
+// T-51 把闭集从 35 推到 44（44 键 = 35 + 8 个新键 + 1 个此前未计入的键，
+// 由 D-1/D-2 拍板），并给 inspection 前缀加了第三个键 `inspection:plan`
+// （P0-1.2：编计划独立成键，F 没有）。本用例随之更新三个数字，语义不变：
+// **V 只读、S 编计划、F 只能执行**。
 func TestVerifyInspectionPermissionKeyIsOnlyList(t *testing.T) {
 	all := biz.AllObjActs()
-	if n := len(all); n != 35 {
-		t.Fatalf("AllObjActs() = %d，want 35（34 + inspection:list）", n)
+	if n := len(all); n != 44 {
+		t.Fatalf("AllObjActs() = %d，want 44（T-51 的 44 键闭集）", n)
 	}
 	var inspectionKeys []string
 	for _, k := range all {
@@ -1255,8 +1260,8 @@ func TestVerifyInspectionPermissionKeyIsOnlyList(t *testing.T) {
 			inspectionKeys = append(inspectionKeys, k)
 		}
 	}
-	if len(inspectionKeys) != 2 {
-		t.Fatalf("mechops:inspection:* = %v，want 恰好两个（list + write）", inspectionKeys)
+	if len(inspectionKeys) != 3 {
+		t.Fatalf("mechops:inspection:* = %v，want 恰好三个（list + write + plan）", inspectionKeys)
 	}
 
 	s := newInspStack(t)

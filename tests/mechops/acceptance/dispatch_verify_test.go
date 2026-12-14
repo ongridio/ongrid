@@ -138,7 +138,7 @@ func (h *vHarness) dispatcher() string {
 	})
 }
 
-// field 注册一个 F 身份（角色 mechops_field → Scope.FieldOnly()==true）。
+// field 注册一个 F 身份（角色 mechops_field → Scope.IsFieldScope()==true）。
 func (h *vHarness) field(userID uint64) string {
 	name := "field-" + strconv.FormatUint(userID, 10)
 	return h.addCaller(name, tenantctx.Tenant{

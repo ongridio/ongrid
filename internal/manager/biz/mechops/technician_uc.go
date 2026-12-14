@@ -139,8 +139,9 @@ func (p TechnicianPatch) IsEmpty() bool {
 // stale 会变成常态，三态与降权全部落空。而"我此刻在不在班上"是人自己最清楚的
 // 事实，F 的角色定义正是"只做执行与上报"。
 //
-// 反过来说，**不加权限键**：这与 field_scope.go 用 FieldOnly 表达"F 只看自己的
-// 单"是同一个概念在读面与写面的两次使用（T-51 若要拆独立键，只换 guard 字符串）。
+// 反过来说，**不加权限键**：这与 field_scope.go 用 RoleIn(dom) 判"我在这个中心
+// 是不是 F"是同一个概念在读面与写面的两次使用（T-51 若要拆独立键，只换 guard
+// 字符串）。
 func (p TechnicianPatch) touchesAnythingButOnDuty() bool {
 	return p.Name != nil || p.TeamCode != nil || p.HomeSiteID != nil || p.Skills != nil
 }
@@ -272,7 +273,14 @@ func (s *Service) CreateTechnician(ctx context.Context, sc Scope, in TechnicianC
 	}
 	// F 不能建档案：照字面实现（F 有 orders:write）等于让 F 给自己加技能、
 	// 给自己开在岗。缺档案的正确路径是找路段管理员（Q-8）。
-	if sc.FieldOnly() {
+	//
+	// 两道守卫，各管一件事（T-51 §4.7.1 #10）：
+	//   ① 这里：纯现场会话一律 403。放在最前面，**保持既有测试的错误码优先级
+	//      不变** —— 纯 F 仍然先拿到 403，而不是先被 user_id / home_site 校验
+	//      拒掉（那会让错误码从 403 变成 400）。
+	//   ② requireDomain 之后：我在**这个站点所属中心**是不是 F。混合角色的
+	//      F 中心也要拦，否则"在 A 是 S、在 B 是 F"的人能在 B 建档案。
+	if sc.IsFieldScope() {
 		return nil, fmtForbidden()
 	}
 	if in.UserID == 0 {
@@ -287,6 +295,11 @@ func (s *Service) CreateTechnician(ctx context.Context, sc Scope, in TechnicianC
 	// 同一口径 —— 读面下推了域过滤，写面也必须拦。
 	if err := requireDomain(sc, site.Dom); err != nil {
 		return nil, err
+	}
+	// ② per-中心守卫：档案的域由驻地站点决定，所以这里天然拿得到 dom。
+	// 与 UpdateTechnician 的判据同一口径。
+	if sc.RoleIn(site.Dom) == RoleField {
+		return nil, fmtForbidden()
 	}
 	skills := NormalizeTechnicianSkills(in.Skills)
 	if err := s.validateTechnicianSkills(ctx, skills); err != nil {
@@ -370,10 +383,14 @@ func (s *Service) UpdateTechnician(ctx context.Context, sc Scope, id uint64, pat
 	}
 	// F 的写面守卫：只能改**自己**的 on_duty，其余一律 403。
 	//
-	// 与 field_scope.go 用 FieldOnly 表达"F 只看自己的单"同源：读面隔离了，
-	// 写面不拦等于没有隔离（F 有 orders:write，照字面实现他能给自己加技能、
-	// 给别人改班组、给比自己级别高的人开在岗）。
-	if sc.FieldOnly() {
+	// 与 field_scope.go 的 RoleIn(dom) 同源：读面隔离了，写面不拦等于没有隔离
+	// （F 有 orders:write，照字面实现他能给自己加技能、给别人改班组、给比自己
+	// 级别高的人开在岗）。
+	//
+	// 判据用 RoleIn(site.Dom) 而不是 IsFieldScope()（T-51 §4.7.1 #11）：档案的域
+	// 由驻地站点决定，而 `site` 在 requireDomain 那里已经取到了，所以这里天然
+	// 拿得到 dom —— 也就天然不该用"整个会话是不是 F"这种粗判据。
+	if sc.RoleIn(site.Dom) == RoleField {
 		if tech.UserID != sc.UserID || patch.touchesAnythingButOnDuty() {
 			return nil, fmtForbidden()
 		}

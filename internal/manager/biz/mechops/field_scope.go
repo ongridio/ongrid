@@ -1,13 +1,14 @@
 package mechops
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
 // ---------------------------------------------------------------------------
-// F（现场技师）的行级隔离（S-11 / T-56）
+// F（现场技师）的行级隔离（S-11 / T-56 / T-51 D-4）
 //
 // 角色只回答"能不能做这件事"（功能权限），回答不了"能看到哪些行"。F 的两条
 // 行级约束在这里：
@@ -15,25 +16,105 @@ import (
 //	工单：只看 assignee_id = 我
 //	设备：看 我名下工单里的设备 ∪ last_scanned_by = 我
 //
-// 三条设计线：
+// 三条设计线（v1.1 / D-4 重写）：
 //
-//  1. **只对 F 生效**。AllDomains / 域过滤对其它角色一个字都不变 —— 隔离做错
-//     方向的代价是"所有人裸奔"，比不做隔离还糟。所以判定只有一处：
-//     Scope.FieldOnly()，且它只认角色，不认别的标志位。
-//  2. **过滤下推到 SQL**（单语句谓词）。先查后过滤在分页下会少页：把别人的行
-//     取回来再丢，页大小就对不上了，前端会看到"这一页只有 2 条"。
-//  3. **身份字符串只有一种写法**：Scope.UserID 的十进制字符串。
-//     架构师点名的坑：写侧存企微 userid（如 "zhangsan"）、读侧比对
-//     strconv.FormatUint(Scope.UserID)，**永远不相等且不报错**。所以 T-25 写
-//     last_scanned_by 时必须用同一个函数 FieldUserID(sc)。
+//  1. **判据只有一处：fieldDoms()**。它只认 per-中心的 mechops 角色
+//     （Scope.MechopsRoles，来源是 casbin g 规则），不认请求参数、不认 header、
+//     不认 IsSuperuser、不认任何新增的标志位。非 F 的中心的过滤一个字都不变。
+//     ⚠️ 唯一允许的例外是"单值回落"：MechopsRoles 为空且 Role==mechops_field
+//     时，全部可见中心都算 F（off 档 / H5 会话 / 单测构造的 Scope 走这条）。
+//     这不是第二个判据，它是同一个判据在"只有一份角色信息"时的退化形态。
+//  2. **一个用户可以在不同中心有不同角色**（A 中心 S + B 中心 F 合法，D-4）。
+//     所以"是不是 F"不是一个布尔，而是"哪些中心是 F"。
+//     IsFieldScope() 只回答"这个会话是不是纯现场会话"，**禁止用于行级谓词**。
+//  3. 过滤下推到 SQL（单语句谓词，复合 OR 形态）。先查后过滤在分页下会少页。
+//
+// 三段话的分工写死如下，违反任何一条都是引入越权或裸奔：
+//
+//	① fieldDoms()    —— 唯一行级判据（"我在哪些中心是 F"）
+//	② RoleIn(dom)    —— 单点判定（"我在这个中心是什么角色"），写面守卫的唯一入口
+//	③ IsFieldScope() —— 只回答"这个会话是不是现场会话"，**禁止用于行级**
+//
+// 身份字符串只有一种写法（设计线 3 的旧文）：Scope.UserID 的十进制字符串。
+// 架构师点名的坑：写侧存企微 userid（如 "zhangsan"）、读侧比对
+// strconv.FormatUint(Scope.UserID)，**永远不相等且不报错**。所以 T-25 写
+// last_scanned_by 时必须用同一个函数 FieldUserID(sc)。
 // ---------------------------------------------------------------------------
 
-// FieldOnly reports whether row-level isolation applies to this caller.
+// fieldDoms returns the centres in which I am F, plus whether that is ALL of my
+// visible centres.
 //
-// 只认角色，不看任何请求参数：行级隔离不能是可选项，否则一个拼错的 header
-// 就能让现场端看到全场。
-func (s Scope) FieldOnly() bool {
-	return MechopsRole(s.Role) == RoleField
+// Two sources, in priority order:
+//  1. multi-centre (new): the doms whose MechopsRoles entry is mechops_field;
+//  2. single-value fallback: MechopsRoles empty AND Role == mechops_field → every
+//     visible centre counts as F. This is NOT a lenient safety net; it is the
+//     literal reading of "when there is only one piece of role information, that
+//     role is the role in every centre". Without it the off stage and every H5
+//     session would be wide open (H5's Scope is built by FieldScopeFor, which
+//     leaves Domains and MechopsRoles empty by construction).
+//
+// all=true means "do not bother building a dom predicate": it exists purely so
+// that the single-centre F query stays byte-for-byte what it is today (that is
+// what keeps the regression surface at zero; see store/order.go).
+func (s Scope) fieldDoms() (doms []string, all bool) {
+	if len(s.MechopsRoles) > 0 {
+		// Intersect with Domains: a role in a centre the caller cannot see grants
+		// nothing, and letting it into the predicate would push `dom IN (field)`
+		// onto a centre outside the visible set. MechopsRoles keys already come
+		// from DomainsOf, so this is belt-and-braces against a hand-built Scope.
+		visible := make(map[string]struct{}, len(s.Domains))
+		for _, d := range s.Domains {
+			visible[d] = struct{}{}
+		}
+		for dom, role := range s.MechopsRoles {
+			// Canonicalise before comparing: the map normally holds the g-row
+			// spelling, but a hand-built scope (tests, jobs) may hold an alias.
+			if canonicalMechopsRole(role) != RoleField {
+				continue
+			}
+			if _, ok := visible[dom]; !ok && !s.AllDomains() {
+				continue
+			}
+			doms = append(doms, dom)
+		}
+		sort.Strings(doms)
+		if len(doms) == 0 {
+			return nil, false
+		}
+		return doms, len(doms) == len(s.Domains)
+	}
+	// 单值回落（见上）。
+	if canonicalMechopsRole(s.Role) == RoleField {
+		return nil, true
+	}
+	return nil, false
+}
+
+// RoleIn returns my mechops role in the given centre ("" = no role there).
+// Same single-value fallback as fieldDoms: an empty MechopsRoles means "Role is
+// the role everywhere".
+//
+// **This is the only entry point for "may I write in this object's centre"**
+// (dispatch, part issue, technician profile).
+func (s Scope) RoleIn(dom string) string {
+	if len(s.MechopsRoles) > 0 {
+		// Canonicalised for the same reason as fieldDoms: callers compare the
+		// answer with == RoleField, and a "field" alias must not read as "not F"
+		// (that would silently drop a write-side guard).
+		return canonicalMechopsRole(s.MechopsRoles[dom])
+	}
+	return canonicalMechopsRole(s.Role)
+}
+
+// IsFieldScope reports whether this session IS a field session (pure F).
+//
+// Use it in exactly two kinds of place: the H5 endpoint guards (3 sites) and the
+// /permissions/me menu whitelist (1 site). A mixed-role caller (S in A + F in B)
+// gets false — he is supposed to use the PC side, and his menu must not be
+// trimmed to the three field entries.
+func (s Scope) IsFieldScope() bool {
+	_, all := s.fieldDoms()
+	return all
 }
 
 // FieldUserID is the canonical identity string written to / compared against
@@ -50,13 +131,18 @@ func FieldUserID(sc Scope) string {
 //
 // AssigneeID 非 0 时只返回该负责人名下的工单（F 的行级隔离）。用 0 而不是
 // 指针：0 是"没有用户"，本来也不该匹配到任何人的工单。
+//
+// FieldDoms 是 T-51 新增的第二维（见 ports.ResourceQuery 的同名字段）：非空且
+// 与 Domains 不等时，store 拼复合谓词 `(dom IN (非F) OR (dom IN (F) AND
+// assignee_id = ?))`，一条 SQL 完成逐行判断，分页仍然正确。
 type ListOrdersQuery struct {
-	Page        Page
-	Domains     []string
-	Status      string
-	LevelCode   string
+	Page       Page
+	Domains    []string
+	FieldDoms  []string
+	Status     string
+	LevelCode  string
 	SectionCode string
-	AssigneeID  uint64
+	AssigneeID uint64
 	// PrimaryResourceIDs 非空时只返回主设备落在该集合里的工单（T-26 的
 	// 「同 FA 同故障 24h 提示既有单」用它查同一组设备的在途单）。
 	//
@@ -131,6 +217,16 @@ type OrderListFilter struct {
 //
 // 这里是"F 只看到自己的单"的唯一入口：其它角色 AssigneeID 恒为 0，
 // SQL 里那条谓词根本不会出现。
+//
+// 三种形态（store/order.go 的谓词与它们一一对应）：
+//
+//	纯 F（含超管+F 的单值回落） → AssigneeID 单独成谓词，SQL 与今天逐字节相同
+//	非 F / 无角色               → FieldDoms 留空，SQL 与今天逐字节相同
+//	混合（A 中心 S + B 中心 F）  → FieldDoms 非空，走复合 OR 谓词
+//
+// 超管（AllDomains）不填 FieldDoms：dom 谓词本来就不下推，若还把
+// `dom IN (field)` 拼进去，超管反而会被"自己是 F 的那些中心"限制住 ——
+// 这正是 newH5FieldServer(..., true, nil) 那族用例在守的行为。
 func OrderListQuery(sc Scope, p Page, f OrderListFilter) ListOrdersQuery {
 	q := ListOrdersQuery{
 		Page: p, Status: f.Status, LevelCode: f.LevelCode, SectionCode: f.SectionCode,
@@ -138,7 +234,12 @@ func OrderListQuery(sc Scope, p Page, f OrderListFilter) ListOrdersQuery {
 		ReviewState: f.ReviewState,
 	}
 	q.Domains, _ = domFilter(sc)
-	if sc.FieldOnly() {
+	doms, all := sc.fieldDoms()
+	switch {
+	case all:
+		q.AssigneeID = sc.UserID
+	case len(doms) > 0 && !sc.AllDomains():
+		q.FieldDoms = doms
 		q.AssigneeID = sc.UserID
 	}
 	return q
@@ -149,7 +250,14 @@ func OrderListQuery(sc Scope, p Page, f OrderListFilter) ListOrdersQuery {
 // 非 F 原样返回（FieldUserID 为空 = 不加谓词），这条是"别把隔离做成裸奔"的
 // 反方向保证：隔离只做加法，不做减法。
 func ResourceQueryForField(sc Scope, q ResourceQuery) ResourceQuery {
-	if sc.FieldOnly() {
+	doms, all := sc.fieldDoms()
+	switch {
+	case all:
+		// 纯 F（含单值回落 / 超管+F）：单谓词，与今天逐字节相同。
+		q.FieldUserID = FieldUserID(sc)
+	case len(doms) > 0 && !sc.AllDomains():
+		// 混合角色：复合谓词，只把"我是 F 的中心"收窄。
+		q.FieldDoms = doms
 		q.FieldUserID = FieldUserID(sc)
 	}
 	return q

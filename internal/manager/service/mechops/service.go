@@ -16,6 +16,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
@@ -35,12 +36,19 @@ func (s *Service) Domain() *biz.Service { return s.domain }
 
 // Scope resolves the caller's authorization scope. A non-superuser without
 // any mechops dom sees nothing (fail-closed, never "all domains").
+//
+// T-51: the scope carries BOTH the platform role (Role, unchanged — the off
+// stage's legacy path and the H5 token still use it) and the per-centre mechops
+// roles (MechopsRoles), resolved in ONE casbin read. The key-level decision
+// walks MechopsRoles; the row-level decision walks the same map. Neither reads
+// the platform role.
 func (s *Service) Scope(ctx context.Context) (biz.Scope, error) {
 	t, ok := tenantctx.From(ctx)
 	if !ok {
 		return biz.Scope{}, errs.ErrUnauthorized
 	}
 	sc := biz.Scope{UserID: t.UserID, UserName: t.Email, Role: t.Role, IsSuperuser: t.IsSuperuser}
+	sc.RBACMode = string(mechopsperm.CurrentMode())
 	if t.IsSuperuser || s.iam == nil {
 		return sc, nil
 	}
@@ -51,6 +59,23 @@ func (s *Service) Scope(ctx context.Context) (biz.Scope, error) {
 	for _, d := range doms {
 		if strings.HasPrefix(d, "dom:") {
 			sc.Domains = append(sc.Domains, d)
+		}
+	}
+	// Per-centre mechops roles, one round trip (design R-5: /permissions/me asks
+	// 44 times, and none of those may hit casbin).
+	roles, err := s.iam.MechopsRolesOf(ctx, t.UserID)
+	if err != nil {
+		// Fail closed: falling back to "no roles" would send the request down the
+		// single-value path, which is more permissive than what was configured.
+		return sc, fmt.Errorf("mechops: resolve mechops roles: %w", err)
+	}
+	if len(roles) > 0 {
+		sc.MechopsRoles = make(map[string]string, len(roles))
+		for centre, role := range roles {
+			if centre == "" || role == "" {
+				continue
+			}
+			sc.MechopsRoles["dom:"+centre] = role
 		}
 	}
 	// A role-bound operator with no dom binding falls back to their legacy

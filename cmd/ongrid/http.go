@@ -7,6 +7,7 @@ import (
 	chi "github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	mechopsserver "github.com/ongridio/ongrid/internal/manager/server/mechops"
 	managerserveraudit "github.com/ongridio/ongrid/internal/manager/server/audit"
 	managermiddleware "github.com/ongridio/ongrid/internal/manager/server/middleware"
 	pagesserver "github.com/ongridio/ongrid/internal/manager/server/pages"
@@ -15,6 +16,7 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/auth"
 	"github.com/ongridio/ongrid/internal/pkg/config"
 	"github.com/ongridio/ongrid/internal/pkg/httpserver"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 	"github.com/ongridio/ongrid/internal/pkg/prom"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -100,6 +102,11 @@ func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Regi
 		managerserveraudit.NewHandler(settings.auditUC).Register(protected)
 		if mechops != nil && mechops.enabled && mechops.handler != nil {
 			mechops.handler.Register(protected)
+			// T-51 §3.3.1: hand the guard keys to the shared permission package so
+			// the "keys that exist but have no endpoint" gate has an input. It must
+			// run AFTER Register — that is when routes.go has walked the whole
+			// table (it records keys inside h.r, the table's single entry point).
+			mechopsperm.SetRouteKeys(mechopsserver.RouteKeys())
 		}
 		automation.reportHandler.Register(protected)
 		automation.flowHandler.Register(protected)

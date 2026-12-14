@@ -93,9 +93,11 @@ type FieldReportResult struct {
 
 // ReportFaultFromField 建一条现场报修工单，并带出同组设备的在途单。
 func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldReportInput) (*FieldReportResult, error) {
-	if !sc.FieldOnly() {
+	if !sc.IsFieldScope() {
 		// H5 只服务 F。非 F 走到这里说明接线错了，不能让它用"没有隔离"的身份
 		// 建单 —— 那会造出一条 assignee 不是现场人的工单，后续谁都不敢改。
+		//
+		// 身份守卫（T-51 §4.7.1 A 类）：判"这个会话是不是现场会话"，不判行级。
 		return nil, errs.ErrForbidden
 	}
 	if s.dep.Resources == nil || s.dep.Orders == nil {
@@ -299,7 +301,8 @@ type FieldReportPreview struct {
 // 为什么需要这个端点：只在提交响应里返回提示，用户是"填完点提交"才知道
 // 重复了 —— 那时他要么撤销刚建的单，要么就留着两条。预检把提醒放在第一屏。
 func (s *Service) PreviewFieldReport(ctx context.Context, sc Scope, resourceCode string) (*FieldReportPreview, error) {
-	if !sc.FieldOnly() {
+	if !sc.IsFieldScope() {
+		// 身份守卫，与 ReportFaultFromField 同一口径。
 		return nil, errs.ErrForbidden
 	}
 	if s.dep.Resources == nil || s.dep.Orders == nil {

@@ -2,72 +2,28 @@ package mechops
 
 import (
 	"context"
+	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
-// allObjActs is the closed permission surface (HLD 11.2.1). The server layer
-// registers its routes against these same constants.
+// allObjActs is the closed permission surface (HLD 11.2.1 + T-51).
 //
-// S0 extends the original 28 with exactly the four keys its own surface
-// declares (FR-101 契约写、FR-104 功能体读/写、FR-107 抽检写). The remaining 12
-// keys of the 44-key target belong to the slices that introduce their
-// endpoints — adding a key before its routes exist would only widen the menu
-// with pages that cannot load.
+// It is DERIVED from internal/pkg/mechopsperm, never written here: the iam BC
+// seeds its p rows from the same table, so a key cannot exist on one side only.
+// That drift is exactly what T-51 exists to remove (the old copies had already
+// diverged by 8 keys and a whole role while every test stayed green).
 //
-// mechops:ledger:write is the one key registered ahead of its endpoints: the
-// S0 interface contract already freezes POST /ledger-checks (T-07/T-08, same
-// slice, different assignee), and a key with no route grants nothing until
-// those routes are mounted.
-var allObjActs = []string{
-	"mechops:types:list", "mechops:types:write",
-	"mechops:sites:list", "mechops:sites:write",
-	"mechops:resources:list", "mechops:resources:write", "mechops:resources:export",
-	"mechops:collect:list", "mechops:collect:write", "mechops:collect:dispatch", "mechops:collect:test",
-	"mechops:status:list", "mechops:status:export", "mechops:status:manual",
-	"mechops:alerts:list", "mechops:alerts:write", "mechops:alerts:ack", "mechops:alerts:escalate",
-	"mechops:diagnosis:list",
-	"mechops:orders:list", "mechops:orders:write", "mechops:orders:action",
-	"mechops:audit:list", "mechops:audit:export",
-	"mechops:iam:list",
-	"mechops:views:list", "mechops:views:write", "mechops:screen:view",
-	// S0 additions (FR-101 / FR-104 / FR-107).
-	"mechops:contracts:write",
-	"mechops:fa:list", "mechops:fa:write",
-	"mechops:ledger:write",
-	// S1 T-56/T-24 additions. 这两个键不给 F 之外的任何角色（见 roleFallback），
-	// 但必须先进入封闭集合，否则 Allowed() 会在第一行就把它们判成 unknown。
-	"mechops:h5:use", "mechops:inspection:write",
-	// T-34：巡检的**读**键（本期唯一新增的权限键）。
-	//
-	// 为什么要单独一个键：`write` 从 T-24 起就只给了 F，而"看计划与报告"是
-	// O（调度）/S（路段管理员）/V（只读）的日常 —— 没有 list 他们连巡检页都
-	// 打不开，而给 write 又会让他们能改计划和执行。
-	//
-	// ⚠️ 已知粒度问题（设计 R-4 / Q-6，登记给 T-51 与 T-43）：
-	//   ① `write` 同时覆盖"执行巡检"与"编计划"。F 有 write 意味着 F 也能建/改
-	//      计划 —— 这是 T-24 的既成事实，本期**不拆键**（拆了会动 T-39 已用的
-	//      键），把"执行"与"编计划"拆成两键归 T-51。
-	//   ② 菜单项（下方 PermissionsMe）仍挂在 `write` 上，所以 O/S/V 拿到 list
-	//      也看不到巡检菜单。归 T-43 一起修。
-	"mechops:inspection:list",
-	// T-36：备件**物账**的写键（备件主数据 / 库位 / 水位 / 绑定 / 替代 /
-	// 补货入库 / 盘点）。
-	//
-	// 为什么不给 O（operator / D 值班员）：D 的写面是工单与告警（19 键），
-	// 库存实物账在「中心库管」= S 手上。给了 D 会让"谁动了柜子"出现两个角色，
-	// 而盘点差异的追责链正建立在"只有一个角色能改账"上。
-	//
-	// 为什么不复用 `resources:write`：备件主数据属**台账**，库存属**物账**。
-	// T-51 要做 44 键的行级过滤时必须能把两者分开授 —— 一旦合并，"只让他维护
-	// 备件目录、不让他改库存数字"这件事就再也表达不出来。
-	//
-	// **不进 Menu**：本期无前端页面（T-42 承接），加一条挂不上页面的菜单会让
-	// /permissions/me 出现死入口（permissions_uc.go:32 的既有教训）。
-	"mechops:stock:write",
-}
+// 44 keys as of T-51. Five of them (PendingEndpoints) have no route yet; they are
+// still created because `Allowed()` treats the set as closed — a key that does
+// not exist is refused at step ①, so building keys ahead of endpoints is the
+// safe direction. Routes-first would make the endpoint "borrow" a key, and
+// borrowed keys are the debt this increment pays off.
+var allObjActs = mechopsperm.Keys
 
 // AllObjActs returns the permission keys (read-only copy).
 func AllObjActs() []string {
@@ -81,6 +37,15 @@ type PermissionView struct {
 	Doms []string   `json:"doms"`
 	Objs []string   `json:"objs"`
 	Menu []MenuItem `json:"menu"`
+	// Role is the convenient primary role: the role value when every centre
+	// agrees, otherwise "". Do NOT gate buttons on it — a mixed-role caller gets
+	// "" and every button would vanish. That is what Roles is for.
+	Role string `json:"role"`
+	// Roles is the AUTHORITATIVE centre → role map. Use this one.
+	Roles map[string]string `json:"roles"`
+	// MixedRoles is true when the caller holds more than one distinct role, i.e.
+	// when "role" is empty and the UI must show per-centre styling.
+	MixedRoles bool `json:"mixed_roles"`
 }
 
 // MenuItem is one sidebar entry gated by an obj:act.
@@ -92,6 +57,19 @@ type MenuItem struct {
 	CanWrite bool   `json:"can_write"`
 }
 
+// menuWriteKey overrides the default "<obj_act minus :list> + :write" derivation
+// for the two menu entries whose write action is NOT the read key's sibling.
+//
+// Only two rows: everything else keeps the derived key, so this map cannot grow
+// into a second "key → page" table (design R-7).
+var menuWriteKey = map[string]string{
+	// 巡检页主调用是 GET /inspection/plans（list）；页内写按钮是"编计划/启停"，
+	// 那是 inspection:plan。执行在 H5，按 inspection:write。
+	"inspection": "mechops:inspection:plan",
+	// 备件页的写是物账（stock:write），不是台账写。
+	"spare": "mechops:stock:write",
+}
+
 // PermissionsMe resolves domains and the menu visibility for the caller.
 func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView, error) {
 	doms := sc.Domains
@@ -100,10 +78,18 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 			doms = all
 		}
 	}
-	out := &PermissionView{Doms: doms, Objs: []string{}, Menu: []MenuItem{}}
+	roles, primary, mixed := permissionRoles(sc)
+	out := &PermissionView{
+		Doms: doms, Objs: []string{}, Menu: []MenuItem{},
+		Role: primary, Roles: roles, MixedRoles: mixed,
+	}
 	for _, objAct := range allObjActs {
-		// One evaluation path for /permissions/me and every route guard:
-		// casbin first, then the role bridge (S-11 统一映射).
+		// One evaluation path for /permissions/me and every route guard.
+		//
+		// T-51 §2.2 (b): do NOT read the matrix directly here. A second
+		// evaluation path is how /permissions/me and the route guards drifted
+		// apart before T-43, and the drift shows up as "the button is there but
+		// the API 403s". 44 × AllowedReason costs 44 cache lookups.
 		if s.Allowed(ctx, sc, objAct) {
 			out.Objs = append(out.Objs, objAct)
 		}
@@ -162,14 +148,21 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)
-		out.Menu[i].CanWrite = containsString(out.Objs, strings.TrimSuffix(out.Menu[i].ObjAct, ":list")+":write")
+		writeKey := strings.TrimSuffix(out.Menu[i].ObjAct, ":list") + ":write"
+		if override, ok := menuWriteKey[out.Menu[i].Key]; ok {
+			writeKey = override
+		}
+		out.Menu[i].CanWrite = containsString(out.Objs, writeKey)
 	}
 	// F 的菜单只留三件事：设备卡/扫码、我的工单、巡检执行。
 	//
 	// 用白名单裁剪而不是靠 CanRead 过滤：F 也有 resources:list（要能读设备卡），
 	// 只按权限过滤会让"资产台账"整页出现在现场端 —— 那是一个能翻全场设备的入口，
 	// 与"只看自己名下的"这条行级约束自相矛盾。
-	if sc.FieldOnly() {
+	//
+	// 判据是 IsFieldScope()（身份），不是 fieldDoms()（行级）：菜单是整页粒度，
+	// 不 per 中心。混合角色（A 中心 S + B 中心 F）的人有 PC 权限 → 不该被裁成 3 项。
+	if sc.IsFieldScope() {
 		allow := map[string]bool{"h5": true, "orders": true, "inspection": true}
 		field := out.Menu[:0]
 		for _, item := range out.Menu {
@@ -180,6 +173,46 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		out.Menu = field
 	}
 	return out, nil
+}
+
+// permissionRoles derives the three role fields of PermissionView from a scope.
+//
+// authoritative map first, convenience value second (design §4.5):
+//
+//	roles       — centre → role, the field the UI must use;
+//	role        — non-empty only when every centre agrees (or when only a single
+//	              legacy Role is known, i.e. the off stage);
+//	mixed_roles — true when more than one distinct role is held.
+//
+// objs[] is the UNION over centres. That is not "he may do anything anywhere":
+// every request is still decided against the centre of its object. The union
+// only answers "should this button appear on this page", and the server keeps
+// the last word.
+func permissionRoles(sc Scope) (roles map[string]string, primary string, mixed bool) {
+	roles = map[string]string{}
+	distinct := map[string]struct{}{}
+	if len(sc.MechopsRoles) > 0 {
+		for dom, role := range sc.MechopsRoles {
+			if role == "" {
+				continue
+			}
+			roles[dom] = role
+			distinct[role] = struct{}{}
+		}
+	} else if legacy := legacyMechopsRole(sc.Role); legacy != "" {
+		// Off stage / H5 session: the single Role is the role everywhere, but we
+		// have no per-centre data to fill `roles` with. Leaving it empty is the
+		// honest answer; `role` still carries the convenience value so 90% of
+		// single-role callers need no change.
+		primary = legacy
+	}
+	if len(distinct) == 1 {
+		for role := range distinct {
+			primary = role
+		}
+	}
+	mixed = len(distinct) > 1
+	return roles, primary, mixed
 }
 
 // Domains returns the dom tree (flat list; the SPA renders the nesting from
@@ -237,128 +270,161 @@ func (s *Service) CheckPermission(ctx context.Context, sc Scope, dom, obj, act s
 }
 
 // Mechops role identifiers (S-11 / HLD 11.2.1). The casbin seeding matrix in
-// internal/iam/biz/authz and this bridge share these names, so a policy miss
-// (fresh install, stale casbin cache) degrades to the same answer casbin would
-// have given. The four names are the A/D/S/V set of the design doc: admin,
-// operator (D 值班员, same name as HLD 11.2.1 from v0.10), section (S 路段管理员) and
-// viewer.
+// internal/iam/biz/authz and this bridge share these names — both sides read
+// them from internal/pkg/mechopsperm, so neither can drift.
 const (
-	RoleAdmin    = "mechops_admin"
-	RoleOperator = "mechops_operator"
-	RoleSection  = "mechops_section"
-	RoleViewer   = "mechops_viewer"
+	RoleAdmin    = mechopsperm.RoleAdmin
+	RoleOperator = mechopsperm.RoleOperator
+	RoleSection  = mechopsperm.RoleSection
+	RoleViewer   = mechopsperm.RoleViewer
 	// RoleField 是 F（现场技师）：只做执行与上报，不碰台账/规则/抽检。
-	// 它同时是**唯一**会触发行级隔离的角色（见 Scope.FieldOnly）。
-	RoleField = "mechops_field"
+	// 它同时是**唯一**会触发行级隔离的角色（见 field_scope.go）。
+	RoleField = mechopsperm.RoleField
 )
 
-// MechopsRole maps a caller's platform role onto the namespaced mechops role.
-// Legacy platform role names stay accepted (they are what tenantctx carries
-// today), so nothing breaks for a user whose membership predates S-11.
+// MechopsRole canonicalises a role name for the ENFORCE stage: it maps the
+// retired mechops_* aliases onto the five standard names and everything else
+// onto "".
+//
+// It deliberately does NOT accept platform role names any more (admin /
+// org_admin / member / user / operator / viewer). That mapping was the channel
+// through which "platform member" impersonated a mechops role, and keeping it
+// would leave a second open door right next to the one T-51 closes.
+//
+// The off stage still needs the old mapping; that is legacyMechopsRole, a
+// separate function on purpose. Two functions, not one function branching on a
+// mode: branching would make "which path used the old mapping" impossible to
+// grep, and a security review has to be able to answer that question.
 func MechopsRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case RoleAdmin, RoleOperator, RoleSection, RoleViewer, RoleField:
+		return strings.ToLower(strings.TrimSpace(role))
+	case "section":
+		return RoleSection
+	case "field", "technician", "field_engineer", "inspector":
+		return RoleField
+	default:
+		return ""
+	}
+}
+
+// legacyMechopsRole is the pre-T-51 mapping, platform role names included.
+// ONLY the off stage (the rollback path) and the /permissions/me convenience
+// field may call it. Never route an enforce-stage decision through it.
+func legacyMechopsRole(role string) string {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case RoleAdmin, "admin", "org_admin":
 		return RoleAdmin
 	case RoleOperator, "operator", "user", "member", "org_member":
 		return RoleOperator
-	case RoleSection, "section":
+	case RoleSection:
 		return RoleSection
 	case RoleViewer, "viewer":
 		return RoleViewer
-	case RoleField, "field", "technician", "field_engineer", "inspector":
+	case RoleField:
 		return RoleField
 	default:
-		return role
+		return ""
 	}
 }
 
-// roleFallback is the bridge used when casbin has no mechops policy for the
-// caller (fresh install before policy seeding). It mirrors the A/D/S/V matrix
-// of HLD 11.2.1: config-class acts are admin-only, exports are denied to
-// viewers, everything else is readable by every authenticated role.
-var roleFallback = map[string][]string{
-	RoleAdmin: nil, // nil == everything
-	RoleOperator: {
-		"mechops:sites:list", "mechops:resources:list", "mechops:resources:export",
-		"mechops:collect:list", "mechops:collect:test",
-		"mechops:status:list", "mechops:status:export", "mechops:status:manual",
-		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
-		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
-		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
-		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
-		// FR-104: every role may read the functional-asset model; only A/S write it.
-		"mechops:fa:list",
-		// T-34：调度要看计划与报告，但计划由路段管理员编（不给他 write）。
-		"mechops:inspection:list",
-	},
-	// Section: domain-scoped writes plus the exports, no config-class keys and
-	// no A/D-only triage keys (19 keys, HLD 11.2.1 S 列).
-	RoleSection: {
-		"mechops:sites:list", "mechops:sites:write",
-		"mechops:resources:list", "mechops:resources:write", "mechops:resources:export",
-		"mechops:collect:list",
-		"mechops:status:list", "mechops:status:export",
-		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
-		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
-		"mechops:audit:list", "mechops:audit:export",
-		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
-		// FR-104 S 列：功能体建模是路段管理员的日常动作。
-		"mechops:fa:list", "mechops:fa:write",
-		// T-34：**计划的下发者是 S** —— 不给 S 就没人能建计划（只给 F 会让计划
-		// 只能由现场编，那不是分工）。write 与 list 都要。
-		"mechops:inspection:list", "mechops:inspection:write",
-		// T-36：库存实物账的写键只给 S（中心库管）。读用 resources:list（S 已有）。
-		//
-		// O / V / F 刻意不给：D（值班员）的写面是工单与告警，V 只读，F 只执行。
-		// 三者都能**读**备件目录与绑定（台账读键），但改数量、改用量、补货入库
-		// 这些动作必须只有一个角色能做 —— 否则盘点差异无法归因到人。
-		"mechops:stock:write",
-	},
-	RoleViewer: {
-		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
-		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
-		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
-		"mechops:screen:view", "mechops:types:list", "mechops:fa:list",
-		// T-34：只读角色能看巡检计划与报告，不能建也不能执行。
-		"mechops:inspection:list",
-	},
-	// F（现场技师）：设备卡/扫码（h5:use）、我的工单（orders:read/write）、
-	// 巡检执行（inspection:write + inspection:list，T-34 补 list）。
-	//
-	// 刻意**不给**的键，都是"现场不决策"的那一类：
-	//   resources:write  改台账 —— 现场只上报，台账由路段管理员维护
-	//   fa:write         功能体建模 —— 建模是服务端的事
-	//   contracts:*      数据契约 —— 管理面
-	//   ledger:*         台账质量抽检 —— 抽检必须由不由被抽检方做
-	//   alerts:write     告警规则 —— 规则治理不在一线
-	RoleField: {
-		"mechops:resources:list",
-		"mechops:fa:list",
-		"mechops:orders:list", "mechops:orders:write",
-		"mechops:sites:list",
-		// T-34：巡检的 list 与 write 都要 —— 少一个 H5 就打不开巡检列表
-		// （write 从 T-24 起就有；list 是本任务新增的）。
-		"mechops:h5:use", "mechops:inspection:write", "mechops:inspection:list",
-	},
+// canonicalMechopsRole accepts BOTH the canonical names and the legacy platform
+// aliases. It exists for the two places that legitimately see either spelling:
+// roleAllows (fed by the off stage's platform role or by a g-row role name) and
+// Scope's single-value fallback (fed by an H5 token's "mechops_field" or by a
+// test-built Scope).
+func canonicalMechopsRole(role string) string {
+	if canon := MechopsRole(role); canon != "" {
+		return canon
+	}
+	return legacyMechopsRole(role)
 }
+
+// roleFallback is the bridge used when a role's casbin grants are unavailable.
+// It IS the shared matrix — nil (admin) means every key — so the bridge can only
+// ever be as permissive as the matrix, never more.
+var roleFallback = mechopsperm.Grants
 
 // roleAllows consults the legacy bridge for one obj:act.
 func roleAllows(role, objAct string) bool {
-	list, ok := roleFallback[MechopsRole(role)]
+	list, ok := roleFallback[canonicalMechopsRole(role)]
 	if !ok {
 		return false
 	}
 	if list == nil {
-		return true
+		return true // admin: every key
 	}
 	return containsString(list, objAct)
 }
 
-// Allowed evaluates one obj:act for the caller. Casbin wins when it has any
-// policy for the user; otherwise the legacy role bridge applies. An unknown
-// role with no policy is denied (fail-closed).
-func (s *Service) Allowed(ctx context.Context, sc Scope, objAct string) bool {
-	if !containsString(allObjActs, objAct) {
+// mode resolves the RBAC stage for one decision.
+//
+// sc.RBACMode is what the service layer resolved when it built the scope, so a
+// scope that travelled (background job, cached) is judged by the stage it was
+// built under; a hand-built scope (tests, jobs) falls back to the process
+// setting.
+func (s *Service) mode(sc Scope) mechopsperm.Mode {
+	if sc.RBACMode != "" {
+		return mechopsperm.ParseMode(sc.RBACMode)
+	}
+	return s.rbacMode()
+}
+
+// rbacMode reads the stage from ONGRID_MECHOPS_RBAC_V2 (5s cache, see
+// mechopsperm.CurrentMode). Flipping it takes effect within five seconds and
+// needs no restart — that is the whole point of the three-stage rollout.
+func (s *Service) rbacMode() mechopsperm.Mode { return mechopsperm.CurrentMode() }
+
+// AllowedReason evaluates one obj:act AND says why it was refused.
+//
+// Order is semantics — read the reason before changing it:
+//
+//	① objAct ∉ 44-key closed set → false, no_key. Nothing else is consulted,
+//	   which is the only guarantee that an unknown key can never fail open.
+//	② superuser → true, "". Same short-circuit as before.
+//	③ walk sc.MechopsRoles (dom → role), stopping at the first centre that
+//	   grants the key; the degraded bridge (roleAllows) is consulted per role so
+//	   a policy-store miss cannot turn into a 403 storm.
+//	④ nothing granted: no roles at all → role_unresolved, otherwise no_key.
+//
+// Step ③ deliberately does NOT call IAM.Allow(user, dom, obj, act). That is the
+// single "swap the decision entry point" of the whole design (§1.2 做法 C): the
+// generic wildcards in rolePolicies stay untouched, and mechops simply stops
+// asking the question they answer.
+//
+// ⚠️ D-4: the role used inside the loop is the role OF THAT CENTRE, never
+// sc.Role. Anybody who puts sc.Role into this loop reintroduces the bug.
+func (s *Service) AllowedReason(ctx context.Context, sc Scope, objAct string) (bool, DenyCode) {
+	mode := s.mode(sc)
+	switch mode {
+	case mechopsperm.ModeEnforce:
+		return s.allowedByCentre(ctx, sc, objAct)
+	case mechopsperm.ModeShadow:
+		legacy := s.allowedLegacy(ctx, sc, objAct)
+		fresh, code := s.allowedByCentre(ctx, sc, objAct)
+		if legacy != fresh {
+			// Shadow NEVER writes an audit row: a "denied" line for a request that
+			// was in fact allowed would corrupt the very metric P0-6.1 relies on.
+			// Per-key structured logging is the interim counter until T51-16 adds
+			// the Prometheus series (mechops_perm_shadow_deny_total{key,old,new}).
+			s.log.Warn("mechops: rbac shadow divergence",
+				slog.String("key", objAct),
+				slog.Bool("legacy", legacy),
+				slog.Bool("v2", fresh),
+				slog.String("deny_code", string(code)),
+				slog.Uint64("user", sc.UserID))
+		}
+		return legacy, ""
+	default:
+		return s.allowedLegacy(ctx, sc, objAct), ""
+	}
+}
+
+// allowedLegacy is the pre-T-51 decision path, kept verbatim for the off stage
+// so that "ONGRID_MECHOPS_RBAC_V2=off" really is the rollback guarantee it is
+// documented to be.
+func (s *Service) allowedLegacy(ctx context.Context, sc Scope, objAct string) bool {
+	if !mechopsperm.Has(objAct) {
 		return false
 	}
 	if s.dep.IAM != nil && len(sc.Domains) > 0 {
@@ -374,13 +440,97 @@ func (s *Service) Allowed(ctx context.Context, sc Scope, objAct string) bool {
 	return roleAllows(sc.Role, objAct)
 }
 
+// allowedByCentre is the per-centre, two-dimensional decision (centre × role).
+func (s *Service) allowedByCentre(ctx context.Context, sc Scope, objAct string) (bool, DenyCode) {
+	if !mechopsperm.Has(objAct) {
+		return false, DenyNoKey
+	}
+	if sc.IsSuperuser {
+		return true, ""
+	}
+	if len(sc.MechopsRoles) == 0 {
+		// No per-centre role information: fall back to the single Role value so
+		// that off-stage-shaped callers and H5 sessions are not blanket-denied.
+		// (In enforce mode the service layer always fills MechopsRoles, so this
+		// branch is the degraded path, not the normal one.)
+		if roleAllows(sc.Role, objAct) {
+			return true, ""
+		}
+		return false, DenyRoleUnresolved
+	}
+	for _, dom := range sortedMechopsDoms(sc.MechopsRoles) {
+		role := sc.MechopsRoles[dom]
+		if role == "" {
+			continue
+		}
+		granted, code := s.roleGrants(ctx, role, objAct)
+		if code != "" {
+			// Fail closed: continuing with the remaining centres would let a
+			// policy-store hiccup widen the answer beyond what was configured.
+			return false, code
+		}
+		if granted {
+			return true, ""
+		}
+		// Degraded bridge per role: a fresh install whose p rows are not seeded
+		// yet still answers with the matrix instead of 403-ing everyone.
+		if roleAllows(role, objAct) {
+			return true, ""
+		}
+	}
+	return false, DenyNoKey
+}
+
+// roleGrants asks the IAM port for one role's expanded key set. A missing port
+// or a read error is reported as a non-empty deny code, which callers turn into
+// fail-closed.
+func (s *Service) roleGrants(ctx context.Context, role, objAct string) (bool, DenyCode) {
+	if s.dep.IAM == nil {
+		return false, ""
+	}
+	grants, err := s.dep.IAM.MechopsGrantsOf(ctx, role)
+	if err != nil {
+		s.log.Warn("mechops: role grants unreadable; denying",
+			slog.String("role", role), slog.Any("err", err))
+		return false, DenyRoleUnresolved
+	}
+	if len(grants) == 0 {
+		return false, ""
+	}
+	_, ok := grants[objAct]
+	return ok, ""
+}
+
+// Allowed is the thin wrapper the 30+ existing call sites use.
+func (s *Service) Allowed(ctx context.Context, sc Scope, objAct string) bool {
+	ok, _ := s.AllowedReason(ctx, sc, objAct)
+	return ok
+}
+
+// sortedMechopsDoms keeps the centre walk deterministic. Map iteration order
+// would otherwise make "which centre decided" (and therefore anything logged or
+// cached per request) vary between identical requests.
+func sortedMechopsDoms(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // actFor buckets an obj:act onto the casbin action vocabulary.
+//
+// It MUST agree with mechopsperm.ActOf for every key (asserted per key by
+// TestActForMatchesMatrix). `:plan` is the suffix T-51 adds; without it
+// inspection:plan would bucket to "read" and its p row would be unreachable.
 func actFor(objAct string) string {
 	switch {
 	case strings.HasSuffix(objAct, ":write"), strings.HasSuffix(objAct, ":manual"),
 		strings.HasSuffix(objAct, ":ack"), strings.HasSuffix(objAct, ":escalate"),
 		strings.HasSuffix(objAct, ":dispatch"), strings.HasSuffix(objAct, ":action"),
-		strings.HasSuffix(objAct, ":test"), strings.HasSuffix(objAct, ":export"):
+		strings.HasSuffix(objAct, ":test"), strings.HasSuffix(objAct, ":export"),
+		strings.HasSuffix(objAct, ":plan"):
 		return "write"
 	default:
 		return "read"

@@ -162,6 +162,19 @@ func (f *routeIAM) Allow(_ context.Context, _ uint64, _, _, _ string) (bool, err
 
 func (f *routeIAM) Domains() ([]string, error) { return f.doms, nil }
 
+// T-51: `no mechops role anywhere` is the fail-closed shape these route tests
+// exercise — the decision then falls back to the single Role value, exactly like
+// a fresh install whose g rows are not backfilled yet. Returning empty (instead
+// of leaving the embedded interface nil) is what keeps the fake honest: a nil
+// embedded interface would panic the moment the decision path asks.
+func (f *routeIAM) MechopsRolesOf(context.Context, uint64) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
+func (f *routeIAM) MechopsGrantsOf(context.Context, string) (map[string]struct{}, error) {
+	return map[string]struct{}{}, nil
+}
+
 // newLabelServer 装配一个真实的 chi 路由树。
 //
 // incident 9001 指向资源 3101（dom:1）；order 88 已在 resolved 状态，可以尝试关单。

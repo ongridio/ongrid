@@ -545,11 +545,14 @@ func TestInspectionPermissionMatrix(t *testing.T) {
 	}
 }
 
-// TestInspectionListIsTheOnlyNewPermissionKey 钉住"本期只新增一个权限键"。
+// TestInspectionListIsTheOnlyNewPermissionKey 钉住 inspection 前缀的键面形状。
 //
-// 为什么不直接断言总量 == 35：那会把"以后再加键"变成一次无语义的改数字；
-// 这里断言的是**语义**：inspection 前缀下恰好两个键，且 write 那个不是新的
-// 拆分品（没有 inspection:plan:write 之类）。
+// 为什么不直接断言总量：那会把"以后再加键"变成一次无语义的改数字；
+// 这里断言的是**语义**：inspection 前缀下恰好三个键，且没有多余的拆分品
+// （没有 inspection:plan:write 之类）。
+//
+// T-51 把 T-34 时代的两个键变成三个：`inspection:plan` 是"编/启停计划"的独立
+// 键（P0-1.2：F 必须没有它，否则现场能改计划）。这是本任务有意增加的那一个。
 func TestInspectionListIsTheOnlyNewPermissionKey(t *testing.T) {
 	var inspectionKeys []string
 	for _, k := range biz.AllObjActs() {
@@ -557,8 +560,8 @@ func TestInspectionListIsTheOnlyNewPermissionKey(t *testing.T) {
 			inspectionKeys = append(inspectionKeys, k)
 		}
 	}
-	if len(inspectionKeys) != 2 {
-		t.Fatalf("mechops:inspection:* = %v，want 恰好两个（list 与 write）", inspectionKeys)
+	if len(inspectionKeys) != 3 {
+		t.Fatalf("mechops:inspection:* = %v，want 恰好三个（list / write / plan）", inspectionKeys)
 	}
 	have := map[string]bool{}
 	for _, k := range inspectionKeys {
@@ -569,6 +572,10 @@ func TestInspectionListIsTheOnlyNewPermissionKey(t *testing.T) {
 	}
 	if !have["mechops:inspection:write"] {
 		t.Fatal("mechops:inspection:write 是 T-24 的既有键，不许改掉")
+	}
+	// T-51：编计划是独立键（"S 有 / F 没有"由 biz 侧的矩阵断言守，这里只管键存在）。
+	if !have["mechops:inspection:plan"] {
+		t.Fatal("缺 mechops:inspection:plan（T-51 的拆键）")
 	}
 }
 

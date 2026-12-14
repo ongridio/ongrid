@@ -186,29 +186,37 @@ func TestPermissionsMePayload(t *testing.T) {
 	// 加 T-34 的 mechops:inspection:list（巡检计划与报告对 V 可读）。
 	// 注意：`Allowed()` 在 casbin 无策略时走 roleFallback，所以"没有 mechops
 	// dom 的 viewer"依然能看到只读菜单 —— 这是 FR-702 的口径，不是越权。
+	// T-51 追加 mechops:spare:list 与 mechops:knowledge:list（V 列 +2，零减）。
 	viewerObjs := []string{
 		"mechops:types:list", "mechops:sites:list", "mechops:resources:list",
 		"mechops:collect:list", "mechops:status:list", "mechops:alerts:list",
 		"mechops:diagnosis:list", "mechops:orders:list", "mechops:audit:list",
 		"mechops:views:list", "mechops:screen:view", "mechops:fa:list",
-		"mechops:inspection:list",
+		"mechops:inspection:list", "mechops:spare:list", "mechops:knowledge:list",
 	}
 
 	cases := []struct {
 		name    string
 		caller  caller
 		wantDom []string
-		// wantObjs is the expected obj:act count; superuser/section operators
-		// resolve all 35 (superuser short-circuit / casbin grant on their dom,
-		// plus the 4 S0 keys, the 2 S1 keys that reach them through the role
-		// bridge, and T-34's mechops:inspection:list).
+		// wantObjs is the expected obj:act count.
+		//
+		// T-51: the closed surface is 44 keys, so the count is 44 wherever casbin
+		// says yes (superuser short-circuit, or the fixture's per-dom grant) and
+		// the matrix column size where the role bridge answers (the viewer, who
+		// holds no dom). 29 would be the S column, but S never gets there in this
+		// fixture.
 		wantObjs int
 		// readOnlyMeans every menu item must report can_write=false.
 		readOnly bool
 	}{
-		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 35, false},
-		{"section operator", sectionA, []string{fixtures.DomA}, 35, false},
-		{"foreign section", sectionB, []string{fixtures.DomB}, 35, false},
+		// A caller whose dom resolves through casbin (the fixture's FakeIAM grants
+		// every obj:act on a dom the user belongs to) sees the whole 44-key
+		// surface; only callers that fall through to the role bridge (the viewer
+		// here, who has no dom at all) resolve the matrix column.
+		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 44, false},
+		{"section operator", sectionA, []string{fixtures.DomA}, 44, false},
+		{"foreign section", sectionB, []string{fixtures.DomB}, 44, false},
 		{"viewer", viewer, nil, len(viewerObjs), true},
 	}
 	for _, tc := range cases {
@@ -219,14 +227,19 @@ func TestPermissionsMePayload(t *testing.T) {
 			}
 			var p payload
 			got.JSON(t, &p)
-			// 14 entries: the ten original pages, /mechops/sites and /mechops/rules
+			// 18 entries: the ten original pages, /mechops/sites and /mechops/rules
 			// (which the SPA sidebar already linked to while /permissions/me had
-			// no entry for them), plus the 2 T-56/T-24 adds — h5 (现场端) and
-			// inspection (现场巡检). The count is asserted here rather than
-			// derived from len(p.Menu) so that "someone added a menu and forgot
+			// no entry for them), the T-43 adds (contracts / functional-assets /
+			// spare / ledger-checks / types), plus the 2 T-56/T-24 adds — h5
+			// (现场端) and inspection (现场巡检). The count is asserted here rather
+			// than derived from len(p.Menu) so that "someone added a menu and forgot
 			// the client" still fails loudly.
-			if len(p.Menu) != 14 {
-				t.Fatalf("menu items = %d, want 14", len(p.Menu))
+			//
+			// T-51 does not add a menu entry: performance/settings have no endpoint
+			// yet, and a menu entry on a key with no endpoint is a dead link
+			// (design §十 15).
+			if len(p.Menu) != 18 {
+				t.Fatalf("menu items = %d, want 18", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {

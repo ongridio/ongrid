@@ -289,7 +289,60 @@ func (r *Repo) DeleteResource(ctx context.Context, id uint64) error {
 	return r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).Delete(&mechops.Resource{}).Error
 }
 
+// applyResourceScope pushes the caller's centre set and (for an F) the
+// visibility clause down into one statement.
+func applyResourceScope(db *gorm.DB, q biz.ResourceQuery) *gorm.DB {
+	for _, c := range resourceScopeClauses(q) {
+		db = db.Where(c.SQL, c.Args...)
+	}
+	return db
+}
+
+// resourceScopeClauses builds the centre + visibility predicates of the ledger.
+//
+// Same three shapes as the order list (see orderScopeClauses), and the first two
+// MUST stay byte-for-byte what shipped before T-51:
+//
+//	no FieldUserID, or no FieldDoms → dom IN ? [+ FieldVisibleResourceIDsClause]  (today)
+//	FieldDoms == Domains (pure F)   → same as today's F shape
+//	mixed                          → (dom IN (nonField) OR (dom IN (field) AND <clause>))
+//
+// The visibility clause text itself is unchanged; it just moves inside an OR
+// branch. Domains empty (superuser) → FieldDoms ignored, only the visibility
+// clause applies, exactly like today's superuser + field combination.
+func resourceScopeClauses(q biz.ResourceQuery) []whereClause {
+	var out []whereClause
+	if len(q.Domains) > 0 {
+		if len(q.FieldDoms) == 0 || q.FieldUserID == "" {
+			out = append(out, whereClause{SQL: "dom IN ?", Args: []any{q.Domains}})
+		} else {
+			nonField := domsExcept(q.Domains, q.FieldDoms)
+			if len(nonField) == 0 {
+				out = append(out, whereClause{SQL: "dom IN ?", Args: []any{q.Domains}})
+			} else {
+				return append(out, whereClause{
+					SQL: "(dom IN ? OR (dom IN ? AND " + biz.FieldVisibleResourceIDsClause + "))",
+					Args: []any{
+						nonField, q.FieldDoms,
+						q.FieldUserID, q.FieldUserID,
+					},
+				})
+			}
+		}
+	}
+	// F 的行级隔离（T-56）：只看"我名下工单的设备 ∪ 我扫过的设备"。
+	// 单语句谓词，不走"先查后过滤"——分页下那会少页。
+	if q.FieldUserID != "" {
+		out = append(out, whereClause{
+			SQL:  biz.FieldVisibleResourceIDsClause,
+			Args: biz.FieldVisibleResourceArgs(q.FieldUserID),
+		})
+	}
+	return out
+}
+
 func (r *Repo) GetResource(ctx context.Context, id uint64) (*mechops.Resource, error) {
+
 	var out mechops.Resource
 	err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error
 	if err != nil {
@@ -309,14 +362,7 @@ func (r *Repo) GetResourceByCode(ctx context.Context, code string) (*mechops.Res
 
 func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mechops.Resource, int64, error) {
 	db := r.ctx(ctx).Model(&mechops.Resource{}).Where("delete_marker = 0")
-	if len(q.Domains) > 0 {
-		db = db.Where("dom IN ?", q.Domains)
-	}
-	// F 的行级隔离（T-56）：只看"我名下工单的设备 ∪ 我扫过的设备"。
-	// 单语句谓词，不走"先查后过滤"——分页下那会少页。
-	if q.FieldUserID != "" {
-		db = db.Where(biz.FieldVisibleResourceIDsClause, biz.FieldVisibleResourceArgs(q.FieldUserID)...)
-	}
+	db = applyResourceScope(db, q)
 	if q.ResourceType != "" {
 		db = db.Where("resource_type = ?", q.ResourceType)
 	}

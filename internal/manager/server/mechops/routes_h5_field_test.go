@@ -373,7 +373,11 @@ func TestH5InspectionTasksCarriesPlansAndRuns(t *testing.T) {
 func TestH5PartIssueDeductsStock(t *testing.T) {
 	// superuser=true 只为绕过 requireDomain：测试环境没有 IAM 端口，sc.Domains
 	// 恒为空，非 superuser 会在这里 403（与 T-37 的 stockServer 同一处理）。
-	// FieldOnly() 仍然看 Role，所以"F 只能领自己的单"这条没有被绕过。
+	//
+	// T-51：IsFieldScope() 走**单值回落** —— 测试构造的 Scope 没有 MechopsRoles，
+	// 而 tenant 里的角色是 mechops_field，于是 fieldDoms() 返回 all=true，
+	// IsFieldScope() 与 RoleIn(dom) 都判成 F。所以"F 只能领自己的单"这条既没被
+	// 绕过，也没因为多中心改造而改变行为。
 	s := newH5FieldServer(t, "mechops_field", true, nil)
 	// 领件要一张能领的工单：现场技师（F）只能领派给自己的单。
 	s.orders.add(&mechops.WorkOrder{

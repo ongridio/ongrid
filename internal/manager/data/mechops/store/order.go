@@ -58,16 +58,92 @@ func (r *Repo) GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, err
 	return &out, nil
 }
 
-func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mechops.WorkOrder, int64, error) {
-	q := r.ctx(ctx).Model(&mechops.WorkOrder{}).Where("delete_marker = 0")
+// whereClause is one WHERE fragment plus its bind values.
+//
+// The predicate construction is kept PURE (a function of the query struct, no
+// *gorm.DB, no repo state) because that is the only way to assert the generated
+// SQL byte-for-byte. T-51 R-11 makes that assertion mandatory: with mixed roles
+// the clause becomes `(dom IN (nonField) OR (dom IN (field) AND assignee_id = ?))`,
+// and inverting the OR or swapping the two dom sets means either "everybody sees
+// everything" or "everybody sees half a page" — neither is visible from a
+// row-count test on a two-row fixture.
+type whereClause struct {
+	SQL  string
+	Args []any
+}
+
+// applyOrderScope pushes the caller's centre set and (for an F) the assignee
+// restriction down into one statement.
+func applyOrderScope(q *gorm.DB, in biz.ListOrdersQuery) *gorm.DB {
+	for _, c := range orderScopeClauses(in) {
+		q = q.Where(c.SQL, c.Args...)
+	}
+	return q
+}
+
+// orderScopeClauses builds the centre + assignee predicates of the order list.
+//
+// Three shapes, and the first two MUST stay byte-for-byte what shipped before
+// T-51 (that is what keeps the regression surface at zero):
+//
+//	no FieldDoms, or no AssigneeID  → dom IN ? [+ assignee_id = ?]     (today)
+//	FieldDoms == Domains (pure F)   → dom IN ? AND assignee_id = ?     (today's F)
+//	mixed                           → (dom IN (nonField) OR (dom IN (field) AND assignee_id = ?))
+//
+// nonField = Domains − FieldDoms. When Domains is empty (superuser / AllDomains)
+// no dom predicate is pushed at all and FieldDoms is IGNORED: pushing
+// `dom IN (field)` there would restrict the superuser to the centres in which he
+// happens to be an F (design §十 9.3).
+func orderScopeClauses(in biz.ListOrdersQuery) []whereClause {
+	var out []whereClause
 	if len(in.Domains) > 0 {
-		q = q.Where("dom IN ?", in.Domains)
+		if len(in.FieldDoms) == 0 || in.AssigneeID == 0 {
+			out = append(out, whereClause{SQL: "dom IN ?", Args: []any{in.Domains}})
+		} else {
+			nonField := domsExcept(in.Domains, in.FieldDoms)
+			if len(nonField) == 0 {
+				// Every visible centre is an F centre: the pure-F shape.
+				out = append(out, whereClause{SQL: "dom IN ?", Args: []any{in.Domains}})
+			} else {
+				return append(out, whereClause{
+					SQL:  "(dom IN ? OR (dom IN ? AND assignee_id = ?))",
+					Args: []any{nonField, in.FieldDoms, in.AssigneeID},
+				})
+			}
+		}
 	}
 	// F 的行级隔离：单语句谓词。先查后过滤在分页下会少页（把别人的行取回来
 	// 再丢掉，页大小就对不上），所以这里必须下推到 SQL。
 	if in.AssigneeID > 0 {
-		q = q.Where("assignee_id = ?", in.AssigneeID)
+		out = append(out, whereClause{SQL: "assignee_id = ?", Args: []any{in.AssigneeID}})
 	}
+	return out
+}
+
+// domsExcept returns the entries of all that are not in drop, preserving all's
+// order (the golden SQL assertion compares strings, so the order has to be a
+// function of the input and not of a map).
+func domsExcept(all, drop []string) []string {
+	if len(drop) == 0 {
+		return all
+	}
+	skip := make(map[string]struct{}, len(drop))
+	for _, d := range drop {
+		skip[d] = struct{}{}
+	}
+	out := make([]string, 0, len(all))
+	for _, d := range all {
+		if _, ok := skip[d]; ok {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mechops.WorkOrder, int64, error) {
+	q := r.ctx(ctx).Model(&mechops.WorkOrder{}).Where("delete_marker = 0")
+	q = applyOrderScope(q, in)
 	p, status, levelCode, sectionCode := in.Page, in.Status, in.LevelCode, in.SectionCode
 	if status != "" {
 		q = q.Where("status = ?", status)

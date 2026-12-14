@@ -39,7 +39,10 @@ func seedOrderFor(t *testing.T, repo *Repo, no string, assignee uint64, resource
 }
 
 // 验收 2：F 只看到自己的单。
-func TestFieldOnlySeesOwnOrders(t *testing.T) {
+//
+// T-51 起判据叫 fieldDoms()（"哪些中心是 F"），单中心纯 F 的形态不变 ——
+// 本用例守的就是"形态没变"这一半。
+func TestFieldScopeSeesOwnOrders(t *testing.T) {
 	db := newIsolatedDB(t)
 	if err := Migrate(db, false); err != nil {
 		t.Fatalf("migrate: %v", err)

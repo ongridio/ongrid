@@ -279,9 +279,12 @@ func (s *Service) AssignOrder(ctx context.Context, sc Scope, orderID, targetUser
 		return nil, err
 	}
 	// F（现场技师）只能把单派给自己（= 自领）；派给别人是 403。
-	// 这不是新规则：field_scope.go 已经用 FieldOnly 表达"F 只看自己的单"，
-	// 这里补的是同一件事的写面。
-	if sc.FieldOnly() && targetUserID != sc.UserID {
+	//
+	// 判据必须是**这张工单所在中心**的角色（T-51 §4.7.1 #1）：在 A 中心是 S 的
+	// 人可以在 A 中心给别人派单；在 B 中心是 F 的人只能派给自己。用
+	// IsFieldScope() 会把"我在 A 是 S"的能力一起砍掉 —— 那是多中心角色最常见的
+	// 误伤方向。
+	if sc.RoleIn(o.Dom) == RoleField && targetUserID != sc.UserID {
 		return nil, fmtForbidden()
 	}
 	tech, err := s.dep.Technicians.GetTechnicianByUser(ctx, targetUserID)

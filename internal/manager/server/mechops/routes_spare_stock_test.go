@@ -535,7 +535,13 @@ func newStockServer(t *testing.T, role string) *stockServer {
 // newStockServerSuper 用**超管**身份装配：领用要过 requireDomain（工单的 dom
 // 必须与调用方的 dom 交集非空），而 `svc.New(domain, nil)` 没有 IAM 端口，
 // Scope 的 Domains 恒为空 → 非 admin 角色一律 403。超管身份让"业务校验"这条
-// 路径可达，而 FieldOnly() 仍只看 Role，所以 F 的行级规则照常生效。
+// 路径可达。
+//
+// T-51：超管 + F 的组合仍是**单值回落**路径 —— 测试 Scope 没有 MechopsRoles，
+// tenant 角色是 mechops_field，于是 fieldDoms() 的 all=true 让
+// IsFieldScope() 与 RoleIn(dom) 都判成 F，行级规则照常生效。
+// （这也是"AllDomains 为真时忽略 FieldDoms"那条规则的载体：超管不会被
+//  `dom IN (field)` 限制住。）
 func newStockServerSuper(t *testing.T, role string) *stockServer {
 	t.Helper()
 	return newStockServerWith(t, role, true)

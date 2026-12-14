@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -348,8 +349,8 @@ func (h *Handler) Register(r chi.Router) {
 	//   ① 读用 orders:list（花名册是派单面板的一部分，A/O/S/F 全有该键；
 	//      F 只读且仍然过 dom 过滤）；
 	//   ② 写用 orders:write，但 **F 的写面只有自己的 on_duty**（用例里判：
-	//      `sc.FieldOnly()` + `patch.touchesAnythingButOnDuty()`）。照字面实现
-	//      会让 F 给自己加技能、给别人改班组、给比自己级别高的人开在岗；
+	//      `sc.RoleIn(site.Dom)` + `patch.touchesAnythingButOnDuty()`）。照字面
+	//      实现会让 F 给自己加技能、给别人改班组、给比自己级别高的人开在岗；
 	//   ③ **没有 DELETE** —— 停用由 on_duty=false 与 IAM 账号状态表达，
 	//      删行会让历史工单的 assignee_id 变悬空（与 T-21 同一条理由）。
 	h.r(r, "GET", "/technicians", "mechops:orders:list", h.listTechnicians)
@@ -420,7 +421,7 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	h.r(r, "POST", "/h5/session", "", h.h5Session)
 	// 设备卡读要 h5:use —— 只有 F 有这个键。
 	h.r(r, "GET", "/h5/devices/{code}", "mechops:h5:use", h.h5Device)
-	// 现场报修（T-26）：同样只授 F。方法内部还会再校验一次 FieldOnly ——
+	// 现场报修（T-26）：同样只授 F。方法内部还会再校验一次 IsFieldScope ——
 	// 路由键被误授给别的角色时，那一层是最后一道。
 	h.r(r, "POST", "/h5/reports", "mechops:h5:use", h.h5Report)
 	// 报修页第一屏的预检：同组设备 24h 内有没有在途单（T-26）。
@@ -448,7 +449,41 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	h.r(r, "GET", "/h5/stock-levels", "mechops:resources:list", h.h5StockLevels)
 }
 
+// routeKeyLog records every guard key registered through h.r.
+//
+// T-51 §3.3.1: the "keys with no endpoint" gate needs the set of keys the route
+// table actually uses, and h.r is the table's single entry point — recording here
+// is the one place that cannot miss a route. The assembly layer (cmd/ongrid) hands
+// this set to internal/pkg/mechopsperm right after Register, which is when the
+// whole table has been walked.
+var (
+	routeKeyMu  sync.Mutex
+	routeKeyLog []string
+)
+
+// RouteKeys returns the guard keys registered so far, deduplicated.
+func RouteKeys() []string {
+	routeKeyMu.Lock()
+	defer routeKeyMu.Unlock()
+	seen := make(map[string]struct{}, len(routeKeyLog))
+	out := make([]string, 0, len(routeKeyLog))
+	for _, k := range routeKeyLog {
+		if k == "" {
+			continue
+		}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	return out
+}
+
 func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFunc) {
+	routeKeyMu.Lock()
+	routeKeyLog = append(routeKeyLog, objAct)
+	routeKeyMu.Unlock()
 	wrapped := h.guard(objAct, fn)
 	switch method {
 	case "GET":

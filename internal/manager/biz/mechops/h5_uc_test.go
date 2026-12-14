@@ -110,8 +110,20 @@ func TestCreateH5Session(t *testing.T) {
 
 func TestFieldScopeForIsAlwaysFieldRole(t *testing.T) {
 	sc := FieldScopeFor(&H5Identity{UserID: 7, UserName: "李四"})
-	if sc.Role != RoleField || !sc.FieldOnly() || sc.UserID != 7 {
-		t.Fatalf("scope = %+v, want F role + FieldOnly", sc)
+	if sc.Role != RoleField || sc.UserID != 7 {
+		t.Fatalf("scope = %+v, want F role + user 7", sc)
+	}
+	// T-51：H5 的 Scope 刻意不填 MechopsRoles，所以两个判据都走**单值回落**。
+	// 断言两条都成立，是因为它们服务两件不同的事：IsFieldScope 是身份守卫，
+	// fieldDoms().all 是行级谓词的"不需要 dom 谓词"标记。少一条就有一半失效。
+	if !sc.IsFieldScope() {
+		t.Fatalf("scope = %+v, want IsFieldScope()（单值回落）", sc)
+	}
+	if doms, all := sc.fieldDoms(); !all || len(doms) != 0 {
+		t.Fatalf("fieldDoms() = (%v,%v), want ([],true)（单值回落）", doms, all)
+	}
+	if len(sc.MechopsRoles) != 0 {
+		t.Fatalf("H5 scope 不该带 MechopsRoles，got %v", sc.MechopsRoles)
 	}
 }
 

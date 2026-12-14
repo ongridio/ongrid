@@ -33,15 +33,17 @@ var ResourceTypeNames = []string{
 	"service_area_device",
 }
 
-// ObjActs is the frozen permission surface: the original 28 entries of
-// HLD 11.2.1, the 4 the S0 slice introduces (FR-101 contracts:write,
-// FR-104 fa:list / fa:write, FR-107 ledger:write), and the 2 that T-56/T-24
-// add for the field app (h5:use for the H5 session, inspection:write for the
-// field inspection path). Assertion #64 still expects 78 casbin policy rows
-// because the casbin seed matrix (internal/iam/biz/authz) is deliberately NOT
-// extended in this slice: the new keys resolve through the role bridge, and
-// T-51 rewrites both matrices to the full surface in one go. This list must
-// NOT be sourced from the code under test.
+// ObjActs is the frozen permission surface COPY (T-51: 44 keys).
+//
+// Why a copy and not biz/mechops.AllObjActs(): SRS 8.3 forbids sourcing an
+// expectation from the code under test — a list that reads the implementation
+// can never disagree with it, so it can never catch the implementation being
+// wrong. This literal is therefore maintained by hand and any change to the
+// surface has to touch it, which is exactly the prompt we want in review.
+//
+// History: 28 (HLD 11.2.1) → 34 (S0's 4 + T-56/T-24's 2) → 44 (T-51's 8 new
+// keys, plus inspection:list from T-34 and stock:write from T-36 which had not
+// been copied here yet — that gap is why the copy is asserted against a count).
 var ObjActs = []string{
 	"mechops:types:list", "mechops:types:write",
 	"mechops:sites:list", "mechops:sites:write",
@@ -58,6 +60,12 @@ var ObjActs = []string{
 	"mechops:contracts:write", "mechops:fa:list", "mechops:fa:write", "mechops:ledger:write",
 	// S1 additions (T-56 F 角色 / T-24 H5 会话).
 	"mechops:h5:use", "mechops:inspection:write",
+	// T-34 / T-36 additions.
+	"mechops:inspection:list", "mechops:stock:write",
+	// T-51 additions (8).
+	"mechops:inspection:plan", "mechops:symptoms:write", "mechops:governance:write",
+	"mechops:spare:list", "mechops:knowledge:list", "mechops:knowledge:write",
+	"mechops:performance:list", "mechops:settings:write",
 }
 
 // Level is one row of the 4-level priority catalog (FR-401 / assertion #18).

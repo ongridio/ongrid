@@ -22,9 +22,40 @@ import (
 type Scope struct {
 	UserID      uint64
 	UserName    string
-	Role        string
 	Domains     []string
 	IsSuperuser bool
+
+	// MechopsRoles maps centre → mechops role ("dom:7" → "mechops_section"),
+	// resolved once per request from the casbin g rows (T-51 §2.2 / R-5).
+	//
+	// A user may hold a DIFFERENT role per centre (D-4): the same person can be
+	// S in centre A and F in centre B, so "what is my role" is a map, not a
+	// field. Missing key = no mechops role in that centre = nothing granted
+	// there (fail-closed).
+	//
+	// An EMPTY map does NOT mean "no permissions": it means "only the single
+	// Role value is known", and fieldDoms() then falls back to it. Reading an
+	// empty map as "no role" would 403 the whole H5 field app and every off-mode
+	// caller (see field_scope.go's 9.2 note).
+	MechopsRoles map[string]string
+
+	// RBACMode is the rollout stage this scope was resolved under ("off",
+	// "shadow", "enforce"). Empty = resolve from the environment at decision
+	// time; the service layer always fills it, so a decision made from a scope
+	// that travelled (background job, cached) cannot silently use a newer stage.
+	RBACMode string
+
+	// Role is the caller's PLATFORM role (admin / org_admin / member / viewer,
+	// or "mechops_field" for an H5 session built by FieldScopeFor).
+	//
+	// T-51 narrows its meaning to two uses, and nothing else:
+	//   ① the off stage's legacy path (legacyMechopsRole(sc.Role) + the JWT
+	//      platform role that casbin already knows about);
+	//   ② IsFieldScope()'s single-value fallback (when MechopsRoles is empty).
+	// It is NOT the key-level answer (that loop walks MechopsRoles) and NOT the
+	// row-level predicate (that is fieldDoms()/RoleIn(dom)). Using it for either
+	// is the bug this whole increment exists to remove.
+	Role string
 }
 
 // AllDomains reports whether the scope bypasses dom filtering.
@@ -329,7 +360,14 @@ type ResourceQuery struct {
 	Domains []string
 	// FieldUserID 非空时只返回"我名下工单的设备 ∪ 我扫过的设备"（F 的行级隔离，
 	// 见 field_scope.go）。空串 = 不加谓词，其它角色的行为一个字不变。
-	FieldUserID  string
+	FieldUserID string
+	// FieldDoms 是 Domains 里"我是 F"的那些中心（T-51 / D-4）。
+	//
+	// 空 = 不做行级隔离（非 F、无角色，或"全部中心都是 F"的单值形态 ——
+	// 后者走 FieldUserID 的旧单谓词，好让 SQL 与今天逐字节相同）。
+	// 非空且 Domains 另有非 F 中心时，store 拼复合谓词：
+	//	(dom IN (非F) OR (dom IN (FieldDoms) AND <隔离谓词>))
+	FieldDoms    []string
 	ResourceType string
 	Subtype      string
 	Status       string
@@ -2505,11 +2543,23 @@ type AuditPort interface {
 // Cross-BC ports (adapters in cmd/ongrid/bootstrap_mechops.go)
 // ---------------------------------------------------------------------------
 
-// IAMDomainPort resolves the casbin dom set visible to a subject.
+// IAMDomainPort resolves the casbin dom set visible to a subject, plus the two
+// READ-ONLY mechops queries the decision path needs (T-51 §2.1).
+//
+// Both mechops queries are reads: no policy is written and no model is touched,
+// so every other BC's authorisation behaviour is unchanged by them (§1.4).
 type IAMDomainPort interface {
 	DomainsOf(ctx context.Context, userID uint64) ([]string, error)
 	Allow(ctx context.Context, userID uint64, dom, obj, act string) (bool, error)
 	Domains() ([]string, error)
+	// MechopsRolesOf returns centre → mechops role of a user in ONE round trip.
+	// Keys are centre ids in the "dom:<orgID>" form the Scope uses. Not cached:
+	// a grant takes effect on the next request (P2-2).
+	MechopsRolesOf(ctx context.Context, userID uint64) (map[string]string, error)
+	// MechopsGrantsOf returns the expanded key set of one mechops role. Cached
+	// process-wide and invalidated when the matrix is seeded at boot; an error
+	// must fail closed (never "continue with the remaining centres").
+	MechopsGrantsOf(ctx context.Context, role string) (map[string]struct{}, error)
 }
 
 // EdgeDevicePort answers whether an edge is a host-bound agent (S-9). A

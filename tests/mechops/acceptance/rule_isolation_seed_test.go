@@ -189,8 +189,10 @@ func TestSRS81_63_SeedingDoesNotOverwrite(t *testing.T) {
 // (sub,dom,obj,act)；第 2 次执行未覆盖 operator 手改的策略行。
 //
 // 注：SRS 原文写「= 28 × 4 = 112（每个 obj:act 恰 4 行）」，实际设计是
-// `mechopsPolicies()` 按角色授权位展开：admin 28 / operator 20 / section 19 /
-// viewer 11 = **78 行**（角色权限不同，不可能每个 obj:act 都 4 行）。
+// `mechopsPolicies()` 按角色授权位展开。T-51 起是 44 键 × 5 角色：
+// admin 44 / operator 25 / section 29 / viewer 15 / field 10 = **123 行**
+// （角色权限不同，不可能每个 obj:act 都 4 行；矩阵本身只有一份，在
+// internal/pkg/mechopsperm）。
 // 按 team-lead 裁定以实际设计为准，断言「行数稳定 + 无重复 + 每角色计数」。
 func TestSRS81_64_PermissionSeedingIsIdempotent(t *testing.T) {
 	db := fixtures.OpenSQLiteUnseeded(t)
@@ -249,11 +251,13 @@ func checkMechopsPolicyShape(t *testing.T, db *gorm.DB) error {
 		Scan(&perRole).Error; err != nil {
 		return err
 	}
+	// T-51：44 键 × 5 角色（含 F）= 44 / 25 / 29 / 15 / 10 = 123 行。
 	want := map[string]int64{
-		"mechops_admin":    28,
-		"mechops_operator": 20,
-		"mechops_section":  19,
-		"mechops_viewer":   11,
+		"mechops_admin":    44,
+		"mechops_operator": 25,
+		"mechops_section":  29,
+		"mechops_viewer":   15,
+		"mechops_field":    10,
 	}
 	got := map[string]int64{}
 	for _, r := range perRole {
@@ -275,15 +279,15 @@ func checkMechopsPolicyShape(t *testing.T, db *gorm.DB) error {
 	if total != distinct {
 		t.Fatalf("mechops policy rows = %d, distinct = %d → 存在重复 (sub,dom,obj,act)", total, distinct)
 	}
-	if total != 78 {
-		t.Errorf("mechops policy rows = %d, want 78 (28+20+19+11；SRS 的 112 与按角色授权的实际设计不符)", total)
+	if total != 123 {
+		t.Errorf("mechops policy rows = %d, want 123 (44+25+29+15+10；SRS 的 112 与按角色授权的实际设计不符)", total)
 	}
 
 	var adminObjs int64
 	db.Raw(`SELECT COUNT(DISTINCT v2) FROM casbin_rule
 		WHERE ptype = 'p' AND v0 = 'mechops_admin' AND v2 LIKE 'mechops:%'`).Scan(&adminObjs)
-	if adminObjs != 28 {
-		t.Errorf("admin 覆盖的 obj:act = %d, want 28", adminObjs)
+	if adminObjs != 44 {
+		t.Errorf("admin 覆盖的 obj:act = %d, want 44（T-51 的 44 键闭集）", adminObjs)
 	}
 	return nil
 }
