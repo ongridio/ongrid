@@ -11,6 +11,8 @@ import type {
   StocktakeItemRow,
   StocktakeRow,
 } from '@/api/mechops';
+import { useAuth } from '@/store/auth';
+import { clearMechopsPermissions } from '@/store/mechopsPermissions';
 import MeChOpsSpare from './Spare';
 
 // ---------------------------------------------------------------------------
@@ -513,5 +515,70 @@ describe('MeChOpsSpare', () => {
     const back = await screen.findByLabelText(/实盘数 SP-0101@LOC-S01-01/);
     // 草稿按 item_id 键、天然跨页 —— 翻回来必须还在。
     expect((back as HTMLInputElement).value).toBe('3');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T51-14：没有 `spare:list` 时这一页给整页 403，而不是"空表 + 六条报错条"
+//
+// 备件页的读面在 T51-07 从借用的 `resources:list` 换成了自有键 `spare:list`
+// （18 条读路由一起换）。页面上仍然带着旧口径的话，就会出现
+// 「有 resources:list、没有 spare:list」的账号看到页面、然后每个 Tab 都红。
+//
+// 两个方向：无键 → 403 空态（且不许写成"暂无数据"）；有键 → 正常渲染。
+// ---------------------------------------------------------------------------
+describe('MeChOpsSpare 读权限', () => {
+  const PERMISSIONS_URL = '/api/v1/mechops/permissions/me';
+
+  function servePermissions(objs: string[]) {
+    server.use(http.get(PERMISSIONS_URL, () => HttpResponse.json({
+      doms: ['dom:S01'],
+      objs,
+      menu: [{
+        key: 'spare', path: '/mechops/spare',
+        obj_act: 'mechops:spare:list',
+        can_read: objs.includes('mechops:spare:list'),
+        can_write: objs.includes('mechops:stock:write'),
+      }],
+      role: 'mechops_viewer',
+      roles: { 'dom:S01': 'mechops_viewer' },
+      mixed_roles: false,
+    })));
+  }
+
+  beforeEach(() => {
+    clearMechopsPermissions();
+    useAuth.setState({ token: 'test-token', refreshToken: null, email: 'v@example.test', role: 'user' });
+  });
+
+  it('没有 spare:list → 整页 403，且不写成"暂无数据"', async () => {
+    // 只有借来的旧键：正是重挂之后会漏的那种账号。
+    servePermissions(['mechops:resources:list']);
+
+    render(<MeChOpsSpare />);
+
+    expect(await screen.findByText('没有这个页面的访问权限')).toBeInTheDocument();
+    expect(screen.getByText(/这是权限问题，不是没有数据/)).toBeInTheDocument();
+    expect(screen.getByText(/mechops:spare:list/)).toBeInTheDocument();
+    // 三个 Tab 与空表都不该出现：它们会让人以为"备件库是空的"。
+    expect(screen.queryByRole('tab', { name: '库存' })).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无数据')).not.toBeInTheDocument();
+  });
+
+  it('有 spare:list → 正常渲染（不许顺手把整页锁死）', async () => {
+    servePermissions(['mechops:spare:list']);
+    server.use(
+      http.get(URLS.parts, () => HttpResponse.json({ items: [part], total: 1 })),
+      http.get(URLS.locations, () => HttpResponse.json({ items: [cabinet], total: 1 })),
+      http.get(URLS.levels, () => HttpResponse.json({ items: [level({})], total: 1 })),
+      http.get(URLS.repls, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(URLS.movements, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(URLS.takes, () => HttpResponse.json({ items: [], total: 0 })),
+    );
+
+    render(<MeChOpsSpare />);
+
+    expect(await screen.findByRole('tab', { name: '库存' })).toBeInTheDocument();
+    expect(screen.queryByText('没有这个页面的访问权限')).not.toBeInTheDocument();
   });
 });

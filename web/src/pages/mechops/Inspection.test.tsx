@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
+import { useAuth } from '@/store/auth';
+import { clearMechopsPermissions } from '@/store/mechopsPermissions';
 import type { InspectionPlan, InspectionRun } from '@/api/mechops';
 import MeChOpsInspection from './Inspection';
 
@@ -160,5 +162,68 @@ describe('MeChOpsInspection', () => {
     render(<MeChOpsInspection />);
     expect(await screen.findByText('还没有巡检计划')).toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: /新建计划/ }).length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T51-14：巡检页的写面**拆键**
+//
+// 后端 T51-07 已把「编计划 / 启停」挂到 `inspection:plan`（A/S），执行与补传
+// 仍在 `inspection:write`（S/F）。前端继续按 write 判的话，F 会在 PC 上看到
+// 「新建计划」「停用」，点下去必然 403 —— 就是 T-43 花整个任务消灭的
+// "按钮在那儿、接口拒绝你"。
+//
+// 两个方向都断言：只测"F 看不到"很容易顺手把 A 的按钮也一起藏掉（那会让
+// 巡检计划从此没人建得出来）。
+// ---------------------------------------------------------------------------
+describe('MeChOpsInspection 权限拆键', () => {
+  const PERMISSIONS_URL = '/api/v1/mechops/permissions/me';
+
+  /** servePermissions 只给巡检页那一行菜单，can_write 由调用方指定。 */
+  function servePermissions(opts: { canWrite: boolean; objs: string[] }) {
+    server.use(http.get(PERMISSIONS_URL, () => HttpResponse.json({
+      doms: ['dom:G3'],
+      objs: opts.objs,
+      menu: [{
+        key: 'inspection', path: '/mechops/inspection',
+        obj_act: 'mechops:inspection:list',
+        can_read: true, can_write: opts.canWrite,
+      }],
+      role: 'mechops_field',
+      roles: { 'dom:G3': 'mechops_field' },
+      mixed_roles: false,
+    })));
+  }
+
+  beforeEach(() => {
+    clearMechopsPermissions();
+    useAuth.setState({ token: 'test-token', refreshToken: null, email: 'f@example.test', role: 'user' });
+  });
+
+  it('F（有 inspection:write、没有 inspection:plan）看不到编计划与启停', async () => {
+    servePermissions({ canWrite: false, objs: ['mechops:inspection:list', 'mechops:inspection:write'] });
+    servePlans([goodPlan]);
+    server.use(http.get(RUNS_URL, () => HttpResponse.json({ items: [], total: 0 })));
+
+    render(<MeChOpsInspection />);
+    await screen.findByText('隧道 B 周巡');
+
+    // 后端下发的 can_write=false 是权威答案（它来自 menuWriteKey → inspection:plan）。
+    expect(screen.queryByRole('button', { name: /新建计划/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '停用' })).not.toBeInTheDocument();
+    // 只读标记必须出现，否则表格里那一列看起来像"没做完的设计"。
+    expect(screen.getByText('只读')).toBeInTheDocument();
+  });
+
+  it('A/S（can_write=true）保留编计划与启停', async () => {
+    servePermissions({ canWrite: true, objs: ['mechops:inspection:list', 'mechops:inspection:plan', 'mechops:inspection:write'] });
+    servePlans([goodPlan]);
+    server.use(http.get(RUNS_URL, () => HttpResponse.json({ items: [], total: 0 })));
+
+    render(<MeChOpsInspection />);
+    await screen.findByText('隧道 B 周巡');
+
+    expect(screen.getAllByRole('button', { name: /新建计划/ }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: '停用' })).toBeInTheDocument();
   });
 });

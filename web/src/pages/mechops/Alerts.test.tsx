@@ -108,7 +108,11 @@ describe('mechops alerts four-state rendering', () => {
     renderAlerts();
 
     expect(await screen.findByText('无权查看')).toBeInTheDocument();
-    expect(screen.getByText(/没有该路段的权限（403）/)).toBeInTheDocument();
+    // T51-14 起 forbidden 文案必须**先说是权限问题、不是没有数据**（403 空态与
+    // 区域级空态用同一套口径）。断言这两句话而不是整段，是为了让文案能改措辞
+    // 但改不掉口径。
+    expect(screen.getByText(/这是权限问题，不是没有数据/)).toBeInTheDocument();
+    expect(screen.getByText(/没有这项权限（403）/)).toBeInTheDocument();
     // A failed request must never be reported as "no data".
     expect(screen.queryByText('暂无告警')).not.toBeInTheDocument();
     expect(screen.queryByText('筛选无结果')).not.toBeInTheDocument();
