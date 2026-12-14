@@ -1006,6 +1006,17 @@ type LabelRepo interface {
 	// FalsePositiveRatePort 用。窗口同样按 resolved_at 切（与 ScanLabelRate
 	// 同口径，否则规则准入用的误报率与报表上的误报率会对不上）。
 	RuleFalsePositive(ctx context.Context, ruleKey string, from, to time.Time) (FPCounts, error)
+
+	// CountAlertLabels 数"500 条告警（真/假）"这份金标集的**实测条数**（T-48）。
+	//
+	// 只数 `is_true ∈ {true,false}` 的行：§7.2 的原话是"500 条告警（真/假）"，
+	// `unknown` 是"还没答"，不是金标；把 unknown 算进来会让门槛靠"没答"达标
+	// （与 T-46 的 evaluateMisMerge 同一个口径：unknown 不进任何一边）。
+	//
+	// from / to 是 `labeled_at` 半开窗口 `[from, to)`；两者都零值 = **全量**（评测
+	// 台要的是"攒到今天一共多少条"，不是"最近 24h 多少条"）。软删的告警不计
+	// （与 ListLabelsForExport 的 JOIN 谓词逐字相同：删掉的告警上的标注不是标注）。
+	CountAlertLabels(ctx context.Context, from, to time.Time) (int, error)
 }
 
 // AlertLabelRow 是一条标注的读写投影。字段名即列名，store 直接映射。
@@ -4384,6 +4395,49 @@ type AIEvalRepo interface {
 	// 写行（写入只发生在 MergeShadowOnce / RootCauseQualityOnce，写的是两个
 	// `*_day`）—— 这就是"绝不用自造样本宣称达标"的第一道护栏。
 	CountEvalCases(ctx context.Context, kind string) (int, error)
+
+	// -----------------------------------------------------------------------
+	// T-48（评测台 / 证据卡 / 一键回退）新增的三个方法
+	//
+	// 三个方法的加入**不破上面任何一条纪律**：
+	//   · `SetAnomalyModelStage` 写的是**模型表**（stage / enabled /
+	//     stage_entered_at），不是结果表 —— 结果表仍然只有 INSERT / SELECT
+	//     （`store/ai_eval_gate.go` 里没有一行 Update / Delete 落到
+	//     mechops_anomaly_results 上）。
+	//   · 另外两个是**读**方法，不改变写面。
+	// -----------------------------------------------------------------------
+
+	// SetAnomalyModelStage 是**唯一**写 `stage` / `enabled` 的地方（一条 UPDATE）。
+	//
+	// 返回值是回读所需的字段（调用方随后自己再 `GetAnomalyModel` 回读一次 ——
+	// "回退 ≤30s 生效"的证明面是 read-after-write，不是内存里的变量）。
+	// `reason` 只进审计：模型表没有 reason 列，本期**零新列**（冻结裁决）。
+	SetAnomalyModelStage(ctx context.Context, modelCode, stage string, enabled bool, reason string, now time.Time) (ModelStageWrite, error)
+
+	// CountUnattributedEvalCases 数 `model_id = 0` 的金标行（300 条知识问答）。
+	//
+	// 必须单独一个方法：`CountEvalCases` 走 `JOIN mechops_anomaly_models
+	// ON m.id = r.model_id`，`model_id=0` 匹配不到任何行 —— 那个 INNER JOIN 是
+	// 故意的（问答金标**不该**被任何 kind 的分母算进去），所以问答面只能自己数。
+	CountUnattributedEvalCases(ctx context.Context, subjectType string) (int, error)
+
+	// ListAnomalyResultsByModel 是一个模型 + 一个 subject_type 的行（按 subject_id 升序）。
+	//
+	// 与 `ListAnomalyResults` 的区别只有一处：**不做 total 计数**（调用方要的是
+	// "这几行"，不是"一共多少行"）。评测台按 subject_type **分别读**，不许一次
+	// 全读：`AnomalyResultListLimit=1000` 会被 300 问答 + 200 根因 + 卡行挤爆，
+	// 混读会让总数被截断而"看起来刚好 200 条"。
+	ListAnomalyResultsByModel(ctx context.Context, modelID uint64, subjectType string, limit int) ([]mechops.AnomalyResult, error)
+}
+
+// ModelStageWrite 是 SetAnomalyModelStage 的回执（一条 UPDATE 的结果）。
+type ModelStageWrite struct {
+	ModelCode      string
+	Stage          string
+	Enabled        bool
+	StageEnteredAt time.Time
+	// RowsAffected 0 = 这个 model_code 不存在（调用方据此报 404 而不是假装成功）。
+	RowsAffected int64
 }
 
 // MergeRow 是归并/质量样本的读模型（一行 = 一条设备级告警）。

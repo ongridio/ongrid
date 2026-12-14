@@ -333,6 +333,28 @@ func (h *Handler) Register(r chi.Router) {
 	// 按段匹配，不冲突。
 	h.r(r, "GET", "/ai-eval/merge/shadow", "mechops:alerts:list", h.mergeShadow)
 	h.r(r, "GET", "/ai-eval/root-cause/quality", "mechops:diagnosis:list", h.rootCauseQuality)
+	// T-48 评测台（金标集 / 证据卡 / 一键回退）：6 条端点，**0 个新权限键**。
+	//
+	// 为什么这 6 条的写端点也挂 `mechops:governance:write`（第 46 键没有开）：
+	//   · 语义一致：`governance:write` 本来就是"批准上线/下线"（见上面 T51-07 的
+	//     那段原话），"批准一个 AI 模型上线"是同一件事；
+	//   · 授权面一致：矩阵里只有 A 持该键 ⇒ 评测台"看得到（A/D/S/V 都能读）、
+	//     批得只有 A 能批"，与知识发布、规则 stage 的分权同源；
+	//   · 代价：扩第 46 键要动 KeyCount × 5 处矩阵 + casbin 种子 + 126 条 p 行 +
+	//     9 处测试字面量，而这不是收益 —— 就是把同一把钥匙换个名字。
+	// 绝不用 `alerts:list` 承载写：V 持 `alerts:list`，那会让只读角色拿到"批准
+	// AI 模型上线"的能力（同 T-51 P0-3.1 为"V 能取走 CSV"专门开一个键的先例）。
+	//
+	// 读端点沿用既有两个读键（合并/金标面 → alerts:list，证据卡面 →
+	// diagnosis:list），两个键的持有者集合完全相同（A/D/S/V）⇒ 授权面零变化。
+	// 六条全部是静态段或 4 段路径，与 /ai-eval/merge/shadow 等 3 段路径按段匹配，
+	// 不冲突。
+	h.r(r, "GET", "/ai-eval/golden-cases", "mechops:alerts:list", h.goldenCases)
+	h.r(r, "POST", "/ai-eval/golden-cases", "mechops:governance:write", h.importGoldenCases)
+	h.r(r, "GET", "/ai-eval/models", "mechops:alerts:list", h.anomalyModels)
+	h.r(r, "POST", "/ai-eval/models/{code}/evidence-cards", "mechops:governance:write", h.issueEvidenceCard)
+	h.r(r, "GET", "/ai-eval/models/{code}/evidence-cards", "mechops:diagnosis:list", h.evidenceCards)
+	h.r(r, "POST", "/ai-eval/models/{code}/stage", "mechops:governance:write", h.moveModelStage)
 	h.r(r, "GET", "/orders", "mechops:orders:list", h.listOrders)
 	h.r(r, "POST", "/orders", "mechops:orders:write", h.createOrder)
 	// T-30 单均成本。**必须排在 `/orders/{id}` 之前**：`cost-summary` 是静态段，
@@ -494,6 +516,11 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/knowledge/entries/{code}/reindex", "mechops:knowledge:write", h.reindexKnowledgeEntry)
 	// 引用被点开时累加（读语义，用 list 键）。
 	h.r(r, "POST", "/knowledge/entries/{code}/hits", "mechops:knowledge:list", h.incKnowledgeHit)
+	// T-48：从知识条目录一条问答金标（300 条知识问答的单个录入入口）。
+	// 键用 **governance:write**（不是 knowledge:write）：金标集决定"模型能不能
+	// 上线"，那是治理动作（与录根因金标、出证据卡同族）；两个键都只发 A，所以
+	// 授权面零变化。
+	h.r(r, "POST", "/knowledge/entries/{code}/eval-cases", "mechops:governance:write", h.createKnowledgeEvalCase)
 	// 审核队列：读工单的 review_json（候选不是行，解析在 Go 侧）。
 	h.r(r, "GET", "/knowledge/candidates", "mechops:knowledge:list", h.listKnowledgeCandidates)
 	// 检索：`retrieval_mode` + `degraded` + 拒答 + 引用（§6.1）。拒答也是 200。
@@ -993,6 +1020,23 @@ func mapError(err error) (int, string) {
 		// T-50 重发一份还没有产物的跑批（status 不是 ready 或 report_id 为空）。
 		// 409 而不是 400：请求没错，错的是**时序**（内容还没生成出来）。
 		return http.StatusConflict, "mechops.report_not_ready"
+	case errors.Is(err, biz.ErrEvidenceCardRequired):
+		// T-48 证据卡门禁。**必须排在 errs.ErrConflict 之前**（该错误同时 wrap
+		// 了 errs.ErrConflict，mapError 是顺序 switch）：写反了前端只看到
+		// mechops.conflict，拿不到 details 里的 {block_reason, next_step} ——
+		// 而"卡在哪 + 下一步做什么"正是这条门禁唯一的出口。
+		//
+		// 409 而不是 403：调用方明明持 mechops:governance:write（A），403 会让
+		// 他去求权限、找管理员，而真正的问题是**状态不满足**（同 dispatch 的
+		// 跨中心 409）。
+		return http.StatusConflict, "mechops.evidence_card_required"
+	case errors.Is(err, biz.ErrModelStageTerminal):
+		// retired 是终态（任何迁移都不成立）。排在 ErrConflict 之前（双哨兵）。
+		return http.StatusConflict, "mechops.stage_terminal"
+	case errors.Is(err, biz.ErrModelStageTransition):
+		// 非法迁移（跳级 / 目标与阶段不匹配 / 候选需人工确认）。同上排在
+		// ErrConflict 之前 —— details 带 {from,to,allowed_from,reason,detail}。
+		return http.StatusConflict, "mechops.stage_transition_invalid"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, biz.ErrInvalidCron):
@@ -1039,6 +1083,11 @@ func mapError(err error) (int, string) {
 		// T-50 没有可用渠道（ad_hoc 无排期 → 无渠道；或排期没配渠道）。
 		// 400：请求要补的是一个**配置**（先配渠道、或改用排期），不是重试。
 		return http.StatusBadRequest, "mechops.report_no_channels"
+	case errors.Is(err, biz.ErrCanarySitesTooMany):
+		// T-48 灰度中心数超上限（CanaryMaxSites=2）。**必须排在 errs.ErrInvalid
+		// 之前**（它同时 wrap 了 errs.ErrInvalid）：400 而不是 409 —— 能改的是
+		// **请求**（砍到 ≤2 个中心），details 带 {field, canary_sites, max}。
+		return http.StatusBadRequest, "mechops.canary_sites_too_many"
 	case errors.Is(err, errs.ErrInvalid):
 		return http.StatusBadRequest, "mechops.invalid_argument"
 	case errors.Is(err, errs.ErrTooManyAttempts), errors.Is(err, errs.ErrBudgetExceeded):

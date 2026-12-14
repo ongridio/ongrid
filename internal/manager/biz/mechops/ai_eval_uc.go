@@ -992,6 +992,13 @@ type MergeModelView struct {
 	Stage        string `json:"stage"`
 	ModelVersion int    `json:"model_version"`
 	Enabled      bool   `json:"enabled"`
+	// Degraded 是产品设计 §7.2 要求的「degraded=true 显式标注」：今天的 AI 结论
+	// 一条都没有生效（stage 恒 shadow）⇒ 恒为 true。判据只有一处
+	// （mechops.DegradedOf，经 modelDegraded / modelDegradeReason 调用），
+	// 三条路径（两条既有报表 + 评测台的闸门）用的是同一个函数。
+	Degraded bool `json:"degraded"`
+	// DegradeReason 是降级原因的稳定 token（stage_not_active / model_disabled）。
+	DegradeReason string `json:"degrade_reason"`
 }
 
 // MergeShadowReport 是 GET /v1/mechops/ai-eval/merge/shadow 的响应体。
@@ -1207,6 +1214,7 @@ func (s *Service) mergeShadow(ctx context.Context, q MergeShadowQuery, now time.
 		Model: MergeModelView{
 			ModelCode: model.ModelCode, Kind: model.Kind, Stage: model.Stage,
 			ModelVersion: model.ModelVersion, Enabled: model.Enabled,
+			Degraded: modelDegraded(model), DegradeReason: modelDegradeReason(model),
 		},
 		Params: MergeParamsFact{
 			WindowSeconds: params.WindowSeconds, MinSimBP: params.MinSimBP,

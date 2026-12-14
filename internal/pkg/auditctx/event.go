@@ -342,6 +342,27 @@ const (
 	ActionMechopsReportSchedule    = "mechops_report_schedule"
 	ActionMechopsReportTrigger     = "mechops_report_trigger"
 	ActionMechopsReportRedeliver   = "mechops_report_redeliver"
+
+	// T-48 AI 评测台（金标集 / 证据卡 / 阶段迁移）：3 个动作覆盖 4 个写端点，
+	// 折叠规则同前五个切片（动词 + 资源，子品类进 payload）。
+	//
+	//	ai_eval_golden_import  录金标集（根因案例批量 / 知识问答单条）。必须留痕：
+	//	                       金标集是"模型凭什么算达标"的**唯一依据**，往里面
+	//	                       塞什么内容决定了模型能不能上线。payload 带
+	//	                       facet / written / skipped / duplicates。
+	//	ai_eval_evidence_card  出一张证据卡。它是"这批参数、这份金标、这组数"的
+	//	                       快照，也是上线的唯一凭据。payload 带 card_id /
+	//	                       fingerprint / golden_digest / idempotent ——
+	//	                       三个月后要能回答"这次上线凭的是哪张卡、卡里的数
+	//	                       是什么"。
+	//	ai_eval_stage          AI 模型的阶段迁移（上线 / 回退 / 降级 / 退场）。
+	//	                       上线与被拒（409）**都要留痕**：409 的 details 只
+	//	                       活在响应里，"谁试图在没有证据卡的时候把模型推上线"
+	//	                       在日志里查不到就等于没发生。payload 带 stage_from /
+	//	                       stage_to / reason / block_reason / took_ms / readback。
+	ActionMechopsAIEvalGoldenImport = "mechops_ai_eval_golden_import"
+	ActionMechopsAIEvalEvidenceCard = "mechops_ai_eval_evidence_card"
+	ActionMechopsAIEvalStage        = "mechops_ai_eval_stage"
 )
 
 // ResourceType buckets used in the resource_type column. Same flat-list

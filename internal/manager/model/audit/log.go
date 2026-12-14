@@ -183,6 +183,10 @@ const (
 	ActionMechopsReportSchedule    = auditctx.ActionMechopsReportSchedule
 	ActionMechopsReportTrigger     = auditctx.ActionMechopsReportTrigger
 	ActionMechopsReportRedeliver   = auditctx.ActionMechopsReportRedeliver
+	// T-48 AI 评测台（金标集录入 / 证据卡 / 阶段迁移）。同样的别名，注释见 auditctx。
+	ActionMechopsAIEvalGoldenImport = auditctx.ActionMechopsAIEvalGoldenImport
+	ActionMechopsAIEvalEvidenceCard = auditctx.ActionMechopsAIEvalEvidenceCard
+	ActionMechopsAIEvalStage        = auditctx.ActionMechopsAIEvalStage
 	ResourceUser                   = auditctx.ResourceUser
 	ResourceDevice                 = auditctx.ResourceDevice
 	ResourceIncident               = auditctx.ResourceIncident

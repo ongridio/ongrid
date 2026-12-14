@@ -727,6 +727,7 @@ func (s *Service) rootCauseQuality(ctx context.Context, _ Scope, q RootCauseQual
 		Model: MergeModelView{
 			ModelCode: model.ModelCode, Kind: model.Kind, Stage: model.Stage,
 			ModelVersion: model.ModelVersion, Enabled: model.Enabled,
+			Degraded: modelDegraded(model), DegradeReason: modelDegradeReason(model),
 		},
 		Params: QualityParamsFact{
 			TargetTop5BP: params.TargetTop5BP, SamplesPerRun: params.SamplesPerRun,

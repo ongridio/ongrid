@@ -297,6 +297,35 @@ func (r *Repo) RuleFalsePositive(ctx context.Context, ruleKey string, from, to t
 	return out, nil
 }
 
+// CountAlertLabels 数"500 条告警（真/假）"这份金标集的实测条数（T-48）。
+//
+// 三条口径：
+//
+//  1. **只数 `is_true ∈ {true,false}`**：§7.2 的原话是"500 条告警（真/假）"。
+//     `unknown` 是"还没答三问"，把它算进来等于让门槛靠"没答"达标 —— 与 T-46
+//     的 evaluateMisMerge 同一个口径（unknown 不进任何一边）。
+//  2. **窗口切 labeled_at**（与 ListLabelsForExport 同维度）：评测集问的是
+//     "标了多少条"，自然维度是标注时刻。两个 from/to 都零值 = 全量。
+//  3. **软删的告警不计**：JOIN 谓词与 ListLabelsForExport **逐字相同**
+//     （`i.deleted_at IS NULL`）。删掉的告警上的标注不是标注；两处谓词若不同，
+//     "报表里的规模"与"导出的行数"会各说一套。
+func (r *Repo) CountAlertLabels(ctx context.Context, from, to time.Time) (int, error) {
+	db := r.ctx(ctx).Table("mechops_alert_labels l").
+		Joins("JOIN alert_incidents i ON i.id = l.incident_id AND i.deleted_at IS NULL").
+		Where("l.is_true IN ?", []string{"true", "false"})
+	if !from.IsZero() {
+		db = db.Where("l.labeled_at >= ?", from)
+	}
+	if !to.IsZero() {
+		db = db.Where("l.labeled_at < ?", to)
+	}
+	var n int64
+	if err := db.Count(&n).Error; err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
 // ---------------------------------------------------------------------------
 // T-53：标注的保留期清理（1 年）
 // ---------------------------------------------------------------------------

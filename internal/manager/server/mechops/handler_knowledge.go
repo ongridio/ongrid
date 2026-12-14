@@ -503,3 +503,60 @@ func (h *Handler) incKnowledgeHit(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"hit_count": count})
 }
+
+// createKnowledgeEvalCase  POST /v1/mechops/knowledge/entries/{code}/eval-cases
+//
+// T-48：从一条知识条目跳评测，录一条问答金标（300 条知识问答的单个录入入口）。
+//
+// 为什么挂在知识条目上而不是 /ai-eval 下：问答金标天然带 `entry_code`（"这条
+// 应该被引用的知识"），校验"条目存在且 status=published"是**它自己的形状**给出
+// 来的约束 —— 指向一条草稿或已归档条目的问答金标，是一个永远不会被检索到的期望。
+//
+// 权限键用 **mechops:governance:write**（不是 knowledge:write）：这是一次
+// "批准 AI 模型的能力边界"的动作（金标集决定模型能不能上线），与录根因金标、
+// 出证据卡、批模型 stage 是同一族治理动作。knowledge:write 只发 A、本键也只发
+// A，所以这次选择不改变任何授权面，纯粹是语义归属。
+//
+// 幂等：同一条目 + 同一个问题重复录 → 200 + idempotent:true（不写第二行）。
+func (h *Handler) createKnowledgeEvalCase(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	code, err := knowledgeCode(r)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		Question      string `json:"question"`
+		ExpectRefusal bool   `json:"expect_refusal"`
+	}
+	if derr := decode(r, &in); derr != nil {
+		writeErr(w, r, derr)
+		return
+	}
+	out, err := h.svc.Domain().ImportKnowledgeEvalCase(r.Context(), sc, code, in.Question, in.ExpectRefusal)
+	if err != nil {
+		auditFailure(r, auditmodel.ActionMechopsAIEvalGoldenImport, code, err, map[string]any{
+			"facet": "knowledge_qa", "entry_code": code,
+		})
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsAIEvalGoldenImport, code, code, map[string]any{
+		"facet":          out.Facet,
+		"entry_code":     out.EntryCode,
+		"case_id":        out.CaseID,
+		"seq":            out.Seq,
+		"written":        out.Written,
+		"idempotent":     out.Idempotent,
+		"expect_refusal": in.ExpectRefusal,
+	})
+	status := http.StatusCreated
+	if out.Idempotent {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, out)
+}
