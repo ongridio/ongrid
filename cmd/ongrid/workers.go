@@ -210,6 +210,18 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// 端口未装配（没配 embedding 密钥）时它**不返回 not-wired**：循环照常
 			// 起，只是每拍都不做事并记一条 info（"entries stay keyword-searchable"）。
 			wg.Go(func() error { return mechops.domainSvc.RunKnowledgeIndexLoop(wctx) })
+			// T-46：告警归并影子（每天一行 mechops_anomaly_results）。
+			//
+			// 必须在这一组（advisory lock 内）：它写 anomaly_results —— 多实例
+			// 并发虽然靠 ON CONFLICT DO NOTHING 保证结果正确，但会产生无谓的
+			// 写冲突与**互相矛盾的"本轮写入 N 行"日志**（一个写 1、另一个写 0，
+			// 看日志的人会以为有两次计算）。
+			wg.Go(func() error { return mechops.domainSvc.RunMergeShadowLoop(wctx) })
+			// T-47：根因质量（每天一行 rootcause_quality_day）。同一组、同一条
+			// 理由。**不与上面那条合成一个 loop**：合成之后这一行会被两条腿同时
+			// 改（一个 commit 撞两次）—— 两个 loop 各一行，diff 互不相交，这是
+			// 为并行付的一点点冗余（设计 §十 的注释）。
+			wg.Go(func() error { return mechops.domainSvc.RunRootCauseQualityLoop(wctx) })
 			return wg.Wait()
 		})
 	}

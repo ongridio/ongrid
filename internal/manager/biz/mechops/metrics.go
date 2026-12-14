@@ -5,6 +5,8 @@ import (
 	"log/slog"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 
 // Mechops evaluator self-observability (#62). Label cardinality is bounded by
@@ -75,6 +77,24 @@ var (
 	// 里注册它们的地方。
 	MechopsKnowledgeRetrievalTotal *prometheus.CounterVec // {mode, degraded}
 	MechopsKnowledgeIndexState     *prometheus.CounterVec // {state: indexed|failed|purged}
+
+	// T-46 / T-47 诊断线（AI 线）的四个读数。
+	//
+	// **两个 gauge 刻意不带 label**：fa_id / subject_id 放进 label 是随建模与
+	// 自然日增长的无界基数，直接触 AGENTS.md 的高基数红线；要看切片数字请走
+	// GET /ai-eval/merge/shadow 与 GET /ai-eval/root-cause/quality（带 scope 的
+	// 实时报表）。这与 T-18 的 MechopsSymptomShadowRatio 是同一裁决。
+	//
+	// **两个 counter 的 label 是 verdict 三态闭集**（pass|fail|unverified）：
+	// 它就是本期的验收形状 —— "这个指标能不能被证明"，而不是"它有多好"。
+	// verdict 的基数恒为 3，与数据规模无关。
+	//
+	// 压缩比是 `bp` 而不是 0..1 的小数：本域全链路禁 float（见 ai_eval_uc.go
+	// 文件头第 1 条），gauge 的值直接就是 payload 里那个整数。
+	MechopsMergeShadowCompressionBP prometheus.Gauge        // 无 label
+	MechopsMergeShadowVerdictTotal  *prometheus.CounterVec  // {verdict}
+	MechopsRootCauseRecomputeMismatch prometheus.Gauge      // 无 label
+	MechopsRootCauseQualityVerdictTotal *prometheus.CounterVec // {verdict}
 )
 
 // PromMetricWriter is the production MetricWriterPort: it forwards to the
@@ -188,6 +208,29 @@ func RegisterMetrics(reg *prometheus.Registry, log *slog.Logger) {
 			Help: "Knowledge index worker outcomes per pass, labelled by state (indexed|failed|purged). A non-zero failed rate means the vector store is out of sync with the entries table.",
 		},
 		[]string{"state"},
+	), log)
+	// T-46 / T-47：诊断线（AI 线）的四个读数（口径与基数理由见变量声明处）。
+	MechopsMergeShadowCompressionBP = registerGauge(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "mechops_merge_shadow_compression_bp",
+		Help: "Alert-merge shadow compression ratio of the last closed day, in per-mille of the fa-scoped acceptance definition. Recomputed hourly; the authoritative number is GET /ai-eval/merge/shadow.",
+	}), log)
+	MechopsMergeShadowVerdictTotal = registerCounterVec(registerer, prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mechops_merge_shadow_verdict_total",
+			Help: "Alert-merge shadow day rows written, labelled by verdict (pass|fail|unverified). unverified is a legitimate outcome: the metric cannot be proven yet.",
+		},
+		[]string{"verdict"},
+	), log)
+	MechopsRootCauseRecomputeMismatch = registerGauge(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "mechops_root_cause_recompute_mismatch",
+		Help: "Candidates whose contribution/raw_score failed the independent recomputation on the last tick. A non-zero value is an invariant violation, not a metric.",
+	}), log)
+	MechopsRootCauseQualityVerdictTotal = registerCounterVec(registerer, prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mechops_root_cause_quality_verdict_total",
+			Help: "Root-cause quality day rows written, labelled by verdict (pass|fail|unverified). Without a golden set the verdict can only be unverified.",
+		},
+		[]string{"verdict"},
 	), log)
 }
 
@@ -382,4 +425,60 @@ func IncKnowledgeIndexState(state string) {
 		return
 	}
 	MechopsKnowledgeIndexState.WithLabelValues(state).Inc()
+}
+
+// ---------------------------------------------------------------------------
+// T-46 / T-47 诊断线（AI 线）的四个指标函数
+//
+// 全部**无 label 或 label 为 verdict 三态闭集**（理由见变量声明处）。
+// verdict 的取值只来自 mechops.Verdict*，所以 series 数恒为 3；写错了字符串
+// 会多出一条没人查的 series —— 那是"指标错了但没人发现"的经典形状，所以
+// 这里加一个闭集守卫（非法值一律计入 unverified，绝不新造 series）。
+// ---------------------------------------------------------------------------
+
+// SetMergeShadowCompressionBP 发布最近一个闭合日的 fa_scoped 压缩比（整数 bp）。
+//
+// fa_scoped 才是验收口径（overall_bp 会因归因率低而看起来刚好达标）。这个
+// gauge 只是"趋势"，权威数在 payload 里（带 counts 与 verdict）。
+func SetMergeShadowCompressionBP(bp int) {
+	if MechopsMergeShadowCompressionBP != nil {
+		MechopsMergeShadowCompressionBP.Set(float64(bp))
+	}
+}
+
+// IncMergeShadowVerdict 记一次归并日行的 verdict。
+func IncMergeShadowVerdict(verdict string) {
+	if MechopsMergeShadowVerdictTotal == nil {
+		return
+	}
+	MechopsMergeShadowVerdictTotal.WithLabelValues(metricVerdictLabel(verdict)).Inc()
+}
+
+// SetRootCauseRecomputeMismatch 发布上一拍的复算失配数。
+//
+// 它是 gauge 而不是 counter：**同一个 bug 每拍都会重算到**，累加会让一个已经
+// 修好的问题永远留在计数里；"现在还有多少条不一致"才是要看的读数。
+func SetRootCauseRecomputeMismatch(n int) {
+	if MechopsRootCauseRecomputeMismatch != nil {
+		MechopsRootCauseRecomputeMismatch.Set(float64(n))
+	}
+}
+
+// IncRootCauseQualityVerdict 记一次根因质量日行的 verdict。
+func IncRootCauseQualityVerdict(verdict string) {
+	if MechopsRootCauseQualityVerdictTotal == nil {
+		return
+	}
+	MechopsRootCauseQualityVerdictTotal.WithLabelValues(metricVerdictLabel(verdict)).Inc()
+}
+
+// metricVerdictLabel 把 verdict 夹进三态闭集（非法值计入 unverified）。
+//
+// 不新造 series 是硬要求：一条 `verdict=""` 的 series 会永远为 0，而看板会
+// 显示"有一条曲线没数据"，把一次编码缺陷变成一次数据排查。
+func metricVerdictLabel(verdict string) string {
+	if mechops.IsVerdict(verdict) {
+		return verdict
+	}
+	return mechops.VerdictUnverified
 }

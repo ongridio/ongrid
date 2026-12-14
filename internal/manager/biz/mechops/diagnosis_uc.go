@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 
@@ -436,4 +439,397 @@ func evidenceFindings(evidenceJSON string) []map[string]any {
 		out = append(out, item)
 	}
 	return out
+}
+
+// ---------------------------------------------------------------------------
+// T-47 根因质量报表（FR-604）：GET /v1/mechops/ai-eval/root-cause/quality
+//
+// 放在 diagnosis_uc.go 而不是 ai_eval_uc.go 的唯一理由：**它质询的是
+// /diagnosis/root-causes 的输出**（那条用例在 root_cause_uc.go）。实体与用例
+// 挨着"被质询的那一侧"，读的人不必在两万行之外去找 payload 的来源。
+// 复算器（纯函数）仍在 ai_eval_uc.go §2 —— 那里没有 IO，可以被单测直接调。
+//
+// ## 这张报表回答三个问题（painted 在字段上，不写在文档里）
+//
+//  1. **贡献值可复算吗**（`recompute`）：拿每条样本的 RootCauseView 过一遍
+//     独立的复算器（10 条校验）。
+//  2. **有没有无出处的结论**（`evidence`）：missing_evidence_rows 必须是 0，
+//     mode/basis 必须相容（mode=knowledge ⇒ 榜上有 knowledge 出处）。
+//  3. **Top-5 命中率是多少**（`top5`）：**本期证明不了** —— 没有金标集
+//     （T-48 的种子资产）。所以它是 unverified / no_golden_set，而不是"0%"。
+//
+// ## 一段话给业务
+//
+// 「压缩比 / P1 漏报 / 贡献值可复算 / 无出处结论 这四个现在能证明；Top-5 要等
+// T-48 的金标集、误合并要等标注攒到 200 条。**没有一个是"我先用自造样本跑一下
+// 然后说达标"**。」verdict 只由产品库的数据决定，报表没有任何"环境/测试"开关
+// —— 有开关就有"我打开一下看看是不是 pass"。
+// ---------------------------------------------------------------------------
+
+// RootCauseQualityQuery 是质量报表的入参。
+type RootCauseQualityQuery struct {
+	From time.Time
+	To   time.Time
+	// Samples 是重算样本条数；0 → model 的 params.samples_per_run。
+	// **上界是 params.samples_per_run**（不信任查询参数把成本放大）。
+	Samples int
+	// Domains 由用例层按调用方 scope 填（fail-closed）。
+	Domains []string
+}
+
+// QualityWindow 回显窗口。
+type QualityWindow struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+// QualitySamples 是样本一段：取了几条、成功几条、失败几条。
+//
+// `Failed` 不是错误：`RootCauses` 对单条告警可能 403/未找到（告警已删、锚点
+// 资源缺失）。**失败不计入分母**，但必须看得见 —— 静默跳过会让"50 条里 30 条
+// 算不出来"看起来像"这 20 条全对"。
+type QualitySamples struct {
+	Requested int  `json:"requested"`
+	Evaluated int  `json:"evaluated"`
+	Failed    int  `json:"failed"`
+	Truncated bool `json:"truncated"`
+}
+
+// RecomputeStat 是「贡献值可复算」一段。
+//
+// `ByField` 按字段名数失配 —— 它不是展示细节，而是"哪一类不变式被破了"的
+// 机读信号（contribution 破了说明分配逻辑变了，rank 破了说明排序不稳定）。
+type RecomputeStat struct {
+	Checked       int            `json:"checked"`
+	OK            int            `json:"ok"`
+	Mismatched    int            `json:"mismatched"`
+	ByField       map[string]int `json:"by_field"`
+	Verdict       string         `json:"verdict"`
+	VerdictReason string         `json:"verdict_reason"`
+}
+
+// EvidenceStat 是「无出处结论 = 0」一段。
+//
+// `MissingEvidenceRows` 是**行级**计数（一条样本里只要有候选缺出处就 +1）——
+// 验收原文写的就是"无出处结论 = 0"，而"结论"是一行诊断不是一个候选。
+type EvidenceStat struct {
+	Candidates                 int    `json:"candidates"`
+	MissingEvidenceRows        int    `json:"missing_evidence_rows"`
+	ModeBasisInconsistent      int    `json:"mode_basis_inconsistent"`
+	RollbackWithHistoryEvidence int   `json:"rollback_with_history_evidence"`
+	Verdict                    string `json:"verdict"`
+	VerdictReason              string `json:"verdict_reason"`
+}
+
+// GoldenSet 是金标集一段（T-48 的种子资产；本期恒为"没有"）。
+type GoldenSet struct {
+	Cases          int    `json:"cases"`
+	MinCases       int    `json:"min_cases"`
+	Present        bool   `json:"present"`
+	ScoringVersion string `json:"scoring_version"`
+}
+
+// RetrievalModeRow 是 7 值闭集直方图的一行。
+//
+// 7 行**全部出现**（包括计数为 0 的）—— 只回实际出现的取值会让"knowledge 一条
+// 都没有"与"knowledge 这一档不存在"变成同一个读数，而预算表恰好有 7 档。
+type RetrievalModeRow struct {
+	Mode    string `json:"mode"`
+	Samples int    `json:"samples"`
+}
+
+// RootCauseQualityView 是 GET /v1/mechops/ai-eval/root-cause/quality 的响应体。
+//
+// **是报表结构，不是 {items,total}**（同 /symptoms/shadow 的理由）。
+//
+// 四个 verdict 段（top5 / recompute / evidence + 行级 verdict）：`top5` 是主
+// 指标（带 `hit_rate_bp` —— 它是**可空 bp**：nil ⟺ unverified），其余三段是
+// 计数断言（没有 bp 字段，因此不存在 0 与 NULL 的歧义）。
+type RootCauseQualityView struct {
+	Window          QualityWindow      `json:"window"`
+	Model           MergeModelView     `json:"model"`
+	Params          QualityParamsFact  `json:"params"`
+	Samples         QualitySamples     `json:"samples"`
+	Top5            top5Stat           `json:"top5"`
+	Recompute       RecomputeStat      `json:"recompute"`
+	Evidence        EvidenceStat       `json:"evidence"`
+	GoldenSet       GoldenSet          `json:"golden_set"`
+	ByRetrievalMode []RetrievalModeRow `json:"by_retrieval_mode"`
+	Truncated       bool               `json:"truncated"`
+	Notes           []string           `json:"notes"`
+}
+
+// QualityParamsFact 是质量模型的参数段落。
+type QualityParamsFact struct {
+	TargetTop5BP   int    `json:"target_top5_bp"`
+	SamplesPerRun  int    `json:"samples_per_run"`
+	MinGoldenCases int    `json:"min_golden_cases"`
+	ParamsHash     string `json:"params_hash"`
+}
+
+// qualityDayPayload 是落 payload_json 的形状（"属于这次计算"的五段）。
+type qualityDayPayload struct {
+	Window          QualityWindow      `json:"window"`
+	Params          QualityParamsFact  `json:"params"`
+	Samples         QualitySamples     `json:"samples"`
+	Top5            top5Stat           `json:"top5"`
+	Recompute       RecomputeStat      `json:"recompute"`
+	Evidence        EvidenceStat       `json:"evidence"`
+	GoldenSet       GoldenSet          `json:"golden_set"`
+	ByRetrievalMode []RetrievalModeRow `json:"by_retrieval_mode"`
+	Truncated       bool               `json:"truncated"`
+}
+
+// payloadOf 摘出"属于这次计算"的那几段（去掉 model / notes）。
+func (v *RootCauseQualityView) payloadOf() qualityDayPayload {
+	return qualityDayPayload{
+		Window: v.Window, Params: v.Params, Samples: v.Samples, Top5: v.Top5,
+		Recompute: v.Recompute, Evidence: v.Evidence, GoldenSet: v.GoldenSet,
+		ByRetrievalMode: v.ByRetrievalMode, Truncated: v.Truncated,
+	}
+}
+
+// DiagnosisRootCauseQuality 是端点的编排入口（实体在 diagnosis_uc.go，理由见
+// 本节开头的注释）。
+func (s *Service) DiagnosisRootCauseQuality(ctx context.Context, sc Scope, q RootCauseQualityQuery) (*RootCauseQualityView, error) {
+	if err := s.requireAIEval(); err != nil {
+		return nil, err
+	}
+	// 域过滤（fail-closed）：与 /symptoms/shadow 同一口径。
+	if domains, filtered := domFilter(sc); filtered {
+		q.Domains = domains
+	}
+	return s.rootCauseQuality(ctx, sc, q, time.Now())
+}
+
+// rootCauseQuality 是质量报表的实现（worker 复用）。
+//
+// 成本闸：每条告警要走一次拓扑 BFS + 两次告警查询，所以单拍上限
+// `params.samples_per_run`（默认 50，实测秒级）。被截断时命中率是**下界**，
+// 报表如实透出 truncated 并把主指标判成 unverified（下界不能用来判达标）。
+func (s *Service) rootCauseQuality(ctx context.Context, _ Scope, q RootCauseQualityQuery, now time.Time) (*RootCauseQualityView, error) {
+	to := q.To
+	if to.IsZero() {
+		to = now
+	}
+	from := q.From
+	if from.IsZero() {
+		from = to.Add(-aiEvalDefaultWindowHint)
+	}
+	if !to.After(from) {
+		return nil, invalid("to must be after from")
+	}
+	if to.Sub(from) > ShadowMaxWindow {
+		return nil, invalid("window must not exceed %s", ShadowMaxWindow)
+	}
+
+	model, err := s.requireAnomalyModel(ctx, mechops.AnomalyModelCodeRootCauseQuality)
+	if err != nil {
+		return nil, err
+	}
+	params := model.QualityParams()
+	samples := q.Samples
+	if samples <= 0 || samples > params.SamplesPerRun {
+		samples = params.SamplesPerRun
+	}
+
+	rows, total, err := s.dep.AIEval.ScanMergeInput(ctx, MergeScanQuery{
+		From: from, To: to, Limit: samples, NewestFirst: true, Domains: q.Domains,
+	})
+	if err != nil {
+		return nil, err
+	}
+	truncated := total > int64(len(rows))
+	if len(rows) > samples {
+		rows = rows[:samples]
+	}
+
+	views := make([]*RootCauseView, 0, len(rows))
+	recompute := RecomputeStat{ByField: map[string]int{}}
+	evidence := EvidenceStat{}
+	failed := 0
+	// 用 Scope{IsSuperuser: true}：这是系统自己的观测读数，不是某个用户的视图
+	// （样本的域过滤已经在上面的 ScanMergeInput 里按调用方 scope 做过了）。
+	sys := Scope{IsSuperuser: true}
+	for _, row := range rows {
+		view, rerr := s.RootCauses(ctx, sys, row.IncidentID, RootCauseMaxN, 0)
+		if rerr != nil {
+			// 单条算不出来不是整份报表失败：失败数必须看得见（见 QualitySamples）。
+			failed++
+			s.log.Warn("mechops: root cause quality sample failed",
+				"incident", row.IncidentID, "err", rerr)
+			continue
+		}
+		views = append(views, view)
+		recompute.Checked += len(view.Candidates)
+		rc := RecomputeRootCauseView(view)
+		if rc.OK {
+			recompute.OK += len(view.Candidates)
+		} else {
+			for _, m := range rc.Mismatches {
+				recompute.Mismatched++
+				recompute.ByField[m.Reason]++
+			}
+		}
+		rowMissing, rowModeBasis, rowRollbackHistory := evidenceOfView(view)
+		evidence.Candidates += len(view.Candidates)
+		if rowMissing {
+			evidence.MissingEvidenceRows++
+		}
+		if rowModeBasis {
+			evidence.ModeBasisInconsistent++
+		}
+		if rowRollbackHistory {
+			evidence.RollbackWithHistoryEvidence++
+		}
+	}
+
+	recompute.Verdict, recompute.VerdictReason = countAssertionVerdict(
+		recompute.Checked, recompute.Mismatched, len(views) > 0)
+	evidence.Verdict, evidence.VerdictReason = countAssertionVerdict(
+		evidence.Candidates, evidence.MissingEvidenceRows+evidence.ModeBasisInconsistent, len(views) > 0)
+
+	// ---- 金标集（本期恒 0 条：T-48 的种子资产还没落地）----
+	// `ListAnomalyResults` 里的 eval 行是 T-48 写进去的；本期产品库里是空表，
+	// 结果必然是 no_golden_set。测量分支（有金标集）在测试夹具里被覆盖，**但
+	// 产品路径上没有任何"造一份金标集"的代码**。
+	cases, cerr := s.dep.AIEval.CountEvalCases(ctx, mechops.AnomalyKindRootCause)
+	if cerr != nil {
+		return nil, cerr
+	}
+	golden := GoldenSet{
+		Cases: cases, MinCases: params.MinGoldenCases,
+		Present:        cases > 0,
+		ScoringVersion: RootCauseScoringVersion,
+	}
+	blocked := goldenBlockedReason(golden)
+	goldenCases := []evalCase{}
+	if blocked == "" {
+		results, _, lerr := s.dep.AIEval.ListAnomalyResults(ctx, AnomalyResultQuery{
+			Kind: mechops.AnomalyKindRootCause, SubjectType: mechops.AnomalySubjectEval,
+			Limit: AnomalyResultListLimit,
+		})
+		if lerr != nil {
+			return nil, lerr
+		}
+		goldenCases = goldenCasesOf(results)
+	}
+	top5 := evaluateTop5(goldenCases, views, RootCauseScoringVersion, params.TargetTop5BP, blocked)
+	if truncated {
+		// 截断时命中率只是下界 —— 下界不能判达标（同 compression 的立场）。
+		top5.HitRateBP = nil
+		top5.Verdict = mechops.VerdictUnverified
+		top5.VerdictReason = mechops.VerdictReasonTruncatedWindow
+	}
+
+	view := &RootCauseQualityView{
+		Window: QualityWindow{From: from, To: to},
+		Model: MergeModelView{
+			ModelCode: model.ModelCode, Kind: model.Kind, Stage: model.Stage,
+			ModelVersion: model.ModelVersion, Enabled: model.Enabled,
+		},
+		Params: QualityParamsFact{
+			TargetTop5BP: params.TargetTop5BP, SamplesPerRun: params.SamplesPerRun,
+			MinGoldenCases: params.MinGoldenCases, ParamsHash: params.Hash(),
+		},
+		Samples: QualitySamples{
+			Requested: samples, Evaluated: len(views), Failed: failed, Truncated: truncated,
+		},
+		Top5:            top5,
+		Recompute:       recompute,
+		Evidence:        evidence,
+		GoldenSet:       golden,
+		ByRetrievalMode: retrievalModeHistogram(views),
+		Truncated:       truncated,
+		Notes:           []string{},
+	}
+	if truncated {
+		view.Notes = append(view.Notes, "样本被 samples_per_run 上限截断：Top-5 命中率只是下界，已按 unverified 判定")
+	}
+	if failed > 0 {
+		view.Notes = append(view.Notes, fmt.Sprintf("%d 条样本的根因算不出来（不计入分母，也不当成命中）", failed))
+	}
+	if blocked != "" {
+		view.Notes = append(view.Notes, "没有可用的金标集（T-48 的种子资产）：Top-5 命中率只能是 unverified，不是 0%")
+	}
+	return view, nil
+}
+
+// evidenceOfView 返回一条样本的三个证据判据（有/无出处、mode/basis 相容、
+// 兜底候选带历史出处）。
+func evidenceOfView(view *RootCauseView) (missing, modeBasisInconsistent, rollbackHistory bool) {
+	knowledgeRows := 0
+	for _, c := range view.Candidates {
+		if len(c.Evidence) == 0 {
+			missing = true
+		}
+		if c.Basis == BasisKnowledge {
+			for _, e := range c.Evidence {
+				if e.Kind == BasisKnowledge && strings.TrimSpace(e.Ref) != "" {
+					knowledgeRows++
+					break
+				}
+			}
+		}
+		switch c.Basis {
+		case BasisTemplate, BasisFamily, BasisIncidentOnly:
+			for _, e := range c.Evidence {
+				switch e.Kind {
+				case BasisActiveIncident, BasisFaultHistory, BasisTopologyNeighbour:
+					rollbackHistory = true
+				}
+			}
+		}
+	}
+	if view.RetrievalMode == string(ModeKnowledge) && knowledgeRows == 0 {
+		modeBasisInconsistent = true
+	}
+	return missing, modeBasisInconsistent, rollbackHistory
+}
+
+// retrievalModeHistogram 出 7 值闭集的直方图（**7 行全出现**）。
+func retrievalModeHistogram(views []*RootCauseView) []RetrievalModeRow {
+	counts := make(map[string]int, len(allRetrievalModes))
+	for _, v := range views {
+		if v == nil {
+			continue
+		}
+		counts[v.RetrievalMode]++
+	}
+	out := make([]RetrievalModeRow, 0, len(allRetrievalModes))
+	for _, m := range allRetrievalModes {
+		out = append(out, RetrievalModeRow{Mode: string(m), Samples: counts[string(m)]})
+	}
+	// 闭集外的取值（编码缺陷 / 老版本数据）也要出现，否则"有个 mode 我们不认识"
+	// 会被 7 行的表藏起来。
+	extra := make([]string, 0, len(counts))
+	for k := range counts {
+		if !IsRetrievalMode(RetrievalMode(k)) {
+			extra = append(extra, k)
+		}
+	}
+	sort.Strings(extra)
+	for _, k := range extra {
+		out = append(out, RetrievalModeRow{Mode: k, Samples: counts[k]})
+	}
+	return out
+}
+
+// countAssertionVerdict 是"计数断言"型指标的三态判定（无出处结论 / 可复算）。
+//
+// 它们不是比率，所以没有 bp 字段 —— 也就不存在"0 与 NULL"的歧义：
+//
+//	没有样本（checked == 0）→ unverified / no_samples
+//	违反数 == 0            → pass / ok
+//	违反数 > 0             → fail / metric_below_target
+//
+// 第二条的"0 违反"只有在**真的校过东西**时才有意义 —— 所以 checked==0 必须先判。
+func countAssertionVerdict(checked, violated int, hasViews bool) (string, string) {
+	if !hasViews || checked == 0 {
+		return mechops.VerdictUnverified, mechops.VerdictReasonNoSamples
+	}
+	if violated == 0 {
+		return mechops.VerdictPass, mechops.VerdictReasonOK
+	}
+	return mechops.VerdictFail, mechops.VerdictReasonMetricBelowTarget
 }

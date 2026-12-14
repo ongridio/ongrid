@@ -283,6 +283,15 @@ type Options struct {
 	// （平台 `biz/report` 一行不改）：机电报表只是少了一个域，而不是把平台的
 	// 报表功能一起关掉。
 	ReportRuns ReportRunRepo
+	// AIEval 拥有 mechops_anomaly_models / mechops_anomaly_results（T-46/T-47，
+	// 第 40/41 张表）。两条 AI 线的公共底座：模型注册表 + append-only 结果表。
+	//
+	// nil = 两条 /ai-eval/* 端点报 not-wired（501），**不返回空报表** —— 空报表
+	// 长得像"一切安静"，会让两周影子的结论变成"没有收敛问题"；两个 loop 也报
+	// not-wired 而不是空转（空转会让"从来没算过"看起来像"算出来没问题"）。
+	//
+	// 方法集里**没有任何 incident 写方法**：影子期"绝不改告警状态"的类型层证明。
+	AIEval AIEvalRepo
 	// PeriodReport 是**平台 report 域**的窄缝（排期 CRUD / 立即生成 / 重发）。
 	//
 	// nil = 报表的 9 个端点报 not-wired（501），**不返回空列表**：空列表长得像

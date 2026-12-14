@@ -4306,3 +4306,148 @@ type RedeliverResult struct {
 	DeliveryJSON  string            `json:"delivery_json"`
 	Outcomes      []DeliveryOutcome `json:"outcomes"`
 }
+
+// ---------------------------------------------------------------------------
+// T-46 / T-47 诊断线（AI 线）：评测底座端口（FR-603 / FR-604）
+// ---------------------------------------------------------------------------
+
+// AIEvalRepo 是 AI 评测底座（两张表）的唯一存储端口。
+//
+// ⚠️ **方法集里没有任何对 alert_incidents 的写方法** —— 这不是"我们约定不写"，
+// 是"写操作在这里根本调不出来"。影子期「绝不改告警状态」的第一道证明就是它
+// （第二道是门禁测试，第三道是数据层：anomaly_results 与 alert_incidents 之间
+// 没有外键、没有触发器、没有任何写入路径）。谁想在这里加一个
+// UpdateIncidentState，先读 deliverables/T-46-47-诊断线-增量设计-v1.0.md §3.1-①。
+//
+// ⚠️ **它也没有 Update / Delete** —— `mechops_anomaly_results` 是 append-only
+// （写入是 INSERT ... ON CONFLICT DO NOTHING）。想"改一个数"只有一条路：
+// 确认是 bug，然后发版让算法给出正确的数（新的一天新的一行）。
+//
+// nil = 装配缺陷（→ 501 mechops.not_wired），**不是"没有评测数据"**：空报表
+// 长得像"一切安静"，会让两周影子的结论变成"没有收敛问题"。
+type AIEvalRepo interface {
+	// GetAnomalyModel 按 model_code 读一个模型；**不存在 → (nil, nil)**。
+	//
+	// 不存在不是错误：首次部署时 `Migrate` 会种两行，但"种子的写入点是迁移"
+	// 这件事要在调用的地方看得出来 —— 调用方据此报 not-seeded 而不是 500。
+	GetAnomalyModel(ctx context.Context, modelCode string) (*mechops.AnomalyModel, error)
+
+	// ListAnomalyModels 按 kind 列模型（kind == "" 表示不限）。
+	ListAnomalyModels(ctx context.Context, kind string) ([]mechops.AnomalyModel, error)
+
+	// InsertAnomalyResults 批量写入结果行，**幂等**：撞
+	// `uk_anomaly_result(model_id, subject_type, subject_id)` 的行被忽略
+	// （ON CONFLICT DO NOTHING），返回值是**实际写入的行数**。
+	//
+	// 为什么不是"先查后写"：两个并发的 worker 都会查到"没有"，然后都 INSERT。
+	// 撞键走 ON CONFLICT 而不是 uniqueViolation→409 —— 这里没有"用户请求冲突"
+	// 的概念，重算是幂等的，忽略才是对的语义。
+	InsertAnomalyResults(ctx context.Context, rows []mechops.AnomalyResult) (int, error)
+
+	// GetAnomalyResult 读一行；**不存在 → (nil, nil)**。
+	GetAnomalyResult(ctx context.Context, modelID uint64, subjectType string, subjectID uint64) (*mechops.AnomalyResult, error)
+
+	// ListAnomalyResults 按过滤集列结果行，返回 (rows, total)。
+	//
+	// `ModelVersion` 非 0 时按它分批（"改阈值 = model_version + 1，旧结果按版本
+	// 分批不混算"这条口径的落地点）。`Kind` 非空时要连 models 表过滤（不改结果
+	// 表的形状：kind 是模型属性，冗余进结果是第二个可能不一致的副本）。
+	ListAnomalyResults(ctx context.Context, q AnomalyResultQuery) ([]mechops.AnomalyResult, int64, error)
+
+	// ScanMergeInput 按设备级告警谓词取窗口内的行（归并输入 + 质量样本共用）。
+	//
+	// **三条谓词不在这里写**：它们在 `store.applyDeviceIncidentScope`，与 T-18
+	// 的 `ScanShadow` 共用同一个函数。漏掉 `COALESCE(scope_type,'') <> 'fa'` 会让
+	// 症状行（T-18 的**产出**）进分子分母 —— 实测后果见 store/symptom.go 文件头。
+	//
+	// 窗口 `[From, To)` 半开、**时区基准完全由调用方给**（first_fired_at 由
+	// evaluator 用 time.Now() 写入，SQLite 下绑定 UTC 区间会扫到 0 行）。
+	// 返回 (rows, total)：total 是本次扫到的行数上界（实现取 Limit+1 识别截断），
+	// total > len(rows) → truncated。
+	ScanMergeInput(ctx context.Context, q MergeScanQuery) ([]MergeRow, int64, error)
+
+	// CountAnomalyResultDays 数窗口内某 subject_type 的日行数，并给出首尾日。
+	//
+	// "days_with_data" 因此可以用 COUNT 在 SQL 里答 —— **不在 SQL 里解析 JSON**
+	// （AGENTS.md 硬约束）。返回的 span 带 FirstDay/LastDay（subject_id 的
+	// MIN/MAX），所以报表不必再打一次库。
+	//
+	// ⚠️ 与设计文档的签名差异：设计写的是返回 int，这里返回 AnomalyDaySpan
+	// （days + 首尾 subject_id）。多出来的两个值不是新口径，是同一个 COUNT 顺带
+	// 得到的 —— 拆成第二个方法会让"行数与首尾日"来自两个快照。
+	CountAnomalyResultDays(ctx context.Context, modelID uint64, subjectType string, from, to time.Time) (AnomalyDaySpan, error)
+
+	// CountEvalCases 数金标集规模（`subject_type='eval'` 的行数，按 kind 过滤）。
+	//
+	// 0 → "没有金标集"（verdict_reason=no_golden_set）。
+	// **这是本期唯一一个读 `eval` 行的地方**：T-46/T-47 没有任何路径能往 eval
+	// 写行（写入只发生在 MergeShadowOnce / RootCauseQualityOnce，写的是两个
+	// `*_day`）—— 这就是"绝不用自造样本宣称达标"的第一道护栏。
+	CountEvalCases(ctx context.Context, kind string) (int, error)
+}
+
+// MergeRow 是归并/质量样本的读模型（一行 = 一条设备级告警）。
+//
+// 比设计类图**多一个 `LabelsJSON`**：级别的权威投影（mechops_alert_scope.level_code）
+// 对尚未投影的存量行为空，`shadowRowLevel` 的兜底要读 labels_json。不带它，
+// 存量行的级别会全部落成"未知"，`level_unknown` 虚高而 P1 漏报判不出来。
+type MergeRow struct {
+	IncidentID   uint64
+	FaID         uint64
+	FaCode       string
+	RuleKey      string
+	FaultFamily  string
+	Title        string
+	LevelCode    string
+	LabelsJSON   string
+	FirstFiredAt time.Time
+}
+
+// MergeScanQuery 是 ScanMergeInput 的入参。
+type MergeScanQuery struct {
+	From time.Time
+	To   time.Time
+	// Limit 是单次扫描的行数上限；0 → ShadowScanLimit（50000）。
+	Limit int
+	// NewestFirst=true 时按 first_fired_at **降序**取（T-47 的 samples 要"最近
+	// 的 N 条"）；false（默认）时升序 —— 归并要的是一份**确定性**的行序，升序
+	// 截断意味着"丢的是晚段"，与 T-18 的截断立场一致。
+	NewestFirst bool
+	// FaID / SectionCode / Domains 是可选过滤（0/""/nil = 不限）。
+	FaID        uint64
+	SectionCode string
+	Domains     []string
+}
+
+// AnomalyResultQuery 是 ListAnomalyResults 的过滤集。
+type AnomalyResultQuery struct {
+	// ModelID 0 = 不限。
+	ModelID uint64
+	// Kind 非空时连 models 表按 kind 过滤（"" = 不限）。
+	Kind string
+	// ModelVersion 0 = 不限；非 0 时按版本分批（不混算）。
+	ModelVersion int
+	// SubjectType "" = 不限。
+	SubjectType string
+	// From / To 是 subject_id 的闭区间；0 表示该侧不限。
+	From uint64
+	To   uint64
+	// Limit 0 → AnomalyResultListLimit。
+	Limit int
+}
+
+// AnomalyResultListLimit 是 ListAnomalyResults 的默认页大小。
+//
+// 1000 而不是 50000：这张表的正常量级是"每模型每自然日 1 行"（年增 ~730 行），
+// 1000 已经是两个模型十几年的量。金标集（T-48）的 200/300 条也远低于它。
+const AnomalyResultListLimit = 1000
+
+// AnomalyDaySpan 是"窗口内有数据的天数 + 首尾日"（一次 COUNT/MIN/MAX 的结果）。
+//
+// FirstDay/LastDay 是 subject_id（日窗口起点的 unix 秒），0 = 还没有行。
+// 用 uint64 而不是 time.Time：这一层不做时区换算，打标签是 biz 的事。
+type AnomalyDaySpan struct {
+	Days     int
+	FirstDay uint64
+	LastDay  uint64
+}

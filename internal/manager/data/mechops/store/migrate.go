@@ -18,12 +18,13 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **39 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **41 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
 // alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34,
 // the 2 spare-relation tables of T-36, the 2 stock tables of T-37, the
 // 2 stocktake tables of T-38, knowledge_entries (T-44), performance_snapshots
-// (T-49) and report_runs (T-50):
+// (T-49), report_runs (T-50) and the 2 anomaly tables of T-46 (anomaly_models
+// = 40, anomaly_results = 41):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -212,6 +213,24 @@ func allModels() []any {
 		// 同样**没有 delete_marker**：跑批行不提供删除（出口是手动重发，而重发
 		// 不重算）。
 		&mechops.ReportRun{},
+		// T-46 的第 40、41 张表：诊断线（AI 线）评测底座（FR-603 / FR-604）。
+		//
+		// 两张表**都归 T-46**（任务分解 §4.4 已点名），因为 `kind` 闭集同时含
+		// `merge`（T-46）与 `rootcause`（T-47）—— 模型注册表与结果表是**两条 AI
+		// 线的公共底座**。一次建全，T-47 的行数增量是**零张**（它只用
+		// `subject_type='rootcause_quality_day'`）。
+		//
+		// 两张表都**没有 delete_marker**：
+		//   - models 的终态是 `retired`（不是删除），与 report_runs 同一条例外；
+		//   - results 是 **append-only**（端口只有 Insert/Get/List，没有 Update、
+		//     没有 Delete，写入是 ON CONFLICT DO NOTHING）—— 「指标可复现」的兑现
+		//     方式就是这三件事一起成立。
+		//
+		// ⚠️ `mechops_anomaly_models.stage_entered_at` 是"影子 2 周"的唯一计时
+		// 起点，**不可重算**：`ensureAnomalyModels`（本文件 Migrate 里无条件调用）
+		// 只在行不存在时写它。别"顺手"把手动执行过的 UPDATE 挪进去。
+		&mechops.AnomalyModel{},
+		&mechops.AnomalyResult{},
 	}
 }
 
@@ -226,8 +245,8 @@ func allModels() []any {
 // 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
 // 任务"。
 //
-// 现状：**39**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
-// T-49 = 38、T-50 = 39）。
+// 现状：**41**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
+// T-49 = 38、T-50 = 39、T-46 = 40/41）。
 // S2 备件线三个切片与 S3 的知识线已合入；T-44 的知识条目是第 37 张，它带来
 // 两条唯一索引 uk_kb_code(entry_code, delete_marker) 与 uk_kb_source(
 // source_order_id, delete_marker) —— 后者承载"同一工单最多 1 条"这条验收。
@@ -236,10 +255,16 @@ func allModels() []any {
 // （第 39 张）都**没有 delete_marker**：前者是"考核结论"，后者是"跑批事实" ——
 // 两张表都没有删除端点，所以两件事（无唯一索引收尾、无删除动作）一起例外。
 //
+// T-46 的 mechops_anomaly_models（第 40 张）与 mechops_anomaly_results（第 41 张）
+// 同样**没有 delete_marker**：模型的终态是 `retired`，结果表是 append-only
+// （端口只有 Insert/Get/List）。T-47 的行数增量是**零张**（它只用第 41 张表的
+// `subject_type='rootcause_quality_day'`）。
+//
 // ⚠️ 设计文档写的是"37 → 38（T-49）→ 39（T-50）"两个递增步骤；两条切片在同一个
-// 提交里落地，所以常量一次到 39，测试里的两处字面量也一次到 39（分两次改会让
-// 中间态的红灯与本次改动无关）。
-const mechopsTableCount = 39
+// 提交里落地，所以常量一次到 39。T-46 再把它推到 41（+2 张：40/41），**4 处
+// 字面量必须同提交**（本常量 + knowledge_verify_test.go + performance_verify_test.go
+// + server 的 qa_knowledge_http_test.go）：分两次改会让中间态的红灯与本次改动无关。
+const mechopsTableCount = 41
 
 // TableCount exposes mechopsTableCount to callers outside this package.
 //
@@ -253,7 +278,7 @@ const mechopsTableCount = 39
 // 只读、无副作用：它的用途就是让两个包从同一个源头取数。
 func TableCount() int { return mechopsTableCount }
 
-// Migrate creates / patches the 39 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 41 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a
@@ -287,6 +312,18 @@ func Migrate(db *gorm.DB, seed bool) error {
 		// 只在真的补了东西时打一行（用 log 包而不是 slog：Migrate 没有 logger，
 		// 而给一个 3 行的迁移加参数不值得 —— MigrateFromConfig 会把 error 记进 slog）。
 		log.Printf("mechops: backfilled review_due_at for %d closed work orders", n)
+	}
+	// T-46：种下两条 AI 评测模型行（mechops_anomaly_models）。
+	//
+	// **必须在 `if !seed` 之前**（与 BackfillReviewDueAt 同一位置）：模型注册表
+	// 不是"运维该录的业务目录"（类型/指标/级别），而是**代码自己的运行契约** ——
+	// 缺它则 worker 无处写结果、报表读不到 model 行（→ 501 not-seeded）。生产可以
+	// 用 seed=false 启动（不重置目录），但这一步一次都不能省。
+	//
+	// 幂等：按 model_code upsert，冲突走 `DoNothing`，**绝不重置 stage_entered_at**
+	// —— 那是"影子 2 周"的唯一计时起点，重启/重部署/迁移都不能把两周清零。
+	if err := ensureAnomalyModels(db); err != nil {
+		return fmt.Errorf("mechops seed anomaly models: %w", err)
 	}
 	if !seed {
 		return nil

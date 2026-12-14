@@ -319,6 +319,20 @@ func (h *Handler) Register(r chi.Router) {
 	// 权限键复用 mechops:diagnosis:list —— 读的是同一批诊断数据；新键会变成
 	// /permissions/me 里一个没有页面能加载的可见项（同 /symptoms 的先例）。
 	h.r(r, "GET", "/diagnosis/root-causes", "mechops:diagnosis:list", h.rootCauses)
+	// T-46 / T-47 诊断线（AI 线）的两条**只读**报表端点。
+	//
+	// 权限键**复用既有的两个**（零新增键，键面 45 冻结）：
+	//   merge/shadow      ← alerts:list   （数据源是 alert_incidents 的设备级聚合，
+	//                                      与 /alerts、/symptoms、/symptoms/shadow
+	//                                      同源同敏感级；handler_symptom.go:55
+	//                                      已经为"复用 alerts:list 而不新建键"
+	//                                      写过原话）
+	//   root-cause/quality ← diagnosis:list（它质询的是上面这条 /diagnosis/root-causes）
+	// 两个键的持有者集合完全相同（A/D/S/V），所以这次选择不改变任何授权面。
+	// 路由段数都是 4 段且全静态，与 /diagnosis/{incidentId}、/symptoms/shadow
+	// 按段匹配，不冲突。
+	h.r(r, "GET", "/ai-eval/merge/shadow", "mechops:alerts:list", h.mergeShadow)
+	h.r(r, "GET", "/ai-eval/root-cause/quality", "mechops:diagnosis:list", h.rootCauseQuality)
 	h.r(r, "GET", "/orders", "mechops:orders:list", h.listOrders)
 	h.r(r, "POST", "/orders", "mechops:orders:write", h.createOrder)
 	// T-30 单均成本。**必须排在 `/orders/{id}` 之前**：`cost-summary` 是静态段，

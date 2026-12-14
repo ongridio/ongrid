@@ -271,10 +271,20 @@ func levelRank(level string) int {
 // mechops_level（未被投影到的行）→ 未知。**未知不判 P1**（不猜）：把未知道成 P1
 // 会让 p1_groups 虚高，把未知道成非 P1 会让 P1 组延迟的验收看起来更好。
 func shadowRowLevel(row ShadowRow) (string, bool) {
-	if mechops.IsValidLevelCode(row.LevelCode) {
-		return row.LevelCode, true
+	return rowLevelOf(row.LevelCode, row.LabelsJSON)
+}
+
+// rowLevelOf 是"级别投影"的口径本体（T-18 的影子行与 T-46 的归并行共用）。
+//
+// 为什么抽出来：T-46 的 `MergeRow` 与 T-18 的 `ShadowRow` 是两个读模型（一个要
+// title+rule，一个要 section/resource），但**级别的解析口径必须逐字相同** ——
+// 两处各写一遍的后果是"同一批告警在影子报表里 level_unknown=3、在归并报表里
+// level_unknown=11"，而没有任何报错告诉你是哪一边错了。
+func rowLevelOf(levelCode, labelsJSON string) (string, bool) {
+	if mechops.IsValidLevelCode(levelCode) {
+		return levelCode, true
 	}
-	if raw, ok := LabelsFromJSON(row.LabelsJSON)["mechops_level"]; ok && mechops.IsValidLevelCode(raw) {
+	if raw, ok := LabelsFromJSON(labelsJSON)["mechops_level"]; ok && mechops.IsValidLevelCode(raw) {
 		return raw, true
 	}
 	return "", false

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 
+	"gorm.io/gorm"
+
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 )
 
@@ -35,6 +37,34 @@ import (
 
 // shadowScanLimit 是单次影子扫描的行数上限（设计 1.5「单次扫描硬上限」）。
 const shadowScanLimit = 50000
+
+// applyDeviceIncidentScope 是"设备级 mechops 告警"的三条输入谓词（**唯一一处
+// 定义**）。
+//
+//	scope = 'mechops'                    本域告警（与设备级 mechops 告警同域）
+//	deleted_at IS NULL                   软删的告警不是输入
+//	COALESCE(scope_type,'') <> 'fa'      症状行是 T-18 的**产出**，不是输入
+//
+// 第三条是这条函数存在的全部理由。`mechops/symptom_keys.go` 的文件头记着实测
+// 后果：漏掉它会让分子分母同时 +1（24h 窗口 incidents=1800、groups=187+300），
+// 收敛比从 ~6.4 掉到 ~3.7、`meets_target=false` —— **上线当天验收指标自己判
+// 自己不达标**，而真相是把产出数进了输入。
+//
+// 为什么抽成函数而不是再写一遍三条 Where：T-46 的归并输入/T-47 的质量样本与
+// T-18 的影子扫描**必须**是同一批行。两处各写一遍的后果不是报错，而是"归并
+// 压缩比 542‰、症状收敛比 3.7"这种谁也解释不了的差异（口径不可比）。这正是
+// shadowFaMembershipSubquery 已经在用的手法：把"注释里的君子协定"换成"一个函数"。
+//
+// ⚠️ 调用方必须已经把 `Table("alert_incidents i")` 挂在 db 上（别名的 `i.` 前缀
+// 在谓词里写死了）。本函数**不加 From/Table/Select**，只追加 Where —— 所以它
+// 生成的 SQL 与抽取之前**逐字相同**（T-18 的影子测试是这条的回归网）。
+func applyDeviceIncidentScope(db *gorm.DB) *gorm.DB {
+	return db.
+		Where("i.scope = ? AND i.deleted_at IS NULL", "mechops").
+		// T-18 正式版读侧隔离 M4：症状行是影子的**产出**，不是输入。
+		// 分子分母同时 +1 会让收敛比从 6.4 掉到 3.7（见本文件头第 4 条）。
+		Where("COALESCE(i.scope_type, '') <> ?", biz.SymptomScopeTypeFA)
+}
 
 // shadowFaMembershipSubquery 是「资源 → 归属功能体」的派生表，用于给**存量行**
 // 兜底（i.fa_id 还没被写入时的归属）。
@@ -73,7 +103,7 @@ func (r *Repo) ScanShadow(ctx context.Context, q biz.ShadowQuery) ([]biz.ShadowR
 	if limit <= 0 || limit > shadowScanLimit {
 		limit = shadowScanLimit
 	}
-	db := r.ctx(ctx).Table("alert_incidents i").
+	db := applyDeviceIncidentScope(r.ctx(ctx).Table("alert_incidents i")).
 		Select(`i.id AS incident_id,
 			COALESCE(i.fa_id, fm.fa_id, 0) AS fa_id,
 			COALESCE(i.fault_family, '') AS fault_family,
@@ -86,10 +116,6 @@ func (r *Repo) ScanShadow(ctx context.Context, q biz.ShadowQuery) ([]biz.ShadowR
 		Joins("LEFT JOIN mechops_alert_scope s ON s.incident_id = i.id").
 		Joins("LEFT JOIN "+shadowFaMembershipSubquery+" ON fm.resource_id = s.primary_resource_id").
 		Joins("LEFT JOIN mechops_functional_assets fa ON fa.id = COALESCE(i.fa_id, fm.fa_id)").
-		Where("i.scope = ? AND i.deleted_at IS NULL", "mechops").
-		// T-18 正式版读侧隔离 M4：症状行是影子的**产出**，不是输入。
-		// 分子分母同时 +1 会让收敛比从 6.4 掉到 3.7（见本文件头第 4 条）。
-		Where("COALESCE(i.scope_type, '') <> ?", biz.SymptomScopeTypeFA).
 		Where("i.first_fired_at >= ? AND i.first_fired_at < ?", q.From, q.To)
 	// 可选谓词在 Go 里拼（与 noiseRows 同一做法）：不要用 `(? = 0 OR ...)`
 	// 的占位符技巧，它会让绑定参数个数依赖分支，容易错位。

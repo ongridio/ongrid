@@ -166,6 +166,18 @@ func bootstrapMechOps(
 		// PeriodReport（平台 report 域的适配器）由 bootstrapAutomation 在构造之后
 		// 通过 SetPeriodReportPort 挂上 —— 它要回调本域用例，有装配环。
 		ReportRuns: repo,
+		// T-46 / T-47：AI 评测底座两张表（mechops_anomaly_models 第 40 张、
+		// mechops_anomaly_results 第 41 张）。同一个 *store.Repo。
+		//
+		// 漏了这一行：两条 /ai-eval/* 端点与两个 loop 全部 501
+		// mechops.not_wired（**不返回空报表** —— 空报表长得像"一切安静"，
+		// 会让两周影子的结论变成"没有收敛问题"）。
+		//
+		// 注意 `mechops_anomaly_models` 的两行种子不在装配层：它由
+		// `store.Migrate` 里的 `ensureAnomalyModels` **无条件**种下（在
+		// `if !seed` 之前）—— 那是"代码自己的运行契约"，不是运维该录的业务
+		// 目录，缺它则 worker 无处写结果。
+		AIEval: repo,
 		// T-44：知识条目（mechops_knowledge_entries，第 37 张表）。同一个 *store.Repo。
 		//
 		// 漏了这一行的后果是确定的：T-44/T-45 的 12 条端点全部 501

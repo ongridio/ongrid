@@ -122,7 +122,7 @@ func perfSeedOrder(t *testing.T, r *Repo, o *mechops.WorkOrder) *mechops.WorkOrd
 //
 // 三个断言各自防一件事：
 //
-//	表数 39          —— 加了表没改 mechopsTableCount（下一张表会红在别处）
+//	表数 41          —— 加了表没改 mechopsTableCount（下一张表会红在别处）
 //	唯一索引四列     —— 列的**顺序**决定幂等锚点是不是它（乱序则另一组
 //	                    (period,scope,dim,bucket) 组合会被当成不同行）
 //	没有 delete_marker —— 「锁定后不可改」的兑现方式；加一列就等于开了一条删除路径
@@ -133,8 +133,8 @@ func TestPerformanceSnapshotTableRegistered(t *testing.T) {
 	if n := len(allModels()); n != mechopsTableCount {
 		t.Fatalf("allModels() = %d，want %d", n, mechopsTableCount)
 	}
-	if mechopsTableCount != 39 {
-		t.Fatalf("mechopsTableCount = %d，want 39（T-49 第 38、T-50 第 39）", mechopsTableCount)
+	if mechopsTableCount != 41 {
+		t.Fatalf("mechopsTableCount = %d，want 41（T-49 第 38、T-50 第 39、T-46 第 40/41）", mechopsTableCount)
 	}
 	if got := (mechops.PerformanceSnapshot{}).TableName(); got != "mechops_performance_snapshots" {
 		t.Fatalf("TableName() = %q：改名会让 AutoMigrate 悄悄建出第二张表", got)

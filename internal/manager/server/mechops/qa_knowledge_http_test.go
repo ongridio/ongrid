@@ -1078,8 +1078,8 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	}
 
 	// 表数 37 + 新表在清单里。
-	if n := store.TableCount(); n != 39 {
-		t.Fatalf("mechopsTableCount = %d, want 39（T-49 绩效快照第 38 张、T-50 跑批第 39 张）", n)
+	if n := store.TableCount(); n != 41 {
+		t.Fatalf("mechopsTableCount = %d, want 41（T-49 绩效快照第 38 张、T-50 跑批第 39 张、T-46 评测两张第 40/41 张）", n)
 	}
 
 	// 菜单 20 条（19 条侧栏 + h5），且每条 ObjAct 都被某个路由用着。
