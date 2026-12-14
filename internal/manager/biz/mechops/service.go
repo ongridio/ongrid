@@ -462,11 +462,21 @@ func domAllowed(sc Scope, dom string) bool {
 }
 
 // requireDomain rejects cross-section access with mechops.forbidden semantics.
+//
+// T-51 §4.3：返回值改成 *DenyError（Code=out_of_center，Center=目标中心，
+// Business=调用方事后用 withBusiness 补）。这样两件事同时成立：
+//
+//	① 100+ 个既有调用点零改动 —— DenyError 实现了 errs 哨兵语义，
+//	   `errors.Is(err, errs.ErrForbidden)` 与 mapError 的判定一个字节都没变；
+//	② 跨中心这次越界立刻带上了 deny_code 与中心，audit_logs 里能按中心数出来。
+//
+// 为什么错误文案也必须逐字节相同：`errorBody.Error` 就是 err.Error()，改一个
+// 字符就等于改响应契约（前端有几处按文案匹配兜底提示）。
 func requireDomain(sc Scope, dom string) error {
 	if domAllowed(sc, dom) {
 		return nil
 	}
-	return fmt.Errorf("%w: mechops.forbidden", errs.ErrForbidden)
+	return newDeny(DenyOutOfCenter, "", dom, "", "")
 }
 
 func invalid(format string, args ...any) error {

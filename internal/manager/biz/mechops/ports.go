@@ -186,6 +186,27 @@ type ResourceRepo interface {
 	MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error
 }
 
+// FieldVisibilityRepo is the one-row form of F's device visibility (T51-10).
+//
+// It lives in its own interface instead of on ResourceRepo for one reason: the
+// **semantics must be the same predicate as the list**, and tying it to a named
+// interface makes "which repo implements the single-row check" answerable by
+// grep. The production repo (`data/mechops/store.Repo`) implements it with
+// `biz.FieldVisibleResourceIDsClause` + `SELECT 1`, so list and detail cannot
+// disagree about whether a device is inside the field scope.
+//
+//	设备可见 = 我名下工单的设备 ∪ 我扫过的设备
+//
+// A caller that does not implement it gets a loud 501 (not_wired) from
+// biz.requireResourceVisible, never a silent pass: a missing port must not
+// become an isolation hole.
+type FieldVisibilityRepo interface {
+	// FieldVisibleResourceID reports whether ONE resource is inside the field
+	// scope of userID. userID is biz.FieldUserID(sc)'s decimal string — the
+	// same spelling the write side stores.
+	FieldVisibleResourceID(ctx context.Context, resourceID uint64, userID string) (bool, error)
+}
+
 // ContractRepo owns mechops_data_contracts (FR-101).
 //
 // A contract is addressed three ways: by id (CRUD), by code (operator-facing

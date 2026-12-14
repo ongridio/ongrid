@@ -98,6 +98,12 @@ func (s *Service) DispatchCandidates(ctx context.Context, sc Scope, orderID uint
 		return nil, err
 	}
 	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, withTarget(err, TargetWorkOrder, uitoa(o.ID))
+	}
+	// T51-09：候选面板是**这张单**的派生视图（姓名 / 班组 / 当班 / 在途单数），
+	// 所以它和详情同一条行级判据。少了它，F 用别人的单号就能把整个路段的花名册
+	// 与排班拉出来 —— 那是比"看到一张单"大得多的信息面。
+	if err := requireOrderAccess(sc, o, ActionOrderCandidatesRead); err != nil {
 		return nil, err
 	}
 	now := time.Now()

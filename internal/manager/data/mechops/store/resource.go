@@ -502,6 +502,47 @@ func (r *Repo) UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) er
 	return nil
 }
 
+// FieldVisibleResourceID is the single-row form of F's device visibility
+// (T51-10): "may this caller see THIS device?".
+//
+// It runs the very same predicate the list uses — biz.FieldVisibleResourceIDsClause
+// (我名下工单的设备 ∪ 我扫过的设备) — as a `SELECT 1 ... LIMIT 1`, not a second
+// implementation. That is the whole point: if detail and list disagreed, the
+// field crew would see a device in the list and get a 403 on its card, which is
+// indistinguishable from a bug in the card.
+//
+// Three details that matter:
+//
+//	① `delete_marker = 0` 必须在这里也判：可见谓词只谈"谁的东西"，不谈
+//	   "还在不在"。少了它，一台已软删但 last_scanned_by 是我的设备会返回
+//	   "可见"，然后调用方拿一个空行去渲染详情。
+//	② 用 `Select("1")` + `Limit(1)` 而不是 Count：Count 会走全表扫描的次优
+//	   计划（MySQL 对子查询 OR 的 Count 优化很差），而我们只要一个布尔。
+//	③ userID 是 biz.FieldUserID 的十进制串，写侧读侧同一个写法（见 TouchScan）。
+func (r *Repo) FieldVisibleResourceID(ctx context.Context, resourceID uint64, userID string) (bool, error) {
+	if resourceID == 0 {
+		return false, nil
+	}
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		// 没有身份就没有可见范围 —— 取严。返回 (false, nil) 而不是 errs.ErrInvalid：
+		// 调用方（biz.requireResourceVisible）已经把"没有身份"单独判掉了，走到
+		// 这里只可能是空串兜底，不该因此回 400。
+		return false, nil
+	}
+	var one []int
+	err := r.ctx(ctx).Model(&mechops.Resource{}).
+		Select("1").
+		Where("id = ? AND delete_marker = 0", resourceID).
+		Where(biz.FieldVisibleResourceIDsClause, biz.FieldVisibleResourceArgs(userID)...).
+		Limit(1).
+		Find(&one).Error
+	if err != nil {
+		return false, err
+	}
+	return len(one) > 0, nil
+}
+
 // ListAssetChanges returns the change events that touch one resource, either
 // as the old or as the new side — "旧设备历史可查" means both directions.
 func (r *Repo) ListAssetChanges(ctx context.Context, p biz.Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error) {

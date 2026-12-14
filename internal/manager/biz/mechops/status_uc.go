@@ -43,13 +43,19 @@ func (s *Service) ListStatusCurrent(ctx context.Context, sc Scope, p Page, statu
 	return s.dep.Status.ListCurrent(ctx, p, domains, status, sectionCode, resourceType, subtype)
 }
 
-// GetStatusCurrent loads one snapshot with a resource domain check.
+// GetStatusCurrent loads one snapshot with a resource domain check and (T51-10)
+// the row-level field check.
 func (s *Service) GetStatusCurrent(ctx context.Context, sc Scope, resourceID uint64) (*mechops.StatusCurrent, error) {
 	res, err := s.dep.Resources.GetResource(ctx, resourceID)
 	if err != nil {
 		return nil, err
 	}
 	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, withTarget(err, TargetResource, uitoa(res.ID))
+	}
+	// 状态是设备卡的另一半：详情 403 而状态 200 等于把同一台设备的在线情况
+	// 从侧门漏出去（"我不能看它，但我知道它掉线了"）。
+	if err := s.requireResourceVisible(ctx, sc, res, ActionResourceStatusRead); err != nil {
 		return nil, err
 	}
 	return s.dep.Status.GetCurrent(ctx, resourceID)
@@ -64,6 +70,9 @@ func (s *Service) ListStatusHistory(ctx context.Context, sc Scope, p Page, resou
 			return nil, 0, err
 		}
 		if err := requireDomain(sc, res.Dom); err != nil {
+			return nil, 0, withTarget(err, TargetResource, uitoa(res.ID))
+		}
+		if err := s.requireResourceVisible(ctx, sc, res, ActionResourceStatusRead); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -82,6 +91,9 @@ func (s *Service) QueryMetrics(ctx context.Context, sc Scope, resourceID uint64,
 		return nil, err
 	}
 	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, withTarget(err, TargetResource, uitoa(res.ID))
+	}
+	if err := s.requireResourceVisible(ctx, sc, res, ActionResourceStatusRead); err != nil {
 		return nil, err
 	}
 	if s.dep.Metrics == nil {

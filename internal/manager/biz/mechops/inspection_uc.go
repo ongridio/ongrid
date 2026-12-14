@@ -571,12 +571,19 @@ func (s *Service) CreateInspectionRun(ctx context.Context, sc Scope, in *Inspect
 }
 
 // InspectionReport 返回一条 run 的报告正文（T-35 的接口先立住）。
+//
+// T51-11：报告是 run 的读面，所以与合并同一条行级判据（executor_id）。
+// 少了它 F 能读别人的巡检报告 —— 报告里有逐项结论与设备清单，那比"看到一条
+// run"信息量大得多。
 func (s *Service) InspectionReport(ctx context.Context, sc Scope, id uint64) (*InspectionReport, error) {
 	if err := s.requireInspections(); err != nil {
 		return nil, err
 	}
 	run, err := s.dep.Inspections.GetRun(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireInspectionRunAccess(sc, run, ActionInspectionRunReport); err != nil {
 		return nil, err
 	}
 	return &InspectionReport{

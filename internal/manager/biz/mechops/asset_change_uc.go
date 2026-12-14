@@ -114,6 +114,11 @@ func (s *Service) ListAssetChanges(ctx context.Context, sc Scope, resourceID uin
 		return nil, 0, err
 	}
 	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, 0, withTarget(err, TargetResource, uitoa(res.ID))
+	}
+	// T51-10：变更历史是设备卡的一个 tab（"这台设备被谁动过"）。它比详情更敏感
+	// —— 里面有换件记录与停机时长，所以与详情同一条行级判据。
+	if err := s.requireResourceVisible(ctx, sc, res, ActionResourceChangesRead); err != nil {
 		return nil, 0, err
 	}
 	if changeType != "" && !mechops.IsValidAssetChangeType(changeType) {

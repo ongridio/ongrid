@@ -125,13 +125,21 @@ func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode
 	return ids, true, nil
 }
 
-// GetResource loads one ledger row with a domain check.
+// GetResource loads one ledger row with a domain check and (T51-10) a row-level
+// field check.
+//
+// 顺序：中心级 → 行级。跨中心的设备报 403 out_of_center（"你在别的中心"），
+// 同中心但不在我名下/没扫过的设备报 403 out_of_scan_scope（"这不是你的活儿"）。
+// 两个码必须能分开：前者是派单缺陷，后者是现场越界，处置完全不同。
 func (s *Service) GetResource(ctx context.Context, sc Scope, id uint64) (*ResourceDetail, error) {
 	r, err := s.dep.Resources.GetResource(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if err := requireDomain(sc, r.Dom); err != nil {
+		return nil, withTarget(err, TargetResource, uitoa(r.ID))
+	}
+	if err := s.requireResourceVisible(ctx, sc, r, ActionResourceDetailRead); err != nil {
 		return nil, err
 	}
 	detail := &ResourceDetail{Resource: r}
@@ -146,6 +154,13 @@ func (s *Service) GetResource(ctx context.Context, sc Scope, id uint64) (*Resour
 // 用 code 而不是 id：现场标签打印一次要贴很多年，主键换库/重建就废了，
 // 而 resource_code 是运营自己定的资产编号。查不到就是 404，不做模糊匹配——
 // 扫了一个没登记的码必须一眼看出来，而不是跳到一台相近的设备上。
+//
+// T51-10：这里也走行级判据，且**不能**把它当成"扫到即授权"：本条是 PC 扫码
+// 读面（`GET /scan/{code}`，守卫 resources:list），它**不写** last_scanned_by
+// —— 写留痕只在 H5 的 BindH5Device 里（先判定、再 TouchScan，口径 2026-12-12
+// 已裁决）。所以 F 在 PC 上扫一台不在自己名下、也没扫过的设备得到 403
+// out_of_scan_scope，与现场端**一致**。两边不一致的后果是现场以为"PC 能打开、
+// 手机打不开是 App 坏了"。
 func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) (*ResourceDetail, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
@@ -156,6 +171,9 @@ func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) 
 		return nil, err
 	}
 	if err := requireDomain(sc, r.Dom); err != nil {
+		return nil, withTarget(err, TargetResource, uitoa(r.ID))
+	}
+	if err := s.requireResourceVisible(ctx, sc, r, ActionResourceScanRead); err != nil {
 		return nil, err
 	}
 	detail := &ResourceDetail{Resource: r}

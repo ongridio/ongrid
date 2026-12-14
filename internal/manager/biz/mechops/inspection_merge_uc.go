@@ -260,6 +260,17 @@ func (s *Service) MergeInspectionRunResults(
 		if err != nil {
 			return nil, err
 		}
+		// T51-11：**合并路径的越界**。合并会改结论（谁能把 abnormal 改成 ok，
+		// 谁就能把巡检报表做平），所以它比读更严：只要调用者在任何中心是 F，
+		// 就只能合并自己执行的那条 run。
+		//
+		// 为什么这条判在循环里而不是循环外：CAS 落空会重读重合并，而重读到的
+		// run 可能已经换了一条（run 不会被换 id，但重试是免费的一致性点 ——
+		// 判据和它判的那份数据取自同一个快照，比"先判后读"少一个时间窗）。
+		// 代价是零：判据是纯内存比较，没有额外 IO。
+		if err := requireInspectionRunAccess(sc, run, ActionInspectionRunMerge); err != nil {
+			return nil, err
+		}
 		if run.State != mechops.InspectionRunning {
 			// 终态不可写入：run 是事实，不是可编辑对象（T-34 §5.2）。要补结论
 			// 只能新建一条 —— 这也是 H5 拿到这个 409 之后该做的事。

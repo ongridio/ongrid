@@ -1,5 +1,35 @@
 package mechops
 
+// ---------------------------------------------------------------------------
+// 越界拒绝：闭集原因码 + 带得动上下文的 403
+//
+// 这个文件回答两个问题，别把它们混起来：
+//
+//	① "为什么被拒" —— DenyCode（闭集 5 值）。它进 audit_logs.deny_code 列，
+//	   P2-1 要靠它分组数出"哪类越界最多"。
+//	② "拒的是哪个对象" —— DenyError 的 Center / TargetType / TargetID。
+//	   它们进 audit_logs.center / resource_type / resource_id 三列。
+//
+// 三条不许破的口径：
+//
+//  1. **deny_code 不得为空**。空串在审计里与"没有这一行"无法区分（P0-6.3），
+//     所以空值一律兜底成 role_unresolved 并 warn（DenyCodeOrFallback）。
+//  2. **HTTP 契约零变化**。DenyError 实现 errs 哨兵语义（errors.Is(err,
+//     errs.ErrForbidden) == true），且 Error() 逐字节等于改动前的
+//     "forbidden: mechops.forbidden"。所以 mapError 仍映射到 403
+//     mechops.forbidden，客户端拿到的 body 一个字节都没变 —— 细分只走
+//     deny_code 列，前端不必为 5 种越界写 5 个分支（设计 §4.6）。
+//  3. **业务动作是闭集**。payload.action 只允许下面这些常量，不允许在 handler
+//     里现拼字符串：现拼的后果是同一件事在不同端点上有两个名字，审计按
+//     action 分组时把它算成两件事。
+// ---------------------------------------------------------------------------
+
+import (
+	"errors"
+
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
 // DenyCode is the closed set of "why was this refused" reasons (T-51 §6).
 //
 // Why a code and not a boolean: the audit trail has to answer "who crossed which
@@ -49,4 +79,157 @@ func DenyCodeOrFallback(code DenyCode) DenyCode {
 		return DenyRoleUnresolved
 	}
 	return code
+}
+
+// ---------------------------------------------------------------------------
+// 业务动作闭集（audit payload 的 `action` 字段）
+// ---------------------------------------------------------------------------
+
+// 命名口径：`<domain>.<object>.<verb>`，小写点号（设计 §六）。
+//
+// 为什么需要它：键级拒绝的 action 列就是 obj_act（mechops:orders:list），而
+// 行级拒绝要回答的是"他到底想干什么"—— 同一个 orders:list 既可能是"看详情"
+// 也可能是"看候选"。业务动作把这件事说清楚，且它只有这一份定义。
+const (
+	ActionOrderDetailRead        = "order.detail.read"
+	ActionOrderCostRead          = "order.cost.read"
+	ActionOrderCandidatesRead    = "order.candidates.read"
+	ActionOrderReviewWrite       = "order.review.write"
+	ActionResourceDetailRead     = "resource.detail.read"
+	ActionResourceScanRead       = "resource.scan.read"
+	ActionResourceStatusRead     = "resource.status.read"
+	ActionResourceChangesRead    = "resource.changes.read"
+	ActionResourceAuditRead      = "resource.audit.read"
+	ActionInspectionRunMerge     = "inspection.run.merge"
+	ActionInspectionRunReport    = "inspection.run.report.read"
+	ActionStockIssueWrite        = "stock.issue.write"
+	ActionInspectionRunSubmit    = "inspection.run.submit"
+	ActionTechnicianProfileWrite = "technician.profile.write"
+)
+
+// 目标对象类型闭集（audit_logs.resource_type 的取值）。
+//
+// 注意：键级拒绝写的是 auditctx.ResourceMechops（现状不变），只有行级拒绝才
+// 写具体类型 —— 这样"按对象查越界"（idx_audit_resource）才有东西可查。
+const (
+	TargetWorkOrder     = "work_order"
+	TargetResource      = "resource"
+	TargetInspectionRun = "inspection_run"
+	TargetStockLevel    = "stock_level"
+)
+
+// ---------------------------------------------------------------------------
+// DenyError
+// ---------------------------------------------------------------------------
+
+// DenyInfo is the read-only view of a DenyError, extracted by the HTTP adapter
+// with errors.As. It exists so the adapter never touches the error's internals
+// and so a future non-DenyError 403 (a bare errs.ErrForbidden) still compiles.
+type DenyInfo struct {
+	// Code is the closed-set reason; never empty once it leaves the biz layer.
+	Code DenyCode
+	// ObjAct is the permission key that was being exercised. The guard's
+	// objActKey is the fallback when the row-level check left it empty.
+	ObjAct string
+	// Business is the closed-set business action (order.detail.read / ...).
+	Business string
+	// Center is the dom of the refused object ("dom:7"). Empty is legal only for
+	// key-level refusals (they have no object).
+	Center string
+	// TargetType / TargetID name the refused row. Empty for key-level refusals.
+	TargetType string
+	TargetID   string
+}
+
+// DenyError is a 403 that carries why and where.
+//
+// It implements the errs sentinel contract by hand (Is), which is what keeps
+// `mapError` and every existing `errors.Is(err, errs.ErrForbidden)` assertion
+// working unchanged. Error() is byte-identical to the string this code used to
+// produce, so the response body does not change either.
+type DenyError struct {
+	// Code must be a member of DenyCodes; an empty one is replaced with
+	// role_unresolved at the write site (never silently stored empty).
+	Code       DenyCode
+	ObjAct     string
+	Business   string
+	Center     string
+	TargetType string
+	TargetID   string
+}
+
+// Error keeps the pre-T-51 wording. Do NOT append the deny code here: the
+// response body is a client-facing contract, and the code already travels in
+// its own audit column (design §4.6).
+func (e *DenyError) Error() string {
+	return errs.ErrForbidden.Error() + ": mechops.forbidden"
+}
+
+// Unwrap exposes the sentinel so errors.Is/As work for callers that walk the
+// chain instead of going through Is.
+func (e *DenyError) Unwrap() error { return errs.ErrForbidden }
+
+// Is makes errors.Is(err, errs.ErrForbidden) true without relying on Unwrap
+// being consulted (some call sites compare with ==).
+func (e *DenyError) Is(target error) bool {
+	return target == errs.ErrForbidden || errors.Is(errs.ErrForbidden, target)
+}
+
+// Deny returns the transport-agnostic view the HTTP adapter records.
+func (e *DenyError) Deny() DenyInfo {
+	if e == nil {
+		return DenyInfo{Code: DenyRoleUnresolved}
+	}
+	return DenyInfo{
+		Code:       DenyCodeOrFallback(e.Code),
+		ObjAct:     e.ObjAct,
+		Business:   e.Business,
+		Center:     e.Center,
+		TargetType: e.TargetType,
+		TargetID:   e.TargetID,
+	}
+}
+
+// newDeny builds a *DenyError with a closed-set code.
+func newDeny(code DenyCode, business, center, targetType, targetID string) *DenyError {
+	return &DenyError{
+		Code:       DenyCodeOrFallback(code),
+		Business:   business,
+		Center:     center,
+		TargetType: targetType,
+		TargetID:   targetID,
+	}
+}
+
+// withTarget attaches the refused object to an existing deny error.
+//
+// Handler-side call sites cannot always know the id (the use case loads the row),
+// and the use case knows the row but not the route's obj:act. Rather than
+// threading a context through every use case, the adapter calls this to fill in
+// what it knows and leaves the rest to the use case.
+//
+// A non-deny error passes through untouched: a 400 must never be turned into a
+// 403 by bookkeeping.
+func withTarget(err error, targetType, targetID string) error {
+	var deny *DenyError
+	if !errors.As(err, &deny) {
+		return err
+	}
+	if deny.TargetType == "" {
+		deny.TargetType = targetType
+	}
+	if deny.TargetID == "" {
+		deny.TargetID = targetID
+	}
+	return deny
+}
+
+// withBusiness attaches (or overrides) the closed-set business action.
+func withBusiness(err error, business string) error {
+	var deny *DenyError
+	if !errors.As(err, &deny) {
+		return err
+	}
+	deny.Business = business
+	return deny
 }

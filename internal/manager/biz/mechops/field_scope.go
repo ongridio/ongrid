@@ -49,9 +49,23 @@ import (
 //  2. single-value fallback: MechopsRoles empty AND Role == mechops_field → every
 //     visible centre counts as F. This is NOT a lenient safety net; it is the
 //     literal reading of "when there is only one piece of role information, that
-//     role is the role in every centre". Without it the off stage and every H5
-//     session would be wide open (H5's Scope is built by FieldScopeFor, which
-//     leaves Domains and MechopsRoles empty by construction).
+//     role is the role in every centre".
+//
+// Who actually takes the fallback — and this is the honest list (T-51 v1.2 更正):
+//
+//	(a) 单测 / 内部手工构造的 Scope（`Scope{Role: RoleField}`，绝大多数 bite
+//	    用例都是这么建的）；
+//	(b) off 档：`service.Scope()` 在那一段不解析 MechopsRoles，`Role` 就是平台
+//	    角色经 legacy 映射后的值；
+//	(c) 后台任务与缓存里"只有一份角色信息"的 Scope。
+//
+// **H5 的 7 个 handler 不走这条回落**：它们和 PC 端用同一个构造器
+// `svc.Scope(r.Context())`（handler_h5.go:65/83/103/126/148/182/225），同样解析
+// MechopsRoles。`FieldScopeFor` 只被 biz 用例与测试直接调用（`internal/` 里
+// **零生产调用点**），它构造的 Scope 是不带 MechopsRoles 的那种"只有一份角色
+// 信息"的形态 —— 这才是它落在回落的真实原因，与"H5 生产路径"无关。
+// v1.1 的注释把这条因果写反了（原文说"H5's Scope is built by FieldScopeFor"），
+// v1.2 改成上面这段事实描述，行为一个字没动。
 //
 // all=true means "do not bother building a dom predicate": it exists purely so
 // that the single-centre F query stays byte-for-byte what it is today (that is
@@ -108,13 +122,47 @@ func (s Scope) RoleIn(dom string) string {
 
 // IsFieldScope reports whether this session IS a field session (pure F).
 //
-// Use it in exactly two kinds of place: the H5 endpoint guards (3 sites) and the
-// /permissions/me menu whitelist (1 site). A mixed-role caller (S in A + F in B)
-// gets false — he is supposed to use the PC side, and his menu must not be
-// trimmed to the three field entries.
+// Use it in exactly two kinds of place, and nowhere else:
+//
+//	A 类 身份守卫 (4)
+//	  h5_uc.go            BindH5Device
+//	  report_uc.go        ReportFaultFromField
+//	  report_uc.go        PreviewFieldReport
+//	  permissions_uc.go   PermissionsMe（菜单白名单）
+//	C 类 写面守卫 (2)
+//	  spare_stock_uc.go   checkIssueActor（第一条条件）
+//	  technician_uc.go    CreateTechnician（早期那条，保持纯 F 的 403 优先级）
+//
+// 共 6 处，由 TestIsFieldScopeHasExactlySixProductionSites 逐**函数名**点名钉死
+// （T51-08）。为什么按函数名而不是行号：行号每次重构都会漂，漂了之后门禁只剩
+// "数字对得上"，而那正是能被蒙过去的形式。
+//
+// **禁止用于行级谓词**：行级要看"哪些中心的哪些行"，那是 fieldDoms() /
+// RoleIn(dom) 的活。混合角色（S in A + F in B）在这里得到 false —— 他是 PC
+// 用户，菜单不该被裁成 3 项。
 func (s Scope) IsFieldScope() bool {
 	_, all := s.fieldDoms()
 	return all
+}
+
+// fieldRestricted reports whether the caller is F in AT LEAST ONE centre.
+//
+// It exists for exactly one situation: **the object has no centre column**, so
+// "my role in the object's centre" cannot be asked (today: inspection runs and
+// plans — `mechops_inspection_runs` carries only executor_id, the plan hides the
+// section inside scope_json; P1 adds the dom column).
+//
+// When the centre is unknown, the safe reading is the strict one: as soon as the
+// caller is F anywhere, he may only touch his own rows. The lenient reading
+// ("no centre → no F restriction") would let an F in centre B merge an
+// inspection run performed by anybody in centre A, and merging rewrites verdicts.
+//
+// This is NOT a second judgement: it is fieldDoms() with the "all" answer
+// widened to "any". Use it only where there is no centre to ask about — every
+// place that HAS a centre must use RoleIn(dom).
+func (s Scope) fieldRestricted() bool {
+	doms, all := s.fieldDoms()
+	return all || len(doms) > 0
 }
 
 // FieldUserID is the canonical identity string written to / compared against

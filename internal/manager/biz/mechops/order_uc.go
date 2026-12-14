@@ -52,13 +52,23 @@ type OrderDetail struct {
 	Review *ReviewView `json:"review,omitempty"`
 }
 
-// GetOrder loads one order with a domain check.
+// GetOrder loads one order with a domain check and — for F — a row-level check.
+//
+// T51-09：两道守卫的顺序即语义。中心级先判（跨中心是 403 out_of_center），
+// 行级再判（同中心但不是我的单是 403 out_of_assignee）。反过来的话，跨中心的
+// 单会先被判成 out_of_assignee，审计里就数不出"跨中心派单"这一类缺陷。
+//
+// 事件流（`Events`）搭这一条返回：工单详情与事件流是同一个响应、同一份授权，
+// 分两条路径判会让"能看单不能看事件"变成一种没人能解释的状态。
 func (s *Service) GetOrder(ctx context.Context, sc Scope, id uint64) (*OrderDetail, error) {
 	o, err := s.dep.Orders.GetOrder(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, withTarget(err, TargetWorkOrder, uitoa(o.ID))
+	}
+	if err := requireOrderAccess(sc, o, ActionOrderDetailRead); err != nil {
 		return nil, err
 	}
 	events, err := s.dep.Orders.ListOrderEvents(ctx, id)
@@ -114,7 +124,10 @@ func (s *Service) touchOnDuty(ctx context.Context, userID uint64, at time.Time) 
 func (s *Service) GetOrderCost(ctx context.Context, sc Scope, id uint64) (*CostView, error) {
 	detail, err := s.GetOrder(ctx, sc, id)
 	if err != nil {
-		return nil, err
+		// T51-09：成本读与详情读共用一条行级判据，但审计里的业务动作要分开 ——
+		// 否则"谁在翻别人的成本"与"谁在翻别人的单"在 payload.action 上是同一件事，
+		// 而成本是钱，这两件事的处置完全不同。
+		return nil, withBusiness(err, ActionOrderCostRead)
 	}
 	return detail.Cost, nil
 }
@@ -456,6 +469,12 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 		return nil, err
 	}
 	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, withTarget(err, TargetWorkOrder, uitoa(o.ID))
+	}
+	// T51-09：复盘是**读整张单之后才能写**的一步，所以它和详情同一条行级判据
+	// （同一个 requireOrderAccess，不同的业务动作）。少了它，F 能给别人的单
+	// 写复盘意见 —— 而复盘直接进 MTTR / 根因统计。
+	if err := requireOrderAccess(sc, o, ActionOrderReviewWrite); err != nil {
 		return nil, err
 	}
 	switch o.Status {

@@ -279,13 +279,40 @@ type fakeResourceRepo struct {
 	retired   map[uint64]bool
 	changes   []*mechops.AssetChange
 	nextID    uint64
+	// orderResources 是「设备 id → 名下工单的负责人」，用来替真实 SQL 里
+	// `id IN (SELECT primary_resource_id FROM mechops_work_orders WHERE assignee_id=?)`
+	// 那一半（fake 没有工单表）。留空 = 没有任何"我名下工单的设备"，于是
+	// 可见性只剩 last_scanned_by 那一半 —— 正是 T51-10 用例要分别验证的两半。
+	orderResources map[uint64]string
 }
 
 func newFakeResourceRepo() *fakeResourceRepo {
 	return &fakeResourceRepo{
 		byID: map[uint64]*mechops.Resource{}, lifecycle: map[uint64]string{},
 		retired: map[uint64]bool{}, nextID: 1,
+		orderResources: map[uint64]string{},
 	}
+}
+
+// FieldVisibleResourceID 实现 T51-10 的单行可见性判定，语义与
+// biz.FieldVisibleResourceIDsClause 逐条对应：
+//
+//	设备可见 = 我名下工单的设备 ∪ 我扫过的设备
+//
+// **故意不是空实现**：空实现（恒 true）会让"未扫过且不在名下 → 403"这条用例
+// 假绿，而它正是本任务唯一的验收点。
+func (f *fakeResourceRepo) FieldVisibleResourceID(_ context.Context, resourceID uint64, userID string) (bool, error) {
+	r, ok := f.byID[resourceID]
+	if !ok {
+		return false, nil
+	}
+	if userID == "" {
+		return false, nil
+	}
+	if normalizeScannedBy(r.LastScannedBy) == normalizeScannedBy(userID) {
+		return true, nil
+	}
+	return f.orderResources[resourceID] == userID, nil
 }
 
 func (f *fakeResourceRepo) add(r *mechops.Resource, lifecycle string) *mechops.Resource {

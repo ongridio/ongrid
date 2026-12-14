@@ -1467,6 +1467,11 @@ func (s *Service) IssueParts(ctx context.Context, sc Scope, orderID uint64, in *
 //
 // 顺序有意义：① 先短路，纯 F 的行为与今天逐字节相同（包括 order == nil 的
 // 早退）；② 只对"不是纯 F 但有 F 中心"的会话生效。
+//
+// T51-11：错误体换成 *DenyError（Code=out_of_assignee，带对象）。响应字节
+// **一个都没变**（DenyError.Error() 就是原来那句 "forbidden: mechops.forbidden"），
+// 变的只是审计行里多了 deny_code / center / target 三样东西 —— 从此"谁想在哪张
+// 别人的单上领件"在 audit_logs 里可以按 out_of_assignee 数出来。
 func checkIssueActor(sc Scope, order *mechops.WorkOrder) error {
 	if order == nil {
 		return nil
@@ -1474,10 +1479,10 @@ func checkIssueActor(sc Scope, order *mechops.WorkOrder) error {
 	if !sc.IsFieldScope() && sc.RoleIn(order.Dom) != RoleField {
 		return nil
 	}
-	if order.AssigneeID == nil || *order.AssigneeID != sc.UserID {
-		return fmt.Errorf("%w: mechops.forbidden", errs.ErrForbidden)
+	if sc.UserID != 0 && order.AssigneeID != nil && *order.AssigneeID == sc.UserID {
+		return nil
 	}
-	return nil
+	return newDeny(DenyOutOfAssignee, ActionStockIssueWrite, order.Dom, TargetWorkOrder, uitoa(order.ID))
 }
 
 // normalizeIssueInput 把两套字段归一成行列表（同时出现 → 400）。
