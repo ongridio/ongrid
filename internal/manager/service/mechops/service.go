@@ -75,7 +75,31 @@ func (s *Service) Scope(ctx context.Context) (biz.Scope, error) {
 			if centre == "" || role == "" {
 				continue
 			}
-			sc.MechopsRoles["dom:"+centre] = role
+			// The key spelling MUST equal the Domains spelling, because three
+			// downstream judgements depend on it:
+			//   fieldDoms()    — intersects MechopsRoles with Domains
+			//   RoleIn(dom)    — looks a centre up directly
+			//   IsFieldScope() — derives from all(fieldDoms())
+			// A mismatch there does not fail loud: it silently turns F's row-level
+			// isolation into "sees the whole centre" and makes every write gate
+			// inert. So the prefix step below is IDEMPOTENT on purpose.
+			//
+			// Why two spellings have to be accepted: the port contract
+			// (biz/mechops/ports.go, IAMDomainPort.MechopsRolesOf) already states
+			// that keys come back in the "dom:<orgID>" form — the production
+			// adapter (cmd/ongrid/bootstrap_mechops.go) does exactly that. But
+			// Scopes are also assembled by hand (tests, fixtures, any future
+			// in-process caller), and those naturally key by the bare centre id.
+			// Accepting both is what lets the same downstream code serve both
+			// without a second normalisation step somewhere else.
+			//
+			// Do NOT collapse this to "dom:"+centre: that is exactly the bug that
+			// produced "dom:dom:7", which intersected with nothing.
+			key := centre
+			if !strings.HasPrefix(key, "dom:") {
+				key = "dom:" + key
+			}
+			sc.MechopsRoles[key] = role
 		}
 	}
 	// A role-bound operator with no dom binding falls back to their legacy
