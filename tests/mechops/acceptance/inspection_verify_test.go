@@ -847,22 +847,59 @@ func TestVerifyInspectionStateIsServerDerived(t *testing.T) {
 	}
 }
 
-// TestVerifyInspectionSchedulerSourceRejected 是第 7 条后半：客户端不许声明
-// `source=scheduler`，否则可以伪造"系统巡检过"、污染完成率。
-func TestVerifyInspectionSchedulerSourceRejected(t *testing.T) {
+// TestVerifyInspectionSourceIsRewrittenByRouteGroup 是第 7 条后半，**按 T-43
+// 收口后的契约**断言。
+//
+// ⚠️ 这条用例的旧版本叫 TestVerifyInspectionSchedulerSourceRejected，期望 400。
+// 那个期望**过期了**，而且过期是**有意的**：T-43 按 S2 日志的 R4 收口方案把
+// `source` 的决定权从客户端移到**路由组**——
+//
+//	handler_inspection.go（PC 组）  in.Source = InspectionSourceManual
+//	h5CreateInspectionRun（H5 组）  in.Source = InspectionSourceH5Offline
+//
+// 依据：`source` 是报表区分"计划巡检 vs 现场自主"的唯一依据，而两者的 finish
+// 语义不同（h5_offline 允许"只交一部分、保持 running"，manual 缺必填项就是
+// failed）。允许客户端自己声明，一个 PC 调用方就能自称 h5_offline，把一张没交完
+// 的单变成"进行中"。收口放在路由组而不是用例内部，是因为"这个入口属于哪种会话
+// 形态"是**入口**的属性。
+//
+// 所以现在的契约不是"拒绝 scheduler"，而是"**改写**成 manual 并照常建单"：
+// 客户端传什么都不看，落库的 source 一定是 manual。两个方向都有用例钉住 ——
+// 本条（PC 传 scheduler → 落库 manual）与
+// `TestH5CreateRunForcesOfflineSource`（H5 传 manual → 落库 h5_offline）。
+//
+// 为什么"改写"比"拒绝"更对：现场断网补传时请求头里的 source 可能来自旧版 App，
+// 拒绝会把整趟活变成一次莫名其妙的失败；而 source 由服务端定，伪造的风险为零。
+func TestVerifyInspectionSourceIsRewrittenByRouteGroup(t *testing.T) {
 	s := newInspStack(t)
 	view := s.createPlan("PLAN-SRC", "0 9 * * *", verifyScope(), nil)
 
-	_, resp := s.createRun(map[string]any{
+	run, resp := s.createRun(map[string]any{
 		"plan_id": view.ID,
 		"source":  "scheduler",
 		"results": []map[string]any{{"code": "cam_online", "state": "ok"}},
 	}, sectionAdmin)
-	if resp.Status != http.StatusBadRequest {
-		t.Fatalf("status = %d，want 400（body=%s）", resp.Status, resp.Body)
+	if resp.Status != http.StatusOK {
+		t.Fatalf("status = %d，want 200（body=%s）—— R4 收口后 PC 组是**改写** source，不是拒绝请求",
+			resp.Status, resp.Body)
 	}
-	if n := s.runCount(view.ID); n != 0 {
-		t.Fatalf("伪造 scheduler 的请求建了 %d 条 run，want 0", n)
+	if run.Source != mechops.InspectionSourceManual {
+		t.Fatalf("source = %q，want %q —— PC 路由组强制 manual，客户端传 scheduler 也不许落库",
+			run.Source, mechops.InspectionSourceManual)
+	}
+	// 落库的也必须 1 条且是 manual：断言"改写"而不是"只是响应里改了"。
+	if n := s.runCount(view.ID); n != 1 {
+		t.Fatalf("库里 run 数 = %d，want 1（PC 建单照常落库，只是 source 被改写）", n)
+	}
+	var stored []mechops.InspectionRun
+	if err := s.DB.Where("plan_id = ?", view.ID).Find(&stored).Error; err != nil {
+		t.Fatalf("read runs: %v", err)
+	}
+	for _, r := range stored {
+		if r.Source != mechops.InspectionSourceManual {
+			t.Fatalf("落库的 source = %q（run %s），want %q —— handler 的改写没落地",
+				r.Source, r.RunCode, mechops.InspectionSourceManual)
+		}
 	}
 }
 

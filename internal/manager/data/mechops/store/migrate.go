@@ -179,6 +179,18 @@ func allModels() []any {
 // 现状：36（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36），三个切片已全部合入。
 const mechopsTableCount = 36
 
+// TableCount exposes mechopsTableCount to callers outside this package.
+//
+// 为什么需要导出：本域的用例分布在两个包里 —— 本包内的 schema 用例（能直接用
+// 常量）与 `tests/mechops/acceptance` 的黑盒用例（只能看到导出符号）。少了这个
+// 函数，黑盒那边唯一的选择就是把数字抄进断言，而"抄数字"正是 mechopsTableCount
+// 当初要消灭的复发点：T-36 之前有 11 处硬编码的表数散在 6 个文件里，每加一张表
+// 都要改 11 遍，漏改的那一处会在**下一次**加表时变红并报出一个与当次改动无关
+// 的错。T-51 复核时发现黑盒侧还漏着一处（期望 30、实际 36）。
+//
+// 只读、无副作用：它的用途就是让两个包从同一个源头取数。
+func TableCount() int { return mechopsTableCount }
+
 // Migrate creates / patches the 36 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //

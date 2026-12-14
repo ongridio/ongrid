@@ -1103,18 +1103,25 @@ func TestVerifyT32EventClosedSetAndTableCount(t *testing.T) {
 		}
 	}
 
-	// 表数：T-32 之后是 28，T-34 加了巡检两张表 → 30（mechops_ 前缀的表）。
+	// 表数：**引用 store 的 mechopsTableCount**（经导出的 TableCount），不写字面量。
+	//
+	// 这条断言原本写死 30（"T-32 的 28 + T-34 的两张"），S2 把表数从 22 拉到 36
+	// 之后它就一直红 —— 而且红得没有信息量：它表达的不是"表少了"，只是"这个
+	// 数字没被收进常量"。T-36 收口时改了 11 处，这一处漏在 tests/ 下的黑盒用例里
+	// （不在 internal/ 的 grep 范围内）。修法只能是引用同一个源头，不能把 30
+	// 改成 36 —— 改数字只是把下一次加表的同一个坑往后推。
 	var tableCount int64
 	if err := h.DB.Raw(`SELECT COUNT(*) FROM sqlite_master
 		WHERE type = 'table' AND name LIKE 'mechops\_%' ESCAPE '\'`).Scan(&tableCount).Error; err != nil {
 		t.Fatalf("count mechops_ tables: %v", err)
 	}
-	if tableCount != 30 {
+	wantTables := mechopsdata.TableCount()
+	if int(tableCount) != wantTables {
 		var names []string
 		_ = h.DB.Raw(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'mechops\_%' ESCAPE '\' ORDER BY name`).
 			Scan(&names).Error
-		t.Errorf("mechops_ 表数 = %d, want 30（T-32 的 28 张 + T-34 的巡检两张表）；现有：%v",
-			tableCount, names)
+		t.Errorf("mechops_ 表数 = %d, want %d（store.mechopsTableCount，即 allModels() 的长度）；现有：%v",
+			tableCount, wantTables, names)
 	}
 	var hasTech int64
 	if err := h.DB.Raw(`SELECT COUNT(*) FROM sqlite_master
