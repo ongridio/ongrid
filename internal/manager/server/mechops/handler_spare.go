@@ -103,6 +103,15 @@ func (h *Handler) spareForecasts(w http.ResponseWriter, r *http.Request) {
 // 审计的 `status` 由 middleware 按响应码落（4xx → failure），这里只需把
 // **失败明细**放进 payload。
 func (h *Handler) recordPartIssue(w http.ResponseWriter, r *http.Request) {
+	h.recordPartIssueAt(w, r, "pc")
+}
+
+// recordPartIssueAt 是领件的实现，`channel` 只进审计（pc / h5）。
+//
+// 为什么要区分渠道：T-39 给 H5 挂了同一条用例的第二条路由（cookie 鉴权），
+// 而"这次领件是从现场手机发的还是从控制台发的"在事后复盘里是两个不同的问题
+// （现场是否有绕过 PC 的路径、那条路径有没有人审）。用例**一份**，审计字段多一个。
+func (h *Handler) recordPartIssueAt(w http.ResponseWriter, r *http.Request, channel string) {
 	sc, err := h.svc.Scope(r.Context())
 	if err != nil {
 		writeErr(w, r, err)
@@ -147,6 +156,7 @@ func (h *Handler) recordPartIssue(w http.ResponseWriter, r *http.Request) {
 			"lines":    lines,
 			"note":     in.Note,
 			"events":   len(out.Events),
+			"channel":  channel,
 		})
 	writeJSON(w, http.StatusOK, out)
 }

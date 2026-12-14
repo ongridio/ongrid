@@ -2849,6 +2849,17 @@ type InspectionRepo interface {
 	ListPlans(ctx context.Context, q InspectionPlanQuery) ([]*mechops.InspectionPlan, error)
 	// ListEnabledPlans 是调度 pass 的入口：enabled=1 且未软删。
 	ListEnabledPlans(ctx context.Context) ([]*mechops.InspectionPlan, error)
+	// MaxPlanUpdatedAt 是**全部计划**（含停用、含软删）的 max(updated_at)，空表返回零值。
+	//
+	// 为什么取全集而不是"下发的那批"（T-39 P2-1）：H5 的计划缓存在本地留 7 天，
+	// 它靠这个集合级信号决定要不要整批重拉。取子集时，"把**最新的**那份计划
+	// 停用"不会改变信号 → 现场继续按一张已停用的计划执行，直到 7 天后 TTL 到期。
+	// 版本号取全集、下发取启用子集，这个**不对称是有意的**：代价只是多一次
+	// 整批重拉，收益是"停用立刻生效"。
+	//
+	// ⚠️ 它发现不了"计划被软删"：软删不一定推 updated_at，那条靠**集合差**
+	// （设计 §16.3）。别把这里的信号当成删除通知。
+	MaxPlanUpdatedAt(ctx context.Context) (time.Time, error)
 	// AdvancePlanSchedule 把 last_scheduled_at 推到 at（**只增不减**）。
 	AdvancePlanSchedule(ctx context.Context, planID uint64, at time.Time) error
 
@@ -2874,6 +2885,33 @@ type InspectionRepo interface {
 	// 第二返回值是**被更新的行数**：只返回 error 的话"扫到了但一行都没动"与
 	// "根本没扫到"无法区分。
 	ReapStaleRunningRuns(ctx context.Context, cutoff time.Time, reason string) (int64, error)
+	// MergeRunResults 把合并后的结果**条件写回** run（T-39 的 CAS）。
+	//
+	// 第二返回值是受影响行数：0 表示"读到之后有人先写了"（或行已不存在），
+	// 调用方据此重读-重合并-重写一次。
+	//
+	// 为什么是一条带 `AND results_json = ?` 的 UPDATE 而不是"事务里读-改-写"：
+	//   - 本项目必须跨方言，而 SQLite 没有 `SELECT ... FOR UPDATE`（写了是语法错）；
+	//   - 行锁在 commit 前**不阻止**对方读到旧值，CAS 才真正把"读到的是哪一版"
+	//     写进了条件里 —— 它比行锁严格，而且两个方言上是同一条 SQL。
+	MergeRunResults(ctx context.Context, w MergeRunResultsWrite) (int64, error)
+}
+
+// MergeRunResultsWrite 是"把合并后的结果写回 run"的入参（T-39）。
+//
+// ExpectResultsJSON 是 CAS 的比较值，用**读到的原文**而不是解析后的结构：
+// 结构比较会漏掉"别人写入了同一批 code 但 detail 不同"这种变化，而 detail 是
+// 报告正文的唯一来源。用原文比较还顺带保证"没变就不写"。
+type MergeRunResultsWrite struct {
+	RunID             uint64
+	ExpectResultsJSON string
+	ResultsJSON       string
+	State             string
+	ReportMd          string
+	// FinishedAt 为 nil = 这次合并之后 run 仍在进行（分批提交的中间批）。
+	// 指针而不是零值：`finished_at IS NULL` 是"还没结束"的**事实**，用零时间
+	// 表达会让"1970 年结束的一次巡检"与"还没结束"看起来一样。
+	FinishedAt *time.Time
 }
 
 // InspectionActionPort 是巡检项里"向设备下发一次写操作"的消费方端口。

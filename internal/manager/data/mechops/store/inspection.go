@@ -147,6 +147,29 @@ func (r *Repo) ListPlans(ctx context.Context, q biz.InspectionPlanQuery) ([]*mec
 	return out, nil
 }
 
+// MaxPlanUpdatedAt 是**全部计划**（含停用、含软删）的 max(updated_at)。
+//
+// `Unscoped()` 是关键：GORM 的软删作用域会加 `delete_marker = 0`，而 H5 的版本
+// 信号必须把"被停用/被软删的计划"也算进去，否则"把最新的那份停用"不会改变信号，
+// 现场会继续按它执行到本地 TTL 到期（T-39 P2-1）。
+//
+// 为什么是 `ORDER BY updated_at DESC LIMIT 1` 而不是 `MAX(updated_at)`：
+// `MAX()` 聚合后的列在 SQLite 上丢了声明类型，扫进 `time.Time` 要依赖驱动把它
+// 当文本解析；取一行的做法两个方言都是原生 datetime 列，不需要任何类型假设。
+// 计划是十级，多读一行的代价可以忽略。
+func (r *Repo) MaxPlanUpdatedAt(ctx context.Context) (time.Time, error) {
+	var rows []time.Time
+	if err := r.ctx(ctx).Model(&mechops.InspectionPlan{}).Unscoped().
+		Order("updated_at desc").Limit(1).
+		Pluck("updated_at", &rows).Error; err != nil {
+		return time.Time{}, err
+	}
+	if len(rows) == 0 {
+		return time.Time{}, nil
+	}
+	return rows[0], nil
+}
+
 // ListEnabledPlans 是调度 pass 的入口（enabled=1 且未软删），走 idx_insp_plan_enabled。
 func (r *Repo) ListEnabledPlans(ctx context.Context) ([]*mechops.InspectionPlan, error) {
 	var out []*mechops.InspectionPlan
@@ -284,6 +307,46 @@ func (r *Repo) ListRuns(ctx context.Context, q biz.InspectionRunQuery) ([]*mecho
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+// MergeRunResults 把合并后的结果条件写回 run（T-39 的 CAS）。
+//
+// 一条语句就是全部的并发保证：
+//
+//	UPDATE mechops_inspection_runs
+//	SET results_json=?, state=?, report_md=?, finished_at=?, updated_at=?
+//	WHERE id=? AND results_json=?
+//
+// `AND results_json = ?` 里是调用方**读到的那一版原文**。两个人同时合并时，
+// 第二个人的 WHERE 匹配不到（第一人已经把原文换掉了）→ RowsAffected=0 →
+// 上层重读-重合并-重写一次。这就是"合并不丢别人的结论"的全部机制。
+//
+// 为什么不用事务包住"读-改-写"：读了再写仍然存在窗口，要关掉窗口只能靠条件写
+// （CAS）或行锁；而 SQLite 没有 `SELECT ... FOR UPDATE`，行锁在 MySQL 上也只有
+// 在事务里才成立 —— 两边写法会分叉。CAS 是唯一在两方言上同形的方案。
+//
+// ⚠️ `RowsAffected==0` 的**双重含义**在这里被有意收窄：本轮上游只在"确实要改
+// results_json"时才会调用（全部 code 都被人做过时 biz 直接返回、不写库），
+// 所以 0 只能是"条件不成立"，不会是"值没变"（MySQL 不开 CLIENT_FOUND_ROWS 时
+// 改同值也返回 0）。这条前提写在这里，因为它是这个判断成立的全部依据。
+func (r *Repo) MergeRunResults(ctx context.Context, w biz.MergeRunResultsWrite) (int64, error) {
+	if w.RunID == 0 {
+		return 0, fmt.Errorf("%w: inspection run id is required", errs.ErrInvalid)
+	}
+	now := time.Now()
+	res := r.ctx(ctx).Model(&mechops.InspectionRun{}).
+		Where("id = ? AND results_json = ?", w.RunID, w.ExpectResultsJSON).
+		Updates(map[string]any{
+			"results_json": w.ResultsJSON,
+			"state":        w.State,
+			"report_md":    w.ReportMd,
+			"finished_at":  w.FinishedAt,
+			"updated_at":   now,
+		})
+	if res.Error != nil {
+		return 0, res.Error
+	}
+	return res.RowsAffected, nil
 }
 
 // ReapStaleRunningRuns 把 `started_at < cutoff AND state='running'` 的 run 推到

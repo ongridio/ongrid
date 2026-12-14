@@ -427,6 +427,25 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	// 单独一条 GET 而不是塞进设备卡响应：设备卡会被离线缓存 7 天，
 	// 而"在途单"必须是最新的 —— 缓存里带着一条已关闭的单会误导现场。
 	h.r(r, "GET", "/h5/reports/preview", "mechops:h5:use", h.h5ReportPreview)
+
+	// ---- T-39：H5 巡检与领件（6 条，0 个新权限键）----
+	//
+	// 三条规矩：
+	//
+	//  ① **每条都是"同一个 biz 用例的第二条路由"**。PC 端点仍留在 Register 里，
+	//     两条路由共用一个用例 —— 复用发生在用例层，不在路由层（H5 组要
+	//     AllowCookie，PC 组不能开）。
+	//  ② **权限键与 PC 完全同键**：领件在两边都是 `orders:write`，否则
+	//     `/permissions/me` 会给同一个账号两个答案，而现场看到的按钮与
+	//     PC 看到的按钮就会不一致。
+	//  ③ **`/h5/inspection/runs/{id}/results` 必须是 5 段**（runs/{id}/results），
+	//     与 `/h5/inspection/runs`（3 段）段数不同，chi 按整段匹配，不会被吃掉。
+	h.r(r, "GET", "/h5/inspection/tasks", "mechops:h5:use", h.h5InspectionTasks)
+	h.r(r, "POST", "/h5/inspection/runs", "mechops:inspection:write", h.h5CreateInspectionRun)
+	h.r(r, "POST", "/h5/inspection/runs/{id}/results", "mechops:inspection:write", h.h5MergeInspectionRunResults)
+	h.r(r, "GET", "/h5/orders", "mechops:orders:list", h.h5Orders)
+	h.r(r, "POST", "/h5/orders/{id}/part-issues", "mechops:orders:write", h.h5PartIssue)
+	h.r(r, "GET", "/h5/stock-levels", "mechops:resources:list", h.h5StockLevels)
 }
 
 func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFunc) {
@@ -679,6 +698,11 @@ func mapError(err error) (int, string) {
 		// T-32 登记一个不存在的账号（目录可用时才判）。400 而不是 404：
 		// 被引用的账号不存在，但**请求内容**写错了。
 		return http.StatusBadRequest, "mechops.unknown_user"
+	case errors.Is(err, biz.ErrInspectionConcurrentSubmit):
+		// T-39 合并两次 CAS 落空。**必须排在 errs.ErrConflict 之前**（它同时
+		// Is(errs.ErrConflict)）：前端要靠这个码区分"等一下重试"与"这条 run
+		// 已经交不进去了、改为新建一条"。
+		return http.StatusConflict, "mechops.inspection_concurrent_submit"
 	case errors.Is(err, errs.ErrConflict):
 		return http.StatusConflict, "mechops.conflict"
 	case errors.Is(err, biz.ErrInvalidCron):
