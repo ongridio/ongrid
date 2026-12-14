@@ -544,7 +544,79 @@ func TestQAPublishedContentEditClearsReviewEvidence(t *testing.T) {
 	}
 }
 
-// TestQPublishMetadataIChangeKeepsPublished 验 published 只改元数据（tags）仍留在
+// TestQARestoreClearsReviewEvidence 是 Round 2 补的一条（Engineer 在 6d8e90f8 里
+// 顺手把它从我记的"观察项"提升成修复）。
+//
+// **"回到 draft"有两条路（改正文 / 恢复归档），两边必须一样干净。** 逐列断言
+// 五列：reviewed_by / reviewed_by_name / reviewed_at / published_at / self_reviewed。
+func TestQARestoreClearsReviewEvidence(t *testing.T) {
+	db := knowledgeTestDB(t)
+	repo := New(db)
+	ctx := context.Background()
+
+	entry, err := repo.CreateEntryTx(ctx, knowledgeCreateInput("栏杆机不落杆"))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := repo.PublishEntryTx(ctx, entry.EntryCode, biz.KnowledgePublish{
+		ReviewedBy: 77, ReviewedByName: "王管理员", SelfReviewed: true,
+	}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if _, err := repo.ArchiveEntryTx(ctx, entry.EntryCode, biz.KnowledgeArchive{
+		ArchivedBy: 77, ArchiveReason: "该型号栏杆机已全部退网",
+	}); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	// 归档态仍保留审核证据（那是对的：它记录的是"这一版曾经审过"）。
+	archived, err := repo.GetEntryByCode(ctx, entry.EntryCode)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if archived.ReviewedBy == nil || archived.PublishedAt == nil {
+		t.Fatalf("归档之后审核证据就丢了（归档不该清它）：reviewed_by=%v published_at=%v",
+			archived.ReviewedBy, archived.PublishedAt)
+	}
+
+	if _, err := repo.RestoreEntryTx(ctx, entry.EntryCode); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	restored, err := repo.GetEntryByCode(ctx, entry.EntryCode)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if restored.Status != mechops.KnowledgeStatusDraft {
+		t.Fatalf("status = %q, want draft", restored.Status)
+	}
+	if restored.ReviewedBy != nil {
+		t.Fatalf("reviewed_by 没清（%d）", *restored.ReviewedBy)
+	}
+	if restored.ReviewedByName != "" {
+		t.Fatalf("reviewed_by_name 没清（%q）", restored.ReviewedByName)
+	}
+	if restored.ReviewedAt != nil {
+		t.Fatalf("reviewed_at 没清（%v）", restored.ReviewedAt)
+	}
+	if restored.PublishedAt != nil {
+		t.Fatalf("published_at 没清（%v）", restored.PublishedAt)
+	}
+	if restored.SelfReviewed {
+		t.Fatal("self_reviewed 没清 —— draft 行上挂着「自审过」")
+	}
+	// 归档证据本身也已经清掉（原有行为，顺便确认没被这次改动碰坏）。
+	if restored.ArchivedAt != nil || restored.ArchivedBy != nil || restored.ArchiveReason != "" {
+		t.Fatalf("归档证据没清：archived_at=%v archived_by=%v reason=%q",
+			restored.ArchivedAt, restored.ArchivedBy, restored.ArchiveReason)
+	}
+	// 恢复出来的是 draft ⇒ 不能被当成已发布条目返回（检索的二次回查按它过滤）。
+	if got, err := repo.GetPublishedByCodes(ctx, []string{entry.EntryCode}); err != nil {
+		t.Fatalf("GetPublishedByCodes: %v", err)
+	} else if len(got) != 0 {
+		t.Fatal("restore 之后的 draft 仍被当成已发布条目返回")
+	}
+}
+
+// TestQAPublishedMetadataChangeKeepsPublished 验 published 只改元数据（tags）仍留在
 // published，且审核证据不被动。
 func TestQAPublishedMetadataChangeKeepsPublished(t *testing.T) {
 	db := knowledgeTestDB(t)

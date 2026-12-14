@@ -794,6 +794,81 @@ func TestQAPublishedEditResetsToDraftOverHTTP(t *testing.T) {
 	}
 }
 
+// TestQACandidateSelfReviewIsJudgedBySubmittedByOverHTTP 是 Round 2 的边界验证（③）。
+//
+// 边界上的问题是"created_by 是谁"：`review_json.submitted_by` 覆盖之后才定。
+// 两个方向都必须在 HTTP 上成立，只验一个方向会漏掉"把判据放在 created_by 还是
+// 调用者身上"这个错。
+//
+//	方向一 submitted_by=11（别人）, 审核人=7001 ⇒ self_reviewed=false，空 note 放行
+//	方向二 submitted_by=7001（自己）, 审核人=7001 ⇒ 空 note 400；带 note ⇒ self_reviewed=true
+func TestQACandidateSelfReviewIsJudgedBySubmittedByOverHTTP(t *testing.T) {
+	stack := qaNewKnowStack(t, biz.RoleAdmin, true, nil)
+	reviewed := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+
+	seedOrder := func(id uint64, no string, submittedBy int) {
+		order := &mechops.WorkOrder{
+			ID: id, OrderNo: no, Dom: "dom:G3", Title: "栏杆机不落杆",
+			Status: mechops.OrderResolved, LevelCode: mechops.LevelP2,
+			ReviewedAt: &reviewed,
+			ReviewJSON: fmt.Sprintf(`{"knowledge_candidates":[{"title":"栏杆机不落杆处置","body":"车过不过杆","tags":["栏杆机"],"submitted_by":%d}]}`, submittedBy),
+			ResourceIDsJSON: "[]", ImpactScopeJSON: "{}", AttachmentsJSON: "[]", PropsJSON: "{}",
+		}
+		if err := stack.db.Create(order).Error; err != nil {
+			t.Fatalf("seed order %d: %v", id, err)
+		}
+	}
+
+	// 方向一：别人提的稿，A 采纳 + 空 note。
+	seedOrder(9101, "WO-202612-9101", 11)
+	rec := stack.do(t, "POST", "/v1/mechops/knowledge/entries",
+		`{"cause":"限位开关失效","actions":["断电复位"],`+
+			`"source":{"order_id":9101,"candidate_index":0},`+
+			`"review":{"decision":"approve","note":""}}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("别人提、A 批 + 空 note = %d，want 201（这一条不该要求 note）—— %s",
+			rec.Code, rec.Body.String())
+	}
+	var other qaKnowCreated
+	if err := json.Unmarshal(rec.Body.Bytes(), &other); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if other.SelfReviewed {
+		t.Fatalf("submitted_by=11、审核人=7001，却落 self_reviewed=true（别人提的稿被记成自审）")
+	}
+	if other.Status != mechops.KnowledgeStatusPublished {
+		t.Fatalf("status = %q, want published", other.Status)
+	}
+
+	// 方向二：自己提的稿，A 采纳 + 空 note ⇒ 400。
+	seedOrder(9102, "WO-202612-9102", 7001)
+	rec2 := stack.do(t, "POST", "/v1/mechops/knowledge/entries",
+		`{"cause":"限位开关失效","actions":["断电复位"],`+
+			`"source":{"order_id":9102,"candidate_index":0},`+
+			`"review":{"decision":"approve","note":""}}`)
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("自己提、自己批 + 空 note = %d，want 400（自审留痕被绕过）—— %s",
+			rec2.Code, rec2.Body.String())
+	}
+
+	// 方向二 + 合法 note ⇒ 201 / published / self_reviewed=true。
+	seedOrder(9103, "WO-202612-9103", 7001)
+	rec3 := stack.do(t, "POST", "/v1/mechops/knowledge/entries",
+		`{"cause":"限位开关失效","actions":["断电复位"],`+
+			`"source":{"order_id":9103,"candidate_index":0},`+
+			`"review":{"decision":"approve","note":"自己提的稿，现场复核后同意发布"}}`)
+	if rec3.Code != http.StatusCreated {
+		t.Fatalf("自己提、自己批 + 合法 note = %d，want 201 —— %s", rec3.Code, rec3.Body.String())
+	}
+	var own qaKnowCreated
+	if err := json.Unmarshal(rec3.Body.Bytes(), &own); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !own.SelfReviewed {
+		t.Fatal("自己提、自己批，self_reviewed=false —— 留痕标记错了方向")
+	}
+}
+
 // TestQACreateFromCandidateOverHTTP 验偏差 ④：带与不带 source.candidate_index 两条路。
 func TestQACreateFromCandidateOverHTTP(t *testing.T) {
 	stack := qaNewKnowStack(t, biz.RoleAdmin, true, nil)

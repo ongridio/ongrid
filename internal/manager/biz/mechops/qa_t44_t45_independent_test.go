@@ -339,6 +339,14 @@ func (f *qaRepo) RestoreEntryTx(_ context.Context, code string) (*mechops.Knowle
 	e.ArchivedAt = nil
 	e.ArchivedBy = nil
 	e.ArchiveReason = ""
+	// 与 store.RestoreEntryTx（6d8e90f8 之后）同形：**回到 draft 的两条路必须
+	// 一样干净**。替身与真实现不一致会让"restore 清审核证据"这条断言在替身里
+	// 假红（或假绿）—— 真实现那半边由 store 包的用例独立钉住。
+	e.ReviewedBy = nil
+	e.ReviewedByName = ""
+	e.ReviewedAt = nil
+	e.PublishedAt = nil
+	e.SelfReviewed = false
 	e.IndexState = mechops.KnowledgeIndexPending
 	return e, nil
 }
@@ -1217,11 +1225,14 @@ func TestQAPublishNeedsReviewAction(t *testing.T) {
 	if restored.Status != mechops.KnowledgeStatusDraft {
 		t.Fatalf("restore 之后 status = %q, want draft（restore 绝不能直接回 published）", restored.Status)
 	}
-	// 注：restore 不清 reviewed_*/published_at（store 的 RestoreEntryTx 只动
-	// status / archived_* / index_state）。这不是验收项（验收只要求 published
-	// 改正文时清证据），且 draft 行不可被检索、再发布时 PublishEntryTx 会整体
-	// 覆写审核证据，所以不构成不变量破损 —— 但两条"回到 draft"的路径一边清
-	// 一边不清，是可以更一致的一处。QA 记录，不算本次缺陷。
+	// 审核证据也一并清空（我在 Round 1 把它记成观察项，Engineer 在 6d8e90f8 里
+	// 顺手补齐了）：**"回到 draft"有两条路（改正文 / 恢复归档），两边必须一样
+	// 干净** —— 否则一条 draft 行上挂着 reviewed_by，说的却是"被归档的那一版
+	// 审过了"，也就是归档理由里判"不能用"的那一版。
+	if restored.ReviewedBy != nil || restored.ReviewedAt != nil || restored.PublishedAt != nil || restored.SelfReviewed {
+		t.Fatalf("restore 之后审核证据没清：reviewed_by=%v reviewed_at=%v published_at=%v self_reviewed=%v",
+			restored.ReviewedBy, restored.ReviewedAt, restored.PublishedAt, restored.SelfReviewed)
+	}
 }
 
 // TestQASelfReviewLeavesATrace 是裁决 R-2 的落点。
@@ -1398,6 +1409,177 @@ func TestQASelfReviewNoteCannotBeBypassedOnTheCreateWithReviewPath(t *testing.T)
 	}
 	if pub.Status != mechops.KnowledgeStatusPublished || !pub.SelfReviewed {
 		t.Fatalf("带合法 note 的建单发布没生效：status=%s self_reviewed=%v", pub.Status, pub.SelfReviewed)
+	}
+}
+
+// TestQASelfReviewFlagIsRecomputedAfterCandidateAdoption 是 Round 2 新增的口子（③）。
+//
+// 候选采纳这条路上 `created_by` 会被 `review_json.submitted_by` **覆盖**，
+// 所以"是不是自审"必须在覆盖**之后**重算 —— 两个方向都要对，只有一个方向对
+// 就说明判据放错了位置：
+//
+//	方向一 别人提、A 批  → self_reviewed=false，且**不该**要求 note（空 note 放行）
+//	方向二 A 自己提、A 批 → self_reviewed=true，空 note 必须拒
+//
+// 只判"等于就置 true"会漏掉方向一（别人的稿子被标成自审）；在
+// prepareKnowledgeCreate 里判（created_by 还是调用者）会把方向一判反 ——
+// 要求一句本该不需要的意见，同时把"别人提"的条目记成自审。
+func TestQASelfReviewFlagIsRecomputedAfterCandidateAdoption(t *testing.T) {
+	ctx := context.Background()
+	reviewed := time.Now().Add(-time.Hour)
+
+	newStack := func(orders ...*mechops.WorkOrder) (*Service, *qaRepo) {
+		repo := newQARepo()
+		byID := map[uint64]*mechops.WorkOrder{}
+		for _, o := range orders {
+			byID[o.ID] = o
+		}
+		svc := New(Options{
+			KnowledgeRepo: repo, Orders: &qaOrders{orders: byID},
+			KnowledgeIndex: &qaIndex{}, Log: testLogger(),
+		})
+		return svc, repo
+	}
+
+	// 方向一：别人（11）提的候选，A（7）采纳并发布，note 为空。
+	other := &mechops.WorkOrder{
+		ID: 701, OrderNo: "WO-202612-0701", Dom: "dom:G3", Title: "栏杆机不落杆",
+		ReviewedAt: &reviewed,
+		ReviewJSON: `{"knowledge_candidates":[{"title":"栏杆机不落杆处置","body":"车过不过杆","submitted_by":11}]}`,
+	}
+	svc, _ := newStack(other)
+	idx := 0
+	pub, err := svc.CreateFromCandidate(ctx, qaScope(), 701, idx, &KnowledgeInput{
+		Cause: "限位开关失效", Actions: []string{"断电复位"},
+		Review: &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove, Note: ""},
+	})
+	if err != nil {
+		t.Fatalf("别人提、A 批的候选被要求 note 了：%v（方向一被误判成自审）", err)
+	}
+	if pub.SelfReviewed {
+		t.Fatalf("created_by(submitted_by=11) != 审核人(7)，却落 self_reviewed=true：%s", pub.EntryCode)
+	}
+	if pub.Status != mechops.KnowledgeStatusPublished {
+		t.Fatalf("别人提、A 批之后 status = %q, want published", pub.Status)
+	}
+	if pub.CreatedBy != 11 {
+		t.Fatalf("created_by = %d, want 11（投稿人取 submitted_by，不是当前调用者）", pub.CreatedBy)
+	}
+
+	// 方向二：A（7）自己提的候选，A 自己采纳并发布。
+	own := &mechops.WorkOrder{
+		ID: 702, OrderNo: "WO-202612-0702", Dom: "dom:G3", Title: "费显不亮",
+		ReviewedAt: &reviewed,
+		ReviewJSON: `{"knowledge_candidates":[{"title":"费显不亮处置","body":"屏幕全黑","submitted_by":7}]}`,
+	}
+	svc2, _ := newStack(own)
+	if _, err := svc2.CreateFromCandidate(ctx, qaScope(), 702, 0, &KnowledgeInput{
+		Cause: "电源模块失效", Actions: []string{"更换电源模块"},
+		Review: &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove, Note: ""},
+	}); err == nil {
+		t.Fatal("A 自己提、自己批的候选 + 空 note 竟然发布成功（方向二的自审留痕被绕过）")
+	} else if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("自审空 note 应报 400 invalid，实得 %v", err)
+	}
+
+	// 方向二 + 合法 note：必须 published + self_reviewed=true。
+	svc3, _ := newStack(&mechops.WorkOrder{
+		ID: 703, OrderNo: "WO-202612-0703", Dom: "dom:G3", Title: "费显不亮",
+		ReviewedAt: &reviewed,
+		ReviewJSON: `{"knowledge_candidates":[{"title":"费显不亮处置","body":"屏幕全黑","submitted_by":7}]}`,
+	})
+	ok, err := svc3.CreateFromCandidate(ctx, qaScope(), 703, 0, &KnowledgeInput{
+		Cause: "电源模块失效", Actions: []string{"更换电源模块"},
+		Review: &KnowledgeReviewInput{
+			Decision: KnowledgeDecisionApprove, Note: "自己提的稿，现场复核后同意发布",
+		},
+	})
+	if err != nil {
+		t.Fatalf("自审带合法 note 却失败：%v", err)
+	}
+	if !ok.SelfReviewed {
+		t.Fatal("A 自己提、自己批，self_reviewed 却是 false —— 留痕标记错了方向")
+	}
+	if ok.Status != mechops.KnowledgeStatusPublished {
+		t.Fatalf("status = %q, want published", ok.Status)
+	}
+
+	// 方向四（fail-safe）：候选没写 submitted_by ⇒ 投稿人未知，按自审处理。
+	// 反过来（当成"别人提的"）会让一句来历不明的经验免掉 note。
+	svc5, _ := newStack(&mechops.WorkOrder{
+		ID: 705, OrderNo: "WO-202612-0705", Dom: "dom:G3", Title: "无投稿人的候选",
+		ReviewedAt: &reviewed,
+		ReviewJSON: `{"knowledge_candidates":[{"title":"无投稿人的候选处置","body":"现象"}]}`,
+	})
+	if _, err := svc5.CreateFromCandidate(ctx, qaScope(), 705, 0, &KnowledgeInput{
+		Cause: "原因", Actions: []string{"步骤一"},
+		Review: &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove, Note: ""},
+	}); err == nil {
+		t.Fatal("候选没有 submitted_by（投稿人未知）+ 空 note 竟然发布成功：未知作者必须按自审处理")
+	}
+
+	// 方向三（对照）：不带 review ⇒ 只建草稿，任何 note 都不该被要求。
+	svc4, _ := newStack(&mechops.WorkOrder{
+		ID: 704, OrderNo: "WO-202612-0704", Dom: "dom:G3", Title: "栏杆机异响",
+		ReviewedAt: &reviewed,
+		ReviewJSON: `{"knowledge_candidates":[{"title":"栏杆机异响处置","body":"杆体摩擦","submitted_by":7}]}`,
+	})
+	draft, err := svc4.CreateFromCandidate(ctx, qaScope(), 704, 0, &KnowledgeInput{
+		Cause: "导轨缺润滑", Actions: []string{"润滑导轨"},
+	})
+	if err != nil {
+		t.Fatalf("不带 review 的候选采纳失败：%v", err)
+	}
+	if draft.Status != mechops.KnowledgeStatusDraft || draft.SelfReviewed {
+		t.Fatalf("不带 review 应建草稿且不标自审：status=%s self_reviewed=%v", draft.Status, draft.SelfReviewed)
+	}
+}
+
+// TestQASelfReviewNoteCountsRunesNotBytes 钉住"中文按字算"这个坑。
+//
+// 用 `len(note)` 的实现在这里会红：「审核通过」是 4 个字、12 个字节 —— 按字节
+// 算它"够了"，按字算它不够。所以两个边界各一条：
+//
+//	4 字「审核通过」   → 必须拒
+//	5 字「审核通过了」 → 必须过
+func TestQASelfReviewNoteCountsRunesNotBytes(t *testing.T) {
+	ctx := context.Background()
+	repo := newQARepo()
+	svc := qaService(repo, &qaIndex{})
+	view, err := svc.CreateKnowledge(ctx, qaScope(), &KnowledgeInput{
+		Title: "栏杆机不落杆", Symptom: "车过不停", Cause: "限位开关失效",
+		Actions: []string{"断电复位"},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	short := "审核通过" // 4 runes / 12 bytes
+	if utf8.RuneCountInString(short) != 4 || len(short) != 12 {
+		t.Fatalf("样本长度自检失败：runes=%d bytes=%d", utf8.RuneCountInString(short), len(short))
+	}
+	if _, err := svc.PublishKnowledge(ctx, qaScope(), view.EntryCode, &KnowledgeReviewInput{
+		Decision: KnowledgeDecisionApprove, Note: short,
+	}); err == nil {
+		t.Fatalf("4 字 note %q（%d 字节）竟然通过：判据用了字节数而不是字数", short, len(short))
+	} else if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("err = %v, want 400 invalid", err)
+	}
+
+	// 带前后空白的 5 字也要按 trim 之后算（"  审核通过了  " 仍然是 5 字）。
+	exact := "  审核通过了  "
+	if utf8.RuneCountInString(strings.TrimSpace(exact)) != mechops.KnowledgeMinNoteLen {
+		t.Fatalf("样本 trim 后字数不对：%d", utf8.RuneCountInString(strings.TrimSpace(exact)))
+	}
+	out, err := svc.PublishKnowledge(ctx, qaScope(), view.EntryCode, &KnowledgeReviewInput{
+		Decision: KnowledgeDecisionApprove, Note: exact,
+	})
+	if err != nil {
+		t.Fatalf("恰好 %d 字的 note 被拒：%v（边界应当是「<5 拒」，不是「≤5 拒」）",
+			mechops.KnowledgeMinNoteLen, err)
+	}
+	if !out.SelfReviewed || out.Status != mechops.KnowledgeStatusPublished {
+		t.Fatalf("发布后 self_reviewed=%v status=%s", out.SelfReviewed, out.Status)
 	}
 }
 
