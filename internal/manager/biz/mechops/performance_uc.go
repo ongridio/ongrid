@@ -55,6 +55,18 @@ const (
 	PerfSourceSnapshot = "snapshot"
 )
 
+// 两个"快照维度不齐"的 field 名（进 PerfInvariantError.Field，也就是 409/500
+// details 里的那个 field）。
+//
+// 为什么值得两个常量：`PerfInvariantError` 的 message 说的是"桶之和 ≠ 另一条
+// 路径"，而这两种错**不是**数对不上 —— 是快照缺了/多了维度。field 用
+// `dim_missing` / `dim_unknown` 让人一眼看出该去查锁的那次写入，而不是去查
+// SQL 的 WHERE。
+const (
+	invFieldDimMissing = "dim_missing"
+	invFieldDimUnknown = "dim_unknown"
+)
+
 // PerfCohortMax 是单次绩效聚合允许的同期群规模上限（窗口内的工单数）。
 //
 // 20000 是"能一次读进内存做 5 次分组"的量级，也是"这个窗口已经不是月报而是
@@ -736,7 +748,13 @@ func (s *Service) AssemblePerformance(ctx context.Context, q AssembleQuery) (Per
 		asm.LockedAt = &lockedAt
 		asm.LockedBy = &lockedBy
 		asm.AsOf = snap[0].AsOf
-		asm.Dims = dimsFromSnapshot(snap, asm.AvailabilityClipped)
+		dims, derr := dimsFromSnapshot(snap, asm.AvailabilityClipped)
+		if derr != nil {
+			// 读路径的不变量破了 → 500（不静默补一维：那份快照本身是坏的，
+			// 修出个"看起来完整"的响应会让坏快照永远发现不了）。
+			return PerfAssembly{}, derr
+		}
+		asm.Dims = dims
 		if n, err := s.dep.Performance.CountDrift(ctx, PerfDriftQuery{
 			From: q.Window.From, To: q.Window.To, Domains: q.Domains, AsOf: asm.AsOf,
 		}); err == nil {
@@ -935,7 +953,9 @@ func buildDims(agg []PerfAggRow, avail []PerfAvailRow, clipped bool) []PerfDimen
 // 顺序信任 `id`（= 写入顺序 = 维度设计序 × 桶字典序，store 的 GetSnapshot 按
 // 它排序）。**不重算任何可加列** —— 快照就是"证明过的数"，重新聚合等于把
 // 「锁定后不可改」这条验收撤销。
-func dimsFromSnapshot(rows []mechops.PerformanceSnapshot, clipped bool) []PerfDimension {
+//
+// 五维**必须齐**，缺一个 / 多一个都直接报错（不再是注释里的约定，见函数尾部）。
+func dimsFromSnapshot(rows []mechops.PerformanceSnapshot, clipped bool) ([]PerfDimension, error) {
 	byDim := map[string][]mechops.PerformanceSnapshot{}
 	seenDim := make([]string, 0, len(mechops.PerfDims()))
 	for _, row := range rows {
@@ -980,10 +1000,57 @@ func dimsFromSnapshot(rows []mechops.PerformanceSnapshot, clipped bool) []PerfDi
 		d.Total = PerfTotal{Additive: total, Metrics: DeriveMetrics(total, clipped)}
 		out = append(out, d)
 	}
-	// 快照里少了一个维度 = 那份快照不完整（五维之和不可能成立）。不在这里补零：
-	// 补零会让 FiveDimCommonTotal 对"缺的那一维"给出全 0，与其余四维一比就报红
-	// —— 那正是我们要它做的事。
-	return out
+	// ---- 真护栏：按 `PerfDims()` 逐个校验五维齐备 ----
+	//
+	// ⚠️ 更正（QA 独立复验指出的）：这段原本只写了一句注释，声称"不补零，补零会
+	// 让 FiveDimCommonTotal 对缺的那一维给全 0 并报红"。**那是错的** ——
+	// FiveDimCommonTotal 只遍历**已提供的**维度，所以"快照少写一维"它根本看不见
+	// （它只会比 4 个维度，4 个一样就通过）。即：那条注释描述的护栏不存在。
+	//
+	// 这条路径**不可达**（锁是单事务写全五维，且每维至少一个桶），但"不可达"
+	// 不该由一句注释承担 —— 现在它是一条真断言：缺维 / 多出未知维都报读路径
+	// 不变量错（→ 500 `mechops.performance_invariant_broken`，details 给 dim）。
+	//
+	// 为什么不改成"按 PerfDims() 补零"：补零会让缺失的那一维与其余四维**不等**
+	// → FiveDimCommonTotal 报红，但报出来的是"某列 0 ≠ N"，读的人还得反推
+	// "是不是少了一维"。直接说"哪一维不见了"比让下游猜便宜。
+	ordered := make([]PerfDimension, 0, len(out))
+	for _, want := range mechops.PerfDims() {
+		hit := false
+		for i := range out {
+			if out[i].Dim == want {
+				ordered = append(ordered, out[i])
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return nil, &PerfInvariantError{
+				Dim: want, Field: invFieldDimMissing, OnRead: true,
+			}
+		}
+	}
+	if len(out) != len(ordered) {
+		// 多出来的维度：只可能是快照行来自不认识的版本（维度闭集被改过）。
+		extra := ""
+		for _, d := range out {
+			known := false
+			for _, want := range mechops.PerfDims() {
+				if d.Dim == want {
+					known = true
+					break
+				}
+			}
+			if !known {
+				extra = d.Dim
+				break
+			}
+		}
+		return nil, &PerfInvariantError{
+			Dim: extra, Field: invFieldDimUnknown, OnRead: true,
+		}
+	}
+	return ordered, nil
 }
 
 // availabilityClipped 判定"可用率窗口是否已超出状态流水保留期"（R-5）。

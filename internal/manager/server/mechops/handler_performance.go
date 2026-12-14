@@ -377,15 +377,21 @@ func (h *Handler) runReportScheduleNow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	payload := map[string]any{
+		"schedule_id": id,
+		"run_id":      out.ID,
+		"period_key":  out.PeriodKey,
+		"scope_key":   out.ScopeKey,
+		"report_type": out.ReportType,
+		"existing":    out.Existing,
+	}
+	// 失败后重跑要与"首次触发"区分：run 行上没有 retry_count 列，数这两行审计
+	// 就是"重试了几次"的答案（不新增第二个 action —— 同一件事，子品类进 payload）。
+	if out.Retried {
+		payload["retry_of_failed"] = true
+	}
 	auditSuccess(r, auditmodel.ActionMechopsReportTrigger,
-		strconv.FormatUint(out.ID, 10), out.PeriodKey, map[string]any{
-			"schedule_id": id,
-			"run_id":      out.ID,
-			"period_key":  out.PeriodKey,
-			"scope_key":   out.ScopeKey,
-			"report_type": out.ReportType,
-			"existing":    out.Existing,
-		})
+		strconv.FormatUint(out.ID, 10), out.PeriodKey, payload)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -445,6 +451,10 @@ func (h *Handler) triggerReportRun(w http.ResponseWriter, r *http.Request) {
 	payload["period_key"] = out.PeriodKey
 	payload["scope_key"] = out.ScopeKey
 	payload["existing"] = out.Existing
+	// 同 run-now：failed 之后的重跑必须在审计里可辨（否则"这一期试过几次"查不出来）。
+	if out.Retried {
+		payload["retry_of_failed"] = true
+	}
 	auditSuccess(r, auditmodel.ActionMechopsReportTrigger,
 		strconv.FormatUint(out.ID, 10), out.PeriodKey, payload)
 	writeJSON(w, http.StatusOK, out)

@@ -658,3 +658,103 @@ func TestPerfScopeRequiresAllDomains(t *testing.T) {
 func perfDimsFromAgg(agg []PerfAggRow, avail []PerfAvailRow) []PerfDimension {
 	return buildDims(agg, avail, false)
 }
+
+// ---------------------------------------------------------------------------
+// ⑦ 快照缺维：真护栏（不是一句注释）
+// ---------------------------------------------------------------------------
+
+// TestSnapshotMissingDimIsAnError 把"五维齐备"从注释变成断言。
+//
+// 背景（QA 独立复验）：`dimsFromSnapshot` 原来只写了一句注释，声称"缺那一维会被
+// FiveDimCommonTotal 判红"。**那是错的** —— FiveDimCommonTotal 只遍历**已提供
+// 的**维度，快照少写一维它根本看不见（它会把 4 个维度互相比一遍，一样就通过）。
+//
+// 这条路径不可达（锁是单事务写全五维、每维至少一个桶），但"不可达"不该由注释
+// 承担。现在缺一维 → 读路径不变量错 → 500 `mechops.performance_invariant_broken`。
+func TestSnapshotMissingDimIsAnError(t *testing.T) {
+	repo := newPerfFakeRepo(nil)
+	// 手工造一份"缺 team 维"的快照（其余四维各一个桶，数都一样 —— 正是旧注释
+	// 声称会被抓住、实际上不会的那种形状）。
+	ts := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	var snap []mechops.PerformanceSnapshot
+	for _, dim := range []string{
+		mechops.PerfDimCenter, mechops.PerfDimContractor,
+		mechops.PerfDimSupplier, mechops.PerfDimManufacturer,
+	} {
+		snap = append(snap, mechops.PerformanceSnapshot{
+			PeriodKey: "2026-11", ScopeKey: mechops.PerfScopeAll,
+			Dim: dim, Bucket: "dom:G3", BucketLabel: "dom:G3",
+			Received: 3, LockedAt: ts, LockedBy: 7, AsOf: ts,
+		})
+	}
+	repo.snap["2026-11|"+mechops.PerfScopeAll] = snap
+
+	svc := perfServiceWith(repo)
+	_, err := svc.AssemblePerformance(context.Background(), AssembleQuery{
+		Window: PeriodWindow{
+			PeriodKey: "2026-11",
+			From:      time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			To:        time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		},
+		ScopeKey: mechops.PerfScopeAll,
+	})
+	if err == nil {
+		t.Fatal("快照缺了一维读出来却没报错 —— 护栏又退化成了注释")
+	}
+	var inv *PerfInvariantError
+	if !errors.As(err, &inv) {
+		t.Fatalf("err = %v，want *PerfInvariantError", err)
+	}
+	if inv.Dim != mechops.PerfDimTeam {
+		t.Fatalf("报错要指出缺的是哪一维：dim = %q，want team", inv.Dim)
+	}
+	if inv.Field != invFieldDimMissing {
+		t.Fatalf("field = %q，want %q（details 要能看出是「缺维」而不是「数对不上」）",
+			inv.Field, invFieldDimMissing)
+	}
+	// 读路径语义 → 500（不能被 errs.ErrConflict 吞成 409）。
+	if !errors.Is(err, ErrPerfInvariantOnRead) || errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("缺维是读路径不变量错：应当命中 ErrPerfInvariantOnRead 且不得命中 ErrConflict：%v", err)
+	}
+	if inv.ErrorDetail() == nil {
+		t.Fatal("details 不能为空")
+	}
+}
+
+// TestSnapshotUnknownDimIsAnError 验"多出未知维"（快照来自不认识的版本）同样报错，
+// 而不是静默丢掉那一维（丢掉等于把别的东西塞进五维里还当成正常）。
+func TestSnapshotUnknownDimIsAnError(t *testing.T) {
+	repo := newPerfFakeRepo(nil)
+	ts := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	var snap []mechops.PerformanceSnapshot
+	for _, dim := range mechops.PerfDims() {
+		snap = append(snap, mechops.PerformanceSnapshot{
+			PeriodKey: "2026-11", ScopeKey: mechops.PerfScopeAll,
+			Dim: dim, Bucket: "dom:G3", BucketLabel: "dom:G3",
+			Received: 2, LockedAt: ts, LockedBy: 7, AsOf: ts,
+		})
+	}
+	snap = append(snap, mechops.PerformanceSnapshot{
+		PeriodKey: "2026-11", ScopeKey: mechops.PerfScopeAll,
+		Dim: "region", Bucket: "north", BucketLabel: "north",
+		Received: 2, LockedAt: ts, LockedBy: 7, AsOf: ts,
+	})
+	repo.snap["2026-11|"+mechops.PerfScopeAll] = snap
+
+	svc := perfServiceWith(repo)
+	_, err := svc.AssemblePerformance(context.Background(), AssembleQuery{
+		Window: PeriodWindow{
+			PeriodKey: "2026-11",
+			From:      time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			To:        time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		},
+		ScopeKey: mechops.PerfScopeAll,
+	})
+	var inv *PerfInvariantError
+	if !errors.As(err, &inv) {
+		t.Fatalf("err = %v，want *PerfInvariantError", err)
+	}
+	if inv.Field != invFieldDimUnknown || inv.Dim != "region" {
+		t.Fatalf("dim/field = %q/%q，want region/%q", inv.Dim, inv.Field, invFieldDimUnknown)
+	}
+}

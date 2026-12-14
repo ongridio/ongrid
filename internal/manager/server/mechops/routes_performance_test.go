@@ -68,6 +68,8 @@ type perfFakeReportPort struct {
 	lastChannels []uint64
 	redelivers   int
 	sendStatus   string // 空 = "sent"
+	// triggerErr 非空 → TriggerNow 返回它（模拟平台生成端一次失败）。
+	triggerErr error
 }
 
 func newPerfFakeReportPort() *perfFakeReportPort {
@@ -138,6 +140,12 @@ func (f *perfFakeReportPort) TriggerNow(context.Context, biz.ReportTrigger) (biz
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.triggers++
+	// triggerErr 非空 = 平台生成端"这一拍挂了"（模拟 DB 抖动 / 平台报错）。
+	// 注意 `triggers` **先 ++**：失败的尝试也算一次调用，这样"重跑到底调了几次"
+	// 才数得准。
+	if f.triggerErr != nil {
+		return biz.ReportTriggerResult{}, f.triggerErr
+	}
 	return biz.ReportTriggerResult{
 		ReportID: fmt.Sprintf("rpt-%d", f.triggers),
 		Title:    "机电运维报表",
@@ -962,5 +970,210 @@ func TestCostAnalysisMatchesOrderCostSummary(t *testing.T) {
 	rec = stack.do(t, "GET", "/v1/mechops/reports/cost-analysis?group_by=level", "")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("非法 group_by = %d，want 400", rec.Code)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ⑦ 生成失败之后的重跑（team-lead 裁定的可用性修复）
+// ---------------------------------------------------------------------------
+
+// TestAdHocRetryAfterFailureRegeneratesSameRow 是「failed 之后同周期还能拿到报表」。
+//
+// 修的缺陷：生成失败 → run 落 failed（report_id 为空）→ 同周期再触发走幂等分支
+// 返回那条 failed 行 → redeliver 要求 status=ready → 409 report_not_ready。
+// 结论是**这个周期永久拿不到报表**（只能等下个周期或换 scope 绕过）。而生成失败
+// 多半是瞬时故障（DB 抖动 / 平台报错），没有重试入口意味着那一期报表永久缺失。
+//
+// 新语义（**「同周期不产生第二行」一个字都没松**）：
+//
+//	① 首次失败 → 落 1 行 failed + error_msg、report_id 为空（行为不变）
+//	② 同周期再触发 → **重跑**，仍是同一行（id 不变、表里仍 1 行）
+//	   → existing=false + retried=true（"命中了旧行"与"这次确实又生成了一次"
+//	     是两件事：existing=true 会告诉客户端"什么都没发生"）
+//	   → status=pending、error_msg 清空、report_id 换上新的
+//	③ 再一次触发（这次状态是 pending）→ 幂等命中，**生成器一次都不再被调**
+func TestAdHocRetryAfterFailureRegeneratesSameRow(t *testing.T) {
+	stack := newPerfStack(t, biz.RoleAdmin, true)
+	body := `{"type":"ad_hoc","from":"2026-11-01T00:00:00Z","to":"2026-11-30T23:59:00Z","scope":"all"}`
+
+	// ① 平台生成端挂了。
+	stack.port.mu.Lock()
+	stack.port.triggerErr = fmt.Errorf("platform generator is down")
+	stack.port.mu.Unlock()
+	rec := stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("生成失败却返回 200：%s", rec.Body.String())
+	}
+	var runs []mechops.ReportRun
+	if err := stack.db.Find(&runs).Error; err != nil {
+		t.Fatalf("read runs: %v", err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("跑批行 = %d，want 1（失败也必须留一行）", len(runs))
+	}
+	if runs[0].Status != mechops.ReportRunFailed {
+		t.Fatalf("status = %q，want failed", runs[0].Status)
+	}
+	if !strings.Contains(runs[0].ErrorMsg, "generator is down") {
+		t.Fatalf("error_msg = %q，没带上失败原因", runs[0].ErrorMsg)
+	}
+	if runs[0].ReportID != "" {
+		t.Fatalf("失败的跑批不该有 report_id，得到 %q", runs[0].ReportID)
+	}
+	failedID := runs[0].ID
+	if stack.port.triggers != 1 {
+		t.Fatalf("失败那次也算一次调用：triggers = %d，want 1", stack.port.triggers)
+	}
+
+	// ② 生成端恢复 → 同周期再触发必须**真的重跑**（同 id、不新建行）。
+	stack.port.mu.Lock()
+	stack.port.triggerErr = nil
+	stack.port.mu.Unlock()
+	rec = stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("重触发 = %d：%s", rec.Code, rec.Body.String())
+	}
+	var again struct {
+		ID       uint64 `json:"id"`
+		Existing bool   `json:"existing"`
+		Retried  bool   `json:"retried"`
+		Status   string `json:"status"`
+		ReportID string `json:"report_id"`
+		ErrorMsg string `json:"error_msg"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &again); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if again.ID != failedID {
+		t.Fatalf("重跑必须是**同一行**：id = %d，want %d", again.ID, failedID)
+	}
+	if again.Existing {
+		t.Fatal("重跑那次不能标 existing=true（这次确实又生成了一次）")
+	}
+	if !again.Retried {
+		t.Fatal("重跑那次必须标 retried=true（审计与客户端靠它区分首次/重试）")
+	}
+	if again.Status != mechops.ReportRunPending {
+		t.Fatalf("重跑成功之后 status = %q，want pending（生成器回头把它翻 ready）", again.Status)
+	}
+	if again.ReportID == "" {
+		t.Fatal("重跑成功必须绑上新的 report_id")
+	}
+	if again.ErrorMsg != "" {
+		t.Fatalf("上一次的失败原因必须清掉，否则会被读成「这次也失败了同一句」：%q", again.ErrorMsg)
+	}
+	if stack.port.triggers != 2 {
+		t.Fatalf("重跑必须真的调一次平台生成：triggers = %d，want 2", stack.port.triggers)
+	}
+	// 表里仍然只有 1 行 —— 「同周期不产生第二行」的核心不变量。
+	var n int64
+	if err := stack.db.Model(&mechops.ReportRun{}).Count(&n).Error; err != nil {
+		t.Fatalf("count runs: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("跑批行 = %d，want 1（重跑写的是同一行）", n)
+	}
+	var row mechops.ReportRun
+	if err := stack.db.Where("id = ?", failedID).Take(&row).Error; err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+	if row.Status != mechops.ReportRunPending || row.ErrorMsg != "" || row.ReportID == "" {
+		t.Fatalf("库里那一行没跟着变：%+v", row)
+	}
+
+	// ③ 这一次状态是 pending（不是 failed）→ 幂等命中，**不再生成**。
+	rec = stack.do(t, "POST", "/v1/mechops/reports/runs", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("第三次触发 = %d", rec.Code)
+	}
+	var third struct {
+		ID       uint64 `json:"id"`
+		Existing bool   `json:"existing"`
+		Retried  bool   `json:"retried"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &third); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !third.Existing || third.Retried || third.ID != failedID {
+		t.Fatalf("pending 的 run 再次触发必须幂等命中：%+v", third)
+	}
+	if stack.port.triggers != 2 {
+		t.Fatalf("幂等命中不该再调平台生成：triggers = %d，want 2", stack.port.triggers)
+	}
+
+	// 审计：四次请求（1 失败 + 1 重跑 + 1 幂等命中）共用 report_trigger 一个 action，
+	// 重跑那次靠 payload.retry_of_failed 才分得出来（**不新增第二个 action**）。
+	if got := stack.countAudit(auditmodel.ActionMechopsReportTrigger); got != 3 {
+		t.Fatalf("触发审计 = %d 条，want 3", got)
+	}
+	retryAudits := 0
+	for _, row := range stack.audits.rows {
+		if row.Action == auditmodel.ActionMechopsReportTrigger &&
+			strings.Contains(row.PayloadJSON, `"retry_of_failed":true`) {
+			retryAudits++
+		}
+	}
+	if retryAudits != 1 {
+		t.Fatalf("带 retry_of_failed 的审计 = %d 条，want 1（只有重跑那一次）", retryAudits)
+	}
+}
+
+// TestReadyRunIsNotRegenerated 是上面那条的**边界**：已经 ready 的周期不许重跑。
+//
+// 为什么这条边界必须钉死：给 failed 开放重跑的同时很容易顺手把 ready 也放开
+// （"反正都是状态不对"）。但 ready 的含义是"这一期已经出过报表了" —— 重跑等于
+// 用今天的数覆盖已发布的结论，而锁定语义（D-2：锁后不可改、补录算下一期）
+// 正是靠"不重算"成立的。
+func TestReadyRunIsNotRegenerated(t *testing.T) {
+	stack := newPerfStack(t, biz.RoleAdmin, true)
+	if err := stack.db.Create(&mechops.ReportRun{
+		ReportType: "ad_hoc",
+		PeriodKey:  "20261101T0000-20261130T2359",
+		PeriodFrom: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		PeriodTo:   time.Date(2026, 11, 30, 23, 59, 0, 0, time.UTC),
+		ScopeKey:   "all",
+		ReportID:   "rpt-ready-1",
+		Status:     mechops.ReportRunReady,
+		CreatedBy:  7001,
+	}).Error; err != nil {
+		t.Fatalf("seed run: %v", err)
+	}
+	var run mechops.ReportRun
+	if err := stack.db.Where("period_key = ?", "20261101T0000-20261130T2359").Take(&run).Error; err != nil {
+		t.Fatalf("read run: %v", err)
+	}
+
+	rec := stack.do(t, "POST", "/v1/mechops/reports/runs",
+		`{"type":"ad_hoc","from":"2026-11-01T00:00:00Z","to":"2026-11-30T23:59:00Z","scope":"all"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready 的周期再触发 = %d：%s", rec.Code, rec.Body.String())
+	}
+	var again struct {
+		ID       uint64 `json:"id"`
+		Existing bool   `json:"existing"`
+		Retried  bool   `json:"retried"`
+		Status   string `json:"status"`
+		ReportID string `json:"report_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &again); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if again.ID != run.ID {
+		t.Fatalf("id = %d，want %d", again.ID, run.ID)
+	}
+	if !again.Existing {
+		t.Fatal("ready 的 run 再触发必须 existing=true（幂等命中）")
+	}
+	if again.Retried {
+		t.Fatal("ready 的 run 不许标 retried=true（那等于把已发布的结论重算一遍）")
+	}
+	if again.Status != mechops.ReportRunReady {
+		t.Fatalf("status = %q，want ready（幂等命中不该改历史）", again.Status)
+	}
+	if again.ReportID != "rpt-ready-1" {
+		t.Fatalf("report_id = %q，want 原值 rpt-ready-1", again.ReportID)
+	}
+	if stack.port.triggers != 0 {
+		t.Fatalf("ready 的周期不许再调平台生成：triggers = %d，want 0", stack.port.triggers)
 	}
 }

@@ -467,16 +467,37 @@ func (s *Service) triggerAndGenerate(ctx context.Context, sc Scope, claim Report
 	if err != nil {
 		return ReportRunView{}, err
 	}
+	// 幂等命中：**不调 TriggerNow** → 平台 reports 不会多出第二行。
+	//
+	// 唯一的例外是**上一跑失败**（status=failed）：那时"同周期已有跑批"不该把这一期
+	// 永久封死。生成失败多半是瞬时故障（DB 抖动 / 平台报错），而幂等返回一条 failed
+	// 行会让用户看到一个失败态却**没有任何出路** —— `redeliver` 要求 status=ready，
+	// 它是"投递重试"不是"生成重试"（两种语义不能混，这里不给它放宽条件）。
+	//
+	// 重跑**仍然是同一行**（更新 status / error_msg / report_id），不新建第二行 ——
+	// 「同周期不产生第二行」一个字都没松：唯一索引 `uk_mrrun_period` 依旧是裁判，
+	// 这次连 INSERT 都没再发生。
+	//
+	// 只对 failed 放行：ready / pending / generating 的幂等命中**完全照旧**
+	// （一个正在生成或已经生成的周期，重触发再来一次就是真的"第二份工作"）。
+	retried := false
 	if !created {
-		// 幂等命中：**不调 TriggerNow** → 平台 reports 不会多出第二行。
-		view := reportRunView(run)
-		view.Existing = true
-		return view, nil
+		if run.Status != mechops.ReportRunFailed {
+			view := reportRunView(run)
+			view.Existing = true
+			return view, nil
+		}
+		retried = true
 	}
 	res, err := s.dep.PeriodReport.TriggerNow(ctx, trig)
 	if err != nil {
-		// 生成端没起来：这一行留在 pending 且带错误原因 —— 它是一条**看得见的
+		// 生成端没起来：这一行落成 failed 且带错误原因 —— 它是一条**看得见的
 		// 失败**，而不是"点了没反应"。不删行（跑批行没有删除路径）。
+		//
+		// 重跑再失败时 error_msg 覆盖成**最近一次**的原因（保留第一次会让"上一次
+		// 为什么失败"被读成"这一次也失败了同样的原因"）。重试次数**不落列**：
+		// 每次重跑都有一条 `mechops_report_trigger` 审计（payload.retry_of_failed），
+		// 数审计就能数出重试了几次 —— 不为一个能查出来的数加一列。
 		run.Status = mechops.ReportRunFailed
 		run.ErrorMsg = truncateRunes(err.Error(), mechops.ReportRunErrorMaxRunes)
 		if uerr := s.dep.ReportRuns.UpdateReportRun(ctx, run); uerr != nil {
@@ -486,13 +507,21 @@ func (s *Service) triggerAndGenerate(ctx context.Context, sc Scope, claim Report
 		return ReportRunView{}, err
 	}
 	run.ReportID = res.ReportID
-	if run.Status == "" {
-		run.Status = mechops.ReportRunPending
-	}
+	// 触发生成成功 = 这一跑回到了"进行中"。**必须显式写 pending**，而不是
+	// "status 为空才写"：重跑那条路径上它上一次是 failed，留着 failed 会让
+	// 响应说"还是失败"（而这次其实已经重新开始了），而生成器回头会把
+	// pending 翻成 ready。
+	run.Status = mechops.ReportRunPending
+	// 上一次的失败原因必须清掉：不清就变成"这次也失败了同一句"。
+	run.ErrorMsg = ""
 	if err := s.dep.ReportRuns.UpdateReportRun(ctx, run); err != nil {
 		return ReportRunView{}, err
 	}
-	return reportRunView(run), nil
+	view := reportRunView(run)
+	// Retried 是给审计/客户端区分"首次触发"与"失败后重跑"的唯一字段：
+	// Existing 在重跑那次为 false（这次确实又生成了一次），所以两者必须成对看。
+	view.Retried = retried
+	return view, nil
 }
 
 // ---------------------------------------------------------------------------

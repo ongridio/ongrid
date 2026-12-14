@@ -4189,8 +4189,22 @@ type ReportRunView struct {
 	AvailClipped   bool       `json:"avail_clipped"`
 	CreatedBy      uint64     `json:"created_by"`
 	CreatedAt      time.Time  `json:"created_at"`
-	// Existing 只在"幂等命中"的响应里为 true（同一窗口已经跑过）。
+	// Existing 只在"幂等命中"的响应里为 true（同一窗口已经跑过、本次没有再生成）。
 	Existing bool `json:"existing,omitempty"`
+	// Retried 只在「上一跑失败（status=failed）、这次重新生成」时为 true。
+	//
+	// 为什么与 Existing 成对：`existing=true` 承诺"什么都没发生"，而重跑那次
+	// **确实又生成了一次**（只是仍写在同一行上）——所以重跑回 `existing=false`
+	// + `retried=true`。两个布尔一起读才不歧义：
+	//
+	//	existing=false retried=false  首次触发
+	//	existing=true  retried=false  幂等命中（ready / pending / generating）
+	//	existing=false retried=true   failed 之后的重跑（同一行）
+	//
+	// 为什么必须能区分：失败后重跑要能在审计里数出"重试了几次"，而 run 行上
+	// **没有** retry_count 列（不为一个数得出来的东西加列 —— 每跑一条
+	// `mechops_report_trigger` 审计，payload.retry_of_failed 就是那个标记）。
+	Retried bool `json:"retried,omitempty"`
 }
 
 // ReportTriggerInput 是 POST /reports/runs 与 POST /reports/schedules/{id}/run-now
