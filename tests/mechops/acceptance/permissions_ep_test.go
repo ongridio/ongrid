@@ -257,8 +257,16 @@ func TestPermissionsMePayload(t *testing.T) {
 			// 门禁键是 mechops:knowledge:list（五角色全给）：D/S/V 直接可见可
 			// 打开，A 额外看得到写按钮；F 被侧栏白名单裁掉（现场端在手机上），
 			// 但仍能直连该 URL。
-			if len(p.Menu) != 20 {
-				t.Fatalf("menu items = %d, want 20", len(p.Menu))
+			//
+			// T-54 adds the 21st and 22nd: /mechops/performance 与 /mechops/reports
+			// （绩效评价 + 周期报表）。这两条把计数从 20 抬到 22：本文件是**旧**
+			// 计数点，T-54 落地时漏改，网关在 main 上一直红着。计数只说明"数量"，
+			// 「多出来的两条恰好是那两条、且 obj_act 都是 mechops:performance:list、
+			// can_write 恒 false」由 biz/mechops/qa_t54_menu_test.go 的
+			// TestQAT54MenuGrewByExactlyThePerformanceAndReportsPages 钉住。
+			// 这里同步成 22，断言强度不变（仍然是"写死的数字，不是 len 派生"）。
+			if len(p.Menu) != 22 {
+				t.Fatalf("menu items = %d, want 22", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {
