@@ -131,6 +131,24 @@ func isConclusiveCheckState(state string) bool {
 	return false
 }
 
+// isMissingRequiredOutcome 报告"派生结论是缺必填项"，也就是"这一批还没交完"。
+//
+// **判定只有这一处**，两个调用点对它的**处置**也完全一致（保持 running、
+// 不写 finished_at、只落真实上报的结果）；差别只在"谁来用它"：
+//
+//   - 合并（run 已经在跑）：无条件用 —— 那条 run 本来就在 running，缺必填项
+//     就是还没交完，判成 failed 会让第二批再也写不进去（终态）。
+//   - h5_offline 的**首次建 run**（D1）：只对这一种 source 用。PC 手工录入是
+//     "一次交完"的会话形态，缺项就是真的失败，报表必须看得见；而现场是
+//     "走一段交一段"，首批只录了一半是**常态**。
+//
+// 为什么把这条偏差限定在 source 上、而不是"前端提交前先确认"：那只是把系统的
+// 缺陷变成用户的选择题，现场照样会点。两个 session 形态不同，就由 source 表达。
+func isMissingRequiredOutcome(outcome InspectionOutcome) bool {
+	return outcome.State == mechops.InspectionFailed &&
+		outcome.StateReason == mechops.InspectionReasonMissingRequiredItems
+}
+
 // IsMergeableInspectionSource 报告一条 run 能不能被合并写入。
 //
 // 只有两种来源可合并：
@@ -295,8 +313,7 @@ func (s *Service) MergeInspectionRunResults(
 			merged, run.Source, run.StartedAt, now)
 		nextState, nextReport, nextFinished := outcome.State, outcome.ReportMd, &now
 		persist := outcome.Results
-		if outcome.State == mechops.InspectionFailed &&
-			outcome.StateReason == mechops.InspectionReasonMissingRequiredItems {
+		if isMissingRequiredOutcome(outcome) {
 			// 还没交完（见文件头的行为差异说明）：保持 running、不写 finished_at，
 			// 只落**真实上报**的那部分结论。
 			//

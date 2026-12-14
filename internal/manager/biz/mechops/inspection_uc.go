@@ -514,17 +514,37 @@ func (s *Service) CreateInspectionRun(ctx context.Context, sc Scope, in *Inspect
 	outcome := s.deriveInspectionOutcome(ctx, plan, items, dryRun, resolved.ResourceIDs, results,
 		source, started, finished)
 
+	// D1（T-39）：h5_offline 的**首批**提交，缺必填项不等于失败。
+	//
+	// 现场是"走一段交一段"：一台柜子里十项，先交五项是常态。而这里原来恒写
+	// `FailedAt`（终态），于是首批一交完这张单就死了 —— 再补录撞 409 终态，
+	// 现场只能回列表新开一条，旧的那条以「执行失败」进报表。
+	//
+	// 处置与合并用例**完全一致**（同一判据 isMissingRequiredOutcome、同一套
+	// 三件事）：保持 running、不写 finished_at、只落**真实上报**的结果 ——
+	// 不落 deriveInspectionOutcome 补出来的 `skipped(not_reported)`，那是
+	// "这次没交"的结论，提前落库会让"还差哪几项"变成假的。
+	//
+	// **只对 h5_offline 开**：PC 手工录入是"一次交完"的形态，缺项就该是 failed
+	// （报表要看得见）；而 source 是报表区分这两种形态的唯一依据。
+	state, reportMd, finishedAt := outcome.State, outcome.ReportMd, &finished
+	resultsJSON := marshalJSON(outcome.Results)
+	if source == mechops.InspectionSourceH5Offline && isMissingRequiredOutcome(outcome) {
+		state, reportMd, finishedAt = mechops.InspectionRunning, "", nil
+		resultsJSON = marshalJSON(results)
+	}
+
 	run := &mechops.InspectionRun{
 		RunCode:     newInspectionRunCode(plan.ID, now),
 		PlanID:      plan.ID,
 		Source:      source,
-		State:       outcome.State,
+		State:       state,
 		DryRun:      dryRun,
 		ClientOpID:  opID,
 		StartedAt:   started,
-		FinishedAt:  &finished,
-		ResultsJSON: marshalJSON(outcome.Results),
-		ReportMd:    outcome.ReportMd,
+		FinishedAt:  finishedAt,
+		ResultsJSON: resultsJSON,
+		ReportMd:    reportMd,
 	}
 	if sc.UserID != 0 {
 		uid := sc.UserID

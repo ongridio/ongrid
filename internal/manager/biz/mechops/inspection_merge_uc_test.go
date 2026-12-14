@@ -348,3 +348,79 @@ func TestMergeIdenticalSkippedReplayDoesNotWrite(t *testing.T) {
 		t.Fatalf("state = %q, want running（什么都没变）", out.State)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// D1：h5_offline 的**首批**提交，缺必填项不等于失败
+//
+// 三条一起验，缺一条就会"顺手把 PC 那条路径也改了"：
+//
+//	① h5_offline 只交部分必填 → 落库 running、finished_at 为 nil、只落真实上报的
+//	② 接着用合并端点交齐 → 终态（说明这张单没被封死）
+//	③ PC 手工 create 的行为**一字不变**（缺必填仍是 failed 终态）
+// ---------------------------------------------------------------------------
+
+func TestH5OfflineCreateKeepsRunningOnPartialBatch(t *testing.T) {
+	h := newMergeHarness(t, []CheckItem{
+		manualItem("cam_online", true),
+		manualItem("fan_vibration", true),
+	})
+	ctx := context.Background()
+
+	view, replayed, err := h.svc.CreateInspectionRun(ctx, superScope(), &InspectionRunInput{
+		PlanID: h.plan.ID,
+		// 客户端声明什么都不算：handler 会强制成 h5_offline，这里直接给同值。
+		Source:  mechops.InspectionSourceH5Offline,
+		Results: []CheckResult{{Code: "cam_online", State: mechops.InspectionResultOK}},
+	})
+	if err != nil || replayed {
+		t.Fatalf("首批建 run: err=%v replayed=%v", err, replayed)
+	}
+	if view.State != mechops.InspectionRunning {
+		t.Fatalf("首批只交了一半，state = %q, want running（原实现会落 failed 终态并封单）", view.State)
+	}
+	if view.FinishedAt != nil {
+		t.Fatalf("还没交完就写了 finished_at：%v", view.FinishedAt)
+	}
+	// 只落真实上报的那一项：不落 deriveInspectionOutcome 补出来的 skipped(not_reported)。
+	for _, r := range view.Results {
+		if r.Code == "fan_vibration" {
+			t.Fatalf("未上报的必填项被提前落库：%+v（那会让「还差几项」变成假的）", r)
+		}
+	}
+	if len(view.Results) != 1 || view.Results[0].Code != "cam_online" {
+		t.Fatalf("results = %+v, want 只有 cam_online", view.Results)
+	}
+
+	// ② 接着用合并端点交齐 → 终态。这一步证明"首批没把单封死"。
+	out, err := h.svc.MergeInspectionRunResults(ctx, superScope(), view.ID, &InspectionMergeInput{
+		Results: []CheckResult{{Code: "fan_vibration", State: mechops.InspectionResultOK}},
+	})
+	if err != nil {
+		t.Fatalf("补交剩下的一项: %v（首批若是终态，这里会 409）", err)
+	}
+	if out.State != mechops.InspectionCompleted || out.FinishedAt == nil {
+		t.Fatalf("补交完 = %+v, want completed 且带 finished_at", out)
+	}
+}
+
+func TestManualCreateStillFailsOnMissingRequired(t *testing.T) {
+	h := newMergeHarness(t, []CheckItem{
+		manualItem("cam_online", true),
+		manualItem("fan_vibration", true),
+	})
+	view, _, err := h.svc.CreateInspectionRun(context.Background(), superScope(), &InspectionRunInput{
+		PlanID:  h.plan.ID,
+		Source:  mechops.InspectionSourceManual,
+		Results: []CheckResult{{Code: "cam_online", State: mechops.InspectionResultOK}},
+	})
+	if err != nil {
+		t.Fatalf("PC 手工建 run: %v", err)
+	}
+	// PC 是"一次交完"的会话形态：缺必填就是失败，**不能**跟着 h5_offline 一起改。
+	if view.State != mechops.InspectionFailed {
+		t.Fatalf("PC 手工缺必填 state = %q, want failed（偏离只对 h5_offline 开）", view.State)
+	}
+	if view.FinishedAt == nil {
+		t.Fatal("PC 手工的终态必须有 finished_at")
+	}
+}
