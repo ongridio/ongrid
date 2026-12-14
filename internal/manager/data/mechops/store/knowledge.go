@@ -452,18 +452,28 @@ func (r *Repo) ArchiveEntryTx(ctx context.Context, code string, in biz.Knowledge
 //
 // 直接恢复成 published 等于给"归档再恢复"开一条免审核上线通道，
 // 而归档的理由里完全可能写着"这条写错了"。
+//
+// 审核证据一并清空：**"回到 draft"有两条路（改正文 / 恢复归档），两边必须
+// 一样干净**。不变量本身的破坏是 0（draft 不可检索，再发布时 PublishEntryTx
+// 会把三列整体覆写），但一条 draft 行上挂着 reviewed_by 的意思是"这一版审过"
+// —— 而它审的是被归档的那一版，也就是归档理由里说"不能用了"的那一版。
 func (r *Repo) RestoreEntryTx(ctx context.Context, code string) (*mechops.KnowledgeEntry, error) {
 	now := time.Now()
 	res := r.ctx(ctx).Model(&mechops.KnowledgeEntry{}).
 		Where("entry_code = ? AND delete_marker = 0", code).
 		Updates(map[string]any{
-			"status":         mechops.KnowledgeStatusDraft,
-			"archived_at":    nil,
-			"archived_by":    nil,
-			"archive_reason": "",
-			"index_state":    mechops.KnowledgeIndexPending,
-			"next_index_at":  now,
-			"updated_at":     now,
+			"status":           mechops.KnowledgeStatusDraft,
+			"archived_at":      nil,
+			"archived_by":      nil,
+			"archive_reason":   "",
+			"reviewed_by":      nil,
+			"reviewed_by_name": "",
+			"reviewed_at":      nil,
+			"published_at":     nil,
+			"self_reviewed":    false,
+			"index_state":      mechops.KnowledgeIndexPending,
+			"next_index_at":    now,
+			"updated_at":       now,
 		})
 	if res.Error != nil {
 		return nil, res.Error

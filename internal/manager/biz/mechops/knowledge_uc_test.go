@@ -256,6 +256,9 @@ func (f *fakeKnowledgeRepo) IncHitCount(_ context.Context, code string) (int, er
 	return e.HitCount, nil
 }
 
+// ptrInt 取一个 int 的指针（候选序号要的可选值形状）。
+func ptrInt(v int) *int { return &v }
+
 // knowledgeDetailedError 是"这个错误要在 409 body 里带 details"的契约
 // （server 包有一份同形的，但 biz 不能 import server）。
 type knowledgeDetailedError interface{ ErrorDetail() any }
@@ -714,5 +717,121 @@ func TestKnowledgeNotWired(t *testing.T) {
 	s := New(Options{Log: testLogger()})
 	if _, _, err := s.ListKnowledge(context.Background(), Scope{UserID: 1}, KnowledgeQuery{}); !errors.Is(err, errs.ErrNotWiredYet) {
 		t.Fatalf("err = %v, want ErrNotWiredYet（501，不是空列表）", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ③ 候选采纳：self_reviewed 必须按**最终的** created_by 算
+// ---------------------------------------------------------------------------
+
+// knowledgeOrders 只实现 GetOrder（候选采纳要查来源工单）。
+type knowledgeOrders struct {
+	OrderRepo
+	orders map[uint64]*mechops.WorkOrder
+}
+
+func (o *knowledgeOrders) GetOrder(_ context.Context, id uint64) (*mechops.WorkOrder, error) {
+	order, ok := o.orders[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: work order", errs.ErrNotFound)
+	}
+	return order, nil
+}
+
+// TestCreateFromCandidateRecomputesSelfReviewAfterSubmitterOverride 钉住一处
+// 顺序陷阱：投稿人来自 review_json.submitted_by，**不是当前调用者**。
+//
+// 先按"创建人 = 当前调用者"打上 self_reviewed 再覆盖 created_by，会留下
+// `self_reviewed=true` 而 `created_by != reviewed_by` 的行 —— 那条知识看起来是
+// "自己审的"，实际是别人提的（审计读起来就是错的），而且它会顺带要求一句
+// 本来不需要的审核意见。
+func TestCreateFromCandidateRecomputesSelfReviewAfterSubmitterOverride(t *testing.T) {
+	repo := newFakeKnowledgeRepo()
+	reviewedAt := time.Now().Add(-time.Hour)
+	orders := &knowledgeOrders{orders: map[uint64]*mechops.WorkOrder{
+		501: {
+			ID: 501, OrderNo: "MO-501", Title: "栏杆机不落杆", Status: "closed", Dom: "dom:G3",
+			ReviewedAt: &reviewedAt,
+			ReviewJSON: `{"knowledge_candidates":[{"title":"栏杆机限位开关失效",` +
+				`"body":"断电复位后更换限位开关","tags":["栏杆机"],"submitted_by":4242,` +
+				`"submitted_at":"2026-12-01T10:00:00Z"}]}`,
+		},
+	}}
+	s := New(Options{KnowledgeRepo: repo, Orders: orders, Log: testLogger()})
+	ctx := context.Background()
+	// 审核人是 user 7；候选的投稿人是 4242 —— 两者不同，所以**不是**自审。
+	// Domains 要给上：来源工单仍是有中心的，跨中心采纳属于越权读（requireDomain）。
+	sc := Scope{UserID: 7, UserName: "李管理员", Domains: []string{"dom:G3"}}
+
+	view, err := s.CreateKnowledge(ctx, sc, &KnowledgeInput{
+		// 候选只带 title/body/tags（body 落 symptom），cause 由采纳人补
+		// —— 没有原因的条目在根因候选里只会占位。
+		Cause:   "栏杆机限位开关失效",
+		Actions: []string{"断电复位", "更换限位开关"},
+		Source:  &KnowledgeSourceRef{OrderID: 501, CandidateIndex: ptrInt(0)},
+		// 不是自审，所以不需要 note（设计 §4.1 只对 created_by == sc.UserID 要求）。
+		Review: &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove},
+	})
+	if err != nil {
+		t.Fatalf("采纳候选失败（不是自审，不该要求 note）：%v", err)
+	}
+	if view.Status != mechops.KnowledgeStatusPublished {
+		t.Fatalf("status = %q, want published", view.Status)
+	}
+	if view.CreatedBy != 4242 {
+		t.Fatalf("created_by = %d, want 4242（投稿人来自 review_json.submitted_by）", view.CreatedBy)
+	}
+	if view.SelfReviewed {
+		t.Fatal("别人提、自己批却标了 self_reviewed：投稿人覆盖之后没有重算自审标记")
+	}
+
+	// 反向对照：投稿人恰好就是审核人（自己采纳自己的稿）⇒ 仍是自审，note 必填。
+	repo2 := newFakeKnowledgeRepo()
+	orders2 := &knowledgeOrders{orders: map[uint64]*mechops.WorkOrder{
+		502: {
+			ID: 502, OrderNo: "MO-502", Title: "自己提的", Status: "closed", Dom: "dom:G3",
+			ReviewedAt: &reviewedAt,
+			ReviewJSON: `{"knowledge_candidates":[{"title":"自己提的候选","body":"正文",` +
+				`"submitted_by":7,"submitted_at":"2026-12-01T10:00:00Z"}]}`,
+		},
+	}}
+	s2 := New(Options{KnowledgeRepo: repo2, Orders: orders2, Log: testLogger()})
+	if _, err := s2.CreateKnowledge(ctx, sc, &KnowledgeInput{
+		Cause:   "限位开关失效",
+		Actions: []string{"断电复位"},
+		Source:  &KnowledgeSourceRef{OrderID: 502, CandidateIndex: ptrInt(0)},
+		Review:  &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove},
+	}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("自己提、自己批且没写 note 竟然成功（err=%v）：这条仍是自审", err)
+	}
+}
+
+// TestSelfReviewNoteMinimumLengthIsFiveRunes 锁住 D2 的口径（设计 §4.1）。
+//
+// 只判"非空"会让 KnowledgeMinNoteLen 这个常量白定义，并且出现"驳回要 5 字、
+// 发布只要 1 字"的不一致 —— 而 note 是单管理员部署里唯一留给审计的判断依据。
+func TestSelfReviewNoteMinimumLengthIsFiveRunes(t *testing.T) {
+	repo := newFakeKnowledgeRepo()
+	s := newKnowledgeService(repo)
+	ctx := context.Background()
+	sc := Scope{UserID: 7, UserName: "李管理员"}
+	e := repo.put(&mechops.KnowledgeEntry{
+		Title: "自审", Symptom: "s", Cause: "c",
+		ActionsJSON: "[]", ConditionsJSON: "[]", TagsJSON: "[]", CreatedBy: 7,
+	})
+	// 4 字（「已看过」是 3 字）都不够：按 rune 数，不是按 byte 数。
+	for _, note := range []string{"", "ok", "行", "嗯", "已看过", "现场看"} {
+		if _, err := s.PublishKnowledge(ctx, sc, e.EntryCode, &KnowledgeReviewInput{
+			Decision: KnowledgeDecisionApprove, Note: note,
+		}); !errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("自审 note=%q（%d 字）竟然通过（err=%v），want ErrInvalid",
+				note, len([]rune(note)), err)
+		}
+	}
+	// 恰好 5 字可以通过 —— 边界必须能过，否则"≤5 字全拒"会假绿。
+	if _, err := s.PublishKnowledge(ctx, sc, e.EntryCode, &KnowledgeReviewInput{
+		Decision: KnowledgeDecisionApprove, Note: "现场核对过",
+	}); err != nil {
+		t.Fatalf("恰好 %d 字的自审 note 被拒：%v", mechops.KnowledgeMinNoteLen, err)
 	}
 }

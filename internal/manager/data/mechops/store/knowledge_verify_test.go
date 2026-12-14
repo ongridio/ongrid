@@ -574,6 +574,13 @@ func TestKnowledgeArchivedNotRetrievable(t *testing.T) {
 		t.Fatalf("恢复后 archive_reason = %q, want 空（上一轮的归档理由不该留在活行上）",
 			restored.ArchiveReason)
 	}
+	// 审核证据同样清空："回到 draft"的两条路（改正文 / 恢复归档）必须一样干净
+	// —— 一条 draft 行上挂着 reviewed_by 的意思是"这一版审过"，而它审的是被
+	// 归档的那一版（归档理由里说"不能用了"的那一版）。
+	if restored.ReviewedBy != nil || restored.ReviewedAt != nil || restored.PublishedAt != nil || restored.SelfReviewed {
+		t.Fatalf("恢复后审核证据没清：reviewed_by=%v reviewed_at=%v published_at=%v self_reviewed=%v",
+			restored.ReviewedBy, restored.ReviewedAt, restored.PublishedAt, restored.SelfReviewed)
+	}
 }
 
 func timePtrNow() *time.Time {

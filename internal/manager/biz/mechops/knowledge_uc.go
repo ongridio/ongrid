@@ -483,6 +483,13 @@ func (s *Service) CreateKnowledge(ctx context.Context, sc Scope, in *KnowledgeIn
 	if err != nil {
 		return nil, err
 	}
+	// 自审标记与 note 判据在这里落（created_by 已定）：建单即发布这条路径与
+	// Publish 端点**同一判据**，少了它"建一条并自审发布"就是 R-2 的免检通道
+	// （QA 的 D1）。候选采纳那条路的 created_by 还要被 submitted_by 覆盖，
+	// 所以它的判据在 createFromCandidate 里、覆盖之后。
+	if err := applySelfReview(create, sc, reviewNote(in.Review)); err != nil {
+		return nil, err
+	}
 	entry, err := s.dep.KnowledgeRepo.CreateEntryTx(ctx, *create)
 	if err != nil {
 		return nil, s.translateKnowledgeWriteErr(ctx, err, in.Source)
@@ -559,9 +566,11 @@ func (s *Service) createFromCandidate(ctx context.Context, sc Scope, in *Knowled
 		create.CreatedBy = candidate.SubmittedBy
 		create.CreatedByName = ""
 	}
-	if create.Published && create.CreatedBy == sc.UserID {
-		// 自审：投稿人恰好就是审核人（单管理员部署 / 自己采纳自己的稿）。
-		create.SelfReviewed = true
+	// created_by 变了就要**重算**自审标记（不是"只置 true"）：否则"别人提、
+	// 自己批"的条目会带着 self_reviewed=true 落库，而且会顺带要求一句本来
+	// 不需要的 note。applySelfReview 是幂等的，重算一次即可。
+	if err := applySelfReview(create, sc, reviewNote(in.Review)); err != nil {
+		return nil, err
 	}
 	entry, err := s.dep.KnowledgeRepo.CreateEntryTx(ctx, *create)
 	if err != nil {
@@ -614,7 +623,6 @@ func (s *Service) prepareKnowledgeCreate(ctx context.Context, sc Scope, in *Know
 		create.Published = true
 		create.ReviewedBy = sc.UserID
 		create.ReviewedByName = sc.UserName
-		create.SelfReviewed = create.CreatedBy == sc.UserID
 	}
 	return create, nil
 }
@@ -884,9 +892,11 @@ func (s *Service) PublishKnowledge(ctx context.Context, sc Scope, code string, i
 		}
 	}
 	selfReview := cur.CreatedBy == sc.UserID
-	if selfReview && strings.TrimSpace(in.Note) == "" {
-		return nil, invalid("自审必须填写审核意见（≥%d 字）：单管理员部署下这条知识没有第二个人看过，"+
-			"「为什么可以发布」是唯一能留给审计的判断依据", mechops.KnowledgeMinNoteLen)
+	if selfReview {
+		// 与建单即发布那条路同一个判据（见 validateSelfReviewNote）。
+		if err := validateSelfReviewNote(in.Note); err != nil {
+			return nil, err
+		}
 	}
 	if in.Decision == KnowledgeDecisionReject {
 		// 驳回只留审计（handler 写），条目原样返回 —— 状态仍是 draft。
@@ -1212,6 +1222,64 @@ func (s *Service) validateKnowledgeResourceType(ctx context.Context, resourceTyp
 		return err
 	}
 	return nil
+}
+
+// validateSelfReviewNote 是「自审必须留痕」的**唯一**判据（裁决 R-2）。
+//
+// 为什么必须抽成一个函数：这条判据有**两条**入口 —— `POST /knowledge/entries`
+// 带 review（建单即发布）与 `POST .../publish` —— 而它们曾经只有后者做了校验，
+// 前者是一条免检通道（QA 的 D1：同一份内容走建单路径 201 直接发布、
+// self_reviewed=true、一句意见都没有）。同一规则写在两处的下一件事就是一边改了
+// 另一边没改 —— D2 正是这么产生的（一处判 5 字，另一处判"非空"）。
+//
+// 判据按设计 §4.1 执行：**≥5 字**（mechops.KnowledgeMinNoteLen，与驳回理由、
+// 归档理由同一个下限）。用 RuneCountInString 而不是 len()：中文按字算，
+// 「已看过」是 3 字而不是 9 字。
+func validateSelfReviewNote(note string) error {
+	n := utf8.RuneCountInString(strings.TrimSpace(note))
+	if n < mechops.KnowledgeMinNoteLen {
+		return invalid("自审必须填写审核意见（≥%d 字，当前 %d 字）：单管理员部署下这条知识没有第二个人看过，"+
+			"「为什么可以发布」是唯一能留给审计的判断依据", mechops.KnowledgeMinNoteLen, n)
+	}
+	return nil
+}
+
+// reviewNote 从可能为 nil 的审核入参里取 note（nil → 空串）。
+//
+// 候选采纳那条路可能**不带** review（建草稿），此时没有任何 note 可校验，
+// 而 applySelfReview 在 !Published 时会先返回 —— 这个取值器只是让调用点
+// 不必写三行 nil 判断。
+func reviewNote(in *KnowledgeReviewInput) string {
+	if in == nil {
+		return ""
+	}
+	return in.Note
+}
+
+// applySelfReview 打自审标记并在需要时校验 note。
+//
+// **必须在 created_by 定下来之后调用**，这是它的调用点为什么有两个、而
+// prepareKnowledgeCreate 里为什么**没有**它：
+//
+//	CreateKnowledge      created_by = 当前调用者（prepare 之后就定了）
+//	createFromCandidate  created_by = review_json.submitted_by（覆盖之后才定）
+//
+// 在 prepare 里先判一次的后果，正好被 TestCreateFromCandidate... 钉住：
+// 「别人提、自己批」的条目会因为"先按当前调用者打标"而被要求一句本来不需要的
+// note（400），而如果只置 true 不置 false，它又会带着 self_reviewed=true 落库
+// —— 那条知识看起来是"自己审的"，实际是别人提的。
+//
+// 它不是"发布"这件事的实现（那条在 PublishEntryTx），只是"published +
+// self_reviewed 必须带一句意见"这个不变量在**写路径入口**上的落点。
+func applySelfReview(create *KnowledgeCreate, sc Scope, note string) error {
+	if !create.Published {
+		return nil
+	}
+	create.SelfReviewed = create.CreatedBy == sc.UserID
+	if !create.SelfReviewed {
+		return nil
+	}
+	return validateSelfReviewNote(note)
 }
 
 // validateReviewDecision 校验 decision 与 note 的基础形状。
