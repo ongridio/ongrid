@@ -578,3 +578,71 @@ func TestQAViewerPermissionView(t *testing.T) {
 		}
 	}
 }
+
+// TestQAExportRolesCanStillExport 是 Round-2 的反向闸门：修 F2 时只许关掉 V，
+// 不许把导出功能整个关掉。
+//
+// Round-1 我证明过"V 拿不到"，但那只证明了一件事的一半 —— 如果实现把两条导出
+// 重挂到一个谁都拿不到的键上，"V 403" 同样成立，而业务上的导出能力却没了。
+// 所以这条同时钉住：D（本来的导出主力）与 S 在**同一份代码**上仍然 200。
+func TestQAExportRolesCanStillExport(t *testing.T) {
+	cases := []struct {
+		role string
+		path string
+	}{
+		{biz.RoleOperator, "/v1/mechops/alerts/quality-board/export?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z"},
+		{biz.RoleOperator, "/v1/mechops/alerts/labels/export?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z"},
+		{biz.RoleSection, "/v1/mechops/alerts/quality-board/export?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z"},
+		{biz.RoleSection, "/v1/mechops/alerts/labels/export?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z"},
+	}
+	for _, c := range cases {
+		s := newQAEnforceServer(t, "user", []string{qaDomA}, map[string]string{qaDomA: c.role})
+		rec := s.do(t, http.MethodGet, c.path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 请求 %s = %d, want 200（body=%s）—— 只许关掉 V，不许关掉导出本身",
+				c.role, c.path, rec.Code, rec.Body.String())
+		}
+		// 导出**会**留一条 success 行的（T-20：导出是"用户可见的一次性取数"），
+		// 所以这里只能断言"没有 denied 行"，不能断言 rows 为空。
+		for _, row := range s.audit.rows {
+			if row.Status == "denied" {
+				t.Fatalf("%s 导出成功了却留了一条 denied 行：%+v", c.role, row)
+			}
+		}
+	}
+}
+
+// TestQAFieldNeverHoldsAnExportKey：F 是现场端，它不该有任何导出键（新增
+// alerts:export 之后这条要一起成立，否则 F 会从告警面把数据带走）。
+func TestQAFieldNeverHoldsAnExportKey(t *testing.T) {
+	got := map[string]bool{}
+	for _, k := range mechopsperm.KeysOf(biz.RoleField) {
+		got[k] = true
+	}
+	for _, k := range []string{
+		"mechops:alerts:export", "mechops:resources:export",
+		"mechops:status:export", "mechops:audit:export", "mechops:performance:list",
+	} {
+		if got[k] {
+			t.Fatalf("F 持有 %q —— 现场端不该有导出/绩效键", k)
+		}
+	}
+	// 矩阵本身：alerts:export 只给 A/D/S。
+	for _, role := range []string{biz.RoleAdmin, biz.RoleOperator, biz.RoleSection} {
+		found := false
+		for _, k := range mechopsperm.KeysOf(role) {
+			if k == "mechops:alerts:export" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s 没有 mechops:alerts:export —— 导出能力被关死了", role)
+		}
+	}
+	if mechopsperm.KeyCount != 45 {
+		t.Fatalf("KeyCount = %d, want 45（44 + alerts:export）", mechopsperm.KeyCount)
+	}
+	if len(mechopsperm.ExpectedPolicies()) != 126 {
+		t.Fatalf("p 行 = %d, want 126（45+26+30+15+10）", len(mechopsperm.ExpectedPolicies()))
+	}
+}

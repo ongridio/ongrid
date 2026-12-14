@@ -24,6 +24,7 @@ import (
 	"context"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
@@ -158,5 +159,61 @@ func TestQAScopeViewerIsNotField(t *testing.T) {
 	q := biz.OrderListQuery(sc, biz.Page{}, biz.OrderListFilter{})
 	if q.AssigneeID != 0 || len(q.FieldDoms) != 0 {
 		t.Fatalf("V 的工单查询被加了行级谓词：AssigneeID=%d FieldDoms=%v", q.AssigneeID, q.FieldDoms)
+	}
+}
+
+// TestQAScopeAcceptsBareCentreId 是 Round-2 补的一条：修法必须是**幂等归一化**，
+// 不是"简单去掉前缀"。
+//
+// 两种拼写都真实存在：端口契约（ports.go:2576-2579）与生产适配器给的是
+// "dom:<orgID>"，而进程内手工构造的调用方（fixtures / 未来的后台任务）自然
+// 按裸 centre id 写。任何"只认一种"的修法都会在另一种上重新断掉；而
+// "无条件加前缀"就是 Round-1 report 里那个 dom:dom:7 的原始形态。
+func TestQAScopeAcceptsBareCentreId(t *testing.T) {
+	iam := &qaScopeIAM{
+		domains: []string{"dom:7"},
+		roles:   map[string]string{"7": biz.RoleField}, // 裸 id，无前缀
+	}
+	svc := New(nil, iam)
+	ctx := tenantctx.With(context.Background(), tenantctx.Tenant{UserID: 42})
+	sc, err := svc.Scope(ctx)
+	if err != nil {
+		t.Fatalf("Scope: %v", err)
+	}
+	if got := qaScopeKeys(sc.MechopsRoles); !reflect.DeepEqual(got, []string{"dom:7"}) {
+		t.Fatalf("裸 id 归一化后 = %v, want [dom:7]（恰好一个前缀，不是零个也不是两个）", got)
+	}
+	if got := sc.RoleIn("dom:7"); got != biz.RoleField {
+		t.Fatalf("RoleIn(dom:7) = %q, want %q", got, biz.RoleField)
+	}
+	if !sc.IsFieldScope() {
+		t.Fatal("裸 id 拼写下 IsFieldScope() = false：行级隔离又会静默失效")
+	}
+}
+
+// TestQAScopeNeverProducesADoublePrefix 把"两种合法输入都不许产出 dom:dom:"钉死。
+//
+// 这条比前两条更便宜也更要紧：它不关心实现怎么做，只关心那个具体的坏形状不会
+// 再出现。Round-1 的 bug 就是它。
+func TestQAScopeNeverProducesADoublePrefix(t *testing.T) {
+	for _, spelling := range []string{"7", "dom:7"} {
+		iam := &qaScopeIAM{
+			domains: []string{"dom:7"},
+			roles:   map[string]string{spelling: biz.RoleSection},
+		}
+		svc := New(nil, iam)
+		ctx := tenantctx.With(context.Background(), tenantctx.Tenant{UserID: 44})
+		sc, err := svc.Scope(ctx)
+		if err != nil {
+			t.Fatalf("Scope(%q): %v", spelling, err)
+		}
+		for key := range sc.MechopsRoles {
+			if strings.HasPrefix(key, "dom:dom:") {
+				t.Fatalf("输入拼写 %q 产出了双前缀键 %q —— 这正是 Round-1 的 bug", spelling, key)
+			}
+		}
+		if len(sc.MechopsRoles) != 1 {
+			t.Fatalf("输入拼写 %q 产出 %d 条角色，want 1", spelling, len(sc.MechopsRoles))
+		}
 	}
 }
