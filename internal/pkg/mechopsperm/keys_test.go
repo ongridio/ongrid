@@ -1,0 +1,248 @@
+package mechopsperm
+
+import (
+	"os"
+	"testing"
+)
+
+// TestKeySurfaceIsFortyFour pins the surface size. 44 is a business number
+// (HLD 11.2.1's 36 + the 8 keys of T-51), not an implementation detail: the
+// front end, the casbin seeding and the /permissions/me contract all read it.
+func TestKeySurfaceIsFortyFour(t *testing.T) {
+	if len(Keys) != KeyCount {
+		t.Fatalf("len(Keys) = %d, want %d", len(Keys), KeyCount)
+	}
+	if len(Keys) != 44 {
+		t.Fatalf("len(Keys) = %d, want the frozen 44", len(Keys))
+	}
+	if got := len(KeySet()); got != len(Keys) {
+		t.Fatalf("KeySet() = %d entries, want %d (duplicate key in the table?)", got, len(Keys))
+	}
+	if got := len(keyTable); got != len(Keys) {
+		t.Fatalf("keyTable = %d rows, want %d", got, len(Keys))
+	}
+	// Every key must bucket onto a real casbin action. An empty act would mean
+	// the key is unreachable in the p rows (actFor would never match it).
+	for _, key := range Keys {
+		if act := ActOf(key); act != "read" && act != "write" {
+			t.Errorf("key %q has act %q, want read|write", key, act)
+		}
+	}
+	if ActOf("mechops:nope:list") != "" {
+		t.Error("unknown keys must map to an empty act, never to read")
+	}
+	if Has("mechops:nope:list") {
+		t.Error("Has accepted a key outside the closed set")
+	}
+}
+
+// TestEveryKeyIsHeldByAtLeastOneRole is the "no dead key" assertion: a key
+// nobody holds is a key whose routes can never be opened by anyone, i.e. a
+// permission outage waiting for its first caller.
+func TestEveryKeyIsHeldByAtLeastOneRole(t *testing.T) {
+	held := map[string]bool{}
+	for _, role := range Roles {
+		for _, key := range KeysOf(role) {
+			held[key] = true
+		}
+	}
+	for _, key := range Keys {
+		if !held[key] {
+			t.Errorf("key %q is held by no role", key)
+		}
+	}
+	// And the other direction: no role may hold a key outside the surface.
+	for role, list := range Grants {
+		for _, key := range list {
+			if !Has(key) {
+				t.Errorf("role %s grants unknown key %q", role, key)
+			}
+		}
+	}
+}
+
+// TestGrantsMatchFrozenCounts replaces the old "28 / 78 / {28,20,19,11}"
+// freeze. Those numbers were iam-local and drifted from the domain's own table
+// for two releases, which is why the matrix now lives in one package and the
+// counts are asserted here, next to the data.
+func TestGrantsMatchFrozenCounts(t *testing.T) {
+	wantPerRole := map[string]int{
+		RoleAdmin:    44,
+		RoleOperator: 25,
+		RoleSection:  29,
+		RoleViewer:   15,
+		RoleField:    10,
+	}
+	if len(Grants) != len(wantPerRole) {
+		t.Fatalf("roles = %d, want %d (A/D/S/V/F)", len(Grants), len(wantPerRole))
+	}
+	total := 0
+	for role, want := range wantPerRole {
+		got := len(KeysOf(role))
+		if got != want {
+			t.Errorf("role %s grants %d keys, want %d", role, got, want)
+		}
+		total += got
+		// No duplicates inside one role: a duplicate would silently inflate the
+		// p-row count while granting nothing extra.
+		seen := map[string]bool{}
+		for _, key := range KeysOf(role) {
+			if seen[key] {
+				t.Errorf("role %s grants %q twice", role, key)
+			}
+			seen[key] = true
+		}
+	}
+	if total != 123 {
+		t.Fatalf("total p rows = %d, want 123 (44/25/29/15/10)", total)
+	}
+	if got := len(ExpectedPolicies()); got != 123 {
+		t.Fatalf("ExpectedPolicies() = %d rows, want 123", got)
+	}
+}
+
+// TestRoleBoundariesThatMatter pins the three boundaries the whole design turns
+// on. Each one is a P0 acceptance criterion, so each gets its own error text.
+func TestRoleBoundariesThatMatter(t *testing.T) {
+	// P0-3.1: the three exports are denied to V (and only to V).
+	for _, key := range []string{
+		"mechops:resources:export", "mechops:status:export", "mechops:audit:export",
+	} {
+		if roleHolds(RoleViewer, key) {
+			t.Errorf("viewer must not hold %q (P0-3.1)", key)
+		}
+		if !roleHolds(RoleSection, key) || !roleHolds(RoleOperator, key) {
+			t.Errorf("%q must be held by S and D (exporting is triage work)", key)
+		}
+	}
+	// P0-3.2: performance is the one key V lacks beyond the exports.
+	if roleHolds(RoleViewer, "mechops:performance:list") {
+		t.Error("viewer must not hold mechops:performance:list (P0-3.2)")
+	}
+	if !roleHolds(RoleSection, "mechops:performance:list") {
+		t.Error("S must hold performance:list (it is the section's own report)")
+	}
+	// P0-1.2: F executes plans, it never writes them.
+	if roleHolds(RoleField, "mechops:inspection:plan") {
+		t.Error("F must not hold mechops:inspection:plan (P0-1.2)")
+	}
+	if !roleHolds(RoleSection, "mechops:inspection:plan") {
+		t.Error("S must hold inspection:plan, otherwise nobody can write a plan")
+	}
+	// A's bullseye: iam:list is admin-only.
+	for _, role := range []string{RoleOperator, RoleSection, RoleViewer, RoleField} {
+		if roleHolds(role, "mechops:iam:list") {
+			t.Errorf("%s must not hold mechops:iam:list", role)
+		}
+	}
+	// F's own surface: h5:use is F-only, and F may not write master data.
+	if !roleHolds(RoleField, "mechops:h5:use") {
+		t.Error("F must hold mechops:h5:use")
+	}
+	for _, role := range []string{RoleOperator, RoleSection, RoleViewer} {
+		if roleHolds(role, "mechops:h5:use") {
+			t.Errorf("%s must not hold mechops:h5:use", role)
+		}
+	}
+	for _, key := range []string{
+		"mechops:resources:write", "mechops:types:write", "mechops:alerts:write",
+	} {
+		if roleHolds(RoleField, key) {
+			t.Errorf("F must not hold %q", key)
+		}
+	}
+}
+
+// TestPendingEndpointsAreWellFormed is the batch-1 half of the §3.3.1 gate: the
+// debt table must be honest about *which* keys it covers. The other half
+// (pending set == keys with no route) needs T51-07 to re-hang
+// inspection:plan / governance:write / spare:list and lands with T51-08.
+func TestPendingEndpointsAreWellFormed(t *testing.T) {
+	if len(PendingEndpoints) != PendingEndpointsMax {
+		t.Fatalf("PendingEndpoints = %d rows, want %d (D-2 拍板值)",
+			len(PendingEndpoints), PendingEndpointsMax)
+	}
+	for key, owner := range PendingEndpoints {
+		if !Has(key) {
+			t.Errorf("PendingEndpoints 里的键 %q 不在 44 键闭集内", key)
+		}
+		if owner == "" {
+			t.Errorf("PendingEndpoints[%q] 没有 owner 任务号：欠账必须记名", key)
+		}
+	}
+}
+
+// TestRouteKeysInjectionIsNotVacuous guards the shape of the gate itself: a
+// route-key set of zero entries makes the T51-08 cross-check pass vacuously
+// (depending on how it is written), so an empty injection must be visible here.
+func TestRouteKeysInjectionIsNotVacuous(t *testing.T) {
+	ResetRouteKeysForTest()
+	if got := len(RouteKeySet()); got != 0 {
+		t.Fatalf("RouteKeySet() = %d before injection, want 0", got)
+	}
+	SetRouteKeys([]string{"mechops:orders:list", "", "mechops:sites:list"})
+	if got := len(RouteKeySet()); got != 2 {
+		t.Fatalf("RouteKeySet() = %d, want 2 (empty strings must be dropped)", got)
+	}
+	if _, ok := RouteKeySet()["mechops:orders:list"]; !ok {
+		t.Fatal("injected key missing from RouteKeySet()")
+	}
+	// The returned map is a copy: mutating it must not corrupt the gate input.
+	m := RouteKeySet()
+	m["mechops:fake"] = struct{}{}
+	if _, ok := RouteKeySet()["mechops:fake"]; ok {
+		t.Fatal("RouteKeySet() returned the internal map")
+	}
+	ResetRouteKeysForTest()
+}
+
+// ResetRouteKeysForTest clears the injected set. Exported because the server
+// package's tests inject their own route table.
+func ResetRouteKeysForTest() { routeKeys.Store(map[string]struct{}{}) }
+
+func roleHolds(role, key string) bool {
+	for _, k := range KeysOf(role) {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// TestParseModeIsFailSafe: a typo in the flag must degrade to off (the rollback
+// stage), never to enforce.
+func TestParseModeIsFailSafe(t *testing.T) {
+	cases := map[string]Mode{
+		"off":     ModeOff,
+		" OFF ":   ModeOff,
+		"shadow":  ModeShadow,
+		"enforce": ModeEnforce,
+		"":        ModeOff,
+		"enforce2": ModeOff,
+		"yes":     ModeOff,
+	}
+	for raw, want := range cases {
+		if got := ParseMode(raw); got != want {
+			t.Errorf("ParseMode(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// TestCurrentModeReadsTheEnvironment covers the hot-read path: the value comes
+// from the env var, and ResetModeCache makes a flip visible without a restart.
+func TestCurrentModeReadsTheEnvironment(t *testing.T) {
+	t.Cleanup(func() {
+		_ = os.Unsetenv(EnvMode)
+		ResetModeCache()
+	})
+	ResetModeCache()
+	_ = os.Unsetenv(EnvMode)
+	if got := CurrentMode(); got != ModeOff {
+		t.Fatalf("default mode = %q, want off", got)
+	}
+	t.Setenv(EnvMode, "enforce")
+	ResetModeCache()
+	if got := CurrentMode(); got != ModeEnforce {
+		t.Fatalf("mode after flip = %q, want enforce", got)
+	}
+}
