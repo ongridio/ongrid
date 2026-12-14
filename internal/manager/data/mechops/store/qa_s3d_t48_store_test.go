@@ -24,8 +24,8 @@ import (
 
 	"gorm.io/gorm"
 
-	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 

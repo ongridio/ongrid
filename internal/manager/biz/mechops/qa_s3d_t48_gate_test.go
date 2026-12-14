@@ -508,7 +508,6 @@ func TestQAT48AllGoldenPassIsFailClosed(t *testing.T) {
 // ---------------------------------------------------------------------------
 // C. 无证据卡不得上线（biz 层硬门禁）
 // ---------------------------------------------------------------------------
-
 // TestQAT48PromoteIsBlockedAtBizLayerNoHTTP 是验收原文「无证据卡不得上线」的
 // **绕过 HTTP** 那一半：直接调 biz 用例也必须被拒，否则换个入口就绕过去了。
 //
@@ -897,6 +896,12 @@ func TestQAT48CardFingerprintIsReproducible(t *testing.T) {
 	}
 
 	// ---- ② 改一条金标答案 ----
+	//
+	// 改的是 `fault_code`（不是 resource_id）：它只出现在 golden_digest 那一段
+	// 里（case_readings 不带故障码）。改 resource_id 会同时改掉 readings 里的
+	// expect_resource_id —— 那样"指纹在看金标"就可能只是 readings 碰巧变了，
+	// 这条反例就失去判别力（实测：把 golden_digest 从指纹里去掉，换 resource_id
+	// 的写法仍然通过）。改 fault_code 才是只打 golden_digest 那一段。
 	for i := range repo.results {
 		if repo.results[i].ModelID != 2 || repo.results[i].SubjectType != mechops.AnomalySubjectEval {
 			continue
@@ -905,7 +910,7 @@ func TestQAT48CardFingerprintIsReproducible(t *testing.T) {
 		if jerr := json.Unmarshal([]byte(repo.results[i].PayloadJSON), &payload); jerr != nil {
 			t.Fatalf("payload: %v", jerr)
 		}
-		payload["resource_id"] = float64(424242)
+		payload["fault_code"] = "FAULT_QA_OTHER"
 		b, _ := json.Marshal(payload)
 		repo.results[i].PayloadJSON = string(b)
 	}
@@ -1140,5 +1145,154 @@ func TestQAT48DegradedIsOneDiscriminant(t *testing.T) {
 				tc.stage, tc.enabled, quality.Model.Degraded, quality.Model.DegradeReason,
 				wantDegraded, wantReason)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// I. 时间闸在证据卡闸之前：拒绝码不同，但同样不改 stage
+// ---------------------------------------------------------------------------
+
+// TestQAT48TimeGateFiresBeforeCardGate 记录那处**有意的判定顺序**（偏差 #4）。
+//
+// 影子窗口还没满 + 没有证据卡时，promote 的拒绝码是
+// `mechops.stage_transition_invalid`（reason=shadow_window_not_elapsed），
+// 而不是 `mechops.evidence_card_required`：
+//
+//	· 判定顺序是 时间闸 → 数据闸 → 证据卡四闸（设计 §4.3），时间闸先响；
+//	· 两族不混是被显式设计过的（isEvidenceGateReason）：把"时间没到"报成
+//	   "没有证据卡"会让人去补一张卡，而补了也没用；
+//	· 无论哪一族先响，**stage 都一个字不改** —— "无证据卡不得上线"这条硬门禁
+//	   不因为拒绝码不同而松半分。
+//
+// 这条用例同时是偏差 #4（回退后 block_reason = shadow_window_not_elapsed）
+// 在上线路径上的对应物。
+func TestQAT48TimeGateFiresBeforeCardGate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	svc, repo := qaT48Service(t, now)
+	m := repo.qaT48Model(mechops.AnomalyModelCodeRootCauseQuality)
+	m.StageEnteredAt = now.Add(-2 * 24 * time.Hour) // 影子才跑了 2 天
+	repo.days[m.ID] = 2
+
+	_, err := svc.MoveModelStage(ctx, Scope{UserName: "qa@example.test"}, m.ModelCode,
+		ModelStageInput{Action: ModelStageActionPromote, Reason: "想上线"})
+	if err == nil {
+		t.Fatal("影子 2 天就能上线")
+	}
+	if !errors.Is(err, ErrModelStageTransition) {
+		t.Fatalf("错误 = %v，want mechops.stage_transition_invalid（时间闸先响）", err)
+	}
+	if errors.Is(err, ErrEvidenceCardRequired) {
+		t.Error("时间没到被报成了证据卡问题 —— 两族不混")
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Error("时间闸的错误也是 409")
+	}
+	var detailed interface{ ErrorDetail() any }
+	if !errors.As(err, &detailed) {
+		t.Fatalf("409 没有 details")
+	}
+	detail, ok := detailed.ErrorDetail().(StageTransitionDetail)
+	if !ok {
+		t.Fatalf("details 类型 = %T，want StageTransitionDetail", detailed.ErrorDetail())
+	}
+	if detail.Reason != StageReasonWaitShadow {
+		t.Errorf("details.reason = %q，want %q", detail.Reason, StageReasonWaitShadow)
+	}
+	if detail.Detail == "" || len(detail.Allowed) == 0 {
+		t.Errorf("details 缺原因/允许的起点：%+v", detail)
+	}
+	// 同样是硬门禁：stage 不动、也没发生写入。
+	if live := repo.qaT48Model(m.ModelCode); live.Stage != mechops.AnomalyStageShadow {
+		t.Errorf("被拒后 stage = %q，want shadow", live.Stage)
+	}
+	if len(repo.stageWrites) != 0 {
+		t.Errorf("被拒却写了 %d 次 stage", len(repo.stageWrites))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// J. 300 条知识问答是"无模型归属的金标资产"（D-2）
+// ---------------------------------------------------------------------------
+
+// TestQAT48KnowledgeQAGoldenNeverLeaksIntoRootCauseCases 守 D-2 的**另一半**：
+//
+// 前一半（计数）已由 A 项证过：CountEvalCases 的 INNER JOIN 看不见 model_id=0。
+// 这一半是"案例集"：问答金标落到 model_id=0 之后，payload 里的
+// `incident_id = 0 / resource_id = 0` 让 `goldenCasesOf` **跳过**它 ——
+// 也就是说 300 条问答既进不了根因的 200 条计数，也进不了根因的案例集与
+// golden_digest（摘要只由根因案例算）。
+//
+// 为什么两条都要验：只验计数的话，一个"把 300 条问答当成根因案例去跑 Top-5"
+// 的实现仍然可能在计数上看起来对。
+func TestQAT48KnowledgeQAGoldenNeverLeaksIntoRootCauseCases(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	repo := newQAT48Repo(now)
+	knowledge := newFakeKnowledgeRepo()
+	entry := knowledge.put(&mechops.KnowledgeEntry{
+		EntryCode: "KB-202612-9001", Title: "主备电源倒换", Status: mechops.KnowledgeStatusPublished,
+		FaultCode: "FAULT_POWER_OFF",
+	})
+	svc := newService(Options{AIEval: repo, Labels: &qaT48Labels{count: 512}, KnowledgeRepo: knowledge})
+
+	out, err := svc.ImportKnowledgeEvalCase(ctx, Scope{UserName: "qa@example.test"},
+		entry.EntryCode, "主备电源怎么倒？", false)
+	if err != nil {
+		t.Fatalf("ImportKnowledgeEvalCase: %v", err)
+	}
+	if out.Written != 1 || out.Facet != mechops.GoldenFacetKnowledgeQA {
+		t.Fatalf("录入 = %+v，want written 1 / knowledge_qa", out)
+	}
+
+	rows, lerr := repo.ListAnomalyResultsByModel(ctx, 0, mechops.AnomalySubjectEval, 100)
+	if lerr != nil || len(rows) != 1 {
+		t.Fatalf("model_id=0 的 eval 行 = %d（err=%v），want 1", len(rows), lerr)
+	}
+	row := rows[0]
+	if row.ModelID != 0 {
+		t.Fatalf("ModelID = %d，want 0（无模型归属）", row.ModelID)
+	}
+	// payload 必须带 question（没有问题的问答金标无法复算）与 entry_code。
+	var payload map[string]any
+	if jerr := json.Unmarshal([]byte(row.PayloadJSON), &payload); jerr != nil {
+		t.Fatalf("payload: %v", jerr)
+	}
+	if q, _ := payload["question"].(string); q == "" {
+		t.Errorf("payload 缺 question：%s", row.PayloadJSON)
+	}
+	if payload["entry_code"] != entry.EntryCode {
+		t.Errorf("payload.entry_code = %v，want %q", payload["entry_code"], entry.EntryCode)
+	}
+	if payload["facet"] != mechops.GoldenFacetKnowledgeQA {
+		t.Errorf("payload.facet = %v，want knowledge_qa", payload["facet"])
+	}
+	if payload["scoring_version"] != mechops.KnowledgeQAScoringVersion {
+		t.Errorf("payload.scoring_version = %v，want %q（问答按自己那一批，不与根因混算）",
+			payload["scoring_version"], mechops.KnowledgeQAScoringVersion)
+	}
+	// 案例集：根因的 goldenCasesOf 看不见它（incident_id / resource_id 都是 0）。
+	if cases := goldenCasesOf(rows); len(cases) != 0 {
+		t.Errorf("goldenCasesOf(model_id=0) = %d 条 —— 问答金标漏进了根因案例集", len(cases))
+	}
+	// 计数：CountEvalCases 也看不见它。
+	if n, _ := repo.CountEvalCases(ctx, mechops.AnomalyKindRootCause); n != 0 {
+		t.Errorf("CountEvalCases(rootcause) = %d，want 0", n)
+	}
+	if n, _ := repo.CountUnattributedEvalCases(ctx, mechops.AnomalySubjectEval); n != 1 {
+		t.Errorf("CountUnattributedEvalCases = %d，want 1", n)
+	}
+	// 知识问答面的规模读数：1 条 < 300 → fail（不是 pass）。
+	view, gerr := svc.GoldenCases(ctx, Scope{IsSuperuser: true}, GoldenCasesQuery{
+		Facet: mechops.GoldenFacetKnowledgeQA,
+	})
+	if gerr != nil {
+		t.Fatalf("GoldenCases: %v", gerr)
+	}
+	if len(view.Facets) != 1 || view.Facets[0].Actual != 1 {
+		t.Fatalf("问答面读数 = %+v，want 1 条", view.Facets)
+	}
+	if view.Facets[0].Verdict != mechops.VerdictFail {
+		t.Errorf("1 条 = %s，want fail", view.Facets[0].Verdict)
 	}
 }
