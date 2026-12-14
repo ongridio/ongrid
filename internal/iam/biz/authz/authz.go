@@ -197,8 +197,27 @@ var platformRoleNames = map[string]bool{
 // still visible to Enforce (whoever calls it), but the mechops decision path no
 // longer asks Enforce at all — that is the whole point of swapping the
 // decision entry point instead of narrowing a wildcard.
+// mechopsPolicyCap is an UPPER BOUND on the rows the mechops matrix expands to.
+// It is only ever used as a slice capacity hint.
+//
+// It is deliberately DERIVED, never written as a number. This literal used to
+// read 123 in two places and stayed at 123 after the matrix grew to 126 — the
+// exact "copy the count" failure the T-51 review kept finding (the same shape
+// as the mechopsTableCount that was missed under tests/, and as
+// TestKeySurfaceIsFortyFour, a function name that had started lying). A stale
+// capacity is harmless; the number sitting next to it is not, because it
+// teaches the next reader the wrong surface size and they will check the code
+// against it instead of against mechopsperm.
+//
+// KeyCount × number of roles is a ceiling, not the exact row count: a capacity
+// hint only needs a ceiling, and asking mechopsperm.ExpectedPolicies() for the
+// exact total would build that whole slice just to throw it away.
+func mechopsPolicyCap() int {
+	return mechopsperm.KeyCount * len(mechopsperm.Grants)
+}
+
 func mechopsPolicies() [][]string {
-	out := make([][]string, 0, 123)
+	out := make([][]string, 0, mechopsPolicyCap())
 	for _, role := range mechopsperm.Roles {
 		for _, key := range mechopsperm.KeysOf(role) {
 			out = append(out, []string{role, DomainAny, key, mechopsperm.ActOf(key)})
@@ -213,7 +232,7 @@ func mechopsPolicies() [][]string {
 func (a *Enforcer) SeedRolePolicies(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	rows := make([][]string, 0, len(rolePolicies)+123)
+	rows := make([][]string, 0, len(rolePolicies)+mechopsPolicyCap())
 	rows = append(rows, rolePolicies...)
 	rows = append(rows, mechopsPolicies()...)
 	for _, p := range rows {
