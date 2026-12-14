@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/casbin/casbin/v2"
@@ -35,6 +36,7 @@ import (
 	"gorm.io/gorm"
 
 	iammodel "github.com/ongridio/ongrid/internal/iam/model"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
 //go:embed model.conf
@@ -48,6 +50,12 @@ type Enforcer struct {
 	mu sync.Mutex
 	e  *casbin.SyncedEnforcer
 	l  *slog.Logger
+
+	// grantsMu guards grantsCache, the per-role expansion of the mechops p
+	// rows (T-51). It is a separate lock from mu so a cached read never queues
+	// behind a membership write.
+	grantsMu    sync.Mutex
+	grantsCache map[string]grantsCacheEntry
 }
 
 // New builds an Enforcer backed by gorm-adapter on db. The adapter
@@ -110,103 +118,69 @@ var rolePolicies = [][]string{
 }
 
 // ---------------------------------------------------------------------------
-// Mechops domain roles (v0.9 S-11 / HLD 11.2.1)
+// Mechops domain roles (v0.9 S-11 / HLD 11.2.1 / T-51)
 // ---------------------------------------------------------------------------
 //
-// The mechops domain gates its 78 routes with 28 `mechops:<domain>:<act>`
-// permission keys evaluated as (obj = the full key, act = read|write). Until
-// now casbin only carried the three generic org roles above, so every mechops
-// decision fell through to the caller-side role bridge and the seeding table of
-// HLD 11.2.1 existed only on paper.
+// The mechops domain gates its routes with `mechops:<domain>:<act>` permission
+// keys. Until T-51 casbin only carried the three generic org roles plus a
+// 28-key × 4-role copy of this table, so every mechops decision fell through to
+// the caller-side role bridge and the seeding table existed only on paper.
 //
-// The seeding table is 28 个权限键 × 4 个角色，按角色授权位展开 (not a full
-// cross product): every role grants a different subset, so the p rows below
-// total 28 (admin) + 20 (operator) + 19 (section) + 11 (viewer) = 78 rows —
-// identical to the endpoint count by construction, not by coincidence.
+// T-51 makes this package ONE of TWO consumers of a single source of truth
+// (internal/pkg/mechopsperm): the keys, the acts and the 44 × 5 matrix live
+// there, and both `mechopsPolicies` (below) and biz/mechops's bridge derive
+// from it. The former duplication is what let the two copies drift by 8 keys
+// and one whole role while every test stayed green — a shared package makes
+// that failure mode structurally impossible.
 //
-// The names are duplicated here (instead of importing biz/mechops) because the
-// iam BC must not depend on a business domain; they are a permission *table*,
-// and authz_mechops_test asserts the two stay in sync.
-
-// Mechops permission keys — the closed 28-entry surface of HLD 11.2.1.
-var mechopsPermissionMatrix = []struct{ Obj, Act string }{
-	{"mechops:types:list", "read"}, {"mechops:types:write", "write"},
-	{"mechops:sites:list", "read"}, {"mechops:sites:write", "write"},
-	{"mechops:resources:list", "read"}, {"mechops:resources:write", "write"},
-	{"mechops:resources:export", "write"},
-	{"mechops:collect:list", "read"}, {"mechops:collect:write", "write"},
-	{"mechops:collect:test", "write"}, {"mechops:collect:dispatch", "write"},
-	{"mechops:status:list", "read"}, {"mechops:status:export", "write"},
-	{"mechops:status:manual", "write"},
-	{"mechops:alerts:list", "read"}, {"mechops:alerts:write", "write"},
-	{"mechops:alerts:ack", "write"}, {"mechops:alerts:escalate", "write"},
-	{"mechops:diagnosis:list", "read"},
-	{"mechops:orders:list", "read"}, {"mechops:orders:write", "write"},
-	{"mechops:orders:action", "write"},
-	{"mechops:audit:list", "read"}, {"mechops:audit:export", "write"},
-	{"mechops:iam:list", "read"},
-	{"mechops:views:list", "read"}, {"mechops:views:write", "write"},
-	{"mechops:screen:view", "read"},
-}
-
-// Mechops role names, kept in lock-step with biz/mechops.Role*.
-//
-// The four roles are the A/D/S/V set of HLD 11.2.1: admin (A 运维管理员),
-// operator (D 值班员 — HLD 11.2.1 的 D 角色；v0.10 起文档与代码同名),
-// section (S 路段管理员) and viewer (V 只读).
+// The five roles are the A/D/S/V/F set: admin (A 运维管理员), operator
+// (D 值班员), section (S 路段管理员), viewer (V 只读) and field (F 现场技师).
 const (
-	RoleMechopsAdmin    = "mechops_admin"
-	RoleMechopsOperator = "mechops_operator"
-	RoleMechopsSection  = "mechops_section"
-	RoleMechopsViewer   = "mechops_viewer"
+	RoleMechopsAdmin    = mechopsperm.RoleAdmin
+	RoleMechopsOperator = mechopsperm.RoleOperator
+	RoleMechopsSection  = mechopsperm.RoleSection
+	RoleMechopsViewer   = mechopsperm.RoleViewer
+	RoleMechopsField    = mechopsperm.RoleField
 )
 
+// mechopsRoleNames is the closed set of namespaced mechops roles. It is a
+// WHITELIST, never a "mechops_" prefix match: a stale `mechops_auditor` g row
+// must resolve to "no mechops role" (fail-closed) rather than to a role whose
+// grants nobody re-checked. authz.go has already been bitten by exactly that
+// (see the REMOVED note above).
+var mechopsRoleNames = map[string]bool{
+	RoleMechopsAdmin:    true,
+	RoleMechopsOperator: true,
+	RoleMechopsSection:  true,
+	RoleMechopsViewer:   true,
+	RoleMechopsField:    true,
+}
+
+// platformRoleNames is the whitelist of platform (non-mechops) role names.
+// SyncMembership strips only these rows, which is what lets a mechops role row
+// coexist with the platform role row for the same (user, org).
+//
+// The invariant after T-51: at most ONE platform role row + at most ONE mechops
+// role row per (user, org). RevokeMembership / RevokeAllForUser /
+// RevokeAllForOrg still delete every row — leaving an organisation means
+// losing every role in it, including the mechops one.
+var platformRoleNames = map[string]bool{
+	iammodel.MembershipRoleAdmin:  true,
+	iammodel.MembershipRoleMember: true,
+	iammodel.MembershipRoleViewer: true,
+}
+
 // REMOVED in v0.10: RoleMechopsAuditor ("mechops_auditor"). The design documents
-// only ever defined the A/D/S/V set, so the extra role — which also held the
+// only ever defined the A/D/S/V/F set, so the extra role — which also held the
 // admin-only mechops:iam:list key — was dropped. No g rows are cleaned up here
 // on purpose: deleting casbin_rule rows is a cross-domain destructive operation
 // and no deployment is known to use the role. OPERATIONAL NOTE: if a historical
 // environment still has `g, <uid>, mechops_auditor, <dom>` bindings, those users
 // now fail closed (they lose every mechops permission) and must be re-granted
-// one of the four roles above by hand. The operator SQL for that audit lives in
-// the project docs, not in this package.
+// one of the five roles above by hand. MechopsRoleOf's whitelist is what makes
+// them fail closed instead of being mistaken for a live role.
 
-// mechopsRoleGrants is the A/D/S/V matrix of HLD 11.2.1. nil = every key in
-// mechopsPermissionMatrix.
-var mechopsRoleGrants = map[string][]string{
-	RoleMechopsAdmin: nil,
-	RoleMechopsOperator: {
-		"mechops:sites:list", "mechops:resources:list", "mechops:resources:export",
-		"mechops:collect:list", "mechops:collect:test",
-		"mechops:status:list", "mechops:status:export", "mechops:status:manual",
-		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
-		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
-		"mechops:orders:action", "mechops:audit:list", "mechops:audit:export",
-		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
-	},
-	// Section 路段管理员 (S 列): 域内写类 + 导出类, minus the config-class keys
-	// (types:write / collect:write / collect:dispatch / alerts:write /
-	// views:write / iam:list) and minus the A/D-only triage keys
-	// (collect:test / status:manual / orders:action). 19 keys.
-	RoleMechopsSection: {
-		"mechops:sites:list", "mechops:sites:write",
-		"mechops:resources:list", "mechops:resources:write", "mechops:resources:export",
-		"mechops:collect:list",
-		"mechops:status:list", "mechops:status:export",
-		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
-		"mechops:diagnosis:list", "mechops:orders:list", "mechops:orders:write",
-		"mechops:audit:list", "mechops:audit:export",
-		"mechops:views:list", "mechops:screen:view", "mechops:types:list",
-	},
-	RoleMechopsViewer: {
-		"mechops:sites:list", "mechops:resources:list", "mechops:collect:list",
-		"mechops:status:list", "mechops:alerts:list", "mechops:diagnosis:list",
-		"mechops:orders:list", "mechops:audit:list", "mechops:views:list",
-		"mechops:screen:view", "mechops:types:list",
-	},
-}
-
-// mechopsPolicies expands the matrix × roles into casbin p rows:
+// mechopsPolicies expands the shared matrix into casbin p rows:
 // (role, domain=*, obj=<full obj:act key>, act=read|write).
 //
 // DESIGN NOTE (deliberate, ratified): these rows are ADDITIVE, not an
@@ -217,36 +191,29 @@ var mechopsRoleGrants = map[string][]string{
 // Real cross-domain isolation is enforced by DomainsOf + requireDomain's dom
 // match, not here. Do not "fix" this by narrowing the wildcards: it would
 // change iam-wide behaviour for every BC.
+//
+// T-51 §1.4: this function's job NARROWS to "expand the matrix into rows". Its
+// output is read by MechopsGrantsOf (the authoritative decision source) and is
+// still visible to Enforce (whoever calls it), but the mechops decision path no
+// longer asks Enforce at all — that is the whole point of swapping the
+// decision entry point instead of narrowing a wildcard.
 func mechopsPolicies() [][]string {
-	roles := []string{RoleMechopsAdmin, RoleMechopsOperator, RoleMechopsSection, RoleMechopsViewer}
-	out := make([][]string, 0, len(roles)*len(mechopsPermissionMatrix))
-	for _, role := range roles {
-		granted := mechopsRoleGrants[role]
-		for _, key := range mechopsPermissionMatrix {
-			if granted != nil && !containsString(granted, key.Obj) {
-				continue
-			}
-			out = append(out, []string{role, "*", key.Obj, key.Act})
+	out := make([][]string, 0, 123)
+	for _, role := range mechopsperm.Roles {
+		for _, key := range mechopsperm.KeysOf(role) {
+			out = append(out, []string{role, DomainAny, key, mechopsperm.ActOf(key)})
 		}
 	}
 	return out
 }
 
-func containsString(list []string, want string) bool {
-	for _, v := range list {
-		if v == want {
-			return true
-		}
-	}
-	return false
-}
-
-// SeedRolePolicies idempotently inserts every row in rolePolicies.
-// Safe to call on every boot; AddPolicies is a no-op for duplicates.
+// SeedRolePolicies idempotently inserts every row in rolePolicies plus the
+// mechops matrix. Safe to call on every boot; AddPolicies is a no-op for
+// duplicates.
 func (a *Enforcer) SeedRolePolicies(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	rows := make([][]string, 0, len(rolePolicies)+len(mechopsPermissionMatrix)*4)
+	rows := make([][]string, 0, len(rolePolicies)+123)
 	rows = append(rows, rolePolicies...)
 	rows = append(rows, mechopsPolicies()...)
 	for _, p := range rows {
@@ -256,7 +223,192 @@ func (a *Enforcer) SeedRolePolicies(ctx context.Context) error {
 		}
 		_ = ok // false = already present
 	}
+	// The matrix is only ever seeded here (boot), so this is the single place
+	// the grant cache can go stale. If the matrix ever becomes runtime-editable
+	// it needs a versioned cache keyed on system_settings — NOT this one.
+	a.invalidateGrants()
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Mechops read-only queries + the one write entry point (T-51 §2.1)
+// ---------------------------------------------------------------------------
+//
+// These are the ONLY two reads the mechops decision path performs, and both are
+// read-only: no policy is written, no model touched, so every other BC's
+// behaviour is byte-for-byte unchanged (§1.4).
+
+// grantsCache memoizes MechopsGrantsOf per role. Roles' grants are static
+// (seeded at boot), so the cache can only be wrong if someone edits the matrix
+// at runtime, which nothing does.
+type grantsCacheEntry struct {
+	grants map[string]struct{}
+}
+
+// MechopsRoleOf returns the mechops role a user holds in ONE centre.
+//
+// Only namespaced role names from mechopsRoleNames are recognised; a g row that
+// exists but is not a mechops role yields found=false (not an error). A casbin
+// read failure returns err, and the caller MUST fail closed.
+func (a *Enforcer) MechopsRoleOf(ctx context.Context, userID uint64, dom string) (string, bool, error) {
+	roles, err := a.mechopsRolesByDom(userID)
+	if err != nil {
+		return "", false, err
+	}
+	role, ok := roles[normalizeDom(dom)]
+	return role, ok, nil
+}
+
+// MechopsRolesOf returns every (centre → mechops role) pair of a user in ONE
+// casbin read. The service layer calls this once per request (design R-5): the
+// per-centre loop in AllowedReason then reads a map instead of hitting the
+// enforcer 44 times for /permissions/me.
+//
+// Keys are centre ids in the same form the g rows use ("7"), NOT "dom:7" — the
+// "dom:" prefix is a manager-side convention, and iam must stay HTTP/business
+// agnostic. The adapter in cmd/ongrid adds the prefix.
+//
+// NOT cached on purpose: g rows change the moment a grant is written, and the
+// "effective immediately" property of SetMechopsRole (P2-2) is exactly this
+// method's absence of a cache.
+func (a *Enforcer) MechopsRolesOf(ctx context.Context, userID uint64) (map[string]string, error) {
+	return a.mechopsRolesByDom(userID)
+}
+
+func (a *Enforcer) mechopsRolesByDom(userID uint64) (map[string]string, error) {
+	a.mu.Lock()
+	groupings, err := a.e.GetFilteredGroupingPolicy(0, uidStr(userID))
+	a.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("authz: list mechops roles of user %d: %w", userID, err)
+	}
+	out := make(map[string]string, len(groupings))
+	for _, g := range groupings {
+		if len(g) < 3 {
+			continue
+		}
+		if !mechopsRoleNames[g[1]] {
+			continue // platform role row, or a retired mechops_* name
+		}
+		// One mechops row per centre is the invariant; if history left more,
+		// the first row wins deterministically instead of depending on map
+		// iteration order.
+		if _, ok := out[g[2]]; ok {
+			continue
+		}
+		out[g[2]] = g[1]
+	}
+	return out, nil
+}
+
+// MechopsGrantsOf returns the granted key set of one mechops role, expanded
+// from the seeded p rows (obj=="*" expands to every key). Process-level cache,
+// invalidated when SeedRolePolicies re-seeds.
+//
+// A read failure returns err and the caller must fail closed — never continue
+// with an empty set, which would degrade into "the remaining centres decide",
+// granting a wider answer than configured.
+func (a *Enforcer) MechopsGrantsOf(ctx context.Context, role string) (map[string]struct{}, error) {
+	if !mechopsRoleNames[role] {
+		// Unknown role = no grants. This is not an error: it is how a stale
+		// name converges to "nothing" instead of blowing up a request.
+		return map[string]struct{}{}, nil
+	}
+	a.grantsMu.Lock()
+	if e, ok := a.grantsCache[role]; ok {
+		out := e.grants
+		a.grantsMu.Unlock()
+		return copySet(out), nil
+	}
+	a.grantsMu.Unlock()
+
+	a.mu.Lock()
+	rows, err := a.e.GetFilteredPolicy(0, role)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("authz: list grants of role %s: %w", role, err)
+	}
+	out := make(map[string]struct{}, len(rows))
+	for _, p := range rows {
+		if len(p) < 4 {
+			continue
+		}
+		dom, obj := p[1], p[2]
+		if dom != DomainAny {
+			continue // mechops p rows are dom-agnostic by construction
+		}
+		if obj == "*" {
+			for _, key := range mechopsperm.Keys {
+				out[key] = struct{}{}
+			}
+			continue
+		}
+		out[obj] = struct{}{}
+	}
+	a.grantsMu.Lock()
+	if a.grantsCache == nil {
+		a.grantsCache = map[string]grantsCacheEntry{}
+	}
+	a.grantsCache[role] = grantsCacheEntry{grants: out}
+	a.grantsMu.Unlock()
+	return copySet(out), nil
+}
+
+// SetMechopsRole sets or clears a user's mechops role in ONE centre.
+// role == "" clears the centre's mechops role.
+//
+// It strips only that (user, org)'s mechops rows and inserts the new one; the
+// platform role row is untouched. That is the implementation guarantee behind
+// "at most 1 platform row + 1 mechops row per (user, org)".
+//
+// Cross-centre role consistency is NOT validated here — after D-4 (multi-centre
+// roles are legal) nobody validates it either. (user, org, role) is the atomic
+// unit; a bulk grant is N calls.
+func (a *Enforcer) SetMechopsRole(ctx context.Context, userID uint64, orgID uint64, role string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	uid, oid := uidStr(userID), oidStr(orgID)
+	groupings, err := a.e.GetFilteredGroupingPolicy(0, uid, "", oid)
+	if err != nil {
+		return fmt.Errorf("authz: get filtered grouping: %w", err)
+	}
+	for _, g := range groupings {
+		if len(g) >= 3 && g[2] == oid && mechopsRoleNames[g[1]] {
+			if _, err := a.e.RemoveGroupingPolicy(g[0], g[1], g[2]); err != nil {
+				return fmt.Errorf("authz: remove mechops grouping: %w", err)
+			}
+		}
+	}
+	if role == "" {
+		return nil
+	}
+	if !mechopsRoleNames[role] {
+		return fmt.Errorf("authz: %q is not a mechops role", role)
+	}
+	if _, err := a.e.AddGroupingPolicy(uid, role, oid); err != nil {
+		return fmt.Errorf("authz: add mechops grouping: %w", err)
+	}
+	return nil
+}
+
+func (a *Enforcer) invalidateGrants() {
+	a.grantsMu.Lock()
+	a.grantsCache = nil
+	a.grantsMu.Unlock()
+}
+
+func copySet(in map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(in))
+	for k := range in {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+// normalizeDom accepts both the raw org id ("7") and the manager-side form
+// ("dom:7"), so a caller cannot silently get "no role" from a prefix mismatch.
+func normalizeDom(dom string) string {
+	return strings.TrimPrefix(dom, "dom:")
 }
 
 // HydrateMemberships reflects every OrgMembership row as a casbin g
@@ -277,21 +429,31 @@ func (a *Enforcer) HydrateMemberships(ctx context.Context, ms []iammodel.OrgMemb
 	return nil
 }
 
-// SyncMembership upserts a single g rule. Called from biz/membership on
-// AddMember / ChangeRole. role is the new role; if a previous role exists
-// for (user, org) we strip it before adding the new one — casbin doesn't
-// implicitly replace.
+// SyncMembership upserts a single platform-role g rule. Called from
+// biz/membership on AddMember / ChangeRole. role is the new platform role; if a
+// previous PLATFORM role exists for (user, org) we strip it before adding the
+// new one — casbin doesn't implicitly replace.
+//
+// T-51 §零①: the strip is deliberately narrowed to platformRoleNames. It used
+// to delete every g row of the pair, which meant "change somebody's platform
+// role" silently erased their mechops role — and after T-51 the mechops role is
+// where every mechops permission comes from, so the erasure would look like a
+// sudden permission loss with no write to point at.
+//
+// New invariant: at most 1 platform role row + at most 1 mechops role row per
+// (user, org). Mechops rows are only removed by SetMechopsRole (that centre
+// only) and the Revoke* family (every row).
 func (a *Enforcer) SyncMembership(ctx context.Context, userID, orgID uint64, role string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	uid, oid := uidStr(userID), oidStr(orgID)
-	// Strip any existing g (user, *, org) row first.
+	// Strip the existing PLATFORM g (user, *, org) row first.
 	groupings, err := a.e.GetFilteredGroupingPolicy(0, uid, "", oid)
 	if err != nil {
 		return fmt.Errorf("authz: get filtered grouping: %w", err)
 	}
 	for _, g := range groupings {
-		if len(g) >= 3 && g[2] == oid {
+		if len(g) >= 3 && g[2] == oid && platformRoleNames[g[1]] {
 			if _, err := a.e.RemoveGroupingPolicy(g[0], g[1], g[2]); err != nil {
 				return fmt.Errorf("authz: remove old grouping: %w", err)
 			}
