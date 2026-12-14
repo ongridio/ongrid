@@ -164,13 +164,13 @@ describe('Sidebar mechops menu gating', () => {
    * 就会对那条 fail-open（不在 payload 里的路径一律可见），于是「只显示三项」
    * 会多出几个入口、「全部不可读」也不再全隐 —— 这个用例从 T-09 起就是这样
    * 红着的（当时新增了数据契约与台账抽检两条却没人更新清单），T-10 又加了
-   * 功能体建模，一并补齐：15 条。T-41 加了巡检计划，共 16 条。
+   * 功能体建模，一并补齐：15 条。T-41 加了巡检计划，共 16 条；T-42 加了备件库存（/mechops/spare），共 17 条。
    */
   const MENU_PATHS = [
     '/mechops/screen', '/mechops/overview', '/mechops/sites', '/mechops/resources',
     '/mechops/functional-assets', '/mechops/types', '/mechops/contracts', '/mechops/collect',
     '/mechops/alerts', '/mechops/rules', '/mechops/diagnosis', '/mechops/orders',
-    '/mechops/inspection', '/mechops/ledger-checks', '/mechops/audit', '/mechops/views',
+    '/mechops/inspection', '/mechops/spare', '/mechops/ledger-checks', '/mechops/audit', '/mechops/views',
   ];
 
   /** payloadFor builds a /permissions/me body where exactly `readable` is readable. */
@@ -207,7 +207,7 @@ describe('Sidebar mechops menu gating', () => {
     );
   });
 
-  it('显示全部 15 个入口当每一项都可读', async () => {
+  it('显示全部 17 个入口当每一项都可读', async () => {
     server.use(http.get(PERMISSIONS_URL, () => HttpResponse.json(payloadFor(MENU_PATHS))));
 
     render(<MemoryRouter><Sidebar /></MemoryRouter>);
@@ -215,7 +215,7 @@ describe('Sidebar mechops menu gating', () => {
     await waitFor(() => expect(mechopsLinks()).toHaveLength(MENU_PATHS.length));
     for (const name of ['运维大屏', '总览', '站点管理', '资产台账', '功能体建模', '类型与指标',
       '数据契约', '采集配置', '告警中心', '告警规则', '故障定位', '处置工单',
-      '台账抽检', '日志留痕', '视图模板']) {
+      '巡检计划', '备件库存', '台账抽检', '日志留痕', '视图模板']) {
       expect(screen.getByRole('link', { name })).toBeInTheDocument();
     }
   });
@@ -249,7 +249,7 @@ describe('Sidebar mechops menu gating', () => {
     expect(screen.getByRole('link', { name: '网络设备' })).toBeInTheDocument();
   });
 
-  it('权限接口失败时 fail-open：15 个入口照常显示', async () => {
+  it('权限接口失败时 fail-open：17 个入口照常显示', async () => {
     server.use(http.get(PERMISSIONS_URL, () => new HttpResponse('boom', { status: 500 })));
 
     render(<MemoryRouter><Sidebar /></MemoryRouter>);

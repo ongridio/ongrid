@@ -19,6 +19,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, ClipboardList, RefreshCw } from 'lucide-react';
+import { EmptyStateCard } from '@/components/ui';
 import {
   H5ApiError,
   createH5InspectionRun,
@@ -626,13 +627,18 @@ export default function H5Inspection() {
       <section className="space-y-2">
         <h3 className="text-xs text-zinc-400">{tr('可选计划', 'Plans')}</h3>
         {startablePlans.length === 0 ? (
-          <p className="rounded border border-zinc-800 bg-zinc-900/60 px-3 py-4 text-center text-xs text-zinc-400">
-            {plans.length === 0
-              ? tr('没有启用的巡检计划。请联系路段管理员在控制台配置。',
-                'No enabled inspection plan. Ask a section administrator to configure one.')
-              : tr('所有计划都在进行中，到上面「进行中的巡检」里继续。',
-                'Every plan is already in progress — continue from "In progress" above.')}
-          </p>
+          // 独立列表的空态用 EmptyStateCard（决策表）。**不放主按钮**：计划由路段
+          // 管理员在控制台配，现场技师没有 inspection:plan 的写权限 —— 放一个"新建"
+          // 会是一个点了必然 403 的控件。
+          <EmptyStateCard
+            icon={ClipboardList}
+            title={plans.length === 0
+              ? tr('没有启用的巡检计划', 'No enabled inspection plan')
+              : tr('所有计划都在进行中', 'Every plan is already in progress')}
+            hint={plans.length === 0
+              ? tr('请联系路段管理员在控制台配置计划。', 'Ask a section administrator to configure one.')
+              : tr('到上面「进行中的巡检」里继续录入。', 'Continue from "In progress" above.')}
+          />
         ) : (
           <ul className="space-y-2">
             {startablePlans.map((p) => (

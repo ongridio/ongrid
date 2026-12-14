@@ -22,7 +22,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AlertTriangle, ArrowLeft, Minus, Plus, RefreshCw, ShoppingCart } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ClipboardX, Minus, Plus, RefreshCw, ShoppingCart } from 'lucide-react';
+import { EmptyStateCard } from '@/components/ui';
 import {
   H5ApiError,
   fetchH5Orders,
@@ -35,6 +36,7 @@ import {
   type H5StockLevel,
 } from '@/api/h5';
 import { tr } from '@/i18n/locale';
+import { InCardEmpty } from '../_shared';
 import { describeAge } from './h5DeviceCache';
 
 const STATUS_LABELS: Record<string, [string, string]> = {
@@ -155,9 +157,13 @@ export function H5SpareOrderList() {
       {loading && orders.length === 0 ? <p className="py-8 text-center text-xs text-zinc-500">{tr('加载中…', 'Loading…')}</p> : null}
 
       {!loading && orders.length === 0 && !error ? (
-        <p className="rounded border border-zinc-800 bg-zinc-900/60 px-3 py-6 text-center text-xs text-zinc-400">
-          {tr('没有派给你的在途工单。', 'No open order is assigned to you.')}
-        </p>
+        // 独立列表的空态用 EmptyStateCard；工单由调度派，现场没有建单入口 ——
+        // 这里只解释"为什么是空的"，不放按钮。
+        <EmptyStateCard
+          icon={ClipboardX}
+          title={tr('没有派给你的在途工单', 'No open order is assigned to you')}
+          hint={tr('领件只能从工单进入；需要领件请先让调度派单。', 'Parts can only be issued against an order — ask the dispatcher to assign one.')}
+        />
       ) : null}
 
       <ul className="space-y-2">
@@ -524,21 +530,28 @@ export default function H5Spare() {
           onChange={(e) => setFilter(e.target.value)}
         />
         {shown.length === 0 ? (
-          <div className="space-y-2 rounded border border-zinc-800 bg-zinc-900/60 px-3 py-5 text-center">
-            <p className="text-xs text-zinc-400">
-              {filter ? tr('没有匹配的备件，换个关键词试试。', 'No match — try another keyword.') : tr('这个中心还没有配水位。', 'No stock level is configured in this section.')}
-            </p>
-            {/* D8：筛选无结果必须给出口（与 PC 的 EmptyState 决策表同一条）。 */}
-            {filter ? (
-              <button
-                type="button"
-                className="-my-3 py-3 text-xs text-emerald-300 underline-offset-2 hover:underline"
-                onClick={() => setFilter('')}
-              >
-                {tr('清除筛选', 'Clear filter')}
-              </button>
-            ) : null}
-          </div>
+          // 用公共空态组件而不是手写虚线框（决策表：不各页手写占位）。
+          // 筛选无结果给出口；「这个中心没配水位」是系统数据，不放按钮。
+          <InCardEmpty
+            reason={filter ? 'no-result' : 'empty'}
+            title={filter
+              ? tr('没有匹配的备件，换个关键词试试。', 'No match — try another keyword.')
+              : tr('这个中心还没有配水位。', 'No stock level is configured in this section.')}
+            hint={filter
+              ? tr('清除筛选后可以看到本中心的全部备件。', 'Clear the filter to see every part in this section.')
+              : tr('请库管在这个中心的柜子上配好水位。', 'Ask the storekeeper to configure levels in this section.')}
+            action={filter
+              ? (
+                <button
+                  type="button"
+                  className="-my-3 py-3 text-xs text-emerald-300 underline-offset-2 hover:underline"
+                  onClick={() => setFilter('')}
+                >
+                  {tr('清除筛选', 'Clear filter')}
+                </button>
+              )
+              : undefined}
+          />
         ) : (
           <ul className="space-y-2">
             {shown.map((lv) => {

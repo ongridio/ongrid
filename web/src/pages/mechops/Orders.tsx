@@ -8,7 +8,7 @@ import {
 } from '@/api/mechops';
 import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 import { CostPanel, CostSummaryStrip } from './CostPanel';
-import { LevelChip, MeTable, OrderStatusChip, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
+import { InCardEmpty, LevelChip, MeTable, OrderStatusChip, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
 
 // 工单状态机的可选后继边（与 HLD 7.4 一致；reopened 是事件不是状态）。
 const nextStates: Record<string, { value: string; label: [string, string] }[]> = {
@@ -193,9 +193,16 @@ export default function MeChOpsOrders() {
               hint={listState === 'no-result'
                 ? tr('清除筛选条件后重试', 'Clear the filters and retry')
                 : listState === 'empty' ? tr('从告警详情人工建单', 'Create one from an alert detail') : undefined}
-              action={listState === 'error' || listState === 'forbidden'
-                ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
-                : undefined}
+              action={listState === 'no-result'
+                // 筛选无结果必须给出口：`status` 是用户自己选的，能清。
+                ? <Button onClick={() => { setStatus(''); setPage(0); }}>{tr('清除筛选', 'Clear filters')}</Button>
+                // 首次无数据 + 有权限 → 卡片里给一个明确主按钮（决策表）。
+                // 页头已有「建单」不代表卡片内可以省 —— 空列表正是最需要它的时刻。
+                : listState === 'empty' && canWrite
+                  ? <Button onClick={() => setCreating(true)}>{tr('建单', 'New order')}</Button>
+                : listState === 'error' || listState === 'forbidden'
+                  ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
+                  : undefined}
             />
           )}
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />
@@ -203,7 +210,15 @@ export default function MeChOpsOrders() {
 
         <div className="min-w-0">
           {!selected ? (
-            <Card className="p-4 text-xs text-zinc-500">{tr('选择工单查看事件流与流转操作', 'Select an order to see its event stream')}</Card>
+            <Card>
+              {/* 决策表里的「等待选择资源」：说明前置条件、不放假按钮 —— 入口就是左边
+                  那一行，配一个按钮反而会出现「点了也没反应」的控件。 */}
+              <InCardEmpty
+                reason="empty"
+                title={tr('还没有选择工单', 'No order selected')}
+                hint={tr('点左边任意一行查看事件流与流转操作', 'Pick a row on the left to see its event stream and transitions')}
+              />
+            </Card>
           ) : (
             <Card className="space-y-3 p-4">
               <div>
