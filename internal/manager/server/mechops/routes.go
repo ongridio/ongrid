@@ -265,15 +265,18 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/alerts", "mechops:alerts:list", h.listAlerts)
 	// T-20 红黑榜。放在 /alerts/{id} 之前：静态段优先，不依赖路由库的匹配顺序。
 	h.r(r, "GET", "/alerts/quality-board", "mechops:alerts:list", h.alertQualityBoard)
-	h.r(r, "GET", "/alerts/quality-board/export", "mechops:alerts:list", h.exportAlertQualityBoard)
+	h.r(r, "GET", "/alerts/quality-board/export", "mechops:alerts:export", h.exportAlertQualityBoard)
 	// T-21 标注闭环（FR-305）。三条规矩：
 	//   ① 静态段 /alerts/labels/* 排在通配段 /alerts/{id} 之前（同 quality-board）；
 	//   ② 单条标注读写用 **orders 域键**，不用 alerts 域键 —— F（现场技师）有
 	//      orders:write/list、刻意没有 alerts:*，而关单门禁挂在 orders:write 上；
 	//      用 alerts 会让 F 陷入"必须先标注才能关单、但没有标注权限"的死锁。
-	//   ③ 聚合与导出用 alerts:list（与 quality-board/export 同一先例），零新增键。
+	//   ③ 聚合用 alerts:list，**导出用自有的 alerts:export**（P0-3.1）。
+	//      T-51 之前这两条导出借 alerts:list，而 V 持 alerts:list —— 于是 V
+	//      能拿到 200 CSV，"V 不能把数据带走"在这两个端点上不成立。改成自有键
+	//      后 A/D/S 持（都是本来就能导出的角色），V/F 不持。
 	h.r(r, "GET", "/alerts/labels/rate", "mechops:alerts:list", h.labelRate)
-	h.r(r, "GET", "/alerts/labels/export", "mechops:alerts:list", h.exportLabels)
+	h.r(r, "GET", "/alerts/labels/export", "mechops:alerts:export", h.exportLabels)
 	h.r(r, "GET", "/alerts/{id}", "mechops:alerts:list", h.getAlert)
 	h.r(r, "GET", "/alerts/{id}/label", "mechops:orders:list", h.getAlertLabel)
 	h.r(r, "POST", "/alerts/{id}/label", "mechops:orders:write", h.putAlertLabel)

@@ -1,5 +1,5 @@
 // Package mechopsperm is the single source of truth for the mechops
-// permission surface: the closed 44-key set, the 44 × 5 role matrix and the
+// permission surface: the closed 45-key set, the 45 × 5 role matrix and the
 // RBAC rollout mode.
 //
 // Why this package exists (T-51 §3.1): the matrix used to live twice — once in
@@ -18,9 +18,11 @@ package mechopsperm
 import "sync/atomic"
 
 // KeyCount is the frozen size of the permission surface (HLD 11.2.1 36 keys +
-// the 8 keys T-51 adds). Asserted by TestKeySurfaceIsFortyFour; every key test
-// downstream derives from it instead of hardcoding a number.
-const KeyCount = 44
+// the 8 keys T-51 adds + alerts:export, which T-51 adds on review because
+// P0-3.1 names the two borrowed alert exports). Asserted by
+// TestKeySurfaceIsFortyFive; every key test downstream derives from it instead
+// of hardcoding a number.
+const KeyCount = 45
 
 // keyTable is the permission surface in design order: the key and the casbin
 // action bucket it maps onto. Keeping the act next to the key is what makes
@@ -52,6 +54,10 @@ var keyTable = []struct {
 	{"mechops:alerts:write", "write"},
 	{"mechops:alerts:ack", "write"},
 	{"mechops:alerts:escalate", "write"},
+	// T-51 P0-3.1: the two alert exports (quality-board / labels) used to borrow
+	// alerts:list, which V holds — so V could pull a CSV. This key is what makes
+	// "V cannot take data out" true on that surface too.
+	{"mechops:alerts:export", "write"},
 	{"mechops:diagnosis:list", "read"},
 	{"mechops:orders:list", "read"},
 	{"mechops:orders:write", "write"},
@@ -70,7 +76,7 @@ var keyTable = []struct {
 	{"mechops:inspection:write", "write"},
 	{"mechops:inspection:list", "read"},
 	{"mechops:stock:write", "write"},
-	// ---- T-51 additions (8 keys) ----
+	// ---- T-51 additions (8 keys; alerts:export landed with the alert block) ----
 	{"mechops:inspection:plan", "write"},
 	{"mechops:symptoms:write", "write"},
 	{"mechops:governance:write", "write"},
@@ -83,7 +89,7 @@ var keyTable = []struct {
 
 // Keys is the closed permission set, in design order. Treat it as read-only:
 // it is exported because every assertion in the project reads it
-// (`len(mechopsperm.Keys) == 44`), not because callers should mutate it.
+// (`len(mechopsperm.Keys) == KeyCount`), not because callers should mutate it.
 // Copy it (KeySet / AllObjActs) when a caller needs its own slice.
 var Keys = keysFromTable()
 
@@ -117,7 +123,7 @@ var keySet = func() map[string]struct{} {
 // never as "read".
 func ActOf(key string) string { return acts[key] }
 
-// Has reports whether key belongs to the closed 44-key surface.
+// Has reports whether key belongs to the closed KeyCount-key surface.
 func Has(key string) bool {
 	_, ok := keySet[key]
 	return ok
@@ -141,7 +147,7 @@ func KeySet() map[string]struct{} {
 // endpoints are delivered by a later task; the value is the owning task.
 //
 // Why this bookkeeping is mandatory: S0's rule was "a key appears together with
-// its route" (permissions_uc.go's header comment). T-51 pushes the surface to 44
+// its route" (permissions_uc.go's header comment). T-51 pushes the surface to 45
 // in one step, so five keys legally break that rule — and a legal exception must
 // be *recorded*, otherwise the next person cannot tell a borrowed key from a
 // debt.

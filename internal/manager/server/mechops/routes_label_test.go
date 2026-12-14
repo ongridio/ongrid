@@ -412,7 +412,12 @@ func TestPutAlertLabelRejectsBadAnswers(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestExportLabelsCSVShape(t *testing.T) {
-	s := newLabelServer(t, "viewer")
+	// 角色从 viewer 改成 operator（D）：T-51 之前这两条告警导出借的是
+	// mechops:alerts:list，而 V 持 alerts:list —— 于是这个用例一直用 V 断言
+	// 200，把"V 能导出 CSV"这个偏差钉成了绿灯。P0-3.1 要求导出用自有键
+	// mechops:alerts:export（A/D/S 持，V/F 不持），所以这里必须换成真正持有
+	// 该键的角色；V 被拒的那一半由 TestQAViewerExportsAllForbidden 守。
+	s := newLabelServer(t, "operator")
 	resolved := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
 	s.labels.export = []biz.LabelExportRow{{
 		LabelID: 31, IncidentID: 9001, IsTrue: "false", RootCauseConfirmed: "suspected",

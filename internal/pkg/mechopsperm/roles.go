@@ -23,21 +23,26 @@ const (
 // as Keys.
 var Roles = []string{RoleAdmin, RoleOperator, RoleSection, RoleViewer, RoleField}
 
-// grants is the 44 × 5 matrix — the single decision table of the domain.
+// grants is the 45 × 5 matrix — the single decision table of the domain.
 //
 // Encoding: nil = every key in Keys; otherwise the exact granted subset.
-// A nil row is "everything" rather than a 44-element literal so that adding a
+// A nil row is "everything" rather than a 45-element literal so that adding a
 // key cannot silently fail to grant it to the admin (the one row where an
 // under-grant is a production outage).
 //
 // The counts are frozen by design §3.2 and asserted by TestGrantsMatchFrozenCounts:
-// A 44 / D 25 / S 29 / V 15 / F 10 = 123 casbin p rows (was 78).
+// A 45 / D 26 / S 30 / V 15 / F 10 = 126 casbin p rows (was 78).
+//
+// alerts:export (T-51 P0-3.1 review) goes to A / D / S only: the two alert
+// exports used to borrow alerts:list, which V holds, so V could pull a CSV.
+// V and F deliberately never get an export key.
 var grants = map[string][]string{
 	RoleAdmin: nil,
 
 	// D 值班员. Today's D column (22 keys) + symptoms:write + spare:list +
-	// knowledge:list. Zero removals: tightening a live role is a separate
-	// decision with its own migration, and D-1 locked the surface instead.
+	// knowledge:list + alerts:export. Zero removals: tightening a live role is a
+	// separate decision with its own migration, and D-1 locked the surface
+	// instead.
 	RoleOperator: {
 		"mechops:types:list",
 		"mechops:sites:list",
@@ -45,6 +50,7 @@ var grants = map[string][]string{
 		"mechops:collect:list", "mechops:collect:test",
 		"mechops:status:list", "mechops:status:export", "mechops:status:manual",
 		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
+		"mechops:alerts:export",
 		"mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:orders:write", "mechops:orders:action",
 		"mechops:audit:list", "mechops:audit:export",
@@ -55,7 +61,8 @@ var grants = map[string][]string{
 	},
 
 	// S 路段管理员. Today's S column (24 keys) + inspection:plan +
-	// symptoms:write + spare:list + knowledge:list + performance:list.
+	// symptoms:write + spare:list + knowledge:list + performance:list +
+	// alerts:export.
 	//
 	// Deliberately absent: the config-class keys (types:write, collect:write,
 	// collect:dispatch, alerts:write, views:write, iam:list, settings:write,
@@ -68,6 +75,7 @@ var grants = map[string][]string{
 		"mechops:collect:list",
 		"mechops:status:list", "mechops:status:export",
 		"mechops:alerts:list", "mechops:alerts:ack", "mechops:alerts:escalate",
+		"mechops:alerts:export",
 		"mechops:diagnosis:list",
 		"mechops:orders:list", "mechops:orders:write",
 		"mechops:audit:list", "mechops:audit:export",
@@ -127,8 +135,8 @@ func IsRole(raw string) bool {
 }
 
 // KeysOf returns the granted keys of a role, expanded: nil (admin) becomes the
-// full 44-key surface. Unknown roles return an empty slice — callers must not
-// read that as "granted everything".
+// full KeyCount-key surface. Unknown roles return an empty slice — callers must
+// not read that as "granted everything".
 func KeysOf(role string) []string {
 	list, ok := grants[role]
 	if !ok {
@@ -150,7 +158,7 @@ func KeysOf(role string) []string {
 // rows against it, so "what boots" and "what the domain decides with" cannot
 // drift apart again.
 func ExpectedPolicies() [][4]string {
-	out := make([][4]string, 0, 123)
+	out := make([][4]string, 0, 126)
 	for _, role := range Roles {
 		for _, key := range KeysOf(role) {
 			out = append(out, [4]string{role, "*", key, ActOf(key)})

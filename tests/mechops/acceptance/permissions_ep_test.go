@@ -201,22 +201,23 @@ func TestPermissionsMePayload(t *testing.T) {
 		wantDom []string
 		// wantObjs is the expected obj:act count.
 		//
-		// T-51: the closed surface is 44 keys, so the count is 44 wherever casbin
-		// says yes (superuser short-circuit, or the fixture's per-dom grant) and
-		// the matrix column size where the role bridge answers (the viewer, who
-		// holds no dom). 29 would be the S column, but S never gets there in this
-		// fixture.
+		// T-51: the closed surface is 45 keys (44 + alerts:export, which P0-3.1
+		// split out of the borrowed alerts:list), so the count is 45 wherever
+		// casbin says yes (superuser short-circuit, or the fixture's per-dom
+		// grant) and the matrix column size where the role bridge answers (the
+		// viewer, who holds no dom). 30 would be the S column, but S never gets
+		// there in this fixture.
 		wantObjs int
 		// readOnlyMeans every menu item must report can_write=false.
 		readOnly bool
 	}{
 		// A caller whose dom resolves through casbin (the fixture's FakeIAM grants
-		// every obj:act on a dom the user belongs to) sees the whole 44-key
+		// every obj:act on a dom the user belongs to) sees the whole 45-key
 		// surface; only callers that fall through to the role bridge (the viewer
 		// here, who has no dom at all) resolve the matrix column.
-		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 44, false},
-		{"section operator", sectionA, []string{fixtures.DomA}, 44, false},
-		{"foreign section", sectionB, []string{fixtures.DomB}, 44, false},
+		{"superuser", super, []string{fixtures.DomA, fixtures.DomB}, 45, false},
+		{"section operator", sectionA, []string{fixtures.DomA}, 45, false},
+		{"foreign section", sectionB, []string{fixtures.DomB}, 45, false},
 		{"viewer", viewer, nil, len(viewerObjs), true},
 	}
 	for _, tc := range cases {

@@ -150,8 +150,8 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 // stayed green. Now both sides read mechopsperm, and this test proves the rows
 // that actually get seeded are exactly the rows the matrix declares.
 func TestSeededPoliciesMatchSharedMatrix(t *testing.T) {
-	if got := len(mechopsPolicies()); got != 123 {
-		t.Fatalf("mechops p rows = %d, want 123 (44/25/29/15/10)", got)
+	if got := len(mechopsPolicies()); got != 126 {
+		t.Fatalf("mechops p rows = %d, want 126 (45/26/30/15/10)", got)
 	}
 	want := map[string]bool{}
 	for _, p := range mechopsperm.ExpectedPolicies() {

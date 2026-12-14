@@ -1282,14 +1282,15 @@ func TestVerifyInspectionCronUsesProcessLocalTime(t *testing.T) {
 // TestVerifyInspectionPermissionKeyIsOnlyList 钉住 inspection 前缀的键面形状，
 // 以及 V 角色在巡检页面上"能读不能写"。
 //
-// T-51 把闭集从 35 推到 44（44 键 = 35 + 8 个新键 + 1 个此前未计入的键，
+// T-51 把闭集从 35 推到 45（45 键 = 35 + 8 个新键 + 1 个此前未计入的键
+// + alerts:export（P0-3.1 把两个借 alerts:list 的告警导出拆成自有键），
 // 由 D-1/D-2 拍板），并给 inspection 前缀加了第三个键 `inspection:plan`
 // （P0-1.2：编计划独立成键，F 没有）。本用例随之更新三个数字，语义不变：
 // **V 只读、S 编计划、F 只能执行**。
 func TestVerifyInspectionPermissionKeyIsOnlyList(t *testing.T) {
 	all := biz.AllObjActs()
-	if n := len(all); n != 44 {
-		t.Fatalf("AllObjActs() = %d，want 44（T-51 的 44 键闭集）", n)
+	if n := len(all); n != 45 {
+		t.Fatalf("AllObjActs() = %d，want 45（T-51 的 45 键闭集）", n)
 	}
 	var inspectionKeys []string
 	for _, k := range all {

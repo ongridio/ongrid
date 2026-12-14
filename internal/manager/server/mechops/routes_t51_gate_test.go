@@ -42,8 +42,8 @@ func injectRouteTable(t *testing.T) []string {
 // TestRouteKeysInjectedAndSettled 是 §3.3.1 ③ + T51-07 的验收：
 //
 //	① 注入不能是空集（空集会让人把断言写成"永远绿"）；
-//	② 覆盖的键数 == 44 − 5 欠账 == 39（写死这个数**不**是重复定义：
-//	   它同时钉住键面 44 与欠账 5，任何一个漂了都会红）。
+//	② 覆盖的键数 == 45 − 5 欠账 == 40（写死这个数**不**是重复定义：
+//	   它同时钉住键面 45 与欠账 5，任何一个漂了都会红）。
 func TestRouteKeysInjectedAndSettled(t *testing.T) {
 	injectRouteTable(t)
 
@@ -51,17 +51,17 @@ func TestRouteKeysInjectedAndSettled(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatal("RouteKeys 未注入：装配期/测试必须调 mechopsperm.SetRouteKeys，否则本条断言是空转")
 	}
-	// 44 − 5：44 个键里有 5 个的端点由后续任务交付（D-2 记账），其余 39 个
+	// 45 − 5：45 个键里有 5 个的端点由后续任务交付（D-2 记账），其余 40 个
 	// 必须各有一条路由在用。少一个 = 有人删了守卫或改了键名（那个端点从此
 	// 对所有人 403），多一个 = 键面漏登记。
 	if want := mechopsperm.KeyCount - len(mechopsperm.PendingEndpoints); len(got) != want {
-		t.Fatalf("RouteKeys 覆盖 %d 个键, want %d（44 − %d 欠账）",
+		t.Fatalf("RouteKeys 覆盖 %d 个键, want %d（45 − %d 欠账）",
 			len(got), want, len(mechopsperm.PendingEndpoints))
 	}
 	// 再独立钉一次字面量：KeyCount 与 PendingEndpoints 一起被人改动时，
-	// 上面那条仍然自洽，这一条不会。T-51 的验收原文是「44 − 5 = 39」。
-	if len(got) != 39 {
-		t.Fatalf("RouteKeys 覆盖 %d 个键, want the frozen 39", len(got))
+	// 上面那条仍然自洽，这一条不会。T-51 的验收原文是「45 − 5 = 40」。
+	if len(got) != 40 {
+		t.Fatalf("RouteKeys 覆盖 %d 个键, want the frozen 40", len(got))
 	}
 }
 
@@ -80,7 +80,7 @@ func TestPendingEndpointsAreHonest(t *testing.T) {
 	pending := make(map[string]string, len(mechopsperm.PendingEndpoints))
 	for key, owner := range mechopsperm.PendingEndpoints {
 		if _, ok := set[key]; !ok {
-			t.Errorf("PendingEndpoints 里的键 %q 不在 44 键闭集内", key)
+			t.Errorf("PendingEndpoints 里的键 %q 不在 %d 键闭集内", key, mechopsperm.KeyCount)
 		}
 		if owner == "" {
 			t.Errorf("PendingEndpoints[%q] 没有 owner 任务号：欠账必须记名", key)

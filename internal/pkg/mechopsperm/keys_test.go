@@ -5,15 +5,16 @@ import (
 	"testing"
 )
 
-// TestKeySurfaceIsFortyFour pins the surface size. 44 is a business number
-// (HLD 11.2.1's 36 + the 8 keys of T-51), not an implementation detail: the
+// TestKeySurfaceIsFortyFive pins the surface size. 45 is a business number
+// (HLD 11.2.1's 36 + the 8 keys of T-51 + alerts:export, which P0-3.1's review
+// pulled out of the borrowed alerts:list), not an implementation detail: the
 // front end, the casbin seeding and the /permissions/me contract all read it.
-func TestKeySurfaceIsFortyFour(t *testing.T) {
+func TestKeySurfaceIsFortyFive(t *testing.T) {
 	if len(Keys) != KeyCount {
 		t.Fatalf("len(Keys) = %d, want %d", len(Keys), KeyCount)
 	}
-	if len(Keys) != 44 {
-		t.Fatalf("len(Keys) = %d, want the frozen 44", len(Keys))
+	if len(Keys) != 45 {
+		t.Fatalf("len(Keys) = %d, want the frozen 45", len(Keys))
 	}
 	if got := len(KeySet()); got != len(Keys) {
 		t.Fatalf("KeySet() = %d entries, want %d (duplicate key in the table?)", got, len(Keys))
@@ -67,9 +68,9 @@ func TestEveryKeyIsHeldByAtLeastOneRole(t *testing.T) {
 // counts are asserted here, next to the data.
 func TestGrantsMatchFrozenCounts(t *testing.T) {
 	wantPerRole := map[string]int{
-		RoleAdmin:    44,
-		RoleOperator: 25,
-		RoleSection:  29,
+		RoleAdmin:    45,
+		RoleOperator: 26,
+		RoleSection:  30,
 		RoleViewer:   15,
 		RoleField:    10,
 	}
@@ -93,23 +94,29 @@ func TestGrantsMatchFrozenCounts(t *testing.T) {
 			seen[key] = true
 		}
 	}
-	if total != 123 {
-		t.Fatalf("total p rows = %d, want 123 (44/25/29/15/10)", total)
+	if total != 126 {
+		t.Fatalf("total p rows = %d, want 126 (45/26/30/15/10)", total)
 	}
-	if got := len(ExpectedPolicies()); got != 123 {
-		t.Fatalf("ExpectedPolicies() = %d rows, want 123", got)
+	if got := len(ExpectedPolicies()); got != 126 {
+		t.Fatalf("ExpectedPolicies() = %d rows, want 126", got)
 	}
 }
 
 // TestRoleBoundariesThatMatter pins the three boundaries the whole design turns
 // on. Each one is a P0 acceptance criterion, so each gets its own error text.
 func TestRoleBoundariesThatMatter(t *testing.T) {
-	// P0-3.1: the three exports are denied to V (and only to V).
+	// P0-3.1: the exports are denied to V (and only to V). alerts:export is the
+	// fourth one: before T-51 the two alert exports were guarded by alerts:list,
+	// which V holds, so this criterion was only 3/5 true.
 	for _, key := range []string{
 		"mechops:resources:export", "mechops:status:export", "mechops:audit:export",
+		"mechops:alerts:export",
 	} {
 		if roleHolds(RoleViewer, key) {
 			t.Errorf("viewer must not hold %q (P0-3.1)", key)
+		}
+		if roleHolds(RoleField, key) {
+			t.Errorf("field must not hold %q (P0-3.1: 现场只上报，不带走数据)", key)
 		}
 		if !roleHolds(RoleSection, key) || !roleHolds(RoleOperator, key) {
 			t.Errorf("%q must be held by S and D (exporting is triage work)", key)
@@ -164,7 +171,7 @@ func TestPendingEndpointsAreWellFormed(t *testing.T) {
 	}
 	for key, owner := range PendingEndpoints {
 		if !Has(key) {
-			t.Errorf("PendingEndpoints 里的键 %q 不在 44 键闭集内", key)
+			t.Errorf("PendingEndpoints 里的键 %q 不在 %d 键闭集内", key, KeyCount)
 		}
 		if owner == "" {
 			t.Errorf("PendingEndpoints[%q] 没有 owner 任务号：欠账必须记名", key)
