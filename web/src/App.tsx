@@ -6,6 +6,10 @@ import { safeLoginReturn } from '@/lib/loginReturn';
 import { Layout } from '@/components/Layout';
 import { ChatLayout } from '@/components/ChatLayout';
 import { useAuth } from '@/store/auth';
+// T51-14：机电运维 PC 页的整页 403 空态。这里是**静态**导入而不是 lazy：
+// 它只是路由树上的一层判断（一次 menu.find），lazy 会多开一个 Suspense 边界，
+// 而每条 mechops 路由都要经过它 —— 省下的几百字节不值得让每条路由多一次挂起。
+import { MechopsPageGuard } from '@/pages/mechops/PageGuard';
 
 const LoginPage = lazy(() => import('@/pages/Login'));
 const HomePage = lazy(() => import('@/pages/Home'));
@@ -204,29 +208,37 @@ export default function App() {
         <Route path="/clusters/:clusterId" element={<ClusterDetailPage />} />
         <Route path="/topology" element={<TopologyPage />} />
         <Route path="/mechops" element={<Navigate to="/mechops/overview" replace />} />
-        <Route path="/mechops/overview" element={<MeChOpsOverviewPage />} />
-        <Route path="/mechops/sites" element={<MeChOpsSitesPage />} />
-        <Route path="/mechops/resources" element={<MeChOpsResourcesPage />} />
-        <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
-        <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />
-        <Route path="/mechops/alerts" element={<MeChOpsAlertsPage />} />
-        {/* 告警规则紧挨告警中心：前者定义告警从哪来，后者处置已经来的。 */}
-        <Route path="/mechops/rules" element={<MeChOpsRuleTemplatesPage />} />
-        <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
-        <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
-        {/* 巡检紧挨工单：工单是"坏了之后"，巡检是"没坏之前"。 */}
-        <Route path="/mechops/inspection" element={<MeChOpsInspectionPage />} />
-        {/* 备件库存紧挨巡检：巡检与工单都在消耗备件，这一页是「消耗的是什么、
-           还剩多少」的落点。库存只能通过三条路径变（领用/补货/盘点），
-           所以三个 Tab 就是这三条路径的入口。 */}
-        <Route path="/mechops/spare" element={<MeChOpsSparePage />} />
-        <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
-        <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
-        <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
-        <Route path="/mechops/ledger-checks" element={<MeChOpsLedgerCheckPage />} />
-        {/* 功能体建模：列表 → 详情（四个建模步骤都在详情页）。 */}
-        <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
-        <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
+        {/* T51-14：机电运维 PC 页统一挂一层整页 403 守卫（pathless layout route）。
+            判据是 /permissions/me 的 menu[].can_read —— 与侧栏、与后端路由守卫同一条
+            判定链，所以「入口可见 == 页面打得开」在直连 URL 时也成立。
+            不含：/mechops/screen（全屏、独立路由）、/mechops/h5（现场端，cookie 鉴权）。 */}
+        <Route element={<MechopsPageGuard />}>
+          <Route path="/mechops/overview" element={<MeChOpsOverviewPage />} />
+          <Route path="/mechops/sites" element={<MeChOpsSitesPage />} />
+          <Route path="/mechops/resources" element={<MeChOpsResourcesPage />} />
+          <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
+          <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />
+          <Route path="/mechops/alerts" element={<MeChOpsAlertsPage />} />
+          {/* 告警规则紧挨告警中心：前者定义告警从哪来，后者处置已经来的。 */}
+          <Route path="/mechops/rules" element={<MeChOpsRuleTemplatesPage />} />
+          <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
+          <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
+          {/* 巡检紧挨工单：工单是"坏了之后"，巡检是"没坏之前"。 */}
+          <Route path="/mechops/inspection" element={<MeChOpsInspectionPage />} />
+          {/* 备件库存紧挨巡检：巡检与工单都在消耗备件，这一页是「消耗的是什么、
+             还剩多少」的落点。库存只能通过三条路径变（领用/补货/盘点），
+             所以三个 Tab 就是这三条路径的入口。 */}
+          <Route path="/mechops/spare" element={<MeChOpsSparePage />} />
+          <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
+          <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
+          <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
+          <Route path="/mechops/ledger-checks" element={<MeChOpsLedgerCheckPage />} />
+          {/* 功能体建模：列表 → 详情（四个建模步骤都在详情页）。
+              详情页不在 menu[] 里，守卫按精确路径匹配会放行它 —— 父列表页
+              已经判过一次（见 PageGuard 的口径 ②）。 */}
+          <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
+          <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
+        </Route>
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
             unified page; the operator picks the type chip themselves. */}

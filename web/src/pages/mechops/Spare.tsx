@@ -28,6 +28,7 @@ import { Modal } from '@/components/Modal';
 import { StockLevelBar, isLowStock, levelBarState } from '@/components/mechops/StockLevelBar';
 import { useI18n } from '@/i18n/locale';
 import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
+import { PageForbidden } from './PageGuard';
 import { request } from '@/api/client';
 import {
   createSparePart,
@@ -274,7 +275,13 @@ function reasonOptions(
 export default function MeChOpsSpare() {
   const { tr } = useI18n();
   const perm = useMechopsPermissions();
-  // 读写两条线分开判：读是 resources:list（五个角色都有），写是 stock:write（A/S）。
+  // 读写两条线分开判（数字都对得上服务端的守卫，别凭印象改）：
+  //
+  //   读   → `mechops:spare:list`（T51-07 把 18 条备件读路由从借用的
+  //          resources:list 换成这个自有键；五个内置角色都持有，所以可见性零变化）
+  //   写   → `mechops:stock:write`（A/S；F 刻意没有 —— 现场只领用，不改账面）
+  //   换回 → `mechops:orders:write`（F 有它，见 handler 注释）
+  const canRead = hasObjAct(perm.view, 'mechops:spare:list');
   const canWrite = hasObjAct(perm.view, 'mechops:stock:write');
   // 换回登记走 orders:write（现场技师有它、刻意没有 stock:write，见 handler 注释）。
   const canReplaceBack = hasObjAct(perm.view, 'mechops:orders:write');
@@ -854,6 +861,19 @@ export default function MeChOpsSpare() {
   const lowCount = levels.filter((lv) => isLowStock(lv.qty, lv.min_qty)).length;
   const emptyCount = levels.filter((lv) => levelBarState(lv.qty, lv.min_qty) === 'empty').length;
   const now = useMemo(() => new Date().toISOString(), []);
+
+  // 没有 spare:list 就不画这一页（T51-14）。
+  //
+  // 为什么页面自己也判一次，而路由上已经有 MechopsPageGuard：守卫按 menu[] 的
+  // 精确 path 匹配，而**菜单项缺失时它 fail-open**（那条 fail-open 是刻意留的：
+  // 新页先上线路由、后端菜单还没收录时不能白屏）。这里按 objs 再判一次，正好
+  // 补上那个窗口 —— 而且用的是这一页 18 条读接口真正的键。
+  //
+  // 只在 perm.view 已到达时判：view 还没到时 hasObjAct 一律 true（fail-open），
+  // 提前判会把"权限接口慢了一拍"变成"页面闪一下 403"。
+  if (perm.view && !canRead) {
+    return <PageForbidden view={perm.view} path="/mechops/spare" objAct="mechops:spare:list" />;
+  }
 
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">

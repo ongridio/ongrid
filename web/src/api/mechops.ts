@@ -388,8 +388,27 @@ export type ScreenFAPayload = {
 
 export type PermissionView = {
   doms: string[];
+  /**
+   * objs 是**按中心取并集**的键集合（44 键之内），**不是授权凭据**。
+   *
+   * 在 A 中心是 S、在 B 中心是 F 的人，objs 里同时有 S 与 F 的键 —— 这**不等于**
+   * "他能在任一中心做任何一件事"：每个请求仍然按它自己那个对象的中心裁决。
+   * 前端拿它只能回答"这个按钮该不该出现在这一页"，最终裁决永远在服务端的 403。
+   * （设计 §4.5 强注；把它当授权凭据会在下一次多中心改造时变成越权。）
+   */
   objs: string[];
   menu: { key: string; path: string; obj_act: string; can_read: boolean; can_write: boolean }[];
+  /**
+   * 便捷主角色：所有中心的角色唯一时给该值；混合角色时是空串。
+   *
+   * ⚠️ 不要用它判按钮 —— 混合角色时它是 ""，会让所有按钮消失。判按钮用 objs
+   * （hasObjAct）；要显示"我是什么角色"用 roles（权威）。
+   */
+  role?: string;
+  /** 权威：中心 → 角色的映射（混合角色时每个中心各一条）。 */
+  roles?: Record<string, string>;
+  /** = 不同角色的种类 > 1。为真时前端应显示「多中心」样式，而不是死盯 role。 */
+  mixed_roles?: boolean;
 };
 
 const base = '/mechops';

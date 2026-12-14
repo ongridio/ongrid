@@ -319,10 +319,12 @@ export function Sidebar() {
     { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
     // 巡检紧挨工单：工单是「坏了之后」，巡检是「没坏之前」。菜单可读性由
     // mechops:inspection:list 决定（该页的读取端点用的就是它），建计划的按钮
-    // 另由 inspection:write 控制 —— 入口可见与能写是两件事。
+    // 另由 **mechops:inspection:plan** 控制（T51-07 拆键；F 只有执行用的
+    // inspection:write，没有 plan）—— 入口可见与能写是两件事。
     { key: 'mechops-inspection', to: '/mechops/inspection', icon: ClipboardCheck, label: tr('巡检计划', 'Inspection') },
     // 备件库存紧跟巡检：巡检/工单在消耗备件，这一页回答「消耗的是什么、还剩多少」。
-    // 入口可见由 mechops:resources:list 决定，写动作另由 stock:write 控制。
+    // 入口可见由 **mechops:spare:list** 决定（T51-07 把 18 条备件读路由从借用的
+    // resources:list 换成这个自有键），写动作另由 stock:write 控制。
     { key: 'mechops-spare', to: '/mechops/spare', icon: Warehouse, label: tr('备件库存', 'Spare inventory') },
     { key: 'mechops-ledger-checks', to: '/mechops/ledger-checks', icon: ClipboardCheck, label: tr('台账抽检', 'Ledger checks') },
     { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },

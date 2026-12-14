@@ -270,9 +270,12 @@ const emptyReasonMeta: Record<EmptyReason, { icon: IconType; title: Pair; hint: 
   forbidden: {
     icon: ShieldAlert,
     title: ['无权查看', 'Access denied'],
+    // 与整页 403（PageGuard 的 PageForbidden）用同一套口径：**先说是权限问题、
+    // 不是没有数据**。区域级与整页级给出两种说法，会让"到底是没数据还是我没
+    // 权限"这个问题在同一个产品里有两个答案。
     hint: [
-      '当前账号没有该路段的权限（403）。请联系管理员授予 mechops_section 或以上角色。',
-      'This account has no grant for the section (403). Ask an administrator for the mechops_section role or above.',
+      '这是权限问题，不是没有数据：当前账号在该中心没有这项权限（403），换一个有权限的账号就能看到。请让管理员在「用户 × 中心」上给你授予对应角色。',
+      'This is a permission problem, not missing data: your account has no grant for this in that centre (403), so a permitted account would see it. Ask an administrator to grant you the matching role for that centre.',
     ],
   },
   error: {

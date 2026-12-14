@@ -15,7 +15,7 @@ import {
   type InspectionReport,
   type InspectionRun,
 } from '@/api/mechops';
-import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
+import { hasObjAct, menuCanWrite, useMechopsPermissions } from '@/store/mechopsPermissions';
 import { MeTable, PageEmpty, StaleBanner, blockState, formatTime, isConflict, isInvalidArgument, errorText } from './_shared';
 
 // ---------------------------------------------------------------------------
@@ -96,7 +96,25 @@ function scopeSummary(p: InspectionPlan): string {
 export default function MeChOpsInspection() {
   const { tr } = useI18n();
   const perm = useMechopsPermissions();
-  const canWrite = hasObjAct(perm.view, 'mechops:inspection:write');
+  // 两个写面在 T51-07 拆成两个键，页面上也必须跟着拆开判：
+  //
+  //   编计划 / 启停   → `mechops:inspection:plan`（A/S 持有；**F 刻意没有**）
+  //   执行 / 补传     → `mechops:inspection:write`（S/F 持有）
+  //
+  // 为什么必须拆（T51-14）：拆键之前两者共用 `inspection:write`，而 F 有它 ——
+  // 于是现场技师在 PC 上能看到「新建计划」「停用」。后端 T51-07 已把两条建/改
+  // 路由的守卫换成 `inspection:plan`，前端若继续按 write 显示按钮，就是"按钮
+  // 在那儿、点了必然 403"（T-43 花整个任务消灭的那类漂移）。
+  //
+  // 「编计划」用**后端下发的 can_write**（menuCanWrite）而不是前端自己写键名：
+  // 巡检页的写键是 `inspection:plan` 而不是"读键把 :list 换成 :write"，这条
+  // 例外只登记在后端 `menuWriteKey` 一处（设计 R-7）。前端再拼一遍就多出第二份
+  // "键 → 页面"映射 —— T-43 之前 /permissions/me 与路由守卫漂移的同一个成因。
+  const canPlan = menuCanWrite(perm.view, '/mechops/inspection');
+  // 本页没有"建一条执行"的按钮：执行记录由调度器生成，或由现场端 H5 补传。
+  // 这个键在这里只决定空态文案说不说"你这个账号可以补传"，不控制任何写按钮。
+  // 执行没有对应的菜单行，所以这一条只能直接问键本身。
+  const canExecute = hasObjAct(perm.view, 'mechops:inspection:write');
   // 转单建的是**工单**，所以按 orders:write 判（与服务端路由守卫一致）。
   const canWriteOrder = hasObjAct(perm.view, 'mechops:orders:write');
 
@@ -242,7 +260,7 @@ export default function MeChOpsInspection() {
             <Button variant="ghost" onClick={() => { void loadPlans(); void loadRuns(); }}>
               <RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}
             </Button>
-            {canWrite && (
+            {canPlan && (
               <Button onClick={() => { setCreating(true); setTab('plans'); }}>
                 <Plus size={14} className="mr-1" />{tr('新建计划', 'New plan')}
               </Button>
@@ -267,7 +285,7 @@ export default function MeChOpsInspection() {
           </TabsList>
 
           <TabsContent value="plans" className="space-y-3">
-            {creating && canWrite && (
+            {creating && canPlan && (
               <Card className="space-y-3 p-4">
                 <div className="grid gap-3 md:grid-cols-4">
                   <div>
@@ -391,7 +409,7 @@ export default function MeChOpsInspection() {
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-[11px] text-zinc-500">{formatTime(p.next_fire_at)}</td>
                     <td className="whitespace-nowrap px-3 py-2 sticky right-0">
-                      {canWrite ? (
+                      {canPlan ? (
                         <Button size="sm" variant="subtle" disabled={busy} onClick={() => void togglePlan(p)}>
                           {p.enabled ? tr('停用', 'Disable') : tr('启用', 'Enable')}
                         </Button>
@@ -410,7 +428,7 @@ export default function MeChOpsInspection() {
                 hint={planState === 'empty'
                   ? tr('建一份 cron 计划，调度器会按范围生成执行记录', 'Create a cron plan and the scheduler produces runs for its scope')
                   : undefined}
-                action={planState === 'empty' && canWrite
+                action={planState === 'empty' && canPlan
                   ? <Button onClick={() => setCreating(true)}>{tr('新建计划', 'New plan')}</Button>
                   : planState === 'error' || planState === 'forbidden'
                     ? <Button onClick={() => void loadPlans()}>{tr('重试', 'Retry')}</Button>
@@ -484,7 +502,13 @@ export default function MeChOpsInspection() {
                 error={runsError}
                 title={runState2 === 'empty' ? tr('还没有执行记录', 'No runs yet') : undefined}
                 hint={runState2 === 'empty'
-                  ? tr('计划到点后由调度器生成；也可在 H5 现场端补传', 'The scheduler creates runs when a plan is due; the field H5 can also submit them')
+                  // 空态文案按**执行键**分叉：没有 inspection:write 的账号看到
+                  // "去现场端补传"只会白跑一趟 —— 补传接口同样要他手里的键。
+                  ? (canExecute
+                    ? tr('计划到点后由调度器生成；也可在 H5 现场端补传',
+                      'The scheduler creates runs when a plan is due; the field H5 can also submit them')
+                    : tr('计划到点后由调度器生成。当前账号没有「执行」权限（inspection:write），需要手工补录时请找有权限的同事或走现场端。',
+                      'The scheduler creates runs when a plan is due. Your account has no execution grant (inspection:write); ask a permitted colleague or use the field app to submit one.'))
                   : runState2 === 'no-result' ? tr('清除筛选条件后重试', 'Clear the filters and retry') : undefined}
                 action={runState2 === 'no-result'
                   ? <Button onClick={() => { setRunPlan(''); setRunState(''); }}>{tr('清除筛选', 'Clear filters')}</Button>

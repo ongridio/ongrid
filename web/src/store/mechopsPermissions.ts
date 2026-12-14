@@ -141,6 +141,11 @@ export function menuCanRead(view: PermissionView | null, path: string): boolean 
  * pre-evaluated `objs` list — the same list the backend derived can_read from,
  * so the UI and the route guard cannot disagree.
  *
+ * ⚠️ `objs` 是按中心取并集的结果，**不是授权凭据**（设计 §4.5 强注）。
+ * 它只用来决定"这个按钮要不要出现在这一页"；真正的裁决永远在服务端 ——
+ * 按钮在、接口 403 是完全正常的组合（例如按钮取自 A 中心的键，而对象在 B 中心）。
+ * 任何人想把 `hasObjAct(...)` 的结果当作"他一定能做这件事"来用，都是在制造越权。
+ *
  * A null view (loading / failed) answers true: gating a write action on a
  * flaky permission read would lock operators out of a control they can
  * actually use, and the server's 403 is a better refusal than a disabled
@@ -149,6 +154,67 @@ export function menuCanRead(view: PermissionView | null, path: string): boolean 
 export function hasObjAct(view: PermissionView | null, objAct: string): boolean {
   if (!view) return true;
   return (view.objs ?? []).includes(objAct);
+}
+
+/**
+ * menuCanWrite reports whether the caller may perform the **write** action of
+ * one menu page, using the backend's own answer (`menu[].can_write`).
+ *
+ * 为什么不让前端自己拼：写键不总是"读键把 :list 换成 :write"——巡检页的写是
+ * `inspection:plan`（编计划），备件页的写是 `stock:write`，两条都是后端
+ * `menuWriteKey` 的显式映射（设计 R-7）。前端再拼一遍，就会出现两份"键 → 页面"
+ * 的映射，而这正是 T-43 之前 /permissions/me 与路由守卫漂移的同一个成因。
+ *
+ * Fail-open 与 menuCanRead 同一条口径：null view（加载中/失败）与 payload 里
+ * 没有的路径都答 true（真正的拦截在服务端）。
+ */
+export function menuCanWrite(view: PermissionView | null, path: string): boolean {
+  if (!view) return true;
+  const entry = (view.menu ?? []).find((item) => item.path === path);
+  if (!entry) return true;
+  return entry.can_write === true;
+}
+
+/**
+ * mechopsRolesOf returns the authoritative centre → role map.
+ *
+ * 只读包装：`roles` 可能缺席（off 档 / 老后端只给单值 `role`），缺席时返回空表
+ * 而不是抛错 —— 调用方应回落到 `role`（`mechopsPrimaryRole`）。
+ */
+export function mechopsRolesOf(view: PermissionView | null): Record<string, string> {
+  return view?.roles ?? {};
+}
+
+/** mechopsPrimaryRole returns the convenience single role ("" when mixed). */
+export function mechopsPrimaryRole(view: PermissionView | null): string {
+  return view?.role ?? '';
+}
+
+/** mechopsHasMixedRoles reports whether more than one distinct role is held. */
+export function mechopsHasMixedRoles(view: PermissionView | null): boolean {
+  return view?.mixed_roles === true;
+}
+
+/**
+ * mechopsRoleSummary is the one-line "what am I" string for the 403 state.
+ *
+ * 设计 §4.5 把 role/roles/mixed_roles 的**唯一前端消费点**定在 403 空态：被拒的
+ * 人第一件事就是问"那我是什么角色"。所以这里按权威字段拼，混合角色时逐中心列出
+ * （`role` 在混合时是空串，单独用它会把答案变成"你没有角色"这种谎话）。
+ *
+ * 纯函数、不做 i18n（返回的是角色名与中心名，都是服务端标识符）；文案由调用方
+ * 用 tr() 包在外面。
+ */
+export function mechopsRoleSummary(view: PermissionView | null): string {
+  const roles = mechopsRolesOf(view);
+  const entries = Object.entries(roles).sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length > 0) {
+    const joined = entries.map(([dom, role]) => `${dom} → ${role}`).join(' · ');
+    const mixed = mechopsHasMixedRoles(view) || new Set(entries.map(([, r]) => r)).size > 1;
+    return mixed ? `mixed: ${joined}` : joined;
+  }
+  const primary = mechopsPrimaryRole(view);
+  return primary;
 }
 
 /** mechopsManualStatusObjAct is the obj:act guarding PATCH /status/manual. */
