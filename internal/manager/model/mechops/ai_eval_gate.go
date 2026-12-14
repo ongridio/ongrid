@@ -443,6 +443,9 @@ type EvidenceCardIssueResult struct {
 	Readings      CardReadings  `json:"readings"`
 	Verdict       string        `json:"verdict"`
 	VerdictReason string        `json:"verdict_reason"`
+	// SelfSigned 是「出卡人 == 卡面 owner」的留痕（T-44 R-2 的先例）：单管理员
+	// 部署里这件事必然发生，所以要**留痕**而不是拦。
+	SelfSigned bool `json:"self_signed"`
 }
 
 // StageGateStats 是闸门判定需要的统计量（与 StageStats 同形不同源，见

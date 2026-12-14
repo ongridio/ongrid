@@ -911,6 +911,7 @@ func (s *Service) IssueEvidenceCard(ctx context.Context, sc Scope, code string, 
 		CaseReadings: readings, Golden: golden, CanarySites: sites,
 		Truncated: truncated, RanAt: now.UTC(),
 		CardVerdict: cardRes.verdict, CardVerdictReason: cardRes.reason,
+		SignedBy: signedBy, SelfSigned: signedBy == owner,
 	}
 	fingerprint := evalCardFingerprint(probe)
 
@@ -980,6 +981,7 @@ func cardResult(p *mechops.EvidenceCardPayload, runNo uint64, scoreBP *int, writ
 			HitRateBP: scoreBP, Truncated: p.Truncated,
 		},
 		Verdict: p.CardVerdict, VerdictReason: p.CardVerdictReason,
+		SelfSigned: p.SelfSigned,
 	}
 }
 

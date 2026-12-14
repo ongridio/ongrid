@@ -264,6 +264,7 @@ func (h *Handler) issueEvidenceCard(w http.ResponseWriter, r *http.Request) {
 		"written":      out.Written,
 		"idempotent":   out.Idempotent,
 		"card_verdict": out.Verdict,
+		"self_signed":  out.SelfSigned,
 	})
 	status := http.StatusCreated
 	if out.Idempotent {
