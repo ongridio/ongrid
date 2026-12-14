@@ -2070,3 +2070,119 @@ export const testNotification = (body: {
   body?: string;
 } = {}) => request<TestNotificationResult>('POST', `${base}/notifications/test`, body);
 export const getRetentionStatus = () => request<RetentionStatus>('GET', `${base}/retention/status`);
+
+// ---------------------------------------------------------------------------
+// T-45 知识检索（FR-601/602）
+//
+// 三件与响应结构绑定的事，改之前先读后端设计 §6.1：
+//
+//   · `retrieval_mode` 是**二值闭集** vector|keyword，**没有 hybrid**（口径
+//     没定稿就不预埋）。前端必须在答案上方显示角标，否则用户不知道自己在看
+//     关键词结果。
+//   · `degraded` 四值 + 空串："没配密钥"与"向量库挂了"是两个不同的运维动作，
+//     文案必须分开。
+//   · 拒答是 **200**，`answer` 为 null。用 4xx 会让"没有匹配的知识"被渲染成
+//     报错，而验收要的正是"没有证据时明确说不知道"。
+// ---------------------------------------------------------------------------
+
+export type KnowledgeRetrievalMode = 'vector' | 'keyword';
+
+export type KnowledgeDegraded =
+  | ''
+  | 'embedder_unconfigured'
+  | 'qdrant_unavailable'
+  | 'index_lagging'
+  | 'index_stale';
+
+export type KnowledgeSection = {
+  entry_code: string;
+  anchor: 'symptom' | 'cause' | 'actions' | 'conditions';
+  heading: string;
+  text: string;
+};
+
+export type KnowledgeCitation = {
+  entry_code: string;
+  title: string;
+  version: number;
+  anchor: string;
+  heading: string;
+  snippet: string;
+  url: string;
+  /** true = 相关度不足，仅供参考（below_threshold 的拒答仍给线索）。 */
+  weak: boolean;
+};
+
+export type KnowledgeSearchResult = {
+  retrieval_mode: KnowledgeRetrievalMode;
+  degraded: KnowledgeDegraded;
+  /** 阈值回显：口径变化对用户/评测可见。 */
+  min_score: number;
+  refusal: { refused: boolean; reason: '' | 'no_evidence' | 'below_threshold'; message: string };
+  answer: { mode: 'extractive'; sections: KnowledgeSection[] } | null;
+  citations: KnowledgeCitation[];
+  took_ms: number;
+  total: number;
+};
+
+export const searchKnowledge = (params: {
+  q: string;
+  fault_code?: string;
+  resource_type?: string;
+  limit?: number;
+}) => {
+  const qs = new URLSearchParams();
+  qs.set('q', params.q);
+  if (params.fault_code) qs.set('fault_code', params.fault_code);
+  if (params.resource_type) qs.set('resource_type', params.resource_type);
+  if (params.limit) qs.set('limit', String(params.limit));
+  return request<KnowledgeSearchResult>('GET', `${base}/knowledge/search?${qs.toString()}`);
+};
+
+/**
+ * incKnowledgeHit 在用户点开引用时调用（`POST .../hits`）。
+ *
+ * 它用 `knowledge:list` 权限（"我读了这条"，任何能读的人都能触发），并且是
+ * 唯一**写库但不记审计**的知识端点 —— 一分钟几十次的操作写进审计只会灌满表。
+ * 失败静默：点开引用这个动作本身不该因为统计失败而报错。
+ */
+export const incKnowledgeHit = (entryCode: string) =>
+  request<{ hit_count: number }>(
+    'POST',
+    `${base}/knowledge/entries/${encodeURIComponent(entryCode)}/hits`,
+    {},
+  ).catch(() => ({ hit_count: 0 }));
+
+export type KnowledgeEntryView = {
+  entry_code: string;
+  title: string;
+  fault_code: string;
+  fault_family: string;
+  resource_type: string;
+  symptom: string;
+  cause: string;
+  actions: string[];
+  conditions: string[];
+  tags: string[];
+  status: 'draft' | 'published' | 'archived';
+  version: number;
+  self_reviewed: boolean;
+  reviewed_by_name: string;
+  reviewed_at: string | null;
+  published_at: string | null;
+  archive_reason: string;
+  hit_count: number;
+  updated_at: string;
+  /** 四个固定锚点（顺序即正文展示顺序），详情页按它渲染分段标题。 */
+  anchors: string[];
+  index: { state: 'pending' | 'indexed' | 'failed'; attempts: number; error: string; indexed_at: string | null };
+};
+
+/**
+ * getKnowledgeEntry 只在**点开引用**时调用（引用 URL 带 ?code=）。
+ *
+ * 它是 T-45 最小页的第二半：没有它，"引用可点击"就只能跳到同一个页面的同一
+ * 个空状态 —— 点了等于没点，而验收原文是"引用可点击"。
+ */
+export const getKnowledgeEntry = (entryCode: string) =>
+  request<KnowledgeEntryView>('GET', `${base}/knowledge/entries/${encodeURIComponent(entryCode)}`);

@@ -336,6 +336,11 @@ export function Sidebar() {
     // 页面打得开"仍然成立。只有 mechops_admin 持有它，因此这一项对 D/S/V/F
     // 恒不可见（menuCanRead → can_read=false）。
     { key: 'mechops-settings', to: '/mechops/settings', icon: Settings2, label: tr('系统设置', 'Settings') },
+    // T-45：知识库。入口由 **mechops:knowledge:list** 决定（五角色全给），所以
+    // D/S/V 直接可见；A 额外看得到写按钮（页内按 knowledge:write 隐藏）。
+    // F 虽然也持该键，但被侧栏白名单裁掉（现场端在手机上，"F 只留三件事"是
+    // 既有裁定），他仍能直连这个 URL。
+    { key: 'mechops-knowledge', to: '/mechops/knowledge', icon: BookOpen, label: tr('知识库', 'Knowledge') },
   ].filter((item) => menuCanRead(mechopsView, item.to));
 
   return (

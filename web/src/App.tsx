@@ -73,6 +73,7 @@ const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
 // T-52：系统设置（功能开关 / 通知渠道 / 数据保留）。只有 mechops_admin 有入口 —
 // 它的读端点自己就挂 mechops:settings:write（settings 域没有读键）。
 const MeChOpsSettingsPage = lazy(() => import('@/pages/mechops/Settings'));
+const MeChOpsKnowledgePage = lazy(() => import('@/pages/mechops/Knowledge'));
 const ClustersPage = lazy(() => import('@/pages/Clusters'));
 const ClusterDetailPage = lazy(() =>
   import('@/pages/Clusters').then((m) => ({ default: m.ClusterDetailPage })),
@@ -244,6 +245,11 @@ export default function App() {
           {/* T-52：系统设置。它**在** menu[] 里（key=settings），所以整页守卫对
               非 admin 会画 403 空态，而不是"页面正常 + 一堆红报错"。 */}
           <Route path="/mechops/settings" element={<MeChOpsSettingsPage />} />
+          {/* T-45：知识库最小页（检索 + 引用 + 拒答态）。T-54 会整体替换它。
+              引用 URL 是 /mechops/knowledge?code=KB-...#anchor，所以这条路由
+              同时承担"详情"—— 没有它，点引用只会跳到空页面，而 FR-602 的
+              验收原文就是"引用可点击"。 */}
+          <Route path="/mechops/knowledge" element={<MeChOpsKnowledgePage />} />
         </Route>
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
