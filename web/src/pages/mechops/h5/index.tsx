@@ -8,7 +8,9 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import H5DeviceCard from './H5DeviceCard';
 import H5Entry from './H5Entry';
 import H5Gate from './H5Gate';
+import H5Inspection from './H5Inspection';
 import H5Report from './H5Report';
+import H5Spare, { H5SpareOrderList } from './H5Spare';
 
 export default function MeChOpsH5Page() {
   return (
@@ -20,6 +22,11 @@ export default function MeChOpsH5Page() {
         <Route index element={<H5Entry />} />
         <Route path="devices/:code" element={<H5DeviceCard />} />
         <Route path="devices/:code/report" element={<H5Report />} />
+        {/* T-39：巡检与领件。领件**只从工单进入**（`spare/:orderId`），
+            没有"自由领件"入口 —— 这是「不存在无单领件」在路由上的表达。 */}
+        <Route path="inspection" element={<H5Inspection />} />
+        <Route path="spare" element={<H5SpareOrderList />} />
+        <Route path="spare/:orderId" element={<H5Spare />} />
       </Route>
       {/* 现场扫到平台链接、或手输多余路径时，回到入口而不是落到 SPA 的 /。 */}
       <Route path="*" element={<Navigate to="/mechops/h5" replace />} />

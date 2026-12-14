@@ -6,8 +6,8 @@
 // 反应的扫码图标 —— 现场技师遇到哑按钮会以为是自己手机的问题。
 
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ScanLine } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { ClipboardList, Package, ScanLine } from 'lucide-react';
 import { tr } from '@/i18n/locale';
 
 type WeComJSBridge = {
@@ -105,6 +105,25 @@ export default function H5Entry() {
         >
           {tr('查看设备', 'Open device')}
         </button>
+      </div>
+
+      {/* 巡检与领件（T-39）。两条都不依赖扫码：巡检从「今日任务」进（调度已经
+          建好的 run 就在里面），领件从「我的工单」进（没有无单领件这条路）。 */}
+      <div className="grid grid-cols-2 gap-2 border-t border-zinc-800 pt-4">
+        <Link
+          to="/mechops/h5/inspection"
+          className="flex items-center justify-center gap-2 rounded border border-zinc-700 px-3 py-3 text-sm text-zinc-200"
+        >
+          <ClipboardList className="h-4 w-4" aria-hidden />
+          {tr('今日巡检', 'Inspection')}
+        </Link>
+        <Link
+          to="/mechops/h5/spare"
+          className="flex items-center justify-center gap-2 rounded border border-zinc-700 px-3 py-3 text-sm text-zinc-200"
+        >
+          <Package className="h-4 w-4" aria-hidden />
+          {tr('领件', 'Issue parts')}
+        </Link>
       </div>
 
       <div className="space-y-2 border-t border-zinc-800 pt-4">

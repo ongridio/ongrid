@@ -17,11 +17,20 @@ const BASE = '/api/v1';
 export class H5ApiError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /**
+   * payload 是**完整的错误体**（`{error, code, details?}`）。
+   *
+   * 加它的唯一理由：领件的 409 短缺要逐行渲染「要几个 / 剩几个 / 差几个」，
+   * 而那些数字只在 `details.lines` 里，不在 error 文本里。把 details 拍平成
+   * 一句话再让前端去 parse，是"服务端已经结构化好了、前端又拆回去"的双重工作。
+   */
+  payload?: unknown;
+  constructor(message: string, status: number, code?: string, payload?: unknown) {
     super(message);
     this.name = 'H5ApiError';
     this.status = status;
     this.code = code;
+    this.payload = payload;
   }
 }
 
@@ -60,7 +69,7 @@ async function h5Fetch<T>(method: 'GET' | 'POST', path: string, body?: unknown):
       if (typeof obj.error === 'string') msg = obj.error;
       if (typeof obj.code === 'string') code = obj.code;
     }
-    throw new H5ApiError(msg, res.status, code);
+    throw new H5ApiError(msg, res.status, code, parsed);
   }
   return parsed as T;
 }
@@ -179,4 +188,217 @@ export function submitH5Report(input: H5ReportInput): Promise<H5ReportResult> {
  */
 export function isDeviceUnbound(err: unknown): boolean {
   return err instanceof H5ApiError && err.status === 409 && /device_unbound/.test(err.message);
+}
+
+// ---------------------------------------------------------------------------
+// T-39：H5 巡检与领件（6 条端点，全部 cookie 鉴权、与 PC 同键同用例）
+//
+// ⚠️ 三条「缺省不是 null」的坑（照抄设计 §16.2 / §16.3 的裁定）：
+//
+//  1. `finished_at` 在**分批中间批不出现**（后端 omitempty）——
+//     判断一次巡检是否结束只能看 `state`，**不能**看 finished_at 有没有值。
+//  2. `plans_version` 在没有启用计划时**字段不出现**；而且它是**全部计划**
+//     （含停用、含软删）的 max(updated_at)，**不等于** max(plans[].updated_at)。
+//     所以前端**不要自己算**，直接比对服务端给的这个值。
+//  3. `applied_codes` / `skipped_codes` / `runs[].results` / `runs[].degraded`
+//     恒为 `[]`（后端每个响应都初始化了），可以放心 `.forEach` / `.length`。
+// ---------------------------------------------------------------------------
+
+/** 单项结论的闭集（与 model/mechops/inspection.go 一致）。 */
+export const H5_RESULT_STATES = ['ok', 'abnormal', 'skipped', 'dry_run', 'failed'] as const;
+export type H5ResultState = (typeof H5_RESULT_STATES)[number];
+
+/** run 状态的闭集：只有 running 是非终态。 */
+export const H5_RUN_STATES = ['running', 'completed', 'abnormal', 'failed', 'aborted'] as const;
+export type H5RunState = (typeof H5_RUN_STATES)[number];
+
+export type H5CheckItem = {
+  code: string;
+  title?: string;
+  /** metric / photo / manual / write_verify */
+  type: string;
+  expect?: string;
+  required: boolean;
+};
+
+export type H5CheckResult = {
+  code: string;
+  state: H5ResultState | string;
+  /**
+   * detail 是**给人看的说明**，也是 H5 的「备注」落点。
+   *
+   * 后端 CheckResult 没有独立的 note 字段（只有 detail / attachment_ref），
+   * 所以现场写的备注必须放进 detail —— 塞一个 `note` 会被 Go 的反序列化
+   * 静默丢掉（未知字段不报错），而报告里就再也看不到那句话。
+   */
+  detail?: string;
+  unknown_item?: boolean;
+};
+
+export type H5InspectionPlan = {
+  id: number;
+  plan_code: string;
+  name: string;
+  cron_spec: string;
+  check_items: H5CheckItem[];
+  enabled: boolean;
+  section_code?: string;
+  runnable?: boolean;
+  reason?: string;
+  updated_at: string;
+};
+
+export type H5InspectionRun = {
+  id: number;
+  run_code: string;
+  plan_id: number;
+  plan_code?: string;
+  /** scheduler / manual / h5_offline */
+  source: string;
+  state: H5RunState | string;
+  dry_run: boolean;
+  started_at: string;
+  /** 分批中间批**没有这个字段**（见文件头的坑 1） */
+  finished_at?: string;
+  results: H5CheckResult[];
+  degraded?: string[];
+  abort_reason?: string;
+};
+
+/** GET /h5/inspection/tasks —— 离线缓存的唯一数据源（一次往返给计划 + 在跑的 run）。 */
+export type H5InspectionTasks = {
+  plans: H5InspectionPlan[];
+  /** 全部计划（含停用/软删）的 max(updated_at)；没有计划时字段不出现 */
+  plans_version?: string;
+  runs: H5InspectionRun[];
+  generated_at: string;
+};
+
+export type H5MergeResult = {
+  run_id: number;
+  state: H5RunState | string;
+  applied_codes: string[];
+  skipped_codes: string[];
+  finished_at?: string;
+};
+
+export function fetchH5InspectionTasks(): Promise<H5InspectionTasks> {
+  return h5Fetch<H5InspectionTasks>('GET', '/mechops/h5/inspection/tasks');
+}
+
+/**
+ * POST /h5/inspection/runs —— 现场自主执行，一次提交整条 run。
+ *
+ * `source` 由**服务端**强制成 `h5_offline`（handler 改写，客户端传什么都不算），
+ * 所以这里不传 —— 传了只会让人以为它能被选择。
+ */
+export function createH5InspectionRun(input: {
+  plan_id: number;
+  client_op_id?: string;
+  started_at?: string;
+  results?: H5CheckResult[];
+}): Promise<H5InspectionRun> {
+  return h5Fetch<H5InspectionRun>('POST', '/mechops/h5/inspection/runs', input);
+}
+
+/**
+ * POST /h5/inspection/runs/{id}/results —— 合并进一条**进行中**的 run。
+ *
+ * 这是「巡检项已被他人完成则跳过不覆盖」的唯一落点。响应里的 `skipped_codes`
+ * **必须**逐条告诉现场：少了它，技师会把别人做过的项当成自己做的划掉。
+ */
+export function mergeH5InspectionResults(
+  runId: number,
+  input: { results: H5CheckResult[]; finished_at?: string },
+): Promise<H5MergeResult> {
+  return h5Fetch<H5MergeResult>('POST', `/mechops/h5/inspection/runs/${runId}/results`, input);
+}
+
+/** 现场端能看到的工单（F 的行级过滤在服务端）。 */
+export type H5OrderRow = {
+  id: number;
+  order_no: string;
+  title: string;
+  /** pending/assigned/processing/escalated/resolved/closed/cancelled */
+  status: string;
+  /** 领件时库位必须与它同中心（T-37 的 stock_cross_section） */
+  section_code: string;
+  dom: string;
+  level_code?: string;
+  created_at: string;
+};
+
+export function fetchH5Orders(params: { status?: string; page?: number; page_size?: number } = {}) {
+  const q = new URLSearchParams();
+  if (params.status) q.set('status', params.status);
+  if (params.page) q.set('page', String(params.page));
+  if (params.page_size) q.set('page_size', String(params.page_size));
+  const qs = q.toString();
+  return h5Fetch<{ items: H5OrderRow[]; total: number }>('GET', `/mechops/h5/orders${qs ? `?${qs}` : ''}`);
+}
+
+/** 一条领件行（与 PC 的 IssueLineInput 同形）。 */
+export type H5IssueLine = { part_id: number; location_id: number; qty: number; note?: string };
+
+/**
+ * POST /h5/orders/{id}/part-issues —— 领件（与 PC **同一条用例**）。
+ *
+ * **不做离线**（设计 §16.3 的硬边界）：扣减是库存变动，离线扣 = 本地扣、服务端
+ * 不知道、别人还能把同一件领走；而 409 的短缺明细必须在现场看到才有意义。
+ */
+export function issueH5Parts(orderId: number, input: { items: H5IssueLine[]; note?: string }) {
+  return h5Fetch<{ lines: unknown[] }>('POST', `/mechops/h5/orders/${orderId}/part-issues`, input);
+}
+
+/** 领件页的水位（**不缓存**：缓存余量会让现场白跑一趟）。 */
+export type H5StockLevel = {
+  id: number;
+  part_id: number;
+  part_code: string;
+  part_name: string;
+  unit: string;
+  part_enabled: boolean;
+  discontinued: boolean;
+  part_deleted: boolean;
+  location_id: number;
+  location_code: string;
+  section_code: string;
+  qty: number;
+  min_qty: number;
+  max_qty: number;
+  kanban_state: string;
+};
+
+export function fetchH5StockLevels(params: { location_id?: number; section_code?: string } = {}) {
+  const q = new URLSearchParams();
+  if (params.location_id) q.set('location_id', String(params.location_id));
+  if (params.section_code) q.set('section_code', params.section_code);
+  const qs = q.toString();
+  return h5Fetch<{ items: H5StockLevel[]; total: number }>('GET', `/mechops/h5/stock-levels${qs ? `?${qs}` : ''}`);
+}
+
+/** 短缺 409 的一行（details.lines[]）。 */
+export type H5ShortageLine = {
+  line_no: number;
+  spare_part_id: number;
+  part_code: string;
+  location_id: number;
+  location_code: string;
+  requested: number;
+  available: number;
+  shortage: number;
+};
+
+/** 从错误体里取 details（没有就 undefined）。 */
+export function h5ErrorDetails(err: unknown): Record<string, unknown> | undefined {
+  const payload = (err as { payload?: unknown } | null | undefined)?.payload;
+  if (!payload || typeof payload !== 'object') return undefined;
+  const details = (payload as { details?: unknown }).details;
+  return details && typeof details === 'object' ? (details as Record<string, unknown>) : undefined;
+}
+
+/** 短缺行（不是短缺错误就返回空数组）。 */
+export function h5ShortageLines(err: unknown): H5ShortageLine[] {
+  const lines = h5ErrorDetails(err)?.lines;
+  return Array.isArray(lines) ? (lines as H5ShortageLine[]) : [];
 }
