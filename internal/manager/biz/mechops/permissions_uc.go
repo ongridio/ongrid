@@ -125,10 +125,19 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		{Key: "rules", Path: "/mechops/rules", ObjAct: "mechops:alerts:list"},
 		{Key: "diagnosis", Path: "/mechops/diagnosis", ObjAct: "mechops:diagnosis:list"},
 		{Key: "orders", Path: "/mechops/orders", ObjAct: "mechops:orders:list"},
-		// T-43：备件库存（T-36/37/38 三片的前端落点）。这一页的读端点全部用
-		// `mechops:resources:list`（routes.go 的 /spare-parts、/stock-levels、
-		// /replenishments、/stocktakes 同键），写另按 stock:write 在页内隐藏。
-		{Key: "spare", Path: "/mechops/spare", ObjAct: "mechops:resources:list"},
+		// T-43：备件库存（T-36/37/38 三片的前端落点）。
+		//
+		// T51-07：`obj_act` 从借用的 `mechops:resources:list` 改成**自有键**
+		// `mechops:spare:list`，与 18 条备件读路由**同一次提交**落地。
+		// 为什么必须同步：菜单的 `can_read` 是 `containsString(objs, ObjAct)`，
+		// 而路由守卫换键后 `spare:list` 才是"页面打得开"的真答案。只改路由
+		// 不改菜单 → 入口对"有 resources:list 但没有 spare:list"的账号显示、
+		// 点进去 403（"入口可见 == 页面打得开"当场破）；只改菜单不改路由 →
+		// 反过来，页面打得开而入口不显示。两个方向都是静默缺陷。
+		//
+		// 五角色都持 `spare:list`，所以内置角色的可见性零变化；写按钮仍按
+		// `stock:write`（menuWriteKey 明确映射，见上）。
+		{Key: "spare", Path: "/mechops/spare", ObjAct: "mechops:spare:list"},
 		// T-43：台账质量抽检（FR-107）。读端点 GET /ledger-checks 的守卫是
 		// mechops:resources:list（routes.go:114，那里的原文是"抽检读的是台账"），
 		// 写是 ledger:write。
@@ -394,6 +403,12 @@ func (s *Service) rbacMode() mechopsperm.Mode { return mechopsperm.CurrentMode()
 //
 // ⚠️ D-4: the role used inside the loop is the role OF THAT CENTRE, never
 // sc.Role. Anybody who puts sc.Role into this loop reintroduces the bug.
+//
+// The **off** branch keeps the pre-T-51 answer (allowedLegacy, byte-for-byte the
+// rollback guarantee) but now also classifies the refusal: the boolean is
+// untouched, only the audit row gains a reason. That is why offDenyCode cannot
+// change any decision — it is a pure function of the same inputs, called only
+// after the answer is already false.
 func (s *Service) AllowedReason(ctx context.Context, sc Scope, objAct string) (bool, DenyCode) {
 	mode := s.mode(sc)
 	switch mode {
@@ -414,10 +429,39 @@ func (s *Service) AllowedReason(ctx context.Context, sc Scope, objAct string) (b
 				slog.String("deny_code", string(code)),
 				slog.Uint64("user", sc.UserID))
 		}
-		return legacy, ""
+		if legacy {
+			return true, ""
+		}
+		// 旧路径拒绝时，用**新路径的原因码**做审计（旧路径本身给不出原因）：
+		// shadow 档的答案由 legacy 决定，但"为什么被拒"这件事新路径答得更准。
+		return false, code
 	default:
-		return s.allowedLegacy(ctx, sc, objAct), ""
+		ok := s.allowedLegacy(ctx, sc, objAct)
+		if ok {
+			return true, ""
+		}
+		return false, offDenyCode(sc, objAct)
 	}
+}
+
+// offDenyCode classifies a refusal on the rollback stage.
+//
+// Why it exists: 键级 403 也要写 deny_code，而 off 档的判定路径只回答"行不行"。
+// 这个函数**只在已经判成 false 之后**被调用，且不参与任何决策 —— 所以它再怎么
+// 保守也不会改变 off 档的行为（P0：off 档必须与今天完全一致）。
+//
+// 两个出口，与 enforce 档对齐（§6 键级三值里的两个）：
+//
+//	角色解析不出来（平台角色也不认）→ role_unresolved
+//	有角色但这个键不在它的列里      → no_key
+func offDenyCode(sc Scope, objAct string) DenyCode {
+	if !mechopsperm.Has(objAct) {
+		return DenyNoKey
+	}
+	if len(sc.MechopsRoles) == 0 && legacyMechopsRole(sc.Role) == "" {
+		return DenyRoleUnresolved
+	}
+	return DenyNoKey
 }
 
 // allowedLegacy is the pre-T-51 decision path, kept verbatim for the off stage
@@ -553,6 +597,11 @@ func (s *Service) AuditByResource(ctx context.Context, sc Scope, resourceID uint
 		return nil, err
 	}
 	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, withTarget(err, TargetResource, uitoa(res.ID))
+	}
+	// T51-10：按设备查审计是设备卡的第三个读面。它与变更历史是同一批行的两种
+	// 视角，漏了它等于"变更 tab 403、审计 tab 200"。
+	if err := s.requireResourceVisible(ctx, sc, res, ActionResourceAuditRead); err != nil {
 		return nil, err
 	}
 	fromT := parseTime(from)

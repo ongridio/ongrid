@@ -46,8 +46,12 @@ func New(s *svc.Service) *Handler { return &Handler{svc: s} }
 
 const basePath = "/v1/mechops"
 
-// Register attaches all 115 mechops endpoints to the protected router. Every
-// route is wrapped with its own obj:act guard; there is no catch-all.
+// Register attaches every PC-side mechops endpoint to the protected router.
+// Every route is wrapped with its own obj:act guard; there is no catch-all.
+//
+// 端点数不要写死在这个注释里：它会漂（T-51 开工时注释写 115，实际 `h.r(`
+// 调用 128 处）。要数字就数代码（`grep -c 'h.r(' routes.go`），或者读
+// RouteKeys() —— 那个集合是注册期记下来的，不可能和路由表不一致。
 func (h *Handler) Register(r chi.Router) {
 	// A. resource catalog & ledger
 	h.r(r, "GET", "/resource-types", "mechops:types:list", h.listResourceTypes)
@@ -118,50 +122,52 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "PATCH", "/ledger-checks/{id}/items/{itemId}", "mechops:ledger:write", h.updateLedgerItem)
 	h.r(r, "POST", "/ledger-checks/{id}/submit", "mechops:ledger:write", h.submitLedgerCheck)
 
-	// A5. 备件消耗基线（T-55 / FR-606 数据侧）。读用 resources:list：
-	// 这是台账物资数据的读延伸，四角色都持该键；mechops:spare:list 的引入点
-	// 属 T-36/T-37（那时才有没有页面能加载之外的端点）。响应是报表结构，
-	// 不是 {items,total}（见 handler_spare.go）。
-	h.r(r, "GET", "/spare-forecasts", "mechops:resources:list", h.spareForecasts)
+	// A5. 备件消耗基线（T-55 / FR-606 数据侧）。读用 **mechops:spare:list**
+	// （T51-07 重挂；此前借的是 resources:list）。响应是报表结构，不是
+	// {items,total}（见 handler_spare.go）。
+	h.r(r, "GET", "/spare-forecasts", "mechops:spare:list", h.spareForecasts)
 
 	// A6. 备件主数据、故障绑定与替代（T-36 / FR-503）。
 	//
 	// 十四条路由，**新增一个权限键** `mechops:stock:write`（A/S 持有）。
 	//
 	// 三条规矩：
-	//   ① 读用 `resources:list`（A/O/S/V/F 五角色都有）、写用 `stock:write`。
-	//      为什么不复用 `resources:write`：备件主数据是**台账**，库存是**物账**，
-	//      T-51 要做 44 键的行级过滤时必须能把两者分开授 —— 合并之后"只让他管
-	//      台账、不让他动库存"这件事就再也表达不出来。
+	//   ① 读用 `spare:list`、写用 `stock:write`（T51-07 重挂：此前读借的是
+	//      `resources:list`）。为什么不复用 `resources:write`：备件主数据是
+	//      **台账**，库存是**物账**，44 键的行级过滤必须能把两者分开授 ——
+	//      合并之后"只让他管台账、不让他动库存"这件事就再也表达不出来。
+	//      五角色都持 `spare:list`，所以重挂对内置角色是零行为变化；它换来的
+	//      是"备件页的入口键 == 它的读端点键"（菜单 spare 的 obj_act 同步改成
+	//      spare:list，否则入口可见而页面 403）。
 	//   ② `/fault-bindings` 是**顶层段**，不在 `/spare-parts` 下面：工单详情手里
 	//      只有「设备类型 + 故障码」，没有备件 id。段数（1 段）与 `/spare-parts`
 	//      （1 段）同级但字面不同，chi 按整段字面匹配，不冲突。
 	//   ③ 全部子资源路径都 ≥3 段（`/spare-parts/{id}/bindings`），与
 	//      `/spare-parts/{id}`（2 段）不同段数，不存在"被通配段吃掉"的问题。
-	h.r(r, "GET", "/spare-parts", "mechops:resources:list", h.listSpareParts)
+	h.r(r, "GET", "/spare-parts", "mechops:spare:list", h.listSpareParts)
 	h.r(r, "POST", "/spare-parts", "mechops:stock:write", h.createSparePart)
-	h.r(r, "GET", "/spare-parts/{id}", "mechops:resources:list", h.getSparePart)
+	h.r(r, "GET", "/spare-parts/{id}", "mechops:spare:list", h.getSparePart)
 	h.r(r, "PATCH", "/spare-parts/{id}", "mechops:stock:write", h.updateSparePart)
 	// 停产的两步（先预览影响面、再确认）共用这一个端点：`confirm` 是请求体里
 	// 的一个布尔值，而不是两条路由。两条路由会让"预览"与"执行"变成两个不同的
 	// 权限面，而它们要表达的是同一件事的两个阶段。
 	h.r(r, "POST", "/spare-parts/{id}/discontinue", "mechops:stock:write", h.discontinueSparePart)
-	h.r(r, "GET", "/spare-parts/{id}/bindings", "mechops:resources:list", h.listSpareBindings)
+	h.r(r, "GET", "/spare-parts/{id}/bindings", "mechops:spare:list", h.listSpareBindings)
 	h.r(r, "POST", "/spare-parts/{id}/bindings", "mechops:stock:write", h.createSpareBinding)
 	h.r(r, "DELETE", "/spare-parts/{id}/bindings/{bid}", "mechops:stock:write", h.deleteSpareBinding)
-	h.r(r, "GET", "/fault-bindings", "mechops:resources:list", h.listFaultBindings)
-	h.r(r, "GET", "/spare-parts/{id}/substitutes", "mechops:resources:list", h.listSpareSubstitutes)
+	h.r(r, "GET", "/fault-bindings", "mechops:spare:list", h.listFaultBindings)
+	h.r(r, "GET", "/spare-parts/{id}/substitutes", "mechops:spare:list", h.listSpareSubstitutes)
 	h.r(r, "POST", "/spare-parts/{id}/substitutes", "mechops:stock:write", h.createSpareSubstitute)
 	h.r(r, "PATCH", "/spare-parts/{id}/substitutes/{sid}", "mechops:stock:write", h.updateSpareSubstitute)
 	h.r(r, "DELETE", "/spare-parts/{id}/substitutes/{sid}", "mechops:stock:write", h.deleteSpareSubstitute)
 	// 缺件替代推荐（R-36-5）。读键：它不改任何东西，只是把"还有没有别的选择"
 	// 算出来 —— 而现场技师（F）恰恰是最需要看这一屏的人，他没有 stock:write。
-	h.r(r, "GET", "/spare-parts/{id}/alternatives", "mechops:resources:list", h.spareAlternatives)
+	h.r(r, "GET", "/spare-parts/{id}/alternatives", "mechops:spare:list", h.spareAlternatives)
 
 	// A7. 两级库存、看板、补货与领用（T-37 / FR-504）。十四条路由。
 	//
 	// 四条规矩：
-	//   ① 读用 `resources:list`、写用 `stock:write`（与 T-36 同一对键）。
+	//   ① 读用 `spare:list`、写用 `stock:write`（与 T-36 同一对键；T51-07 重挂）。
 	//      **唯一例外是 replace-back**：它用 `orders:write`，因为写它的人是
 	//      现场把件换回去的技师（F 有 orders:write，刻意没有 stock:write）。
 	//      用错键的后果是"件换回来了但标记不了 → 这张单永远关不掉"（门禁死锁）。
@@ -170,18 +176,18 @@ func (h *Handler) Register(r chi.Router) {
 	//   ③ `/stock-movements/{id}/replace-back` 同理。
 	//   ④ 扫码空箱返回 **200**（不是 201）：幂等接口的两种结果（新建 / 命中既有）
 	//      用同一个状态码 + 一个 `existing` 布尔位，前端不必按两个分支渲染。
-	h.r(r, "GET", "/stock-locations", "mechops:resources:list", h.listStockLocations)
+	h.r(r, "GET", "/stock-locations", "mechops:spare:list", h.listStockLocations)
 	h.r(r, "POST", "/stock-locations", "mechops:stock:write", h.createStockLocation)
 	h.r(r, "PATCH", "/stock-locations/{id}", "mechops:stock:write", h.updateStockLocation)
-	h.r(r, "GET", "/stock-levels", "mechops:resources:list", h.listStockLevels)
+	h.r(r, "GET", "/stock-levels", "mechops:spare:list", h.listStockLevels)
 	h.r(r, "POST", "/stock-levels", "mechops:stock:write", h.createStockLevel)
 	h.r(r, "PATCH", "/stock-levels/{id}", "mechops:stock:write", h.updateStockLevel)
 	h.r(r, "POST", "/stock-levels/{id}/empty-scans", "mechops:stock:write", h.scanEmptyLevel)
-	h.r(r, "GET", "/replenishments", "mechops:resources:list", h.listReplenishments)
+	h.r(r, "GET", "/replenishments", "mechops:spare:list", h.listReplenishments)
 	h.r(r, "POST", "/replenishments", "mechops:stock:write", h.createReplenishment)
-	h.r(r, "GET", "/replenishments/{id}", "mechops:resources:list", h.getReplenishment)
+	h.r(r, "GET", "/replenishments/{id}", "mechops:spare:list", h.getReplenishment)
 	h.r(r, "POST", "/replenishments/{id}/receipts", "mechops:stock:write", h.receiveReplenishment)
-	h.r(r, "GET", "/stock-movements", "mechops:resources:list", h.listStockMovements)
+	h.r(r, "GET", "/stock-movements", "mechops:spare:list", h.listStockMovements)
 	h.r(r, "POST", "/stock-movements/{id}/replace-back", "mechops:orders:write", h.markReplacedBack)
 	// 汇总重算（R-37-11）。端点属 T-37、存储方法由 T-36 交付 —— 这里只是挂路由。
 	h.r(r, "POST", "/spare-parts/{id}/stock-recount", "mechops:stock:write", h.recountPartStock)
@@ -192,18 +198,18 @@ func (h *Handler) Register(r chi.Router) {
 	//   ① **两个静态段必须排在 `/stocktakes/{id}` 之前**：`preview` 与 `summary`
 	//      都是 2 段静态路径，而 chi 按整段字面匹配 —— 放后面会被 `{id}` 吃掉，
 	//      表现为"预览接口报 404 说找不到 id=preview 的盘点单"。
-	//   ② 读用 `resources:list`、写用 `stock:write`（与前两片同一对键）。
+	//   ② 读用 `spare:list`、写用 `stock:write`（与前两片同一对键；T51-07 重挂）。
 	//      建单/提交按 R-38-10 只该给库管角色，而 `stock:write` 正是 A/S 持有、
 	//      O/V/F 没有的那个键 —— 不需要新的权限键。
 	//   ③ `POST /{id}/items/{itemId}/exclude` 是 5 段动作型子资源，与
 	//      `/{id}/items`（4 段）不同段数，不存在被通配段吃掉的问题。
-	h.r(r, "GET", "/stocktakes", "mechops:resources:list", h.listStocktakes)
-	h.r(r, "GET", "/stocktakes/preview", "mechops:resources:list", h.previewStocktake)
-	h.r(r, "GET", "/stocktakes/summary", "mechops:resources:list", h.stocktakeSummary)
+	h.r(r, "GET", "/stocktakes", "mechops:spare:list", h.listStocktakes)
+	h.r(r, "GET", "/stocktakes/preview", "mechops:spare:list", h.previewStocktake)
+	h.r(r, "GET", "/stocktakes/summary", "mechops:spare:list", h.stocktakeSummary)
 	h.r(r, "POST", "/stocktakes", "mechops:stock:write", h.createStocktake)
-	h.r(r, "GET", "/stocktakes/{id}", "mechops:resources:list", h.getStocktake)
+	h.r(r, "GET", "/stocktakes/{id}", "mechops:spare:list", h.getStocktake)
 	h.r(r, "DELETE", "/stocktakes/{id}", "mechops:stock:write", h.deleteStocktake)
-	h.r(r, "GET", "/stocktakes/{id}/items", "mechops:resources:list", h.listStocktakeItems)
+	h.r(r, "GET", "/stocktakes/{id}/items", "mechops:spare:list", h.listStocktakeItems)
 	h.r(r, "PATCH", "/stocktakes/{id}/items", "mechops:stock:write", h.patchStocktakeItems)
 	h.r(r, "POST", "/stocktakes/{id}/items", "mechops:stock:write", h.createStocktakeItem)
 	h.r(r, "POST", "/stocktakes/{id}/items/{itemId}/exclude", "mechops:stock:write", h.excludeStocktakeItem)
@@ -248,7 +254,14 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/rule-templates/{id}/preview", "mechops:alerts:write", h.previewRuleTemplate)
 	h.r(r, "POST", "/rule-templates/{id}/instantiate", "mechops:alerts:write", h.instantiateRuleTemplate)
 	// T-19：规则生命周期。四种动作一个端点（promote/demote/retire/evaluate）。
-	h.r(r, "POST", "/rule-templates/{code}/stage", "mechops:alerts:write", h.ruleStage)
+	//
+	// T51-07：键从借用的 `alerts:write` 改成自有的 **mechops:governance:write**。
+	// 为什么必须分开：`alerts:write` 是"改这条规则的内容"（阈值、窗口、静默策略），
+	// 而 `governance:write` 是"批准这条规则上线/下线"—— 后者是治理动作，
+	// 让同一个人既写又批等于把发布评审变成自审。矩阵里只有 A（运维管理员）持
+	// 该键，S/D/V/F 都不持 —— 与今天"只有 A 能 stage"的事实逐字节相同，
+	// 变的只是键名，所以对内置角色零行为变化。
+	h.r(r, "POST", "/rule-templates/{code}/stage", "mechops:governance:write", h.ruleStage)
 	h.r(r, "GET", "/alerts", "mechops:alerts:list", h.listAlerts)
 	// T-20 红黑榜。放在 /alerts/{id} 之前：静态段优先，不依赖路由库的匹配顺序。
 	h.r(r, "GET", "/alerts/quality-board", "mechops:alerts:list", h.alertQualityBoard)
@@ -362,10 +375,15 @@ func (h *Handler) Register(r chi.Router) {
 	// 六条路由，**新增一个权限键**（`mechops:inspection:list`）。
 	//
 	// 三条规矩：
-	//   ① 读用 `inspection:list`、写用 `inspection:write`。list 是本期唯一新增
-	//      键：`write` 从 T-24 起只给了 F，而"看计划与报告"是 O/S/V 的日常 ——
-	//      没有 list 他们连页面都打不开，给 write 又会让他们能改计划和执行。
-	//      已知粒度问题（F 同时有 write，意味着 F 能编计划）登记给 T-51。
+	//   ① 读用 `inspection:list`；**写面在 T51-07 拆成两个键**：
+	//        `inspection:plan`  —— 编计划 / 启停（POST·PATCH /inspection/plans）
+	//        `inspection:write` —— 执行与补传（POST /inspection/runs、H5 两条）
+	//      为什么必须拆：`write` 从 T-24 起就给了 F，于是 F 能编计划、能改别人的
+	//      巡检范围 —— 那是 P0-1.2 明确不许的（现场执行计划、从不编写计划）。
+	//      拆的方向是"执行留 write（F 持有）、编计划改 plan（A/S 持有）"，
+	//      **H5 已用 write 的两条路由不许动**（那是现场端执行）。
+	//      对内置角色的净变化只有一条：F 失去"编计划"（这正是目的），
+	//      其余角色的可见键集合一个都没变。
 	//   ② `/inspection/runs/{id}/report` 是 4 段静态后缀，与 `/inspection/runs`
 	//      （3 段）不冲突 —— chi 按整段匹配。它排在 `/inspection/runs` 之后注册，
 	//      与 `/orders/cost-summary` 排在 `/orders/{id}` 之前那种"静态段必须抢先"
@@ -374,8 +392,8 @@ func (h *Handler) Register(r chi.Router) {
 	//      补传用的是 F 已有的 `inspection:write`，H5 组的 cookie 鉴权只服务
 	//      企微内嵌浏览器，而补传可能来自 PC 或后台同步。
 	h.r(r, "GET", "/inspection/plans", "mechops:inspection:list", h.listInspectionPlans)
-	h.r(r, "POST", "/inspection/plans", "mechops:inspection:write", h.createInspectionPlan)
-	h.r(r, "PATCH", "/inspection/plans/{id}", "mechops:inspection:write", h.updateInspectionPlan)
+	h.r(r, "POST", "/inspection/plans", "mechops:inspection:plan", h.createInspectionPlan)
+	h.r(r, "PATCH", "/inspection/plans/{id}", "mechops:inspection:plan", h.updateInspectionPlan)
 	h.r(r, "GET", "/inspection/runs", "mechops:inspection:list", h.listInspectionRuns)
 	h.r(r, "POST", "/inspection/runs", "mechops:inspection:write", h.createInspectionRun)
 	h.r(r, "GET", "/inspection/runs/{id}/report", "mechops:inspection:list", h.inspectionRunReport)
@@ -436,7 +454,8 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	//  ① **每条都是"同一个 biz 用例的第二条路由"**。PC 端点仍留在 Register 里，
 	//     两条路由共用一个用例 —— 复用发生在用例层，不在路由层（H5 组要
 	//     AllowCookie，PC 组不能开）。
-	//  ② **权限键与 PC 完全同键**：领件在两边都是 `orders:write`，否则
+	//  ② **权限键与 PC 完全同键**：领件在两边都是 `orders:write`，库存读在两边
+	//     都是 `spare:list`（T51-07 与 PC 的 18 条备件读同批重挂）。否则
 	//     `/permissions/me` 会给同一个账号两个答案，而现场看到的按钮与
 	//     PC 看到的按钮就会不一致。
 	//  ③ **`/h5/inspection/runs/{id}/results` 必须是 5 段**（runs/{id}/results），
@@ -446,7 +465,7 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	h.r(r, "POST", "/h5/inspection/runs/{id}/results", "mechops:inspection:write", h.h5MergeInspectionRunResults)
 	h.r(r, "GET", "/h5/orders", "mechops:orders:list", h.h5Orders)
 	h.r(r, "POST", "/h5/orders/{id}/part-issues", "mechops:orders:write", h.h5PartIssue)
-	h.r(r, "GET", "/h5/stock-levels", "mechops:resources:list", h.h5StockLevels)
+	h.r(r, "GET", "/h5/stock-levels", "mechops:spare:list", h.h5StockLevels)
 }
 
 // routeKeyLog records every guard key registered through h.r.
@@ -499,6 +518,18 @@ func (h *Handler) r(r chi.Router, method, path, objAct string, fn http.HandlerFu
 
 // guard authenticates the caller, evaluates obj:act, and records a denied
 // audit event unconditionally when refusing (S-18 / VP-1..VP-8).
+//
+// T51-12：判定换成 `AllowedReason`（它多答一个"为什么"），并把原因码一路带到
+// 审计行。**判定语义没变**：所有档案（off/shadow/enforce）的布尔答案与只调
+// Allowed 时逐字节相同 —— Allowed 本来就是 AllowedReason 的薄包装。
+//
+// 两个入口互斥这件事必须在结构上成立，不能靠纪律：
+//
+//	键级拒绝 → h.denied(...) 然后 **return**，handler 一次都不会进；
+//	行级拒绝 → handler 里 writeErr(...) 的 403 分支。
+//
+// 两者都只往**同一个请求级单槽**（auditctx.WithSlot）写一次，中间件在请求末尾
+// Emit 一次。所以"一次 403 恰好一条审计"由槽的形状保证：多写只会覆盖，不会多行。
 func (h *Handler) guard(objAct string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sc, err := h.svc.Scope(r.Context())
@@ -506,20 +537,40 @@ func (h *Handler) guard(objAct string, next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, r, err)
 			return
 		}
-		if objAct != "" && !h.svc.Domain().Allowed(r.Context(), sc, objAct) {
-			h.denied(w, r, objAct)
-			return
+		if objAct != "" {
+			ok, code := h.svc.Domain().AllowedReason(r.Context(), sc, objAct)
+			if !ok {
+				h.denied(w, r, objAct, code)
+				return
+			}
 		}
 		next(w, r.WithContext(context.WithValue(r.Context(), objActKey{}, objAct)))
 	}
 }
 
-func (h *Handler) denied(w http.ResponseWriter, r *http.Request, objAct string) {
+// denied emits the KEY-level 403 (the request never reaches the handler).
+//
+// 8 字段里这一层能填 6 个：actor（中间件从租户槽填）、obj_act（= action 列）、
+// deny_code、path/method（payload）、status；target_type 固定 mechops、
+// target_id 为空（键级拒绝没有对象）；center 为空 —— 键级拒绝没有"哪个中心"，
+// 这是 PRD 允许的唯一一种空值，且只有这一种。
+func (h *Handler) denied(w http.ResponseWriter, r *http.Request, objAct string, code biz.DenyCode) {
 	auditmw.SetAuditEvent(r, auditctx.Event{
 		Action: objAct, ResourceType: auditctx.ResourceMechops, Status: auditctx.StatusDenied,
 		ErrorMessage: "mechops.forbidden",
+		// 闭集外的/空的码一律兜底成 role_unresolved：审计里留空串与"没有这一行"
+		// 无法区分（P0-6.3）。
+		DenyCode: string(biz.DenyCodeOrFallback(code)),
+		Payload:  deniedPayload(r.URL.Path, r.Method),
 	})
 	writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden", Code: "mechops.forbidden"})
+}
+
+// deniedPayload is the two request-shape fields of the 8-field trail
+// (payload.path / payload.method). No secret can travel here: the body is
+// deliberately not read.
+func deniedPayload(path, method string) map[string]any {
+	return map[string]any{"path": path, "method": method}
 }
 
 // auditSuccess records one successful mutation or export (D-4). Read paths
@@ -603,6 +654,11 @@ func writeOK(w http.ResponseWriter) {
 // needed for the audit slot; the guard's own refusal path (h.denied) sets
 // the same slot one level up and returns before reaching here, so a single
 // 403 still produces exactly one audit row.
+//
+// T51-12：行级拒绝在这一层补齐"拒的是哪个对象"。biz 抛的 *biz.DenyError 带
+// Code / Business / Center / TargetType / TargetID，这里用 errors.As 取出来
+// 填进 8 字段。**响应体一个字都不改**（DenyError.Error() 与改动前逐字节相同，
+// code 仍是 mechops.forbidden）—— 细分只走 audit_logs 的两列新列。
 func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	status, code := mapError(err)
 	if status == http.StatusForbidden {
@@ -611,13 +667,45 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		if action == "" {
 			action = forbiddenAction
 		}
-		auditmw.SetAuditEvent(r, auditctx.Event{
+		ev := auditctx.Event{
 			Action:       action,
 			ResourceType: auditctx.ResourceMechops,
 			Status:       auditctx.StatusDenied,
 			ErrorCode:    code,
 			ErrorMessage: err.Error(),
-		})
+			Payload:      deniedPayload(r.URL.Path, r.Method),
+		}
+		var deny interface {
+			Deny() biz.DenyInfo
+		}
+		if errors.As(err, &deny) {
+			info := deny.Deny()
+			// 键级/行级共用 action 列（obj_act 保持今天的语义，routes_audit_test
+			// 已断言）。路由没带 obj:act（装配缺陷）时保留 forbiddenAction。
+			if info.ObjAct != "" {
+				ev.Action = info.ObjAct
+			}
+			ev.Center = info.Center
+			ev.DenyCode = string(biz.DenyCodeOrFallback(info.Code))
+			if info.TargetType != "" {
+				ev.ResourceType = info.TargetType
+			}
+			if info.TargetID != "" {
+				ev.ResourceID = info.TargetID
+			}
+			// 业务动作进 payload.action（8 字段里的"action"）。只增一个键：
+			// path/method 已经在里面了。
+			payload := deniedPayload(r.URL.Path, r.Method)
+			if info.Business != "" {
+				payload["action"] = info.Business
+			}
+			ev.Payload = payload
+		} else {
+			// 不是 DenyError 的 403（裸 errs.ErrForbidden / TenantMismatch）。
+			// 仍然要给出闭集内的原因码：留空等于让审计行看起来"不是拒绝"。
+			ev.DenyCode = string(biz.DenyCodeOrFallback(""))
+		}
+		auditmw.SetAuditEvent(r, ev)
 	}
 	writeJSON(w, status, errorBody{Error: err.Error(), Code: code, Details: errorDetails(err)})
 }
