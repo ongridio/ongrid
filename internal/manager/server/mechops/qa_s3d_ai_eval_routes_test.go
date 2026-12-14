@@ -11,6 +11,12 @@ package mechops
 //	   且新增的两条路由**没有引入任何含 ai/eval 的新键**
 //	C. 只读面：两个端点只注册了 GET（没有 POST/PATCH/DELETE 的同名前缀路由），
 //	   handler 里没有审计 action、没有写调用
+//
+// T-48 之后 C 项改了口径（**新功能合法地改变既有断言**，由 QA 自己改）：
+// `/ai-eval/` 下现在有 3 条写路由，所以"只读面"升级成"写面白名单"——
+// 写路由只能是白名单里的 3 条、守卫键必须逐字是 mechops:governance:write、
+// 白名单逐条必须真存在（同数校验）、该键在矩阵里只有 A 持有。前两条断言
+// （handler_ai_eval.go 源码不含 audit/MethodPost、两条 GET 注册）一个字没动。
 // ---------------------------------------------------------------------------
 
 import (
@@ -242,14 +248,78 @@ func TestQAS3DHandlerHasNoWriteOrAuditAction(t *testing.T) {
 			t.Errorf("routes.go 里找不到这条注册：%s", want)
 		}
 	}
-	// 全 routes.go 里不许出现任何 /ai-eval/ 的写方法注册。
+	// ---- 写面白名单（T-48 把这条断言从"只读面"升级成"写面白名单"）----
+	//
+	// T-46/T-47 时这里守的是"全 routes.go 里一条 /ai-eval/ 的写方法都没有"。
+	// T-48 的评测台必须在 /ai-eval/ 下注册写路由（出卡、录金标、批 stage），
+	// 那是**新功能合法地改变既有断言**，所以判据从"一条都不许有"升级成
+	// "**只能**是这几条，而且钥匙只能是 A 的"。守的东西一分没丢：多一条就红、
+	// 钥匙被换成读键就红、白名单里虚报一条也红。
+	//
+	// 四个判据（缺一条这条断言就形同虚设）：
+	//
+	//	1. 白名单封闭：/ai-eval/ 下的写路由只能是这 3 条，未登记 ⇒ 红
+	//	2. 钥匙逐字：每条写路由的守卫键必须逐字 == mechops:governance:write
+	//	   （不接受 alerts:list 之类的读键承载写：V 持 alerts:list，用读键承载
+	//	   写等于把"批准一个 AI 模型上线"交给只读角色）
+	//	3. 同数校验：白名单里每条都必须真出现在 routes.go，且条数 = 3/3
+	//	   （否则白名单可以靠"写几条其实不存在的"来躲过 1）
+	//	4. A-only：这个键在 45×5 角色矩阵里只有 A 持有（D/S/V/F 一个都没有）
+	wantWrites := map[string]string{
+		"/ai-eval/golden-cases":                 "mechops:governance:write",
+		"/ai-eval/models/{code}/evidence-cards": "mechops:governance:write",
+		"/ai-eval/models/{code}/stage":          "mechops:governance:write",
+	}
+	seenWrite := map[string]bool{}
 	for _, ln := range strings.Split(string(rsrc), "\n") {
-		if !strings.Contains(ln, "/ai-eval/") {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, "//") || !strings.Contains(trimmed, "/ai-eval/") {
 			continue
 		}
-		if strings.Contains(ln, "POST") || strings.Contains(ln, "PATCH") ||
-			strings.Contains(ln, "DELETE") {
-			t.Errorf("routes.go 给 /ai-eval/ 注册了写方法：%s", strings.TrimSpace(ln))
+		if !strings.Contains(trimmed, `"POST"`) && !strings.Contains(trimmed, `"PATCH"`) &&
+			!strings.Contains(trimmed, `"DELETE"`) && !strings.Contains(trimmed, `"PUT"`) {
+			continue
+		}
+		hit := false
+		for path, wantKey := range wantWrites {
+			if !strings.Contains(trimmed, `"`+path+`"`) {
+				continue
+			}
+			hit = true
+			seenWrite[path] = true
+			// 判据 2：守卫键逐字（用带引号的串比，避免子串误命中）。
+			if !strings.Contains(trimmed, `"`+wantKey+`"`) {
+				t.Errorf("写路由 %s 的守卫键不是 %s（A-only）：%s", path, wantKey, trimmed)
+			}
+		}
+		// 判据 1：未登记的 /ai-eval/ 写路由 —— 先登记再挂。
+		if !hit {
+			t.Errorf("未登记的 /ai-eval/ 写路由（先登记白名单，守卫键必须是 mechops:governance:write）：%s", trimmed)
+		}
+	}
+	// 判据 3：白名单逐条必须在 routes.go 里真出现（不许虚报）。
+	for path := range wantWrites {
+		if !seenWrite[path] {
+			t.Errorf("白名单里的 %s 在 routes.go 里找不到写方法注册（白名单不许虚报）", path)
+		}
+	}
+	if len(seenWrite) != len(wantWrites) {
+		t.Errorf("/ai-eval/ 写路由 = %d 条，want %d 条（白名单同数校验）",
+			len(seenWrite), len(wantWrites))
+	}
+	// 判据 4：这个键只有 A 持有（从 45×5 矩阵读，不靠"我记得"）。
+	for _, role := range mechopsperm.Roles {
+		held := false
+		for _, k := range mechopsperm.KeysOf(role) {
+			if k == "mechops:governance:write" {
+				held = true
+				break
+			}
+		}
+		wantHeld := role == mechopsperm.RoleAdmin
+		if held != wantHeld {
+			t.Errorf("角色 %s 是否持 mechops:governance:write = %v，want %v（写面必须 A-only）",
+				role, held, wantHeld)
 		}
 	}
 }
