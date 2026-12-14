@@ -758,31 +758,48 @@ func TestQA_SettingsMenuGrantsWriteSoSaveButtonsShow(t *testing.T) {
 // ⑧ T-51 的三组数字仍然自洽
 // ---------------------------------------------------------------------------
 
-// TestQA_T51GateNumbersAfterOneSettlement 钉住 T-51 欠账销账后的三个数字。
+// TestQA_T51GateNumbersAfterOneSettlement 钉住 T-51 欠账逐轮销账后的三个数字。
 //
-// 45（键面）− 4（欠账）= 41（有路由的守卫键）。三个数字必须一起对：
-// 任何一个单独漂了，routes_t51_gate_test 的"45 − len(Pending)"与字面量 41
+// 45（键面）− 2（欠账）= 43（有路由的守卫键）。三个数字必须一起对：
+// 任何一个单独漂了，routes_t51_gate_test 的"45 − len(Pending)"与字面量 43
 // 会给出互相矛盾的结论，而那正是"门禁变成橡皮图章"的形状。
+//
+// 欠账的销账史（每一轮都在同一提交里删行 + 落路由，这是 TestPendingEndpointsAreHonest
+// 强制的形状）：
+//
+//	T-51 建账 5 条 → T-52 销 settings:write（4 条）→ T-44/T-45 销两条 knowledge 键（2 条）
 func TestQA_T51GateNumbersAfterOneSettlement(t *testing.T) {
 	if mechopsperm.KeyCount != 45 {
 		t.Fatalf("KeyCount = %d, want 45（T-51 D-2 冻结的键面）", mechopsperm.KeyCount)
 	}
-	if got := len(mechopsperm.PendingEndpoints); got != 4 {
-		t.Fatalf("PendingEndpoints = %d 条, want 4（settings:write 在 T-52 销账）: %v",
+	if got := len(mechopsperm.PendingEndpoints); got != 2 {
+		t.Fatalf("PendingEndpoints = %d 条, want 2（settings:write 在 T-52、两条 knowledge 键在 T-44/T-45 销账）: %v",
 			got, mechopsperm.PendingEndpoints)
 	}
 	if mechopsperm.PendingEndpointsMax != len(mechopsperm.PendingEndpoints) {
 		t.Fatalf("PendingEndpointsMax = %d, len(PendingEndpoints) = %d：两者必须相等，否则上限失去意义",
 			mechopsperm.PendingEndpointsMax, len(mechopsperm.PendingEndpoints))
 	}
-	if want := 41; mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints) != want {
-		t.Fatalf("45 − 4 = %d, want 41", mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints))
+	if want := 43; mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints) != want {
+		t.Fatalf("45 − 2 = %d, want 43", mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints))
 	}
-	// 销账的两面：settings:write 必须已从欠账表移除，且仍在键面里。
-	if _, still := mechopsperm.PendingEndpoints["mechops:settings:write"]; still {
-		t.Fatal("mechops:settings:write 还在欠账表里：它的四个端点已经落了，账没销")
+	// 销账的两面：settled 的键必须已从欠账表移除，且仍在键面里。
+	for _, key := range []string{
+		"mechops:settings:write",
+		"mechops:knowledge:list",
+		"mechops:knowledge:write",
+	} {
+		if _, still := mechopsperm.PendingEndpoints[key]; still {
+			t.Fatalf("%s 还在欠账表里：它的端点已经落了，账没销", key)
+		}
+		if !mechopsperm.Has(key) {
+			t.Fatalf("%s 不在 45 键面里：路由守卫会拒掉所有人", key)
+		}
 	}
-	if !mechopsperm.Has("mechops:settings:write") {
-		t.Fatal("mechops:settings:write 不在 45 键面里：路由守卫会拒掉所有人")
+	// 剩下的两条必须是 T-26 后续与 T-49 —— 不是"随便两条"。
+	for _, key := range []string{"mechops:symptoms:write", "mechops:performance:list"} {
+		if _, ok := mechopsperm.PendingEndpoints[key]; !ok {
+			t.Fatalf("欠账表里缺 %s：剩下这两条是已知的、有 owner 的欠账", key)
+		}
 	}
 }

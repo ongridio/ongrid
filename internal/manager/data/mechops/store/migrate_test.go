@@ -104,6 +104,11 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 		// 而这份名单是绝大多数人读"现在有哪些表"的第一处，它少两行意味着
 		// 下一个加表的人会以为"上一个人也没登记，那我也不用"。
 		"mechops_stocktakes", "mechops_stocktake_items",
+		// 1 T-44 table (故障处置知识). 第 37 张。
+		// 与 T-37/T-38 两次同一个理由把它写进这份名单：只改常量不改名字清单，
+		// "数量对、名字缺"仍然只有双向集合比对兜着，而这份名单是人读"现在有
+		// 哪些表"的第一处 —— 它少一行，下一个人就以为不用登记。
+		"mechops_knowledge_entries",
 	} {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("missing table %s", table)
@@ -113,9 +118,9 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 	// 不会有任何提示（T-13 就是这样漏掉的 —— 补这条之前，列表里没有
 	// fa_state_history，测试照样全绿）。数字来自 migrate.go 的
 	// mechopsTableCount（15 pre-S0 + 6 S0 + 1 T-13 + 4 T-55 + 1 T-21 +
-	// 1 T-32 + 2 T-34 + 2 T-36 + 2 T-37 + 2 T-38）—— 加表时只改那个常量。
+	// 1 T-32 + 2 T-34 + 2 T-36 + 2 T-37 + 2 T-38 + 1 T-44）—— 加表时只改那个常量。
 	if n := len(allModels()); n != mechopsTableCount {
-		t.Errorf("allModels() = %d, want %d（migrate.go 的 mechopsTableCount；当前 = 15 pre-S0 + 6 S0 + fa_state_history + 4 T-55 + alert_labels + technicians + 2 inspection + 2 spare relation + 2 stock + 2 stocktake）", n, mechopsTableCount)
+		t.Errorf("allModels() = %d, want %d（migrate.go 的 mechopsTableCount；当前 = 15 pre-S0 + 6 S0 + fa_state_history + 4 T-55 + alert_labels + technicians + 2 inspection + 2 spare relation + 2 stock + 2 stocktake + knowledge_entries）", n, mechopsTableCount)
 	}
 
 	var types int64

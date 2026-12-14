@@ -70,6 +70,11 @@ var (
 	MechopsSymptomCreatedTotal *prometheus.CounterVec // {priority_class}
 	MechopsSymptomOpenCount    prometheus.Gauge       // 无 label：当前 open 的症状数
 	MechopsSymptomSkippedTotal *prometheus.CounterVec // {reason}
+
+	// T-45 知识检索与索引（FR-602）。label 全是闭集，理由见 RegisterMetrics
+	// 里注册它们的地方。
+	MechopsKnowledgeRetrievalTotal *prometheus.CounterVec // {mode, degraded}
+	MechopsKnowledgeIndexState     *prometheus.CounterVec // {state: indexed|failed|purged}
 )
 
 // PromMetricWriter is the production MetricWriterPort: it forwards to the
@@ -163,6 +168,26 @@ func RegisterMetrics(reg *prometheus.Registry, log *slog.Logger) {
 			Help: "Groups that could not become a symptom row, labelled by reason (no_anchor|truncated).",
 		},
 		[]string{"reason"},
+	), log)
+	// T-45：知识检索的两个读数（FR-602 的"降级率"与"索引落后量"）。
+	//
+	// 两个 label 都是**闭集**：retrieval_mode ∈ {vector, keyword}（2 值），
+	// degraded ∈ {"", embedder_unconfigured, qdrant_unavailable, index_lagging,
+	// index_stale}（4 值 + 空串）。条目编码 / 故障码一律不进 label —— 那是随
+	// 知识条数增长的无界基数，直接触 AGENTS.md 的高基数红线。
+	MechopsKnowledgeRetrievalTotal = registerCounterVec(registerer, prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mechops_knowledge_retrieval_total",
+			Help: "Knowledge retrieval requests, labelled by retrieval_mode (vector|keyword) and degraded reason. The degraded series is the only aggregatable source of the degradation rate (acceptance FR-602).",
+		},
+		[]string{"mode", "degraded"},
+	), log)
+	MechopsKnowledgeIndexState = registerCounterVec(registerer, prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mechops_knowledge_index_state",
+			Help: "Knowledge index worker outcomes per pass, labelled by state (indexed|failed|purged). A non-zero failed rate means the vector store is out of sync with the entries table.",
+		},
+		[]string{"state"},
 	), log)
 }
 
@@ -337,4 +362,24 @@ func IncRuleEvalError(ruleKey string) {
 		return
 	}
 	MechopsRuleEvalErrorsTotal.WithLabelValues(ruleKey).Inc()
+}
+
+// IncKnowledgeRetrieval records one knowledge retrieval by mode and degraded
+// reason. Both values come from closed sets (AllRetrievalModes /
+// AllDegradedReasons), so the series count is bounded at 2 × 5.
+func IncKnowledgeRetrieval(mode, degraded string) {
+	if MechopsKnowledgeRetrievalTotal == nil {
+		return
+	}
+	MechopsKnowledgeRetrievalTotal.WithLabelValues(mode, degraded).Inc()
+}
+
+// IncKnowledgeIndexState records one index-worker outcome (indexed / failed /
+// purged). It is a counter, not a gauge: the question it answers is "how often
+// does indexing fail", and a gauge would only show the last tick.
+func IncKnowledgeIndexState(state string) {
+	if MechopsKnowledgeIndexState == nil {
+		return
+	}
+	MechopsKnowledgeIndexState.WithLabelValues(state).Inc()
 }

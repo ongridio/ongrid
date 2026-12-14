@@ -156,6 +156,27 @@ var documentedIndexes = []indexSpec{
 	// 索引前缀会退化成"扫全部全库单再过滤 state"。领用是每次扫码都走的热路径，
 	// 而它会在**每个**中心、**每一件**的扣减前跑一次。
 	{"mechops_stocktakes", "idx_take_open", []string{"state", "scope_all"}},
+	// ---- T-44：知识条目（第 37 张表，FR-601/602）----
+	//
+	// uk_kb_code 是"entry_code 唯一"这条验收的承重点，末列 delete_marker 是项目
+	// 铁律 —— 否则软删一条知识之后，同一个编码**永久建不回来**（唯一索引里还
+	// 留着那条已删的行），而错误只会说"重复"。
+	{"mechops_knowledge_entries", "uk_kb_code", []string{"entry_code", "delete_marker"}},
+	// uk_kb_source 是全项目第二条"靠 NULL 让唯一索引只约束一部分行"的索引
+	// （第一条是 mechops_replenishments.uk_repl_open 的 open_key）。
+	//
+	// 列序必须钉住 (source_order_id, delete_marker)：
+	//   - 首列是业务键"同一张工单"；
+	//   - 它必须**可空**：手工条目 source_order_id=NULL，而 MySQL 与 SQLite 的
+	//     唯一索引都允许多个 NULL —— 这正是"复盘产出的一单一知识"与"手工可以
+	//     录任意多条"共存而不互相挤占的实现方式。改成 not null（0 表示手工）
+	//     会让**第二条手工条目**永久建不出来（两条 0 撞同一个唯一键）；
+	//   - delete_marker 末列同样是铁律：删掉一条复盘知识后，同一张工单要能重新
+	//     投稿。
+	//
+	// 断言它而不是 (delete_marker, source_order_id)：列序反过来等于把"一单一
+	// 知识"变成"按删除标记分组"，唯一性约束还在、语义全错。
+	{"mechops_knowledge_entries", "uk_kb_source", []string{"source_order_id", "delete_marker"}},
 	// ---- T-31 依赖的两条**既有**索引（不新增、不加列，只把"依赖"变成断言）----
 	//
 	// 为什么要把它们登记进来：根因候选的两条读路径（FaultHistoryByResources /

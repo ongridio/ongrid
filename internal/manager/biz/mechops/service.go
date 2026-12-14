@@ -192,13 +192,25 @@ type Options struct {
 	// Investigator exposes the alert AI investigation report (D-14). nil =
 	// /diagnosis/investigation falls back to the timeline messages only.
 	Investigator InvestigatorPort
-	// Knowledge 是 T-44/T-45 知识库的消费方端口（T-31 定义契约）。
+	// Knowledge 是 T-44/T-45 知识库的**消费方**端口（T-31 定义契约，已冻结）。
 	//
-	// **本期恒为 nil**：mechops_knowledge_* 表在 S3 才落地，此刻建表会破坏
-	// "表数 27 不变"。nil 的语义是"未装配"，**不是故障** —— 因此 nil 时
-	// retrieval_mode 走下一级，且 degraded **不记** knowledge_unavailable；
-	// 只有"装配了但返回 error"才记（查不了 ≠ 没命中，两者必须可区分）。
+	// T-45 起由 cmd/ongrid 通过 SetKnowledgePort 在构造后挂载（mechops 先于
+	// knowledge 模块装配，见 main.go 的顺序）。nil 的语义仍是"未装配"，
+	// **不是故障** —— 因此 nil 时根因算法走下一级，且 degraded **不记**
+	// knowledge_unavailable；只有"装配了但返回 error"才记（查不了 ≠ 没命中）。
 	Knowledge RootCauseKnowledgePort
+	// KnowledgeRepo 拥有 mechops_knowledge_entries（T-44，第 37 张表）。
+	//
+	// nil = T-44/T-45 的全部知识端点报 not-wired（501 mechops.not_wired），
+	// **不返回空列表**：空列表长得像"还没录知识"，而真正的装配缺陷会被当成
+	// "运维还没开始用"。
+	KnowledgeRepo KnowledgeRepo
+	// KnowledgeIndex 是向量索引端口（T-45）：**只被索引 worker 与检索调用**。
+	//
+	// 写路径（publish / archive / PATCH）永不碰它 —— 否则"Qdrant 抖动"会变成
+	// "管理员发不出去知识"。装配点是 SetKnowledgeIndex（构造后挂载），
+	// nil = 没配 embedding 密钥 = 固定走 keyword + embedder_unconfigured。
+	KnowledgeIndex KnowledgeIndex
 	// Credential seals one credential_ref for delivery to the Edge (D-4). nil =
 	// dispatch ships the spec without credentials (development / test).
 	Credential CredentialPort
@@ -308,6 +320,14 @@ type Service struct {
 	// only writer; RetentionStatus is the reader (Settings page).
 	retMu sync.Mutex
 	ret   *retentionState
+
+	// knMu guards the vector-search circuit breaker (T-45). 状态是进程内存
+	// （不是 DB）：单实例语义与既有 worker 一致（S-8 已裁定 mechops 是单实例
+	// worker 集），而"哪个实例的熔断开着"不需要跨实例一致 —— 每个实例各自
+	// 扛住自己的 3s 超时才是有意义的。
+	knMu       sync.Mutex
+	knOpenTill time.Time
+	knWarnAt   time.Time
 }
 
 // SetH5Ports wires the field (H5) identity chain after construction.
@@ -352,6 +372,29 @@ func (s *Service) SetEdgeDevicePort(p EdgeDevicePort) {
 // biz/alert.Usecase.SetInvestigator.
 func (s *Service) SetSkillPort(p SkillPort) {
 	s.dep.Skills = p
+}
+
+// SetKnowledgeIndex wires the vector-index port after construction (T-45).
+//
+// 与 SetSkillPort 同一形状、同一理由：embedding 与 qdrant 客户端由
+// knowledge 模块拥有，而 knowledge 在 mechops **之后**装配（mechops 是 tunnel
+// 的前置）。让 mechops 自己 embedding.New 会加载第二份 ONNX 模型（local
+// provider 每实例一份），两处读同一组 env 也必然漂 —— 所以端口在这里挂。
+//
+// **nil 是有意义的**：它表示"没配 embedding 密钥"。此时检索固定走 keyword
+// 且 degraded=embedder_unconfigured —— 复用既有 nil 语义，不新增标志位。
+func (s *Service) SetKnowledgeIndex(p KnowledgeIndex) {
+	s.dep.KnowledgeIndex = p
+}
+
+// SetKnowledgePort wires the frozen root-cause knowledge port (T-45).
+//
+// Options.Knowledge 的契约由 T-31 冻结（ports.go:1394-1443），实现方就是本域
+// 的 KnowledgeUsecase —— 所以生产装配是 `SetKnowledgePort(domainSvc)`：
+// **同一个对象既是提供者也是持有者**，没有额外的适配器要维护，
+// root_cause_uc.go 一个字符不用改。
+func (s *Service) SetKnowledgePort(p RootCauseKnowledgePort) {
+	s.dep.Knowledge = p
 }
 
 // defaultMaxSiteFilterIDs bounds a site_code filter's subtree expansion.

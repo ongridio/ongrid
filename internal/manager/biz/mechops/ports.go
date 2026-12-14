@@ -3085,3 +3085,401 @@ type RetentionRepo interface {
 	CountFAStateHistoryBefore(ctx context.Context, before time.Time) (int64, error)
 	CountAlertLabelsBefore(ctx context.Context, before time.Time) (int64, error)
 }
+
+// ---------------------------------------------------------------------------
+// T-44 / T-45 知识库（FR-601/602，mechops_knowledge_entries 是第 37 张表）
+// ---------------------------------------------------------------------------
+
+// KnowledgeRepo 拥有 mechops_knowledge_entries 的全部读写。
+//
+// 六个约定，每一个都在下游有个具体后果：
+//
+//  1. **事务只在本端口背后**（CreateEntryTx / UpdateEntryTx / PublishEntryTx /
+//     ArchiveEntryTx / RestoreEntryTx）。biz 里出现 `db.Transaction` 就是分层
+//     违规（AGENTS.md + .go-arch-lint.yml），一个用例对应**一个** store 复合方法。
+//  2. **写路径永不碰 Qdrant**。publish / archive / PATCH 只改 DB 的 index_state
+//     与 next_index_at；一切外部调用在索引 worker（runKnowledgeIndexLoop）里。
+//     这不是性能考虑，是结构性的：否则"向量库抖动"会变成"管理员发不出去知识"。
+//  3. **`status='published'` ⇒ reviewed_by/reviewed_at/published_at 三列非空**
+//     （不变量 I1），由 PublishEntryTx 的一次 UPDATE 保证。
+//  4. **正文变更（IsContentField）连带清空审核证据并退回 draft**（不变量 I1 的
+//     另一面：审核证据必须与"被审的那一版"绑定）。
+//  5. **"同一工单最多 1 条"靠唯一索引 uk_kb_source 兜底**，不靠"先查后建"。
+//     并发下两道请求同时查"没有"、同时建，只有一个会成功，另一个拿到
+//     errs.ErrConflict —— 调用方据此回查既有行拼 409 的 details。
+//  6. **检索路径的 DB 写 = 0**。hit_count 由独立端点 IncHitCount 累加；
+//     不要为了"统计方便"在 SearchPublishedKeyword 里加 UPDATE。
+//
+// nil = 未装配 → 全部知识端点报 501 mechops.not_wired，**不返回空列表**：
+// 空列表长得像"还没录知识"，而真正的装配缺陷会被当成"运维还没开始用"。
+type KnowledgeRepo interface {
+	// CreateEntryTx 在一个事务里取号（KB-YYYYMM-####）并建行。
+	//
+	// 唯一冲突（uk_kb_code 或 uk_kb_source）以 errs.ErrConflict 向上抛，
+	// 调用方据此区分"编码撞了"与"这张工单已经有知识了"——后者要回查既有行
+	// 把 entry_code 告诉用户，否则他只知道"重复"。
+	CreateEntryTx(ctx context.Context, in KnowledgeCreate) (*mechops.KnowledgeEntry, error)
+
+	// GetEntryByCode 按业务键取**活行**（未软删）。
+	GetEntryByCode(ctx context.Context, code string) (*mechops.KnowledgeEntry, error)
+
+	// ListEntries 是 GET /knowledge/entries 的分页读。
+	ListEntries(ctx context.Context, q KnowledgeQuery) ([]*mechops.KnowledgeEntry, int64, error)
+
+	// UpdateEntryTx 改白名单列；p.ContentChanged=true 时**同一个事务**里顺带
+	// 把 reviewed_by / reviewed_by_name / reviewed_at / published_at /
+	// self_reviewed 清空、status 退回 draft、index_state=pending。
+	//
+	// 为什么这三件事必须在一个事务里：分两步（先改内容、再清审核）中间那一瞬
+	// 行是"published 且正文已变"，而并发的归档/检索会读到它并当真。
+	UpdateEntryTx(ctx context.Context, code string, p KnowledgePatch) (*mechops.KnowledgeEntry, error)
+
+	// PublishEntryTx 发布：reviewed_*/published_at 一次写三列、version+1、
+	// index_state=pending、next_index_at=now。
+	//
+	// **不写 reviewed_by = 调用者之外的东西**：审核人就是调用者（单管理员部署下
+	// created_by 可能与它相同，那正是 self_reviewed 要记录的事实）。
+	PublishEntryTx(ctx context.Context, code string, in KnowledgePublish) (*mechops.KnowledgeEntry, error)
+
+	// ArchiveEntryTx 归档（reason 必填，在 biz 校验）：status=archived、
+	// archived_at/by/archive_reason、index_state=pending（worker 会删 point）。
+	ArchiveEntryTx(ctx context.Context, code string, in KnowledgeArchive) (*mechops.KnowledgeEntry, error)
+
+	// RestoreEntryTx 恢复：archived → draft，清 archived_*/archive_reason，
+	// index_state=pending。**绝不恢复成 published**（那等于免审核上线）。
+	RestoreEntryTx(ctx context.Context, code string) (*mechops.KnowledgeEntry, error)
+
+	// SoftDeleteEntry 软删（只允许 draft / archived，判定在 biz）。
+	SoftDeleteEntry(ctx context.Context, code string) error
+
+	// MarkIndexPending 手动重建索引：index_state=pending、next_index_at=NULL
+	// （"我马上要"的语义 —— 退避表管不着它）。
+	MarkIndexPending(ctx context.Context, code string) (*mechops.KnowledgeEntry, error)
+
+	// ListIndexWork 扫待索引条目：
+	// `status='published' AND index_state IN ('pending','failed')
+	//  AND (next_index_at IS NULL OR next_index_at <= now) AND delete_marker=0
+	//  ORDER BY next_index_at LIMIT ?`
+	ListIndexWork(ctx context.Context, now time.Time, limit int) ([]*mechops.KnowledgeEntry, error)
+
+	// ListPurgeWork 扫待清理条目：
+	// `status IN ('draft','archived') AND indexed_at IS NOT NULL AND delete_marker=0`
+	//
+	// ⚠️ 判据是 **indexed_at IS NOT NULL**（"曾经写进过向量库"），不是设计 §6.2
+	// 字面写的 `index_state='indexed'`。这两个说法在文档内部互相矛盾，而且字面
+	// 写法会漏掉一整类泄露：
+	//
+	//	条目 发布 → archived：archive 把 index_state 置 pending（§6.2 的上半句），
+	//	于是 purge 的 `='indexed'` 谓词永远匹配不到它 —— **point 永久留在向量库**。
+	//	而"发布 → 改正文（pending）→ 归档"泄露得更彻底，因为它在归档前就已经
+	//	不是 indexed 了。
+	//
+	// 用 indexed_at 同时满足两个诉求：① 非 published 且曾经索引过的条目**
+	// 一定会**被清一次；② 从没索引过的草稿永远不会进清理轮（否则每 30s 有
+	// 20 条草稿被反复"删除"空 point，永远清不完）。
+	//
+	// 清理完成后由 MarkPurged 把 indexed_at 置回 NULL —— 那是"这次已经对齐过了"
+	// 的标记，三态闭集里没有第四个"已删除"，而 pending 正是"与索引不一致、
+	// 等下一次对齐"。
+	ListPurgeWork(ctx context.Context, limit int) ([]*mechops.KnowledgeEntry, error)
+
+	// MarkPurged 清理完成：index_state=pending、indexed_at=NULL、index_error=''。
+	//
+	// indexed_at 置 NULL 是"这次已经对齐过了"的标记（见 ListPurgeWork 的说明）。
+	MarkPurged(ctx context.Context, id uint64) error
+
+	// MarkIndexed 索引成功：index_state=indexed、indexed_at、index_error=''。
+	MarkIndexed(ctx context.Context, id uint64, at time.Time) error
+
+	// MarkIndexFailed 索引失败：index_state=failed、index_attempts=attempts、
+	// index_error=<截断 512>、next_index_at=next。
+	MarkIndexFailed(ctx context.Context, id uint64, msg string, attempts int, next time.Time) error
+
+	// SearchPublishedKeyword 是关键词档的候选读：SQL LIKE 命中
+	// title / symptom / cause 三字段之一，且只取 published。
+	//
+	// 它返回**候选**而不是结果：打分（标题命中 / 正文命中词数）在 Go 侧做，
+	// 因为"至少 1 个词命中标题，或 ≥2 个词命中正文"这条替换条件是语义判断，
+	// 写进 SQL 会变成跨方言的字符串函数拼盘。
+	SearchPublishedKeyword(ctx context.Context, terms []string, q KnowledgeQuery, limit int) ([]*mechops.KnowledgeEntry, error)
+
+	// GetPublishedByCodes 是检索侧的**二次回查**（不变量 I3 的唯一实现）：
+	// 归档之后 30s 内索引里还有 point，只靠 worker 清理会给出一个已下架的答案
+	// —— "知识库里有一条已经不用的处置办法"比不回答危险。
+	GetPublishedByCodes(ctx context.Context, codes []string) ([]*mechops.KnowledgeEntry, error)
+
+	// CountUnindexedPublished 数"已发布但索引还没跟上"的条目。
+	//
+	// 它是 `degraded=index_lagging` 的判据，**不是可选项**：没有它，
+	// "发布后 30s 内检索"必现假拒答 —— 而验收现场的第一件事就是发一条再去搜。
+	// 一次计数查询比"等 worker 跑一轮"便宜得多。
+	CountUnindexedPublished(ctx context.Context) (int64, error)
+
+	// IncHitCount 累加被点开次数，返回累加后的值。
+	IncHitCount(ctx context.Context, code string) (int, error)
+
+	// ListReviewCandidates 读**工单的 review_json** 拼审核队列。
+	//
+	// ⚠️ 候选不是行：它们是 `mechops_work_orders.review_json.knowledge_candidates[]`
+	// 的数组元素（≤5 条、**没有 ID**）。跨方言铁律禁止在 SQL 里解析 JSON，
+	// 所以这里"用 reviewed_at 索引窗口 + LIMIT 收窄扫描，再在 Go 侧解析"。
+	//
+	// 幂等锚点只能是**工单 ID**（候选没有 ID）：与验收"同一工单最多 1 条"
+	// 天然同构，落点就是 uk_kb_source。
+	ListReviewCandidates(ctx context.Context, q CandidateQuery) ([]*CandidateGroup, int64, error)
+}
+
+// KnowledgeCreate 是 CreateEntryTx 的落库入参（白名单列一次给全）。
+//
+// **没有 Status / ReviewedBy / Version**：状态由用例决定（建 = draft，或
+// 带头 review 则同一事务里发布），审核人只能是调用者。把它们放进入参等于允许
+// 调用方直接指定"这条已审核"，那是 I1 的缺口。
+type KnowledgeCreate struct {
+	Title          string
+	FaultCode      string
+	FaultFamily    string
+	ResourceType   string
+	Symptom        string
+	Cause          string
+	ActionsJSON    string
+	ConditionsJSON string
+	TagsJSON       string
+	CreatedBy      uint64
+	CreatedByName  string
+	// SourceOrderID 为 nil = 手工条目（不受"一单一知识"限制）。
+	SourceOrderID    *uint64
+	SourceReviewedAt *time.Time
+	// SelfReviewed 只在 Published 为 true 时有意义：审核人 == 创建人（裁决 R-2）。
+	SelfReviewed bool
+	// Published 为 true 时在**同一个事务**里发布（POST 带 review 的路径）：
+	// 建行 + 写审核证据 + version=1 + index_state=pending。
+	//
+	// 为什么必须同事务："建了一条已发布的"与"建了一条草稿再发"对用户是同一件
+	// 事，但分两步会留下一个"草稿存在但没发出去"的中间态 —— 而那个中间态在
+	// 前端看起来就是"我提交了但没生效"。
+	Published      bool
+	ReviewedBy     uint64
+	ReviewedByName string
+}
+
+// KnowledgePatch 是"要改哪些列"的落库形状。
+//
+// 用指针而不是值：nil = 这次不改这一列。值语义会把"没提到"与"改成空"混成
+// 一件事，于是一次只改标签的 PATCH 会顺手清空正文。
+//
+// 白名单两组（判定在 biz，落库按 IsContentField 分流）：
+//
+//	元数据 resource_type / fault_family / tags
+//	正文   title / symptom / cause / actions / conditions / fault_code
+type KnowledgePatch struct {
+	Title          *string
+	FaultCode      *string
+	FaultFamily    *string
+	ResourceType   *string
+	Symptom        *string
+	Cause          *string
+	ActionsJSON    *string
+	ConditionsJSON *string
+	TagsJSON       *string
+	// ContentChanged 由 biz 按 IsContentField 判出来：true ⇒ 同一事务里退回
+	// draft 并清空审核证据。**故意不在 store 里重算**：白名单只有一处定义
+	// （model 的 IsContentField），重算等于给它开第二份定义。
+	ContentChanged bool
+}
+
+// KnowledgePublish 是发布的审核证据（decision 已在 biz 分流：reject 不进
+// store，只有 approve 会调用 PublishEntryTx）。
+type KnowledgePublish struct {
+	ReviewedBy     uint64
+	ReviewedByName string
+	// SelfReviewed = reviewed_by == created_by（单管理员部署的现实，裁决 R-2）。
+	SelfReviewed bool
+}
+
+// KnowledgeArchive 是归档入参。
+type KnowledgeArchive struct {
+	ArchivedBy    uint64
+	ArchiveReason string
+}
+
+// KnowledgeQuery 是条目列表与检索共用的过滤集。
+//
+// 字段全部"零值 = 不过滤"，只有 Status **例外**：空串 = 不过滤，非空且不在
+// 闭集里 → 400（不静默当"不过滤"，那会让一个拼错的参数变成"给你看全部"）。
+type KnowledgeQuery struct {
+	Page Page
+	// Status / FaultCode / ResourceType 是等值过滤（空串 = 不过滤）。
+	Status       string
+	FaultCode    string
+	ResourceType string
+	// Q 是关键词（LIKE 命中 title / symptom / cause 三字段）。
+	Q string
+	// SelfReviewed 为 nil = 不过滤（给审计用：`?self_reviewed=true` 筛出
+	// "自审上线的知识"，不需要新端点也不需要翻日志）。
+	SelfReviewed *bool
+}
+
+// CandidateQuery 是审核队列的入参。
+type CandidateQuery struct {
+	// Since 是 review 时刻的下界（缺省 = 30 天前，裁决 R-3：候选**不落库**，
+	// 用时间窗自动出队，不建第二张表）。
+	Since time.Time
+	// Dom 空串 = 不限（知识不分中心，但队列按工单的 dom 过滤是合理的：
+	// 路段管理员只想看自己路段的复盘）。
+	Dom   string
+	Limit int
+}
+
+// CandidateGroup 是一张工单的候选组（审核队列的一行）。
+type CandidateGroup struct {
+	OrderID    uint64
+	OrderNo    string
+	OrderTitle string
+	ReviewedAt *time.Time
+	Candidates []CandidateItem
+	// PromotedEntryCode 非空 = 这张单已经产出过知识（uk_kb_source 命中）。
+	//
+	// 它是"同一工单最多 1 条"在**读侧**的答案：前端据此把该行标成"已采纳"
+	// 并禁用采纳按钮，而真正的并发保证在唯一索引上。
+	PromotedEntryCode  string
+	PromotedEntryTitle string
+	// BlockedReason 说明为什么这一行暂时不能采纳（空串 = 可以）。
+	BlockedReason string
+}
+
+// CandidateItem 是 review_json 里的一条候选（解析后的形状）。
+//
+// **没有 ID**：候选是数组元素，位置就是它的身份。所以接口用 index 定位，
+// 且必须比对 title —— 复盘被修订过之后，同一个 index 可能已经是另一条候选
+// （那是 409 mechops.knowledge_candidate_stale，不是一个静默采纳）。
+type CandidateItem struct {
+	Index       int
+	Title       string
+	Body        string
+	Tags        []string
+	SubmittedBy uint64
+	SubmittedAt string
+}
+
+// KnowledgeIndex 是向量索引的端口（**只被索引 worker 与检索调用**）。
+//
+// 三条纪律：
+//
+//  1. **写路径永不调用它**。发布/归档/改正文只改 DB 的 index_state；否则
+//     "Qdrant 抖动"会变成"管理员发不出去知识"。
+//  2. **它是投影，不是真值**。条目本体在 MySQL；索引失败只影响"能不能按语义
+//     搜到它"，不影响它存在、也不影响关键词模式搜到它。
+//  3. **nil = 未装配**（= 没配 embedding 密钥）。此时检索固定走 keyword 且
+//     `degraded=embedder_unconfigured` —— 复用既有 nil 语义，不新增标志位
+//     （与 Options.Knowledge 的 nil 语义同一口径）。
+type KnowledgeIndex interface {
+	// Ensure 建集合与载荷索引（幂等；装配期与每次 worker 启动各调一次）。
+	Ensure(ctx context.Context) error
+	// Embed 把文本转成向量（复用平台同一个 embedder 实例，不新建)。
+	Embed(ctx context.Context, texts []string) ([][]float32, error)
+	// Upsert 批量写 point（调用方保证"先删后写"，见 worker 的 ④）。
+	Upsert(ctx context.Context, docs []KnowledgeIndexDoc) error
+	// DeleteByEntry 删掉某个 entry_code 的全部 point（含历史版本）。
+	DeleteByEntry(ctx context.Context, entryCode string) error
+	// Search 是 top-K 向量检索，带故障码/设备类型的载荷过滤。
+	Search(ctx context.Context, vector []float32, q KnowledgeIndexQuery) ([]KnowledgeIndexHit, error)
+}
+
+// KnowledgeIndexDoc 是一个待索引的段落（一条条目最多 4 段）。
+//
+// Text 是**待向量化**的文本（标题 + 段落），Vector 是向量化之后回填的结果。
+// 两者都在这个结构里，是因为切段规则属于本域（biz），而向量化属于装配层
+// （cmd 的适配器）：适配器不该知道"一条知识有四段"。
+type KnowledgeIndexDoc struct {
+	EntryCode string
+	Anchor    string
+	Version   int
+	Title     string
+	Text      string
+	Vector    []float32
+	FaultCode string
+	// FaultFamily / ResourceType 进 payload 是为了将来能在向量侧过滤；
+	// 本期的过滤条件只有故障码与设备类型（与 KeywordScanLimit 同口径）。
+	FaultFamily  string
+	ResourceType string
+}
+
+// KnowledgeIndexQuery 是向量检索的过滤集。
+type KnowledgeIndexQuery struct {
+	FaultCode    string
+	ResourceType string
+	Limit        int
+}
+
+// KnowledgeIndexHit 是一条命中的段落。
+//
+// **带 anchor 与 version**：没有它们，"引用可点击"就退化成"给你一条知识的名字"
+// —— 而段落级引用正是本期不复用平台 knowledge.Search 的理由之一（那边
+// SearchHit 连"命中的是哪一段"都不携带）。
+type KnowledgeIndexHit struct {
+	EntryCode string
+	Anchor    string
+	Version   int
+	Score     float64
+}
+
+// ---------------------------------------------------------------------------
+// T-45：检索结果的响应结构（§6.1）
+// ---------------------------------------------------------------------------
+
+// KnowledgeSearchResult 是 GET /knowledge/search 的响应体。
+//
+// `answer` 与 `citations` 的对应关系是**强约束**：citations[k] 的
+// (entry_code, anchor) 必等于 answer.sections 里某一项的 (entry_code, anchor)，
+// 不多不少。这条由 BuildAnswer 一个函数保证（两段从同一个切片派生）。
+type KnowledgeSearchResult struct {
+	RetrievalMode string `json:"retrieval_mode"`
+	Degraded      string `json:"degraded"`
+	// MinScore 回显当前阈值（口径变化对评测可见，不用 diff 代码）。
+	MinScore float64 `json:"min_score"`
+	Refusal  Refusal `json:"refusal"`
+	// Answer 拒答时为 null（`refused ⇒ answer == nil`）。
+	Answer *KnowledgeAnswer `json:"answer"`
+	// Citations 拒答时可能非空但每条都标 weak（"拒答不等于隐瞒线索，
+	// 但绝不能被当成答案"）。
+	Citations []KnowledgeCitation `json:"citations"`
+	TookMS    int                 `json:"took_ms"`
+	// Total 是去重后的命中条目数（前端用来显示"命中 N 条"）。
+	Total int `json:"total"`
+}
+
+// Refusal 是拒答段。
+type Refusal struct {
+	Refused bool   `json:"refused"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+// KnowledgeAnswer 是抽取式答案（本期唯一形态）。
+type KnowledgeAnswer struct {
+	Mode     string             `json:"mode"`
+	Sections []KnowledgeSection `json:"sections"`
+}
+
+// KnowledgeSection 是一段原文证据。
+type KnowledgeSection struct {
+	EntryCode string `json:"entry_code"`
+	Anchor    string `json:"anchor"`
+	Heading   string `json:"heading"`
+	Text      string `json:"text"`
+}
+
+// KnowledgeCitation 是一条可点击引用。
+type KnowledgeCitation struct {
+	EntryCode string `json:"entry_code"`
+	Title     string `json:"title"`
+	Version   int    `json:"version"`
+	Anchor    string `json:"anchor"`
+	Heading   string `json:"heading"`
+	Snippet   string `json:"snippet"`
+	// URL 是前端可直接跳的深链接（带锚点，落到详情页的对应段落）。
+	URL string `json:"url"`
+	// Weak 为 true 表示"相关度不足，仅供参考"（below_threshold 的拒答里
+	// 仍然返回线索，但每条都标 weak）。
+	Weak bool `json:"weak"`
+}

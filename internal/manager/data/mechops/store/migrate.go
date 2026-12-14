@@ -18,11 +18,11 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **36 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **37 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
 // alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34,
-// the 2 spare-relation tables of T-36, the 2 stock tables of T-37 and the
-// 2 stocktake tables of T-38:
+// the 2 spare-relation tables of T-36, the 2 stock tables of T-37, the
+// 2 stocktake tables of T-38 and knowledge_entries (T-44):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -70,6 +70,12 @@ import (
 //	stocktakes            盘点单（book_qty 在建单时**冻结**；scope_all 是 scope.all
 //	                      的落库副本，因为 SQL 里不解析 JSON）
 //	stocktake_items       盘点明细（actual_qty 可空：NULL=没盘、0=盘出来是 0）
+//
+// T-44 的第 37 张表（故障处置知识，FR-601/602）：
+//
+//	knowledge_entries     知识条目（**不分中心**：没有 dom / section_code 列；
+//	                      source_order_id 可空并进唯一索引，承载"同一工单最多
+//	                      1 条"）
 //
 // ⚠️ 加表只改三处：本切片在 allModels() 里加一行、把 mechopsTableCount +1、
 // 在注释里写清"第 N 张、属哪个任务"。表数量的断言全部引用
@@ -163,6 +169,22 @@ func allModels() []any {
 		// 一批盘亏行 —— 而盘亏是要追责的（R-38-2）。
 		&mechops.Stocktake{},
 		&mechops.StocktakeItem{},
+		// T-44 的第 37 张表：故障处置知识（FR-601/602）。
+		//
+		// **一张表，不是两张**：审核队列要标记"这条候选已处理"似乎需要第二张
+		// 表，但 uk_kb_source(source_order_id, delete_marker) 已经把"同一工单
+		// 最多 1 条"变成索引级不变量 —— **一单一知识**是验收原文，不是简化。
+		// 有了它，第二张表能表达的只有"这一单的 5 条候选里哪 3 条被拒了"，而
+		// 那些**拒绝事实**已经落在审计（mechops_knowledge_publish 的 payload）里。
+		//
+		// knowledge_entries **不分中心**（没有 dom / section_code）：知识是"这类
+		// 故障怎么修"的组织公共资产，加中心列会让跨中心复用变成复制粘贴。代价
+		// 登记在 T-44/45 设计 §10-R4（如实测客户要多租户知识库，属二期）。
+		//
+		// ⚠️ 它**不是**向量库的替代品：条目本体在这里，Qdrant 只是投影
+		// （index_state 三态记录投影是否一致）。所以"向量库挂了"不影响写知识，
+		// 只影响能不能按语义搜到它。
+		&mechops.KnowledgeEntry{},
 	}
 }
 
@@ -175,9 +197,13 @@ func allModels() []any {
 // 加表时变红，报出一个与当次改动无关的错。
 //
 // 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
-// 任务"。**三个切片（T-36/T-37/T-38）必须按序合并**，因为它们都在改这一行。
-// 现状：36（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36），三个切片已全部合入。
-const mechopsTableCount = 36
+// 任务"。
+//
+// 现状：**37**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37）。
+// S2 备件线三个切片已全部合入；T-44 的知识条目是第 37 张，它带来两条唯一索引
+// uk_kb_code(entry_code, delete_marker) 与 uk_kb_source(source_order_id,
+// delete_marker) —— 后者承载"同一工单最多 1 条"这条验收。
+const mechopsTableCount = 37
 
 // TableCount exposes mechopsTableCount to callers outside this package.
 //
@@ -191,7 +217,7 @@ const mechopsTableCount = 36
 // 只读、无副作用：它的用途就是让两个包从同一个源头取数。
 func TableCount() int { return mechopsTableCount }
 
-// Migrate creates / patches the 36 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 37 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a
