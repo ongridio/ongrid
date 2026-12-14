@@ -641,6 +641,44 @@ func TestQASelfReviewAuditRowCarriesTheFlag(t *testing.T) {
 	}
 }
 
+// TestQASelfReviewNoteBypassIsReachableOverHTTP 是 QA 发现的**缺陷二**的边界证据。
+//
+// 同一份内容（重建一条）走两条路的结果必须一致：
+//
+//	draft → POST .../publish {approve, note:""}  → 400（已有校验，正确）
+//	POST /entries {review:{approve, note:""}}    → 201 / published / self_reviewed=true（**免检**）
+//
+// R-2 的「自审必须留痕」不该因为入口不同而失效。
+func TestQASelfReviewNoteBypassIsReachableOverHTTP(t *testing.T) {
+	stack := qaNewKnowStack(t, biz.RoleAdmin, true, nil)
+
+	rec := stack.do(t, "POST", "/v1/mechops/knowledge/entries",
+		`{"title":"栏杆机不落杆","symptom":"车过不停","cause":"限位开关失效","actions":["断电复位"],`+
+			`"review":{"decision":"approve","note":""}}`)
+	var out qaKnowCreated
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if rec.Code == http.StatusCreated && out.Status == mechops.KnowledgeStatusPublished && out.SelfReviewed {
+		t.Fatalf("POST /knowledge/entries 带 review{approve, note:\"\"} → %d，条目已发布且 "+
+			"self_reviewed=true：R-2 的自审留痕被整条绕过（%s version=%d）",
+			rec.Code, out.EntryCode, out.Version)
+	}
+	// 对照：带一句像样的意见时，这条路照设计必须走得通。
+	ok := stack.do(t, "POST", "/v1/mechops/knowledge/entries",
+		`{"title":"费显不亮","symptom":"屏幕全黑","cause":"电源模块失效","actions":["更换电源模块"],`+
+			`"review":{"decision":"approve","note":"建单时已核对现场，可以直接发布"}}`)
+	if ok.Code != http.StatusCreated {
+		t.Fatalf("带合法 note 的建单发布 = %d，want 201 —— %s", ok.Code, ok.Body.String())
+	}
+	var okOut qaKnowCreated
+	if err := json.Unmarshal(ok.Body.Bytes(), &okOut); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if okOut.Status != mechops.KnowledgeStatusPublished || !okOut.SelfReviewed {
+		t.Fatalf("带合法 note 的建单发布没生效：status=%s self_reviewed=%v",
+			okOut.Status, okOut.SelfReviewed)
+	}
+}
+
 // TestQASelfReviewedScreeningOverHTTP 验 `?self_reviewed=true` 筛查 + 严格解析。
 func TestQASelfReviewedScreeningOverHTTP(t *testing.T) {
 	stack := qaNewKnowStack(t, biz.RoleAdmin, true, nil)

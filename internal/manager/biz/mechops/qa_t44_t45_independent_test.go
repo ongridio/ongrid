@@ -39,6 +39,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -1296,6 +1297,107 @@ func TestQASelfReviewLeavesATrace(t *testing.T) {
 	}
 	if pub2.SelfReviewed {
 		t.Fatal("created_by != reviewed_by 却标了 self_reviewed")
+	}
+}
+
+// TestQASelfReviewNoteMinimumLengthIsFiveRunes 是 QA 发现的**缺陷一**的钉住用例。
+//
+// 设计 §4.1（`deliverables/T-44-45-知识线-增量设计-v1.0.md:209`）写的是：
+//
+//	`approve` 且 `created_by == sc.UserID` 时 `note` 必填 **≥5 字**
+//
+// 同一句话也印在错误文案里（knowledge_uc.go:888 的 "≥%d 字" +
+// mechops.KnowledgeMinNoteLen=5，"审核/归档意见的最小长度"），驳回路径与归档
+// 路径都真的按 5 字判。但 approve + 自审这条判据只判了**空**（`== ""`）。
+//
+// 后果不是"文案不严谨"，是留痕归零：`{"decision":"approve","note":"ok"}` 就能
+// 上线，而那句审核意见是单管理员部署里唯一能留给审计的判断依据。
+//
+// 本用例按设计断言（短 note 必须拒）。它红了 = 源码与设计/文案不一致，
+// 修法是一行：`utf8.RuneCountInString(strings.TrimSpace(in.Note)) < mechops.KnowledgeMinNoteLen`。
+func TestQASelfReviewNoteMinimumLengthIsFiveRunes(t *testing.T) {
+	ctx := context.Background()
+	repo := newQARepo()
+	svc := qaService(repo, &qaIndex{})
+
+	view, err := svc.CreateKnowledge(ctx, qaScope(), &KnowledgeInput{
+		Title: "栏杆机不落杆", Symptom: "车过不停", Cause: "限位开关失效",
+		Actions: []string{"断电复位"},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	for _, note := range []string{"ok", "行", "嗯", "已看过", "abc"} {
+		if utf8.RuneCountInString(note) >= mechops.KnowledgeMinNoteLen {
+			t.Fatalf("样本 %q 本身已 ≥%d 字，选错了", note, mechops.KnowledgeMinNoteLen)
+		}
+		_, err := svc.PublishKnowledge(ctx, qaScope(), view.EntryCode, &KnowledgeReviewInput{
+			Decision: KnowledgeDecisionApprove, Note: note,
+		})
+		if err == nil {
+			t.Fatalf("自审 note=%q（%d 字）竟然发布成功：设计 §4.1 要求 ≥%d 字，"+
+				"而错误文案与 KnowledgeMinNoteLen 也这么承诺", note,
+				utf8.RuneCountInString(note), mechops.KnowledgeMinNoteLen)
+		}
+		if !errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("自审 note=%q 的拒绝应是 400 invalid，实得 %v", note, err)
+		}
+	}
+
+	// 对照：够长的 note 必须能过（否则修成"永远拒绝"就假绿了）。
+	if _, err := svc.PublishKnowledge(ctx, qaScope(), view.EntryCode, &KnowledgeReviewInput{
+		Decision: KnowledgeDecisionApprove, Note: "现场核对了三台同型号栏杆机，可发布",
+	}); err != nil {
+		t.Fatalf("合法的自审 note 被拒：%v", err)
+	}
+}
+
+// TestQASelfReviewNoteCannotBeBypassedOnTheCreateWithReviewPath 是**缺陷二**的钉住用例。
+//
+// `POST /knowledge/entries` 带 `review{decision:approve}` 时会在同一个事务里
+// 直接发布（设计 §5 允许），但那条路**完全没有查 note**：
+// prepareKnowledgeCreate 只调 validateReviewDecision（它只管 reject），于是
+//
+//	{"review":{"decision":"approve","note":""}} → 201 / published /
+//	self_reviewed=true / 一句意见都没留
+//
+// 同一份内容走 draft → publish 会 400。也就是说 R-2 的「自审必须留痕」存在一条
+// 免检通道 —— 一把比"note 只有 2 个字"严重得多的口子。
+//
+// 断言写成**行为级**：任何"published 且 self_reviewed=true"的行都不允许在没有
+// 审核意见的情况下产生。两种合理的修法（建单时拒，或建单时要求 ≥5 字）都能让它
+// 变绿，而不是把某一种实现钉死。
+func TestQASelfReviewNoteCannotBeBypassedOnTheCreateWithReviewPath(t *testing.T) {
+	ctx := context.Background()
+	repo := newQARepo()
+	svc := qaService(repo, &qaIndex{})
+
+	out, err := svc.CreateKnowledge(ctx, qaScope(), &KnowledgeInput{
+		Title: "栏杆机不落杆", Symptom: "车过不停", Cause: "限位开关失效",
+		Actions: []string{"断电复位"},
+		Review:  &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove, Note: ""},
+	})
+	if err == nil {
+		if out.Status == mechops.KnowledgeStatusPublished && out.SelfReviewed {
+			t.Fatalf("带 review{approve, note:\"\"} 建单直接发布了，且 self_reviewed=true："+
+				"R-2 的自审留痕被整条绕过（条目 %s，version=%d）", out.EntryCode, out.Version)
+		}
+		t.Logf("建单返回非发布态（%s）：这一条修法可接受", out.Status)
+	}
+
+	// 对照：带合法 note 时，这条路必须走得通（设计 §5 允许"建完直接发布"）。
+	okNote := "建单时已核对现场，可以直接发布"
+	pub, err := svc.CreateKnowledge(ctx, qaScope(), &KnowledgeInput{
+		Title: "费显不亮", Symptom: "屏幕全黑", Cause: "电源模块失效",
+		Actions: []string{"更换电源模块"},
+		Review:  &KnowledgeReviewInput{Decision: KnowledgeDecisionApprove, Note: okNote},
+	})
+	if err != nil {
+		t.Fatalf("带合法 note 的建单发布被拒：%v", err)
+	}
+	if pub.Status != mechops.KnowledgeStatusPublished || !pub.SelfReviewed {
+		t.Fatalf("带合法 note 的建单发布没生效：status=%s self_reviewed=%v", pub.Status, pub.SelfReviewed)
 	}
 }
 
