@@ -23,6 +23,7 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/setting"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
 func i64(v int64) *int64 { return &v }
@@ -510,6 +511,20 @@ func TestUpdateOrderCostRowGateForField(t *testing.T) {
 	if len(orders.costWrites) != 1 {
 		t.Fatalf("放行的请求写了 %d 次成本，want 1", len(orders.costWrites))
 	}
+
+	// ③ **off 档（回滚档）照样拦**：行级隔离没有档位开关。
+	//
+	// `ONGRID_MECHOPS_RBAC_V2` 切的是**键级**裁决（通配收口那件事）的路径；
+	// T51-09..11 / T51-20 的行级守卫是所有档位共用的。这不是疏漏，是刻意的：
+	// 越界写成本是一条真实的越权，而"回滚"的意思是"回到旧的键级判定"，不是
+	// "把已知越权重新打开"。所以回滚手册里必须写清这一条（off ≠ 与今天逐字节
+	// 一致的唯一一处）。
+	mechopsperm.SetMode(mechopsperm.ModeOff)
+	if _, err := svc.UpdateOrderCost(context.Background(), fieldAs(mineAssignee), other.ID,
+		CostPatch{LaborMinutes: i32(90)}); !errsIsForbidden(err) {
+		t.Fatalf("off 档下 F 改别人单的成本 err = %v, want 403（行级守卫不随档位关闭）", err)
+	}
+	mechopsperm.ResetModeCache()
 }
 
 // ---------------------------------------------------------------------------
