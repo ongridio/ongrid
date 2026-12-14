@@ -18,9 +18,9 @@ type fakeRepo struct {
 func (f *fakeRepo) Upsert(context.Context, uint64, uint64, string) (*model.OrgMembership, error) {
 	return &model.OrgMembership{}, nil
 }
-func (f *fakeRepo) Delete(context.Context, uint64, uint64) error    { return nil }
-func (f *fakeRepo) DeleteByOrg(context.Context, uint64) error       { return nil }
-func (f *fakeRepo) DeleteByUser(context.Context, uint64) error      { return nil }
+func (f *fakeRepo) Delete(context.Context, uint64, uint64) error { return nil }
+func (f *fakeRepo) DeleteByOrg(context.Context, uint64) error    { return nil }
+func (f *fakeRepo) DeleteByUser(context.Context, uint64) error   { return nil }
 func (f *fakeRepo) ListByOrg(context.Context, uint64) ([]model.MembershipWithUser, error) {
 	return nil, nil
 }
