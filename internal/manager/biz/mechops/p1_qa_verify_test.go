@@ -389,17 +389,80 @@ func TestQAP1SuperuserFieldFallsBackToNoCentreLimit(t *testing.T) {
 	}
 }
 
-// ④ 未归属设备（dom=''）：对任何人（含超管）都不可见。
-func TestQAP1UnassignedResourceIsOutOfCenterEvenForSuperuser(t *testing.T) {
+// ④ 未归属设备（dom=''）：受限调用者必须 out_of_center；超管放行。
+//
+// 这一条的方向是 **v2**（QA 的 F-1 上报 → 主理人裁定方案 ②，2026-12-14 修）。
+// v1 断言的是"超管也必须被拒"，那是把 D-6 的适用范围读宽了：
+//
+//	D-6 原文（设计 §十四）=「P1 巡检 dom 列的存量数据 … `dom=''` 视为未归属而
+//	不是全局可见」，落点是 **P1 新增的两列**（`mechops_stock_locations.dom` /
+//	`mechops_inspection_plans.dom`，代码在 requireCentreVisible / applyDomColumn，
+//	那些断言在 store 包里一字未动）。`mechops_resources.dom` 是**既有的 NOT NULL
+//	无 default 列**，不存在"灰度期老行全是空串"那种形态。
+//
+// 更要紧的是**两侧必须一致**：超管的 `ListResources(ResourceQuery{})` 根本不下推
+// dom 谓词（AllDomains → 无 dom 条件），所以 `dom=''` 的设备对超管**在列表里看得
+// 见**。详情再判 403 就是 rowlevel.go 自己开头警告过的那个矛盾（"列表看得到、
+// 详情 403"）—— F-1 报的正是它。所以：超管放行、受限调用者 403。
+func TestQAP1UnassignedResourceIsOutOfCenterForRestrictedCallers(t *testing.T) {
 	ctx := context.Background()
 	resNil := &mechops.Resource{ID: 9301, ResourceCode: "QA-NIL", Dom: "", LastScannedBy: "42"}
 	svc, _ := qaFieldSvc(resNil)
 
-	err := svc.requireResourceVisible(ctx, Scope{UserID: 1, IsSuperuser: true}, resNil, ActionResourceDetailRead)
+	// 受限调用者：`domAllowed(sc, "")` 恒 false（Domains 里永远没有空串，见
+	// domPushdown）→ fail-closed，落 out_of_center（不是 out_of_scan_scope）。
+	restricted := Scope{UserID: 7, Role: RoleSection, Domains: []string{"dom:qa-a"}}
+	err := svc.requireResourceVisible(ctx, restricted, resNil, ActionResourceDetailRead)
 	if err == nil {
-		t.Fatal("dom='' 的设备对超管也必须被拒（D-6：未归属对任何人不可见）")
+		t.Fatal("dom='' 的设备对受限调用者必须被拒（fail-closed）")
 	}
 	if code := qaDenyCode(t, err); code != DenyOutOfCenter {
 		t.Fatalf("deny_code = %q, want out_of_center", code)
+	}
+
+	// 超管：列表里能看见它 ⇒ 详情也必须能打开（F-1 的裁定）。
+	if err := svc.requireResourceVisible(ctx,
+		Scope{UserID: 1, IsSuperuser: true}, resNil, ActionResourceDetailRead); err != nil {
+		t.Fatalf("超管应放行（否则就是「列表看得到、详情 403」）: %v", err)
+	}
+}
+
+// ⑤（收尾轮）巡检转单的中心判据取自 **run 的 plan**，不是锚点设备。
+//
+// 为什么要有这条：工程师为这条新守卫写的用例把调用方设成 dom:2、设备设成
+// dom:1 —— 那种形态下**既有的** `requireDomain(sc, res.Dom)` 本来就会给
+// out_of_center，所以把新守卫整个关掉那条例句仍然绿（我用变异验过：`false &&`
+// 关掉后 `TestP1CreateOrderFromInspectionRunCrossCentreIsOutOfCenter` 仍 PASS）。
+// 能分辨"守卫在不在"的形态是：
+//
+//	调用方中心 == 锚点设备的中心（旧守卫放行）
+//	调用方中心 != run 所属计划的中心（新守卫必须拦）
+//
+// 少了这条，这个守卫就处在"没有用例能证明它在工作"的状态。
+func TestQAP1InspectionOrderCentreIsJudgedByTheRunPlan(t *testing.T) {
+	ctx := context.Background()
+	h := newInspectOrderHarness(t, sampleRun(mechops.InspectionAbnormal, failedResults()...))
+	// 锚点设备仍在 dom:1（夹具），把**计划**搬到 dom:2：于是调用方（只授
+	// dom:1）与设备同中心、与 run 不同中心。
+	h.insp.plans[1].Dom = "dom:2"
+
+	sc := qaP1Scope(7, []string{"dom:1"}, nil)
+	_, _, err := h.svc.CreateOrderFromInspectionRun(ctx, sc, 9,
+		&InspectionOrderInput{ResourceID: h.resource.ID})
+	if err == nil {
+		t.Fatal("run 属于别的中心时必须被拒（否则是「读 403、写 200」的不对称）")
+	}
+	if code := qaDenyCode(t, err); code != DenyOutOfCenter {
+		t.Fatalf("deny_code = %q, want out_of_center", code)
+	}
+	if len(h.orders.orders) != 0 {
+		t.Fatalf("被拒的转单建出了 %d 张单", len(h.orders.orders))
+	}
+
+	// 正对照：把计划搬回调用方的中心 → 同一份入参必须建得出单（防"一刀切 403"）。
+	h.insp.plans[1].Dom = "dom:1"
+	if order, _, err := h.svc.CreateOrderFromInspectionRun(ctx, sc, 9,
+		&InspectionOrderInput{ResourceID: h.resource.ID}); err != nil || order == nil {
+		t.Fatalf("同中心的转单应成功：order=%v err=%v", order, err)
 	}
 }
