@@ -236,3 +236,76 @@ func TestAvailabilityBucketAndGroupAreOrthogonal(t *testing.T) {
 		t.Fatalf("SEC-B 应恒为 0%%, got %.2f / %.2f", points[1].AvailabilityPct, points[3].AvailabilityPct)
 	}
 }
+
+// TestAvailabilityPointCarriesDataTrust 是 PRD-001 §2.6.3 的设备层可信度：
+// `data_trust_pct = (up+down) / (up+down+unknown) × 100`，用的是**同一段 SQL 已有
+// 的三个计数**（零新增查询）。
+//
+// 两个数必须能被区分开，否则"多算了一个可信度"就没有意义：
+//
+//	availability_pct = up / (up+down+unknown)          —— 可用**次数**占比
+//	data_trust_pct   = (up+down) / (up+down+unknown)   —— 状态**已知**占比
+//
+// 它们的差就是 down 那一段：同一台设备"掉了但查清了"时，可用率低而可信度高。
+// 用例刻意造了 down 样本 —— 只有 online+unknown 的话两个数恒等，这条断言会变成
+// 同义反复（第一版就是这么写的，被这条用例自己抓住）。
+func TestAvailabilityPointCarriesDataTrust(t *testing.T) {
+	t.Parallel()
+	db := newIsolatedDB(t)
+	if err := Migrate(db, false); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	repo := New(db)
+	res := seedResInSection(t, repo, "CAM-TRUST", "SEC-T")
+
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24 * time.Hour)
+	// 6 条样本：3 online + 2 offline + 1 unknown。
+	//   availability_pct = 3/6 = 50.00
+	//   data_trust_pct   = (3+2)/6 = 83.33
+	appendHistory(t, repo, res.ID, mechops.StatusOnline, from.Add(1*time.Hour))
+	appendHistory(t, repo, res.ID, mechops.StatusOnline, from.Add(2*time.Hour))
+	appendHistory(t, repo, res.ID, mechops.StatusOnline, from.Add(3*time.Hour))
+	appendHistory(t, repo, res.ID, mechops.StatusOffline, from.Add(4*time.Hour))
+	appendHistory(t, repo, res.ID, mechops.StatusOffline, from.Add(5*time.Hour))
+	appendHistory(t, repo, res.ID, mechops.StatusUnknown, from.Add(6*time.Hour))
+
+	points, err := repo.Availability(context.Background(), biz.AvailabilityQuery{
+		From: from, To: to, Granularity: "day", GroupBy: "section",
+	})
+	if err != nil {
+		t.Fatalf("availability: %v", err)
+	}
+	if len(points) != 1 {
+		t.Fatalf("points = %d, want 1", len(points))
+	}
+	p := points[0]
+	if p.DataTrustPct != 83.33 {
+		t.Fatalf("data_trust_pct = %v, want 83.33（(3+2)/6）", p.DataTrustPct)
+	}
+	if p.AvailabilityPct != 50 {
+		t.Fatalf("availability_pct = %v, want 50（3/6，既有口径不变）", p.AvailabilityPct)
+	}
+	if p.DataTrustPct <= p.AvailabilityPct {
+		t.Fatalf("可信度 %v 应当高于可用率 %v（down 计入 known）",
+			p.DataTrustPct, p.AvailabilityPct)
+	}
+
+	// 对照：只有 unknown 样本 ⇒ 可信度 0（不是 null —— 设备层一直用 0 这个约定，
+	// 与同响应的 availability_pct 一致）。
+	blind := seedResInSection(t, repo, "CAM-BLIND", "SEC-B")
+	appendHistory(t, repo, blind.ID, mechops.StatusUnknown, from.Add(7*time.Hour))
+	points, err = repo.Availability(context.Background(), biz.AvailabilityQuery{
+		From: from, To: to, Granularity: "", GroupBy: "section", SectionCode: "SEC-B",
+	})
+	if err != nil {
+		t.Fatalf("availability: %v", err)
+	}
+	if len(points) != 1 {
+		t.Fatalf("points = %d, want 1（无分桶时每个 section 一行）", len(points))
+	}
+	if points[0].DataTrustPct != 0 || points[0].AvailabilityPct != 0 {
+		t.Fatalf("全 unknown 时 = trust %v / avail %v, want 0/0（设备层的缺值约定是 0）",
+			points[0].DataTrustPct, points[0].AvailabilityPct)
+	}
+}

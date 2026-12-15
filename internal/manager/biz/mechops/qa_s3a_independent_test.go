@@ -773,16 +773,24 @@ func TestQA_T51GateNumbersAfterOneSettlement(t *testing.T) {
 	if mechopsperm.KeyCount != 45 {
 		t.Fatalf("KeyCount = %d, want 45（T-51 D-2 冻结的键面）", mechopsperm.KeyCount)
 	}
-	if got := len(mechopsperm.PendingEndpoints); got != 1 {
-		t.Fatalf("PendingEndpoints = %d 条, want 1（settings:write 在 T-52、两条 knowledge 键在 T-44/T-45、performance:list 在 T-49/T-50 销账）: %v",
+	if got := len(mechopsperm.PendingEndpoints); got != 2 {
+		t.Fatalf("PendingEndpoints = %d 条, want 2（settings:write 在 T-52、两条 knowledge 键在 T-44/T-45、performance:list 在 T-49/T-50 销账；PRD-001 §2.3.2 新增 orders:action 欠账）: %v",
 			got, mechopsperm.PendingEndpoints)
 	}
 	if mechopsperm.PendingEndpointsMax != len(mechopsperm.PendingEndpoints) {
 		t.Fatalf("PendingEndpointsMax = %d, len(PendingEndpoints) = %d：两者必须相等，否则上限失去意义",
 			mechopsperm.PendingEndpointsMax, len(mechopsperm.PendingEndpoints))
 	}
-	if want := 44; mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints) != want {
-		t.Fatalf("45 − 1 = %d, want 44", mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints))
+	if want := 43; mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints) != want {
+		t.Fatalf("45 − 2 = %d, want 43", mechopsperm.KeyCount-len(mechopsperm.PendingEndpoints))
+	}
+	// PRD-001 §2.3.2：`orders:action` 的端点（POST /orders/{id}/actions）已按
+	// 裁决③下线（FR-404 是 P2/二期），键面冻结在 45，所以它必须**在欠账表里**
+	// 被记名 —— 少这一行就等于"一个键既没路由也没记账"。
+	if owner, ok := mechopsperm.PendingEndpoints["mechops:orders:action"]; !ok {
+		t.Fatal("欠账表里少了 mechops:orders:action：它的端点已经删了，账必须记")
+	} else if owner == "" {
+		t.Fatal("mechops:orders:action 的欠账没有 owner：欠账必须记名")
 	}
 	// 销账的两面：settled 的键必须已从欠账表移除，且仍在键面里。
 	for _, key := range []string{

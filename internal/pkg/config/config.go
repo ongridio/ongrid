@@ -269,13 +269,14 @@ type MechOpsConfig struct {
 	// env: ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS; default 10.
 	RuleEvalSeconds int
 	// OfflineTimeoutSeconds is the single offline criterion's time bound.
-	// env: ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS; default 180.
+	// env: ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS; default 120 (FR-205「超时判定 2 分钟」).
 	OfflineTimeoutSeconds int
 	// DegradedConsecutiveFailures is the consecutive-failure threshold.
-	// env: ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES; default 3.
+	// env: ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES; default 1 (must not add
+	// a second wait on top of OfflineTimeoutSeconds — see Load()).
 	DegradedConsecutiveFailures int
 	// StateDebounceSeconds constrains only the return-to-online edge.
-	// env: ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS; default 60.
+	// env: ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS; default 120 (FR-205「去抖 2 分钟」).
 	StateDebounceSeconds int
 	// StatusHistoryRetentionDays drives the history/scope cleanup sweep.
 	// env: ONGRID_MECHOPS_STATUS_HISTORY_RETENTION_DAYS; default 90.
@@ -750,9 +751,22 @@ func Load() (*Config, error) {
 	c.MechOps.CollectMinIntervalSeconds = getEnvInt("ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS", 15)
 	c.MechOps.StatusEvalIntervalSeconds = getEnvInt("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", 30)
 	c.MechOps.RuleEvalSeconds = clampInt(getEnvInt("ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS", 10), 5, 300)
-	c.MechOps.OfflineTimeoutSeconds = getEnvInt("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS", 180)
-	c.MechOps.DegradedConsecutiveFailures = getEnvInt("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES", 3)
-	c.MechOps.StateDebounceSeconds = getEnvInt("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS", 60)
+	// 状态机三个阈值的默认值按说明书 FR-205 / FR-201 对齐（PRD-001 T-A7）：
+	// 去抖 2 分钟、超时判定 2 分钟、离线判定不再叠加"连续失败 N 次"。
+	//
+	//   - OfflineTimeoutSeconds 180 → 120：说明书"超时判定 2 分钟"+"T0 离线 ≤2 分钟发现"。
+	//   - StateDebounceSeconds 60 → 120：说明书"去抖窗口 2 分钟"（只约束回到 online 那条边）。
+	//   - DegradedConsecutiveFailures 3 → 1：扫描周期 30s，判据是
+	//     `failures >= N && now - offlineRef >= OfflineTimeout` 两个条件相与，
+	//     所以 N 会**额外叠加** (N-1)×30s 的最坏发现时间。N=3 时即使超时改成 120s
+	//     仍要 120+90 = 210s（3.5 分钟）才判离线，与"断网 2 分钟内变 offline"冲突。
+	//     N=1 让超时窗自己成为充分条件（"2 分钟没有样本"本就比"丢 1 个包"证据强）。
+	//
+	// 生效范围：只对**未在 .env 显式设置**这三个 env 的部署生效；显式设置过的
+	// 环境属于"配置变更"而非"代码缺陷"，需运维改配置。
+	c.MechOps.OfflineTimeoutSeconds = getEnvInt("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS", 120)
+	c.MechOps.DegradedConsecutiveFailures = getEnvInt("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES", 1)
+	c.MechOps.StateDebounceSeconds = getEnvInt("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS", 120)
 	c.MechOps.StatusHistoryRetentionDays = getEnvInt("ONGRID_MECHOPS_STATUS_HISTORY_RETENTION_DAYS", 90)
 	c.MechOps.AlertStormWindowSeconds = getEnvInt("ONGRID_MECHOPS_ALERT_STORM_WINDOW_SECONDS", 60)
 	c.MechOps.AlertStormMaxPerWindow = getEnvInt("ONGRID_MECHOPS_ALERT_STORM_MAX_PER_WINDOW", 50)

@@ -343,11 +343,17 @@ const (
 	WOEventAcknowledged = "acknowledged"
 	WOEventEscalated    = "escalated"
 	WOEventNote         = "note"
-	WOEventAction       = "action"
-	WOEventResolved     = "resolved"
-	WOEventClosed       = "closed"
-	WOEventReopened     = "reopened"
-	WOEventCancelled    = "cancelled"
+	// WOEventAction 是 FR-404 二期（处置动作）遗留的事件类型，**只读兼容**。
+	//
+	// PRD-001 §2.3.2 删掉了它唯一的产出点（`POST /orders/{id}/actions` /
+	// `RunOrderAction`），但 `mechops_work_order_events` 是 append-only 事实日志：
+	// 历史行 `event_type='action'` 必须仍然被判为合法（`IsValidWOEventType` 的
+	// 那一支保留），否则读路径与校验会把它当脏数据。
+	WOEventAction    = "action"
+	WOEventResolved  = "resolved"
+	WOEventClosed    = "closed"
+	WOEventReopened  = "reopened"
+	WOEventCancelled = "cancelled"
 	// WOEventPartIssued 是第 11 类工单事件（T-55）：一次备件领用出库。
 	//
 	// 它不是状态流转，from_status == to_status（沿用 note / action 的形状），

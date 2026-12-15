@@ -16,7 +16,7 @@ package mechops
 //	④ **自审留痕要进审计**：`self_reviewed` 是 payload 里的字段，而审计行由
 //	   handler 在事务外写 —— 只有真的过一遍中间件才看得到那一行。
 //	⑤ **调度表欠账与菜单计数**：`PendingEndpoints` 2 条 / `RouteKeys` 43 /
-//	   菜单 20 条。
+//	   菜单 22 条（21 条侧栏 + h5）/ 表 41 张。
 //
 // 档位钉在 **off**（`ONGRID_MECHOPS_RBAC_V2=off`）：既是最常见的回滚档，也顺带
 // 证明 T-51/T-52 的 off 行为没有被本次改动破坏。
@@ -1031,7 +1031,10 @@ func TestQAStateMachine409CodesOverHTTP(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ⑥ 门禁计数：欠账 2 / RouteKeys 43 / 表 37 / 菜单 20
+// ⑥ 门禁计数：欠账 2 / RouteKeys 43 / 表 41 / 菜单 22
+//
+// （"表 37 / 菜单 20"是 T-44/T-45 那轮的旧数字；本轮实测 41 张表、22 条菜单，
+// 两者都由本函数下方的 mechopsTableCount / 菜单长度断言钉住。）
 // ---------------------------------------------------------------------------
 
 // TestQAGateNumbersAfterT44T45 把这四个数字**一起**钉住。
@@ -1049,14 +1052,16 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	mechopsperm.SetRouteKeys(keys)
 
 	// T-49/T-50 又把 performance:list 销掉：欠账 2 → 1、RouteKeys 43 → 44。
-	if len(mechopsperm.PendingEndpoints) != 1 {
-		t.Fatalf("PendingEndpoints = %d 条，want 1（只剩 symptoms:write）",
+	// PRD-001 §2.3.2 删掉 POST /orders/{id}/actions，orders:action 进欠账表：
+	// 欠账 1 → 2、RouteKeys 44 → 43（6 条新 H5 路由零新键）。
+	if len(mechopsperm.PendingEndpoints) != 2 {
+		t.Fatalf("PendingEndpoints = %d 条，want 2（symptoms:write + orders:action）",
 			len(mechopsperm.PendingEndpoints))
 	}
-	if mechopsperm.PendingEndpointsMax != 1 {
-		t.Fatalf("PendingEndpointsMax = %d, want 1", mechopsperm.PendingEndpointsMax)
+	if mechopsperm.PendingEndpointsMax != 2 {
+		t.Fatalf("PendingEndpointsMax = %d, want 2", mechopsperm.PendingEndpointsMax)
 	}
-	for _, want := range []string{"mechops:symptoms:write"} {
+	for _, want := range []string{"mechops:symptoms:write", "mechops:orders:action"} {
 		if _, ok := mechopsperm.PendingEndpoints[want]; !ok {
 			t.Errorf("欠账表里少了 %q", want)
 		}
@@ -1064,8 +1069,8 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	if _, ok := mechopsperm.PendingEndpoints["mechops:knowledge:list"]; ok {
 		t.Error("knowledge:list 还在欠账表里 —— 12 条路由已经落地了（TestPendingEndpointsAreHonest 会红）")
 	}
-	if got := len(mechopsperm.RouteKeySet()); got != 44 {
-		t.Fatalf("RouteKeys 覆盖 %d 个键，want 44（45 − 1）", got)
+	if got := len(mechopsperm.RouteKeySet()); got != 43 {
+		t.Fatalf("RouteKeys 覆盖 %d 个键，want 43（45 − 2 欠账）", got)
 	}
 	if got := mechopsperm.KeyCount; got != 45 {
 		t.Fatalf("键面 = %d，want 45（D-1 锁定）", got)
@@ -1077,12 +1082,12 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 		}
 	}
 
-	// 表数 37 + 新表在清单里。
+	// 表 41 张 + 新表在清单里。
 	if n := store.TableCount(); n != 41 {
 		t.Fatalf("mechopsTableCount = %d, want 41（T-49 绩效快照第 38 张、T-50 跑批第 39 张、T-46 评测两张第 40/41 张）", n)
 	}
 
-	// 菜单 20 条（19 条侧栏 + h5），且每条 ObjAct 都被某个路由用着。
+	// 菜单 22 条（21 条侧栏 + h5），且每条 ObjAct 都被某个路由用着。
 	domain := biz.New(biz.Options{Log: qaKnowLogger()})
 	view, err := domain.PermissionsMe(context.Background(),
 		biz.Scope{UserID: 1, IsSuperuser: true})

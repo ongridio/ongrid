@@ -16,9 +16,32 @@ import {
   previewH5Report,
   submitH5Report,
 } from '@/api/h5';
-import type { H5FaultType, H5OrderBrief } from '@/api/h5';
+import type { H5FaultType, H5OrderBrief, H5ReportInput } from '@/api/h5';
 import { tr } from '@/i18n/locale';
 import { enqueueReport, flushReports, loadQueue, newClientOpId } from '@/lib/offlineQueue';
+import type { QueuedReport } from '@/lib/offlineQueue';
+
+/**
+ * offlineReportPayload 把队列里的一条离线报修变成 POST /h5/reports 的请求体。
+ *
+ * 与在线首提唯一的差别：带上 `client_reported_at`（= 入队时刻，FR-804「补传按原
+ * 时间戳」）。不带它，一张 6 小时前在隧道里报的单会被记成"刚报的"，而
+ * fault_started_at 是 MTTR / downtime_minutes 的分子起点 —— MTTR 会被系统性低估。
+ *
+ * `queued_at` 缺失或损坏（早期队列、手改过的 localStorage）时**整个字段不传**：
+ * 服务端退回 now（与不传时同一行为），而 `new Date(undefined).toISOString()` 会抛
+ * RangeError —— 那个异常会被 flushReports 判成"不可重试"，整条队列就此卡死。
+ */
+export function offlineReportPayload(item: QueuedReport): H5ReportInput {
+  const at = new Date(item.queued_at);
+  return {
+    resource_code: item.resource_code,
+    fault_type: item.fault_type as H5FaultType,
+    description: item.description,
+    client_op_id: item.client_op_id,
+    ...(Number.isFinite(at.getTime()) ? { client_reported_at: at.toISOString() } : {}),
+  };
+}
 
 type Phase = 'loading' | 'form' | 'submitting' | 'done' | 'queued' | 'error';
 
@@ -53,12 +76,8 @@ export default function H5Report() {
     let alive = true;
     const flush = () => {
       void flushReports(
-        (item) => submitH5Report({
-          resource_code: item.resource_code,
-          fault_type: item.fault_type as H5FaultType,
-          description: item.description,
-          client_op_id: item.client_op_id,
-        }).then(() => undefined),
+        // FR-804：补传按原时间戳（见 offlineReportPayload）。
+        (item) => submitH5Report(offlineReportPayload(item)).then(() => undefined),
         (err) => err instanceof H5ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429,
       ).then((out) => {
         if (alive) setPendingCount(out.remaining);

@@ -107,7 +107,7 @@ const (
 	ActionMechopsOrderCreate             = auditctx.ActionMechopsOrderCreate
 	ActionMechopsOrderTransition         = auditctx.ActionMechopsOrderTransition
 	ActionMechopsOrderReview             = auditctx.ActionMechopsOrderReview
-	ActionMechopsOrderAction             = auditctx.ActionMechopsOrderAction
+	ActionMechopsOrderAction             = auditctx.ActionMechopsOrderAction // 已下线（PRD-001 §2.3.2）
 	ActionMechopsResourceTypeCreate      = auditctx.ActionMechopsResourceTypeCreate
 	ActionMechopsResourceTypeUpdate      = auditctx.ActionMechopsResourceTypeUpdate
 	ActionMechopsMetricDefCreate         = auditctx.ActionMechopsMetricDefCreate
@@ -118,7 +118,7 @@ const (
 	ActionMechopsResourceUpdate          = auditctx.ActionMechopsResourceUpdate
 	ActionMechopsResourceDelete          = auditctx.ActionMechopsResourceDelete
 	ActionMechopsResourceImport          = auditctx.ActionMechopsResourceImport
-	ActionMechopsResourcePromote         = auditctx.ActionMechopsResourcePromote
+	ActionMechopsResourcePromote         = auditctx.ActionMechopsResourcePromote // 已下线（PRD-001 §2.3.1）
 	ActionMechopsProfileCreate           = auditctx.ActionMechopsProfileCreate
 	ActionMechopsProfileUpdate           = auditctx.ActionMechopsProfileUpdate
 	ActionMechopsProfileDelete           = auditctx.ActionMechopsProfileDelete

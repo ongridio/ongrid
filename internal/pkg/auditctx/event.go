@@ -137,7 +137,7 @@ const (
 	ActionMechopsOrderCreate     = "mechops_order_create"
 	ActionMechopsOrderTransition = "mechops_order_transition"
 	ActionMechopsOrderReview     = "mechops_order_review"
-	ActionMechopsOrderAction     = "mechops_order_action"
+	ActionMechopsOrderAction     = "mechops_order_action" // 已下线（PRD-001 §2.3.2，见文件末注）
 
 	// mechops catalog / ledger / collect / rule / view writes (v0.9 D-4
 	// follow-up). Same <resource>_<verb> convention; one constant per
@@ -153,7 +153,7 @@ const (
 	ActionMechopsResourceUpdate          = "mechops_resource_update"
 	ActionMechopsResourceDelete          = "mechops_resource_delete"
 	ActionMechopsResourceImport          = "mechops_resource_import"
-	ActionMechopsResourcePromote         = "mechops_resource_promote"
+	ActionMechopsResourcePromote         = "mechops_resource_promote" // 已下线（PRD-001 §2.3.1，见文件末注）
 	ActionMechopsProfileCreate           = "mechops_collect_profile_create"
 	ActionMechopsProfileUpdate           = "mechops_collect_profile_update"
 	ActionMechopsProfileDelete           = "mechops_collect_profile_delete"
@@ -363,7 +363,34 @@ const (
 	ActionMechopsAIEvalGoldenImport = "mechops_ai_eval_golden_import"
 	ActionMechopsAIEvalEvidenceCard = "mechops_ai_eval_evidence_card"
 	ActionMechopsAIEvalStage        = "mechops_ai_eval_stage"
+
+	// PRD-001 §2.4.5：H5 离线补传（POST /h5/sync）。
+	//
+	// 为什么整批只写**一条**聚合审计：路由表的审计是"一次请求一条"（单槽
+	// auditctx.WithSlot），批量写 N 条要绕过那个机制；而"谁在什么时候一次补传了
+	// 多少条、几条被拒"这个聚合事实已经足够可查 —— 逐条明细由各用例自己写
+	// 工单事件 / 巡检 run 行（它们本来就有事实日志）。
+	//
+	// payload 形状（handler_h5.go h5Sync）：
+	//
+	//	{channel:"h5", items:N, synced:n, replayed:n, conflict:n, forbidden:n,
+	//	 failed:n, kinds:{"report":a, "inspection_run":b}}
+	ActionMechopsH5Sync = "mechops_h5_sync"
 )
+
+// 已下线但仍被保留的 mechops 审计动作（PRD-001 §2.3，裁决③）。
+//
+// 为什么"删了端点还要留常量"：`audit_logs` 是历史事实表，库里已经有这些
+// action 字符串的行。删掉常量不会删掉历史行，却会让"服务端认识的 action 取值
+// 集合"与库里的历史行对不上 —— 审计查询的下拉框/白名单会漏掉它们，看起来
+// 像"那批操作不存在"。
+//
+// 所以规则是：**常量保留，产出点删除**。这两个动作从此不再产生新行；二期把
+// 端点加回来时直接复用同一个常量（不必再想一个新名字，否则同一个动作会有
+// 两个字符串，历史行会被切成两半）。
+//
+//	ActionMechopsOrderAction     →  POST /orders/{id}/actions（FR-404 二期），见 §2.3.2
+//	ActionMechopsResourcePromote →  POST /discovery/candidates/{id}/promote，见 §2.3.1
 
 // ResourceType buckets used in the resource_type column. Same flat-list
 // convention as Action — group in the UI, not the data.

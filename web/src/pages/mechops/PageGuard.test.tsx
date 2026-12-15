@@ -79,8 +79,10 @@ describe('MechopsPageGuard', () => {
     renderAt('/mechops/spare');
 
     expect(await screen.findByText('没有这个页面的访问权限')).toBeInTheDocument();
-    // 口径 ①：无权限 ≠ 无数据。这两句话必须同时出现，否则运维分不清。
-    expect(screen.getByText(/这是权限问题，不是没有数据/)).toBeInTheDocument();
+    // 口径 ①：无权限 ≠ 无数据。正文逐字对齐说明书 §3.11，并与区域级 403
+    // （_shared.tsx 的 emptyReasonMeta.forbidden.hint）**一字不差** ——
+    // 两处各写一套，"是没数据还是我没权限"就会有两个答案。
+    expect(screen.getByText('无权限访问该资源，请联系管理员')).toBeInTheDocument();
     expect(screen.getByText(/mechops:spare:list/)).toBeInTheDocument();
     // 页面正文一次都不许渲染 —— 那正是"渲染成功 + 报错条"的那一半。
     expect(screen.queryByText('备件页正文')).not.toBeInTheDocument();

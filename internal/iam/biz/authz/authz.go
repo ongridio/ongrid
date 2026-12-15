@@ -242,11 +242,121 @@ func (a *Enforcer) SeedRolePolicies(ctx context.Context) error {
 		}
 		_ = ok // false = already present
 	}
+	// PRD-001 §2.2.4：声明式收敛。AddPolicy 只加不删，所以"矩阵收紧了"这一半
+	// 必须由这里完成 —— 否则 roleGrants 会拿陈旧 p 行放行，allowedLegacy 的
+	// IAM.Allow 也会放行，收授权等于没做。同一把 a.mu 里调（不加锁的私有版本）。
+	deleted, err := a.pruneMechopsPoliciesLocked()
+	if err != nil {
+		return fmt.Errorf("authz: prune mechops policies: %w", err)
+	}
+	if deleted > 0 {
+		a.l.Info("mechops: pruned stale role policies", "rows", deleted)
+	}
 	// The matrix is only ever seeded here (boot), so this is the single place
 	// the grant cache can go stale. If the matrix ever becomes runtime-editable
 	// it needs a versioned cache keyed on system_settings — NOT this one.
 	a.invalidateGrants()
 	return nil
+}
+
+// PruneMechopsPolicies 收敛 mechops 角色的 p 行：矩阵里没有的 (sub, obj, act)
+// 一律删除，返回删除行数。
+//
+// 为什么需要它（PRD-001 §2.2.4 的两条硬结论之一）：AddPolicy 只加不删。收紧
+// 一个活角色的矩阵（本轮 D/S/V 共 5 处删除）时，旧 p 行还在库里 —— 于是
+// `MechopsGrantsOf` 返回旧集合，`allowedLegacy` 的 IAM.Allow 也放行，**收紧
+// 等于没做**。加授权不需要这一步（矩阵回落 roleAllows 会立刻放行），删授权必须。
+//
+// 边界写死在三重特征同时成立的行上（缺一条都可能删掉别人的策略）：
+//
+//	① ptype = 'p'（g 行是成员关系，一行都不读不写）；
+//	② subject ∈ mechopsRoleNames —— 5 个白名单角色，**不是前缀匹配**：
+//	   "mechops_" 前缀匹配会把一个退役/自造的 `mechops_auditor` 也扫进来；
+//	③ obj 以 "mechops:" 开头（platform 的 ("*","*",act) 通配行绝不能被碰）。
+//
+// 平台角色（org_admin/member/viewer/superuser）与其它域的 p 行一行都不读不写。
+//
+// 幂等：无差异时零删除（无差异 = 循环里没有命中）。回滚安全：旧二进制重启会把
+// 旧矩阵重新 Add 回来 —— 这是**双向**声明式收敛，所以运维步骤 = 无（升级重启
+// 即生效，回滚 = 回退二进制重启）。
+func (a *Enforcer) PruneMechopsPolicies() (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pruneMechopsPoliciesLocked()
+}
+
+// pruneMechopsPoliciesLocked 是 PruneMechopsPolicies 的无锁版本（SeedRolePolicies
+// 已经在 a.mu 里，再调导出函数就是自锁）。
+//
+// p 行形状是 `p = sub, dom, obj, act`（见 model.conf），GetPolicy() 返回的每条
+// row 就是这四个值（ptype 已被剥掉），所以谓词是 row[0] / row[2] / row[3]。
+func (a *Enforcer) pruneMechopsPoliciesLocked() (int, error) {
+	// ⚠️ **先快照、再分两段**（判断 → 删除），绝不在 `GetPolicy()` 返回的切片上
+	// 边遍历边删。这一条是同批修掉的 P1 缺陷，成因写清楚免得下一次重构又踩：
+	//
+	//	casbin 的 `RemovePolicy` 对 model 的内部切片做原地左移
+	//	（`append(p[:i], p[i+1:]...)`）。`for _, row := range rows` 拿到的是
+	//	**同一个底层数组**的副本视图，删掉第 i 条之后，迭代器走到 i+1 时读到
+	//	的已经是原来第 i+2 条 —— 紧邻的那条**永远不会被看到**。
+	//
+	// 后果不是"慢一点"：种 5 条陈旧行时一轮只删 3 条（operator/section 的
+	// `mechops:audit:export` 残留），于是"升级重启一次即收敛"不成立 —— D/S
+	// 仍然能导出审计，§2.4 M9 是空话。单行用例（只种一条）永远测不出这个形状，
+	// 所以 `TestSeedConvergesMechopsRolePolicies` 也一并加强成多种几行。
+	//
+	// 做法：把行集**深拷**出来（连内层 []string 一起拷，避免共享），先在拷贝上
+	// 判定出待删清单，再按清单逐条删。一次调用删净、幂等、边界不变。
+	current, err := a.e.GetPolicy()
+	if err != nil {
+		return 0, err
+	}
+	rows := make([][]string, 0, len(current))
+	for _, row := range current {
+		rows = append(rows, append([]string(nil), row...))
+	}
+
+	// 期望集合：矩阵展开的 (sub, obj, act) 三元组。domain 不进键 —— 矩阵只产出
+	// "*"，把 domain 并进键会让"其它 domain 的 mechops 行"被误判为陈旧。
+	want := make(map[string]struct{}, mechopsPolicyCap())
+	for _, row := range mechopsperm.ExpectedPolicies() {
+		want[row[0]+"|"+row[2]+"|"+row[3]] = struct{}{}
+	}
+
+	// 第一段：只看不写。产出的 stale 是"要删的行"的完整四元组。
+	stale := make([][]string, 0)
+	for _, row := range rows {
+		if len(row) != 4 {
+			// p 的定义是四列；长度不符的行不是 mechops 策略，不猜。
+			continue
+		}
+		sub, dom, obj, act := row[0], row[1], row[2], row[3]
+		// 边界 ①：白名单角色（**不是** "mechops_" 前缀匹配）
+		if !mechopsRoleNames[sub] {
+			continue
+		}
+		// 边界 ②：只碰 mechops 域的 obj
+		if !strings.HasPrefix(obj, "mechops:") {
+			continue
+		}
+		if _, ok := want[sub+"|"+obj+"|"+act]; ok {
+			continue
+		}
+		stale = append(stale, []string{sub, dom, obj, act})
+	}
+
+	// 第二段：按清单删。删的数量以"实际删掉的"为准（AddPolicy 的并发副本、
+	// 手改过的库都可能让某条已经不在，此时 RemovePolicy 返回 false 且不计入）。
+	deleted := 0
+	for _, row := range stale {
+		removed, rerr := a.e.RemovePolicy(row[0], row[1], row[2], row[3])
+		if rerr != nil {
+			return deleted, rerr
+		}
+		if removed {
+			deleted++
+		}
+	}
+	return deleted, nil
 }
 
 // ---------------------------------------------------------------------------

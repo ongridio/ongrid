@@ -1,11 +1,12 @@
 package mechops
 
 // ---------------------------------------------------------------------------
-// T-29 判重 + 关单三门前禁（FR-106 的 24h 防重 + 关单质量门）
+// T-29 判重 + 关单门禁（FR-106 的 24h 防重 + 关单质量门）
 //
 // 这个文件里有两组东西，它们的共同点是**都是门禁**：一组挡在"建单"前（判重），
-// 一组挡在"关单"前（处置措施 / 三问标注 / P1-P2 复盘）。分开写会让"force 只放宽
-// 判重、不放宽关单"这条最容易写错的边界散在两个文件里。
+// 一组挡在"关单"前（处置措施 / 三问标注；P1-P2 复盘曾经是第三道，已按说明书
+// FR-405 降级为"关闭后 24h 内"，见 checkCloseGates 的说明）。分开写会让
+// "force 只放宽判重、不放宽关单"这条最容易写错的边界散在两个文件里。
 //
 // 三条口径写在这里，改之前先读：
 //
@@ -22,7 +23,7 @@ package mechops
 //     两处必须一起改 —— 只改一处会出现"预检说没有、提交说 409"的错位
 //     （那正是 T-26 的注释在防的事）。
 //
-//  3. **force 只放宽判重**。三关单门禁一律不放宽：半年后有人问"为什么同一故障
+//  3. **force 只放宽判重**。关单门禁一律不放宽：半年后有人问"为什么同一故障
 //     有两张单"，答案在库里；但"为什么这张单没写处置措施就关了"没有答案。
 // ---------------------------------------------------------------------------
 
@@ -69,16 +70,18 @@ const MinDedupeBypassReasonRunes = 4
 
 // 关单门禁的 blocker 取值。它们进 409 的 `details.blockers`，是**对外契约**
 // （前端按 primary 决定弹哪个表单），不要改名。
+//
+// 这里曾经还有一个 `CloseBlockerReview = "review_missing"`（P1/P2 未复盘）。
+// 按说明书 FR-405「关闭后 24 小时内复盘」，复盘不是关单前置，该取值已随门禁
+// 一起删除 —— 摘了门禁却留着对外字符串，会让前端以为还能收到它。
 const (
 	// CloseBlockerResolution：未填处置措施（工单自身的一列，零依赖）。
 	CloseBlockerResolution = "resolution_missing"
 	// CloseBlockerLabel：未打关单三问（T-21，需读 mechops_alert_labels）。
 	CloseBlockerLabel = "label_missing"
-	// CloseBlockerReview：P1/P2 未复盘（本地字段，**仅 P1/P2**）。
-	CloseBlockerReview = "review_missing"
 	// CloseBlockerEmergencyUnreplaced：领了「仅应急」的替代件还没换回（T-37）。
 	//
-	// 它是四条门禁里**唯一不能靠改表单解决**的一条：其余三条填几行字就过了，
+	// 它是三道门禁里**唯一不能靠改表单解决**的一条：其余两条填几行字就过了，
 	// 这一条要人真的走到设备旁把件换回原型号。所以它在 TransitionOrder 里
 	// 单独判定、单独报错（不走 checkCloseGates 的 blockers 集合）—— 设计 §9
 	// R-2 明确要求"不改 CloseGateError 结构"。
@@ -103,7 +106,7 @@ type EmergencyUnreplacedDetail struct {
 
 // EmergencyUnreplacedError 是 R-36-4「未换回不允许关单」的 409。
 //
-// 为什么不用 CloseGateError 承载它：那个结构体的 Primary 是三条记录类 blocker
+// 为什么不用 CloseGateError 承载它：那个结构体的 Primary 是两条记录类 blocker
 // 之一，而这一条是**实物欠账**，它的 details 形状也不同（逐条流水 + 换回入口）。
 // 硬塞进 CloseGateError 会让两个不同的 payload 共用一个类型，前端只能靠
 // primary 的值去猜要不要读 lines。
@@ -439,12 +442,16 @@ func (e *OrderConflictError) ErrorDetail() any {
 	return detail
 }
 
-// CloseGateError 是关单门禁的 409（三种 blocker 共用）。
+// CloseGateError 是关单门禁的 409（两种 blocker 共用）。
 //
-// `Is` 按 primary 映射到三个哨兵：resolution → ErrResolutionRequired、
-// label → ErrLabelRequired（T-21 既有）、review → 只有 errs.ErrConflict
-// （不细分，既有测试与前端都按 mechops.conflict 走）。三者都 Is
-// errs.ErrConflict，所以 mapError 漏配也只会退化成 409 而不是 500。
+// `Is` 按 primary 映射到两个哨兵：resolution → ErrResolutionRequired、
+// label → ErrLabelRequired（T-21 既有）。两者都 Is errs.ErrConflict，所以
+// mapError 漏配也只会退化成 409 而不是 500。
+//
+// 第三种 blocker（`review_missing`，P1/P2 未复盘）已随说明书 FR-405 的
+// 「关闭后 24h 内复盘」摘除（见 checkCloseGates）。`default` 分支保留为**未知
+// primary 的兜底**：新的记录类门禁忘了在 Error() 里补 case 时，仍然拿到一个
+// 带 conflict slug 的 409，而不是空串。
 type CloseGateError struct {
 	OrderID    uint64
 	IncidentID uint64
@@ -467,8 +474,8 @@ func (e *CloseGateError) Error() string {
 			ErrLabelRequired.Error(), e.OrderID, e.IncidentID, strings.Join(e.Blockers, ","))
 	default:
 		return fmt.Sprintf(
-			"%s: P1/P2 orders require a review before closing: work order %d (blockers=%s)",
-			errs.ErrConflict.Error(), e.OrderID, strings.Join(e.Blockers, ","))
+			"%s: work order %d cannot be closed: unknown close-gate blocker %q (blockers=%s)",
+			errs.ErrConflict.Error(), e.OrderID, e.Primary, strings.Join(e.Blockers, ","))
 	}
 }
 
@@ -568,38 +575,49 @@ func (s *Service) checkOrderDedupe(ctx context.Context, sc Scope, faID uint64, f
 }
 
 // ---------------------------------------------------------------------------
-// 关单三门前禁
+// 关单门禁（两道记录类 + 一道实物类，后者不在这里）
 // ---------------------------------------------------------------------------
 
 // OrderResolutionMaxRunes 是处置措施的字符上限（MySQL VARCHAR(1024) 计字符不计
 // 字节，用 rune 数校验；用 len() 会把 342 个中文字符判成超长）。
 const OrderResolutionMaxRunes = 1024
 
-// checkCloseGates 是 resolved→closed 边上的三道门禁，**一次收集、按序报第一个**。
+// checkCloseGates 是 resolved→closed 边上的**两道**门禁，**一次收集、按序报第一个**。
 //
 // 顺序（Q-5 裁定，设计 §6.2）：
 //
 //  1. resolution_missing —— 未填处置措施（工单自身的一列，**零依赖**）
 //  2. label_missing      —— 三问标注缺失（T-21，需读 mechops_alert_labels）
-//  3. review_missing     —— P1/P2 复盘（本地字段，**仅 P1/P2**）
 //
-// 四条理由：
-//   - 标注是**全量**条件（P3 也要），复盘是**分级**条件（仅 P1/P2）。全量必须
-//     排在分级之前，否则 P1/P2 用户要来回两趟。处置措施也是全量，所以它只能
-//     落在"全量组"内部；
-//   - 全量组内部按**依赖成本**排：resolution 不依赖任何端口，label 要读表
-//     （端口漏装配 → 501）。先报零依赖的那条，装配缺陷就不会伪装成
-//     "你没写处置措施"；
+// 三条理由：
+//   - 两条都是**全量**条件（P3 也要），没有分级档，所以 P1/P2 用户不必来回
+//     两趟；
+//   - 按**依赖成本**排：resolution 不依赖任何端口，label 要读表（端口漏装配
+//     → 501）。先报零依赖的那条，装配缺陷就不会伪装成"你没写处置措施"；
 //   - 语义递进：先要求"活干完了没有"（事实），再要求"判断记录下来了没有"
-//     （评价）。用户在同一屏里改一处就能过一关；
-//   - 不改变 T-21 的任何可见行为：label_required 仍排在 review 之前。
+//     （评价）。用户在同一屏里改一处就能过一关。
+//
+// 为什么这里**没有** review_missing（PRD-001 FR-405，裁决①）：
+//
+//	说明书 FR-405 的原话是「**关闭后 24 小时内**复盘；必填根因、是否返修、
+//	是否需备件；可提交知识候选；逾期计入绩效」。这句话落在 FR-405（复盘）而
+//	不是 FR-401（关闭），且 FR-401 的验收原文只写「未填处置措施不能关闭」；
+//	FR-405 的三条验收（逾期标记 / 知识候选需审核入库 / 复盘率可统计）全部以
+//	"关单之后还能提交复盘"为前提。把关单门禁留在复盘上，等于把 FR-405 的
+//	"关闭后 24h 内"变成"关闭前必须先做"，与说明书直接冲突。
+//
+//	代码侧本来也只需要摘这一处：SubmitReview 早已对 closed 状态放开（它注释里
+//	写的就是"逾期定义就是关单后 24h，不放开则整条验收不可实现"），所以门禁
+//	是**唯一**阻塞点。复盘窗口（ReviewWindow = 24h）、review_due_at 的冻结与
+//	回填、review_state 四态派生、复盘率统计一个字都没动，只是从"关单前置"
+//	变成"关单后 24h 内的欠账"。
 //
 // `force` **不参与**这里的任何判断（只放宽判重）。
 func (s *Service) checkCloseGates(ctx context.Context, o *mechops.WorkOrder) error {
 	if o == nil {
 		return nil
 	}
-	blockers := make([]string, 0, 3)
+	blockers := make([]string, 0, 2)
 	if strings.TrimSpace(o.Resolution) == "" {
 		blockers = append(blockers, CloseBlockerResolution)
 	}
@@ -611,10 +629,6 @@ func (s *Service) checkCloseGates(ctx context.Context, o *mechops.WorkOrder) err
 	}
 	if missing {
 		blockers = append(blockers, CloseBlockerLabel)
-	}
-	if (o.LevelCode == mechops.LevelP1 || o.LevelCode == mechops.LevelP2) &&
-		(o.ReviewJSON == "" || o.ReviewJSON == "{}") {
-		blockers = append(blockers, CloseBlockerReview)
 	}
 	if len(blockers) == 0 {
 		return nil
@@ -631,14 +645,14 @@ func (s *Service) checkCloseGates(ctx context.Context, o *mechops.WorkOrder) err
 	}
 }
 
-// checkEmergencyReplaceBack 是关单的**第四道门禁**（T-37 / R-36-4）：领了
+// checkEmergencyReplaceBack 是关单的**第三道门禁**（T-37 / R-36-4）：领了
 // 「仅应急」的替代件却没换回原型号，不允许关单。
 //
-// 为什么它不在 checkCloseGates 里（设计 §9 R-2 的裁定）：那三道是"记录是否
+// 为什么它不在 checkCloseGates 里（设计 §9 R-2 的裁定）：那两道是"记录是否
 // 完整"，而这一道是"实物还欠着"。两者的 details 形状不同（这边要给逐条流水 +
 // 换回入口），塞进 CloseGateError 会让前端靠 primary 猜 payload。
 //
-// 为什么它排在 checkCloseGates **之前**：另外三道填几行字就过了，这一道要人
+// 为什么它排在 checkCloseGates **之前**：另外两道填几行字就过了，这一道要人
 // 走到设备旁换件（可能几小时到几天）。先报它，用户可以在安排换件的同时把处置
 // 措施与三问一起填掉；反过来先报"没写处置措施"，用户改完再撞上这一道，会以为
 // 系统在刁难他。

@@ -180,10 +180,11 @@ type ResourceRepo interface {
 	CreateAssetChange(ctx context.Context, c *mechops.AssetChange) error
 	UpdateAssetChange(ctx context.Context, c *mechops.AssetChange) error
 	ListAssetChanges(ctx context.Context, p Page, resourceID uint64, changeType string) ([]*mechops.AssetChange, int64, error)
-	// discovery candidates (reuses network_discovery_candidates, read-only here)
-	ListCandidates(ctx context.Context, p Page, status string) ([]*DiscoveryCandidate, int64, error)
-	GetCandidate(ctx context.Context, id uint64) (*DiscoveryCandidate, error)
-	MarkCandidatePromoted(ctx context.Context, id, resourceID uint64) error
+	// PRD-001 §2.3.1（裁决③）：discovery candidates 的三个端口方法
+	// （ListCandidates / GetCandidate / MarkCandidatePromoted）与 `DiscoveryCandidate`
+	// 读模型随「发现候选转台账」全链路一起删除 —— 说明书全文没有 discovery 概念。
+	// 平台侧的网络发现（model.NetworkDiscoveryCandidate / device 域的用例与路由）
+	// 一行没动。
 }
 
 // FieldVisibilityRepo is the one-row form of F's device visibility (T51-10).
@@ -373,22 +374,6 @@ type FaQuery struct {
 	Enabled     *bool
 }
 
-// DiscoveryCandidate is the read model of network_discovery_candidates used
-// by the "发现候选 → 提升为资源" flow (FR-104).
-type DiscoveryCandidate struct {
-	ID             uint64    `json:"id"`
-	ObservationKey string    `json:"observation_key"`
-	IPAddress      string    `json:"ip_address"`
-	MAC            string    `json:"mac"`
-	InterfaceName  string    `json:"interface_name"`
-	Source         string    `json:"source"`
-	Status         string    `json:"status"`
-	Confidence     uint8     `json:"confidence"`
-	FirstSeenAt    time.Time `json:"first_seen_at"`
-	LastSeenAt     time.Time `json:"last_seen_at"`
-	PromotedTo     *uint64   `json:"promoted_device_id,omitempty"`
-}
-
 // ResourceQuery is the whitelisted filter set of GET /resources.
 type ResourceQuery struct {
 	Page
@@ -436,7 +421,10 @@ type CollectRepo interface {
 	CreateTarget(ctx context.Context, t *mechops.CollectTarget) error
 	DeleteTarget(ctx context.Context, id uint64) error
 	GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget, error)
-	ListTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error)
+	// fieldUserID 非空时只返回"我名下工单的设备 ∪ 我扫过的设备"上的采集目标
+	// （F 的行级隔离：F 在 T-51 拿到了 collect:list，见 FieldScopedResourceIDsSubquery）。
+	// 空串 = 不加谓词 —— 非 F 的 SQL 与改动前逐字节相同。
+	ListTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64, fieldUserID string) ([]*mechops.CollectTarget, int64, error)
 	TargetsByEdge(ctx context.Context, edgeID uint64) ([]*mechops.CollectTarget, error)
 	MarkDispatched(ctx context.Context, edgeID uint64, generation int64) error
 	// UpdateTargetTier writes the derived tier + interval into the target's
@@ -484,10 +472,15 @@ type QualitySnapshotRow struct {
 // StatusRepo owns the three status tables.
 type StatusRepo interface {
 	GetCurrent(ctx context.Context, resourceID uint64) (*mechops.StatusCurrent, error)
-	ListCurrent(ctx context.Context, p Page, domains []string, status, sectionCode, resourceType, subtype string) ([]*mechops.StatusCurrent, int64, error)
+	// fieldUserID 非空时只返回"我名下工单的设备 ∪ 我扫过的设备"上的快照
+	// （F 的行级隔离：T-51 把 status:list 授给 F，见 FieldScopedResourceIDsSubquery）。
+	// 空串 = 不加谓词 —— 非 F 的 SQL 与改动前逐字节相同。
+	ListCurrent(ctx context.Context, p Page, domains []string, status, sectionCode, resourceType, subtype, fieldUserID string) ([]*mechops.StatusCurrent, int64, error)
 	UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error)
 	AppendHistory(ctx context.Context, h *mechops.StatusHistory) error
-	ListHistory(ctx context.Context, p Page, resourceID uint64, from, to *time.Time) ([]*mechops.StatusHistory, int64, error)
+	// fieldUserID 同上：非空时只返回可见设备上的状态变迁（resourceID == 0 的
+	// "全量历史"读面必须收窄，否则列表被隔离而历史没有）。
+	ListHistory(ctx context.Context, p Page, resourceID uint64, from, to *time.Time, fieldUserID string) ([]*mechops.StatusHistory, int64, error)
 	ReplaceSummary(ctx context.Context, rows []*mechops.StatusSummary) error
 	ListSummary(ctx context.Context, domains []string, sectionCode string) ([]*mechops.StatusSummary, error)
 	SummaryComputedAt(ctx context.Context) (time.Time, error)
@@ -873,6 +866,13 @@ type SymptomQuery struct {
 	// Domains 由 biz 层用 domFilter 填：非超级用户且域集合为空时是 [""]，
 	// 表达"什么都看不见"（fail-closed，与 ScanShadow / NoiseRows 同口径）。
 	Domains []string
+	// FieldUserID 非空时只返回"我的设备"上的症状（F 的行级隔离，PRD-001 §2.2.5）。
+	//
+	// 判据是 **fa 成员** 而不是症状自身的 resource 列 —— 症状挂在功能体上
+	// （fa_id），"这台 FA 里有没有一台设备是我能看的"只能查 mechops_fa_members。
+	// 语义与设备列表同一个可见集（见 FieldScopedResourceIDsSubquery）。
+	// 空串 = 不加谓词（非 F 的 SQL 与改动前逐字节相同）。
+	FieldUserID string
 }
 
 // SymptomListRow 是 store 层返回的一行：症状行的投影 + 证据条数。
@@ -1300,6 +1300,12 @@ type IncidentQuery struct {
 	// "这些设备上现在响的是哪几条"是一个**按 id 集合**的问题，取回全路段再在
 	// Go 里过滤会把一条本该 1 次索引查询的路径变成 N 行搬运。
 	ResourceID uint64
+	// FieldUserID 非空时只返回"我的设备"上的告警（F 的行级隔离，PRD-001 §2.2.5）。
+	//
+	// 谓词落在投影表 mechops_alert_scope.primary_resource_id 上（与 ResourceID
+	// 同一列、同一个索引），不是 labels_json —— 那是 text 列。
+	// 空串 = 不加谓词（非 F 的 SQL 与改动前逐字节相同）。
+	FieldUserID string
 }
 
 // IncidentStatePatch carries the mutable incident columns for ack / silence /
@@ -1671,7 +1677,10 @@ type SpareForecastRow struct {
 	ComputedAt    time.Time `json:"computed_at"`
 }
 
-// ForecastQuery is the whitelisted filter set of GET /spare-forecasts.
+// ForecastQuery is the whitelisted filter set of the spare-consumption report.
+//
+// PRD-001 §2.3.3 之后它没有 HTTP 入口了（`GET /spare-forecasts` 已下线，FR-606
+// 属二期），但 store 的累积 worker 与二期报表共用同一个 repo，所以端口方法保留。
 //
 // SectionCode 空 = 全域（所有中心行 + 未归属行一起返回）；它不是"取那条空串
 // 行"，读侧没有任何派生行可取。
@@ -2961,9 +2970,18 @@ type ImpactNode struct {
 }
 
 // SkillPort executes an EP-6 action skill by key.
+//
+// PRD-001 §2.3.2：`List(ctx)` 已删除 —— 它唯一的调用方是
+// `Service.ListSkills`，而后者只服务 `GET /extension-points/skills`（FR-404，
+// 标 P2/二期，端点已下线）。
+//
+// `Run` **保留且仍然装配**：它唯一的调用方 `RunOrderAction` 也随
+// `POST /orders/{id}/actions` 下线了，但端口本身是 cmd/ongrid 与
+// tests/mechops/acceptance 的接线点（`SetSkillPort` + `newSkillAdapter`）——
+// 删端口会牵动装配层两处而零收益（"宁少删不多删"）。二期把用例加回来即可用。
+// `SkillInfo` 同样保留（cmd/ongrid 的适配器仍在构造它）。
 type SkillPort interface {
 	Run(ctx context.Context, skillKey string, params map[string]any, actorID uint64) (map[string]any, error)
-	List(ctx context.Context) ([]SkillInfo, error)
 }
 
 // SkillInfo is one registered action skill.

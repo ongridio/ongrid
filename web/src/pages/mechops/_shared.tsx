@@ -2,7 +2,10 @@
 // chips and the table shell here stops the ten pages from drifting apart
 // (见 docs/design/frontend-design-language.md).
 import type { ReactNode } from 'react';
-import { AlertTriangle, Inbox, SearchX, ShieldAlert } from 'lucide-react';
+import {
+  AlertTriangle, Archive, CircleAlert, CircleCheck, CircleHelp, CircleX, Inbox, Info, OctagonAlert,
+  SearchX, ShieldAlert, TriangleAlert, Wrench,
+} from 'lucide-react';
 import { tr as translate, useI18n } from '@/i18n/locale';
 import type { IconType } from '@/lib/icon';
 import { cn } from '@/lib/cn';
@@ -14,17 +17,42 @@ const statusTone: Record<string, string> = {
   degraded: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
   offline: 'border-red-500/30 bg-red-500/10 text-red-300',
   unknown: 'border-zinc-600/50 bg-zinc-700/30 text-zinc-300',
-  maintenance: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
+  // 维护/检修用灰（说明书 §3.11 的五态色表）：蓝色会被读成"在线"，而检修是
+  // 「已知且不计入可用率」的第三态 —— 它既不是好也不是坏。
+  maintenance: 'border-zinc-600/50 bg-zinc-700/30 text-zinc-300',
   retired: 'border-zinc-700 bg-zinc-800/40 text-zinc-500',
+};
+
+/**
+ * statusIcon 是设备六态的第二重表达（颜色 + 图标 + 文字）。
+ *
+ * 设计语言要求语义不能只靠颜色传达（色弱 / 灰度截图 / 强光下的手机屏）。
+ * 图标 `aria-hidden`：可访问名仍然是文字，`getByText` / `toHaveTextContent`
+ * 一个字都不变。
+ */
+const statusIcon: Record<string, IconType> = {
+  online: CircleCheck,
+  degraded: TriangleAlert,
+  offline: CircleX,
+  maintenance: Wrench,
+  unknown: CircleHelp,
+  retired: Archive,
 };
 
 export function StatusChip({ status }: { status: string }) {
   const { tr } = useI18n();
   const pair = STATUS_LABELS[status] ?? ['未知', 'Unknown'];
+  const Icon = statusIcon[status] ?? CircleHelp;
+  // unknown 额外加虚线边框：它和 maintenance 都是灰，但 unknown 是"不知道
+  // （缺数据）"、maintenance 是"检修中（已知）"—— 两者必须可分。
+  const tone = statusTone[status] ?? statusTone.unknown;
+  const toneClass =
+    status === 'unknown' ? cn(tone, 'border-dashed') : tone;
   return (
     // whitespace-nowrap: a squeezed status column used to wrap 「维护中」 into
     // one glyph per line (30x46px), which reads as a broken cell.
-    <span className={cn('inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px]', statusTone[status] ?? statusTone.unknown)}>
+    <span className={cn('inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px]', toneClass)}>
+      <Icon size={12} aria-hidden="true" />
       {tr(pair[0], pair[1])}
     </span>
   );
@@ -32,9 +60,19 @@ export function StatusChip({ status }: { status: string }) {
 
 const levelTone: Record<string, string> = {
   P1: 'border-red-500/40 bg-red-500/10 text-red-300',
-  P2: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
-  P3: 'border-sky-500/40 bg-sky-500/10 text-sky-300',
-  P4: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
+  // P2 橙 / P3 黄 / P4 蓝：说明书 §3.11 的告警级别色表。之前是 amber/sky/emerald，
+  // 那套是从"绿=好"推出来的，而 P2 是「严重」不是「差不多好」。
+  P2: 'border-orange-500/40 bg-orange-500/10 text-orange-300',
+  P3: 'border-yellow-500/40 bg-yellow-500/10 text-yellow-300',
+  P4: 'border-sky-500/40 bg-sky-500/10 text-sky-300',
+};
+
+/** levelIcon 是告警级别的第二重表达（图标 + 颜色 + 文字）。 */
+const levelIcon: Record<string, IconType> = {
+  P1: OctagonAlert,
+  P2: TriangleAlert,
+  P3: CircleAlert,
+  P4: Info,
 };
 
 /**
@@ -46,16 +84,21 @@ const levelTone: Record<string, string> = {
  * whether the table fitted. The colour already encodes the level and the code
  * is the identifier, so slimming the chip costs no meaning — the word stays on
  * hover. The default (full label) is unchanged for every other mechops page.
+ *
+ * `compact` 也渲染图标（12px 比省下的字宽更小）：级别是"扫一列"的信息，图标
+ * 是灰度截图里唯一还剩下的语义。
  */
 export function LevelChip({ level, compact = false }: { level: string; compact?: boolean }) {
   const { tr } = useI18n();
   const pair = LEVEL_LABELS[level] ?? [level, level];
   const full = tr(pair[0], pair[1]);
+  const Icon = levelIcon[level] ?? Info;
   return (
     <span
-      className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[11px]', levelTone[level] ?? levelTone.P3)}
+      className={cn('inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px]', levelTone[level] ?? levelTone.P3)}
       title={compact ? full : undefined}
     >
+      <Icon size={12} aria-hidden="true" />
       {compact ? level : full}
     </span>
   );
@@ -270,12 +313,17 @@ const emptyReasonMeta: Record<EmptyReason, { icon: IconType; title: Pair; hint: 
   forbidden: {
     icon: ShieldAlert,
     title: ['无权查看', 'Access denied'],
-    // 与整页 403（PageGuard 的 PageForbidden）用同一套口径：**先说是权限问题、
-    // 不是没有数据**。区域级与整页级给出两种说法，会让"到底是没数据还是我没
-    // 权限"这个问题在同一个产品里有两个答案。
+    // 文案逐字对齐说明书 §3.11：「无权限访问该资源，请联系管理员；不暴露资源是否
+    // 存在」。**必须与整页 403（PageGuard 的 PageForbidden）逐字相同** —— 区域级
+    // 与整页级给出两种说法，会让"到底是没数据还是我没权限"这个问题在同一个产品
+    // 里有两个答案。
+    //
+    // 旧文案曾把「这是权限问题，不是没有数据」写成正文（意图是对的：先说是权限
+    // 问题）。正文回到说明书原文后，这套意图的落点是：区域级与整页级的句子一字
+    // 不差 + 403 的 body 统一 mechops.forbidden（后端不区分资源是否存在）。
     hint: [
-      '这是权限问题，不是没有数据：当前账号在该中心没有这项权限（403），换一个有权限的账号就能看到。请让管理员在「用户 × 中心」上给你授予对应角色。',
-      'This is a permission problem, not missing data: your account has no grant for this in that centre (403), so a permitted account would see it. Ask an administrator to grant you the matching role for that centre.',
+      '无权限访问该资源，请联系管理员',
+      'You have no permission to access this resource. Contact an administrator.',
     ],
   },
   error: {

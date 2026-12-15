@@ -495,22 +495,11 @@ export const importResources = (rows: Partial<MeResource>[]) =>
     'POST', `${base}/resources/import`, { rows });
 export const resourcesExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/resources/export${qs(p)}`;
-// DiscoveryCandidate is one row of network_discovery_candidates (FR-104). The
-// manager only reads it here; promotion creates a ledger row and marks the
-// candidate promoted in one call.
-export type DiscoveryCandidate = {
-  id: number;
-  ip_address: string;
-  mac: string;
-  status: string;
-  confidence: number;
-  last_seen_at: string;
-};
-
-export const listCandidates = (p: Record<string, string | number | undefined> = {}) =>
-  request<Page<DiscoveryCandidate>>('GET', `${base}/discovery/candidates${qs(p)}`);
-export const promoteCandidate = (id: number, body: Partial<MeResource>) =>
-  request<MeResource>('POST', `${base}/discovery/candidates/${id}/promote`, body);
+// 「发现候选转台账」（扫描候选清单 + 提升为资产）已随 PRD-001 代码对齐整条下线：
+// 说明书全文没有 discovery 概念，FR-102 只写"变更后自动验证可达性/点表 diff/冒烟"。
+// 平台域的设备发现候选仍在 web/src/api/devices.ts 里，那是设备域的能力，与本页无关。
+// （注释刻意不写端点字面量：验收那几条 grep 必须为 0，留一条路径在注释里会把
+//  门禁读成"没删干净"。）
 
 // --- collection ---
 export const listProfiles = (p: Record<string, string | number | undefined> = {}) =>
@@ -561,6 +550,13 @@ export type AvailabilityPoint = {
   bucket?: string;
   key: string;
   availability_pct: number;
+  /**
+   * data_trust_pct 是同一桶内「已知状态时长 ÷ 应知时长 × 100」（2 位小数）。
+   *
+   * 与本响应既有的 availability_pct 同约定：分母为 0 → 0（不是 null）。它回答的是
+   * "这个可用率算得有多实"—— unknown 只进分母，所以缺数据必然拉低可信度。
+   */
+  data_trust_pct: number;
   mtbf_hours: number;
   mttr_minutes: number;
   ack_p95_seconds: number;
@@ -616,6 +612,98 @@ export const diagnosisImpact = (p: { section_code?: string; stake_number?: strin
 export const investigation = (incidentId: number) =>
   request<{ code_findings: Record<string, unknown>[]; root_cause_hypothesis: string; field_evidence: string[]; status: string }>(
     'GET', `${base}/diagnosis/investigation/${incidentId}`);
+
+// --- FR-402 / FR-604 根因 Top-N（GET /diagnosis/root-causes） ---
+
+/**
+ * RootCauseCandidate is one row of the ranked list (biz/mechops.RootCauseCandidate).
+ *
+ * 两套刻度不可混用：`raw_score` 是原始因子分（可 > 100），`contribution` 是在
+ * `score` 里占的份数（Σ contribution == score）。`distance` 为 -1 表示该设备不在
+ * 本次拓扑集合里（知识候选指向的域外设备），0 表示"就是锚点自己"。
+ */
+export type RootCauseCandidate = {
+  rank: number;
+  resource_id: number;
+  resource_code: string;
+  resource_name: string;
+  resource_type: string;
+  distance: number;
+  axis: string;
+  fault_code: string;
+  fault_family: string;
+  title: string;
+  /** 出处等级（闭集：knowledge / active_incident / fault_history /
+   *  topology_neighbour / template / family / incident_only）。 */
+  basis: string;
+  factors: { id: string; value: number }[];
+  evidence: Record<string, unknown>[];
+  raw_score: number;
+  contribution: number;
+};
+
+/**
+ * RootCauseView is the body of GET /diagnosis/root-causes.
+ *
+ * `max_score` 是刻度上限（后端预算表按 retrieval_mode 给分），**不许写死 100** ——
+ * 候选条必须拿它做分母，否则低档位的诊断会被画成满格。
+ */
+export type RootCauseView = {
+  incident_id: number;
+  anchor_resource_id: number;
+  /** 匹配轴（闭集）：fault_code（设备告警锚点）/ fault_family（症状锚点）。 */
+  axis: string;
+  fault_code: string;
+  fault_family: string;
+  /** 检索模式（闭集，见 ROOT_CAUSE_MODES）：knowledge / matched_topology /
+   *  matched_local / topology_only / template_only / family_only / unclassified。 */
+  retrieval_mode: string;
+  score: number;
+  max_score: number;
+  candidates_total: number;
+  scoring_version: string;
+  generated_at: string;
+  /** 这条诊断为什么弱（闭集，见 ROOT_CAUSE_DEGRADED_*）。score < max_score 时必非空。 */
+  degraded: string[];
+  candidates: RootCauseCandidate[];
+};
+
+/**
+ * ROOT_CAUSE_MODES 是 retrieval_mode 的 7 值闭集，与 biz/mechops/root_cause.go 的
+ * ModeXxx 一一对应（后端一旦新增取值，这里要同步）。
+ *
+ * 只有 `knowledge` 是语义检索（知识库命中）；其余 6 个都是"证据强度递减"的回退档，
+ * 界面必须标注，否则运维会把"只有模板兜底"读成"知识库给出的根因"。
+ */
+export const ROOT_CAUSE_MODES = [
+  'knowledge',
+  'matched_topology',
+  'matched_local',
+  'topology_only',
+  'template_only',
+  'family_only',
+  'unclassified',
+] as const;
+
+/** ROOT_CAUSE_SEMANTIC_MODES 是"不算回退"的检索模式。 */
+export const ROOT_CAUSE_SEMANTIC_MODES: readonly string[] = ['knowledge'];
+
+/** ROOT_CAUSE_AXIS_FAULT_CODE 是匹配轴 `fault_code`（root_cause.go AxisFaultCode）。 */
+export const ROOT_CAUSE_AXIS_FAULT_CODE = 'fault_code';
+
+/**
+ * ROOT_CAUSE_DEGRADED_TOPOLOGY 是"拓扑不可用"的 degraded 标记
+ * （root_cause.go DegradedTopology = "topology_unavailable"）。
+ * 前端按常量值匹配，不硬编码新串 —— 名字进响应体就是契约。
+ */
+export const ROOT_CAUSE_DEGRADED_TOPOLOGY = 'topology_unavailable';
+
+/**
+ * rootCauses 取一条告警的根因 Top-N（默认 5）。权限键 mechops:diagnosis:list，
+ * 五角色全持 —— V 也能看根因。
+ */
+export const rootCauses = (incidentId: number, limit = 5) =>
+  request<RootCauseView>('GET', `${base}/diagnosis/root-causes?incident_id=${incidentId}&limit=${limit}`);
 
 // --- T-30 成本与 SLA（工单详情的 cost / sla / review 三段） ---
 
@@ -713,8 +801,9 @@ export const transitionOrder = (id: number, to_status: string, note = '') =>
   request<{ order: WorkOrder; events: WorkOrderEvent[] }>('POST', `${base}/orders/${id}/events`, { to_status, note });
 export const reviewOrder = (id: number, body: Record<string, unknown>) =>
   request<{ ok: boolean; review_json: string }>('POST', `${base}/orders/${id}/review`, body);
-export const orderAction = (id: number, skill_key: string, params: Record<string, unknown> = {}) =>
-  request<{ result: Record<string, unknown> }>('POST', `${base}/orders/${id}/actions`, { skill_key, params });
+// 工单「处置动作」端点是 FR-404 的二期能力，已随 PRD-001 代码对齐下线（键
+// mechops:orders:action 保留在 45 键闭集内，记账为欠账）。注释不写端点字面量，
+// 免得验收那几条 grep 把它算成没删干净。
 
 /**
  * updateOrderCost PATCHes the three input columns. **Missing keys are left
@@ -910,9 +999,9 @@ export const listPanels = (scope?: string) =>
   request<Page<Record<string, unknown>>>('GET', `${base}/views/panels${qs({ scope })}`);
 export const extensionPoints = () =>
   request<Page<{ key: string; name: string; description: string }>>('GET', `${base}/extension-points`);
-export const extensionSkills = () =>
-  request<Page<{ key: string; title: string; danger_level: string; description: string }>>(
-    'GET', `${base}/extension-points/skills`);
+// 扩展点的「可用技能清单」已随 FR-606 二期对外入口下线一并删除（PRD-001 代码对齐
+// §2.3.3）。extensionPoints 本身仍在（FR-906 的扩展点注册表是活的），所以只有这一
+// 支被删 —— 不要把两件事一起删掉。注释同样不写端点字面量（验收 grep 要为 0）。
 
 export const STATUS_LABELS: Record<string, [string, string]> = {
   online: ['在线', 'Online'],
@@ -1539,6 +1628,75 @@ export const addFAMember = (id: number, body: Partial<FaMember>) =>
 export const removeFAMember = (id: number, resourceId: number) =>
   request<{ ok: boolean }>('DELETE', `${base}/fa/${id}/members/${resourceId}`);
 export const confirmFA = (id: number) => request<FunctionalAsset>('POST', `${base}/fa/${id}/confirm`);
+
+// --- FR-105 / §5.4 功能体加权可用率（GET /fa/availability） ---
+
+/**
+ * FAAvailability is one functional asset's weighted availability over a window
+ * (biz/mechops.FAAvailability, 时间轴重放算出，不是当前状态快照)。
+ *
+ * 三个数字必须一起看，缺一个就会被读成假精确：
+ *   availability_pct  可用率（maintenance / retired **分母分子都不进**）
+ *   data_trust_pct    数据可信度 = 已知 ÷ 应知（unknown 只进分母）—— "算法只算清
+ *                     了六成时间"这件事在可用率上看不出来
+ *   impact_minutes    等效不可用分钟 = down 秒 + degraded 秒 × 0.5
+ * `availability_pct` / `data_trust_pct` 在「没有可算的时间」时是 **null** 而不是 0：
+ * 没时间可算与可信度 0% 是两件事。
+ */
+export type FAAvailability = {
+  fa_id: number;
+  fa_code: string;
+  fa_type: string;
+  site_code: string;
+  section_code: string;
+  window_from: string;
+  window_to: string;
+  /** 分母（应知秒）= 已知 + unknown；maintenance 与 retired 不进。 */
+  counted_seconds: number;
+  available_seconds: number;
+  availability_pct: number | null;
+  state_seconds: Record<string, number>;
+  /** 0~100，2 位小数；counted_seconds == 0 → null。 */
+  data_trust_pct: number | null;
+  /** 等效不可用分钟（FR-406 的"停机损失"直接取它）。 */
+  impact_minutes: number;
+  down_minutes: number;
+  degraded_minutes: number;
+  /** should_know_seconds 是 data_trust_pct 的分母，供手工复算。 */
+  should_know_seconds: number;
+};
+
+/**
+ * FaSaReport is the batch result of GET /fa/availability. 顶层的可信度与影响分钟
+ * 是**按时长加权**汇总（不是各条 pct 的算术平均），与单条口径同源。
+ */
+export type FaSaReport = {
+  window_from: string;
+  window_to: string;
+  items: FAAvailability[];
+  data_trust_pct: number | null;
+  should_know_seconds: number;
+  impact_minutes: number;
+  total: number;
+  /** truncated: 超过 limit 还有 FA 没算进来（不静默截断）。 */
+  truncated: boolean;
+};
+
+/**
+ * faAvailability reads the weighted availability of one FA (fa_id) or of every FA
+ * in a section/site (batch).
+ *
+ * `from` / `to` 必填（RFC3339 或 unix 秒，窗口上限 366 天）：一个"默认本月"的
+ * SA 接口会在跨月那天被误读成上个月的报表。
+ */
+export const faAvailability = (p: {
+  fa_id?: number;
+  from: string;
+  to: string;
+  section_code?: string;
+  site_code?: string;
+  limit?: number;
+}) => request<FaSaReport>('GET', `${base}/fa/availability${qs(p)}`);
 
 export const listFaTemplates = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<FaTemplateView>>('GET', `${base}/fa/templates${qs(p)}`);

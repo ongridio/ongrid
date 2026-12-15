@@ -40,7 +40,9 @@ func (s *Service) ListStatusCurrent(ctx context.Context, sc Scope, p Page, statu
 		return nil, 0, invalid("invalid status")
 	}
 	domains, _ := domFilter(sc)
-	return s.dep.Status.ListCurrent(ctx, p, domains, status, sectionCode, resourceType, subtype)
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）：F 拿到 status:list 之后，快照列表
+	// 必须与设备列表同一可见集。非 F 恒为 ""，SQL 一个字不变。
+	return s.dep.Status.ListCurrent(ctx, p, domains, status, sectionCode, resourceType, subtype, fieldUserIDForRows(sc))
 }
 
 // GetStatusCurrent loads one snapshot with a resource domain check and (T51-10)
@@ -76,7 +78,7 @@ func (s *Service) ListStatusHistory(ctx context.Context, sc Scope, p Page, resou
 			return nil, 0, err
 		}
 	}
-	return s.dep.Status.ListHistory(ctx, p, resourceID, from, to)
+	return s.dep.Status.ListHistory(ctx, p, resourceID, from, to, fieldUserIDForRows(sc))
 }
 
 // MetricQueryResult is the PromQL proxy payload of GET /status/metrics.
@@ -118,7 +120,7 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 	out := &StatusOverview{KPI: map[string]float64{}, ByType: []TypeCount{}, ByStatus: []StatusCount{}, ComputedAt: computedAt}
 	byType := map[string]*TypeCount{}
 	byStatus := map[string]int{}
-	total, online, degraded, offline := 0, 0, 0, 0
+	total, online, degraded, offline, unknown := 0, 0, 0, 0, 0
 	for _, r := range rows {
 		total += r.ResourceCount
 		byStatus[r.Status] += r.ResourceCount
@@ -140,6 +142,9 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 			offline += r.ResourceCount
 		case mechops.StatusUnknown:
 			tc.Unknown += r.ResourceCount
+			// PRD-001 §2.6.3：unknown 原来只进 by_type / by_status，KPI 里没有它的
+			// 位置 —— 于是前端要回答"这个可用率有多可信"只能自己反推三个桶。
+			unknown += r.ResourceCount
 		}
 	}
 	out.KPI["total"] = float64(total)
@@ -147,6 +152,15 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 	out.KPI["degraded"] = float64(degraded)
 	out.KPI["offline"] = float64(offline)
 	out.KPI["availability_pct"] = AvailabilityRate(online, degraded, offline)
+	// PRD-001 §2.6.3 / FR-105 的两个新 KPI 键（`KPI` 是 map[string]float64，
+	// 天然可扩，不改既有键的语义）。
+	//
+	// ⚠️ `availability_pct` **不改**（§2.6.4 的裁决）：它用 AvailabilityRate，
+	// unknown 不进分母；而 data_trust_pct 把 unknown 放进分母。
+	// 两个数一起看就是"可用率 99%，但只算了 60% 的设备"—— 改前者会整体下调
+	// 已进验收留痕的 KPI，属改语义而不是补字段。
+	out.KPI["unknown"] = float64(unknown)
+	out.KPI["data_trust_pct"] = dataTrustKPI(online, degraded, offline, unknown)
 	for _, tc := range byType {
 		out.ByType = append(out.ByType, *tc)
 	}
@@ -154,6 +168,22 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 		out.ByStatus = append(out.ByStatus, StatusCount{Status: st, Count: c})
 	}
 	return out, nil
+}
+
+// dataTrustKPI 是 /views/screen 与 /status/overview 的 KPI「数据可信度」：
+// known / (known + unknown) × 100，其中 known = online + degraded + offline。
+//
+// denom == 0 → 0：KPI 是 map[string]float64，表达不了 null；而"没有设备"时给 0
+// 与同响应里 availability_pct 的 0 同约定（AvailabilityRate 在分母为 0 时也是 0）。
+// 设备层的可信度用的是**同一段 SQL 的三个计数**（store/status.go 的
+// AvailabilityPoint.DataTrustPct），两处的公式必须逐字相同 —— 否则大屏的
+// KPI 与 /availability 曲线会给出两个可信度。
+func dataTrustKPI(online, degraded, offline, unknown int) float64 {
+	denom := online + degraded + offline + unknown
+	if denom <= 0 {
+		return 0
+	}
+	return roundSa(float64(online+degraded+offline) / float64(denom) * 100)
 }
 
 // Availability returns the SLA statistics for the requested window.

@@ -69,7 +69,7 @@ func (s *Service) ScanCollectOverruns(ctx context.Context) error {
 	if s.dep.MetricWriter == nil || s.dep.Collect == nil {
 		return nil
 	}
-	targets, _, err := s.dep.Collect.ListTargets(ctx, Page{Page: 1, PageSize: collectOverrunTargetPage}, nil, "", nil)
+	targets, _, err := s.dep.Collect.ListTargets(ctx, Page{Page: 1, PageSize: collectOverrunTargetPage}, nil, "", nil, "")
 	if err != nil {
 		return err
 	}

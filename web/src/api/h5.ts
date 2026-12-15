@@ -85,6 +85,135 @@ export function exchangeH5Session(code: string): Promise<H5Session> {
   return h5Fetch<H5Session>('POST', '/mechops/h5/session', { code: code.trim() });
 }
 
+/**
+ * H5MeTodos 是"我有几件事要办"（§2.4.2）。
+ *
+ * ⚠️ 三个字段都可能是 **null**（服务端给 `*int`）：`null` 是"不知道"（那个数据源
+ * 没装配或查询失败），`0` 是"没有"。前端只能把 null 当"这一项不参与合计"，
+ * 把它当 0 或者当"出错"都是错的 —— `/h5/me` 是 H5 的第一跳，它挂了整端都打不开，
+ * 所以服务端宁可给 null 也不让响应 501。
+ */
+export type H5MeTodos = {
+  open_orders: number | null;
+  runnable_plans: number | null;
+  running_runs: number | null;
+};
+
+/**
+ * H5Me is the body of GET /h5/me（身份 + 能力 + 待办）。
+ *
+ * 为什么 H5 要自带一份 permissions：PC 的 `/permissions/me` 只认 Authorization
+ * header，而 H5 的凭据是 HttpOnly cookie —— 现场端没有第二份来源来回答"这个按钮
+ * 该不该出现"。`can` 只是 permissions 的便利视图，判据永远是服务端的 403。
+ */
+export type H5Me = {
+  user_id: number;
+  user_name: string;
+  worker_no: string;
+  role: string;
+  roles: Record<string, string>;
+  /** 现场身份（F）。不是权限判据，只是"写按钮会不会出现"的降级提示。 */
+  field_scope: boolean;
+  permissions: string[];
+  can: { report: boolean; fill_result: boolean; inspect: boolean; issue_parts: boolean };
+  todos: H5MeTodos;
+};
+
+/** GET /h5/me —— 身份端点（空键，与 POST /h5/session 同形）。 */
+export function fetchH5Me(): Promise<H5Me> {
+  return h5Fetch<H5Me>('GET', '/mechops/h5/me');
+}
+
+/**
+ * H5OrderResultInput 是 POST /h5/orders/{id}/result 的请求体（§2.4.3）。
+ *
+ * `to_status` 白名单**只有** `processing` 与 `resolved`（缺省 resolved）：H5 不是
+ * 通用流转入口，关单门禁与取消是 PC 的责任面。`resolution` 在 resolved 时必填 ——
+ * 它同时就是关单第一道门禁的"处置措施"。
+ *
+ * ⚠️ `assigned → resolved` 在既有合法边表（orderTransitions）里没有这条边，会拿到
+ * 409 mechops.conflict。前端的契约是：先发 `to_status=processing`（接单），再发
+ * `resolved` —— 不要为此新增边。
+ */
+export type H5OrderResultInput = {
+  to_status?: 'processing' | 'resolved';
+  resolution?: string;
+  note?: string;
+  client_op_id?: string;
+};
+
+/** 响应形状 = transitionOrder 的形状 + `replayed`（client_op_id 命中幂等锚）。 */
+export type H5OrderResultResponse = {
+  order: H5OrderRow & { level_code?: string; resolution?: string };
+  events: { id?: number; event_type?: string; note?: string }[];
+  replayed: boolean;
+};
+
+/** POST /h5/orders/{id}/result —— 现场填处置结果（不改状态机，复用既有合法边）。 */
+export function submitH5OrderResult(
+  orderId: number,
+  body: H5OrderResultInput,
+): Promise<H5OrderResultResponse> {
+  return h5Fetch<H5OrderResultResponse>('POST', `/mechops/h5/orders/${orderId}/result`, body);
+}
+
+/**
+ * H5SyncState 是逐条回执的状态闭集（§2.4.5）。它是**响应字段**，不是 HTTP 码：
+ * 整批恒 200，单条失败绝不让整批失败。
+ */
+export const H5_SYNC_STATES = [
+  'created', 'replayed', 'merged', 'skipped', 'conflict', 'forbidden', 'unsupported', 'failed',
+] as const;
+export type H5SyncState = (typeof H5_SYNC_STATES)[number];
+
+/** 一条离线补传项（report / inspection_run / order_result）。 */
+export type H5SyncItem = {
+  /** report | inspection_run | order_result | 其它（逐条回执 unsupported） */
+  kind: string;
+  client_op_id: string;
+  queued_at?: string;
+  resource_code?: string;
+  fault_type?: string;
+  description?: string;
+  plan_id?: number;
+  run_id?: number;
+  started_at?: string;
+  results?: H5CheckResult[];
+};
+
+/** 一条逐条回执。`state` 决定这次补传的结果，`code`/`reason` 只在失败时有意义。 */
+export type H5SyncReceipt = {
+  client_op_id: string;
+  kind: string;
+  state: H5SyncState | string;
+  order_id?: number;
+  order_no?: string;
+  run_id?: number;
+  applied?: string[];
+  skipped?: string[];
+  code?: string;
+  reason?: string;
+};
+
+export type H5SyncResponse = {
+  results: H5SyncReceipt[];
+  synced: number;
+  duplicated: number;
+  failed: number;
+};
+
+/**
+ * POST /h5/sync —— 离线批量补传（§2.4.5）。
+ *
+ * 硬约束：一次最多 200 条（超过 → 400，分片由客户端做），空批量 → 400；
+ * 响应恒 200 + 逐条回执。**不支持领件**（扣减是库存变动，离线扣 = 本地扣）。
+ * 路由级挂 h5:use，逐条再按 kind 校验 orders:write / inspection:write ——
+ * 所以「整批 200 但每条 forbidden」是合法结果，不是错误。
+ */
+export function syncH5Queue(items: H5SyncItem[]): Promise<H5SyncResponse> {
+  return h5Fetch<H5SyncResponse>('POST', '/mechops/h5/sync', { items });
+}
+
 /** 设备卡字段（后端返回 model/mechops.Resource 的 JSON 视图，这里只取 H5 要用的）。 */
 export type H5Device = {
   id: number;
@@ -158,6 +287,19 @@ export type H5ReportInput = {
    * 时用同一个键重放。后端按它去重，重放不会变成第二张单。
    */
   client_op_id?: string;
+  /**
+   * client_reported_at 是「现场什么时候发现这个故障」（FR-804「补传按原时间戳」）。
+   *
+   * 只用于**离线补传**：传队列里那一条的入队时间（RFC3339）。在线首提不传 ——
+   * 服务端此刻收到的就是现场此刻报的，多传一个客户端时钟只会引入时钟偏差风险。
+   *
+   * 后端三条边界（biz/mechops/report_uc.go 写死，别指望放宽）：
+   *   · 必须落在 [now-7d, now+60s]；越界或缺失 → 退回 now（与不传时同行为）；
+   *   · **不改 created_at**（它是审计与 24h 判重的时间锚）；
+   *   · 只有 `fault_started_at` 用它 —— 那是 MTTR / `downtime_minutes` 的分子起点。
+   *     所以「按原时间戳」的真正含义是：**补传不该把 MTTR 算成从联网那一刻起**。
+   */
+  client_reported_at?: string;
 };
 
 export type H5ReportResult = {

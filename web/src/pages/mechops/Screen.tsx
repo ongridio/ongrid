@@ -17,6 +17,13 @@ import { FaDetailPanel, ScreenFASection } from './ScreenSchematics';
 import { FaStateLegend } from '@/components/mechops/FaStateBadge';
 import { formatTime, errorText, isForbidden, isInvalidArgument, relativeTime } from './_shared';
 
+/**
+ * DATA_TRUST_MIN 是"数据可信度"的可参考下限（FR-703 的口径：可信度 <95% 的
+ * 可用率不能当排名/考核依据）。低于它时大屏出一条黄条 —— 一个 99% 的可用率
+ * 配上 60% 的可信度，真实含义是「只算清了六成时间」，不标注就是假精确。
+ */
+const DATA_TRUST_MIN = 95;
+
 // Screen — 全屏监控大屏（/mechops/screen，脱离 Layout）。
 // 底图优先内网合规 GIS（Q-1/Q-14），不可达时回退自绘 SVG 线路示意并标注降级态。
 // 本项目不内嵌地图引擎：无底图配置时直接渲染 SVG 降级视图。
@@ -57,6 +64,12 @@ export default function MeChopsScreen() {
 
   const blocked = Boolean(error) && data === null;
   const kpi = data?.kpi ?? {};
+  // 数据可信度（FR-105 / §5.4）：后端在 /views/screen 的 kpi 里给 data_trust_pct。
+  // 缺键 ≠ 0：undefined 时卡片显示「—」且不弹黄条（旧 payload 不该让大屏谎报低可信）。
+  const trust = kpi.data_trust_pct;
+  const trustKnown = typeof trust === 'number' && Number.isFinite(trust);
+  const trustPct = trustKnown ? trust : 0;
+  const trustLow = trustKnown && trustPct < DATA_TRUST_MIN;
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-200">
@@ -108,12 +121,35 @@ export default function MeChopsScreen() {
           <section className="lg:col-span-2 space-y-4">
             <div className="rounded-lg border border-zinc-800/60 bg-zinc-900/40 p-4">
               <h2 className="mb-2 text-sm text-zinc-400">{tr('路网态势', 'Network posture')}</h2>
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
                 <Kpi label={tr('纳管', 'Managed')} value={Math.round(kpi.total ?? 0)} />
                 <Kpi label={tr('在线', 'Online')} value={Math.round(kpi.online ?? 0)} tone="text-emerald-300" />
                 <Kpi label={tr('离线', 'Offline')} value={Math.round(kpi.offline ?? 0)} tone="text-red-300" />
                 <Kpi label={tr('可用率', 'Availability')} value={`${(kpi.availability_pct ?? 0).toFixed(1)}%`} />
+                {/* FR-105 / §5.4：数据可信度 = 状态已知时长 ÷ 应知时长（unknown 只进分母）。
+                    它与可用率是两个数：可用率 99% 但可信度 60% 意思是"算法只算清了
+                    六成时间"，只看可用率就会把它当成真实水位。
+                    后端没给这个键（旧 payload）时显示「—」，**不能**画成 0%——
+                    0% 是"完全没有可信数据"，缺字段是"不知道"，两件事。 */}
+                <Kpi
+                  label={tr('数据可信度', 'Data trust')}
+                  value={trustKnown ? `${trustPct.toFixed(2)}%` : '—'}
+                  tone={trustLow ? 'text-amber-300' : 'text-zinc-100'}
+                />
               </div>
+              {/* §3.10 P1：数据不可信 → 顶部黄条提示。用 role="status" 而不是
+                  alert：这是一条持续存在的状态说明，不是突发事件，读屏不该被打断。 */}
+              {trustLow ? (
+                <div
+                  role="status"
+                  className="mt-3 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                >
+                  {tr(
+                    `数据可信度 ${trustPct.toFixed(2)}% 低于 ${DATA_TRUST_MIN}%，可用率仅供参考`,
+                    `Data trust ${trustPct.toFixed(2)}% is below ${DATA_TRUST_MIN}% — treat the availability figure as indicative only`,
+                  )}
+                </div>
+              ) : null}
               {/* 路网态势：降级态线路示意。节点来自 /views/screen 的 topology，
                   后端已按 section + route_seq（NULL 最后）排序，前端只负责定位
                   与着色，不重新排序 —— 两端各排一次必然出现「同一路段两种画法」。
@@ -201,7 +237,10 @@ const SITE_FILL: Record<string, string> = {
   online: 'fill-emerald-400',
   degraded: 'fill-amber-400',
   offline: 'fill-red-400',
-  maintenance: 'fill-sky-400',
+  // §3.11 的五态色表：maintenance 灰（蓝色会被读成"在线"），unknown 灰。
+  // 示意图里的节点保持实心点（SVG 虚线圆点在小尺寸下读不出来），虚线只出现在
+  // 图例的样块上 —— 见下面的 legend。
+  maintenance: 'fill-zinc-400',
   unknown: 'fill-zinc-500',
 };
 
@@ -212,7 +251,7 @@ const SITE_DOT: Record<string, string> = {
   online: 'bg-emerald-400',
   degraded: 'bg-amber-400',
   offline: 'bg-red-400',
-  maintenance: 'bg-sky-400',
+  maintenance: 'bg-zinc-400',
   unknown: 'bg-zinc-500',
 };
 
@@ -294,7 +333,13 @@ function RouteSchematic({ nodes, total }: { nodes: ScreenSite[]; total: number }
       <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-zinc-600">
         {(['online', 'degraded', 'offline', 'maintenance', 'unknown'] as const).map((key) => (
           <span key={key} className="inline-flex items-center gap-1">
-            <span className={`inline-block h-2 w-2 rounded-full ${SITE_DOT[key]}`} />
+            {/* maintenance 与 unknown 都是灰点，图例里只靠颜色分不开：unknown 画
+                成虚线小方框（节点的 SVG 虚线圆点在小尺寸下读不出来）。 */}
+            {key === 'unknown' ? (
+              <span className="inline-block h-2.5 w-2.5 rounded-sm border border-dashed border-zinc-500" aria-hidden />
+            ) : (
+              <span className={`inline-block h-2 w-2 rounded-full ${SITE_DOT[key]}`} aria-hidden />
+            )}
             {tr(...SITE_LABEL[key])}
           </span>
         ))}

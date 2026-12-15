@@ -92,6 +92,10 @@ func DenyCodeOrFallback(code DenyCode) DenyCode {
 // 也可能是"看候选"。业务动作把这件事说清楚，且它只有这一份定义。
 const (
 	ActionOrderDetailRead        = "order.detail.read"
+	// ActionAlertRead 是"看一条告警的详情 / 事件链 / 投递记录"（PRD-001 §2.2.5）。
+	// F 在 T-51 拿到了 alerts:list，于是这三条读面也要过行级守卫 —— 拒绝时
+	// 审计要能看出拒的是哪一类读（与 order.detail.read 同粒度）。
+	ActionAlertRead              = "alert.detail.read"
 	ActionOrderCostRead          = "order.cost.read"
 	ActionOrderCostWrite         = "order.cost.write"
 	ActionOrderCandidatesRead    = "order.candidates.read"

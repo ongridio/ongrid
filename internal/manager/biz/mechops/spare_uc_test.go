@@ -487,110 +487,14 @@ func TestComputeMonthlyConsumptionDefaultsToPreviousUTCMonth(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 报表
+// 报表（PRD-001 §2.3.3：`Service.SpareConsumptionReport` 随 GET /spare-forecasts
+// 下线，三条报表用例（空表 accumulating / 12 个月 ready / 期间格式 400）随之删除）
+//
+// **累积链的用例一条都没删**：`ComputeMonthlyConsumption` 的月度聚合、
+// `RunSpareForecastLoop` 的 worker、以及"部分月份 → accumulating"的用例都在
+// 下面，它们才是"表在继续攒数据"的证据。二期把报表入口写回来时，这三条用例
+// 的断言可以直接复原（口径在 SpareConsumptionReport 的类型注释里）。
 // ---------------------------------------------------------------------------
-
-// TestSpareConsumptionReportOnEmptyTable 是验收 ⑥（也是 T-04 的验收 ①）：
-// 表空 → state=accumulating、months_accumulated=0、无错误、rows 是空数组。
-func TestSpareConsumptionReportOnEmptyTable(t *testing.T) {
-	h := newSpareHarness(t)
-	report, err := h.svc.SpareConsumptionReport(context.Background(), spareTestScope, SpareConsumptionQuery{})
-	if err != nil {
-		t.Fatalf("空表不该报错：%v", err)
-	}
-	if report.Rows == nil {
-		t.Fatal("rows 必须是空数组而不是 null（前端表格直接渲染它）")
-	}
-	if len(report.Rows) != 0 {
-		t.Fatalf("rows = %d, want 0", len(report.Rows))
-	}
-	if report.Accumulation.State != AccumulationStateAccumulating {
-		t.Fatalf("state = %q, want accumulating", report.Accumulation.State)
-	}
-	if report.Accumulation.MonthsAccumulated != 0 {
-		t.Fatalf("months_accumulated = %d, want 0", report.Accumulation.MonthsAccumulated)
-	}
-	if report.Accumulation.MonthsRequired != ForecastMonthWindow {
-		t.Fatalf("months_required = %d, want %d", report.Accumulation.MonthsRequired, ForecastMonthWindow)
-	}
-	if report.Accumulation.LatestPeriod != "" {
-		t.Fatalf("latest_period = %q, want 空串", report.Accumulation.LatestPeriod)
-	}
-	if report.Totals != (ConsumptionTotals{}) {
-		t.Fatalf("totals = %+v, want 全 0", report.Totals)
-	}
-	if report.Truncated {
-		t.Fatal("空表不该 truncated")
-	}
-	if len(report.Notes) == 0 {
-		t.Fatal("notes 必须声明口径（口径声明是验收的一部分）")
-	}
-}
-
-// TestSpareConsumptionReportTotalsAndReady：12 个月后 state=ready，
-// 全域合计 = 各事实行之和（表内没有派生全域行，所以不会重复计数）。
-func TestSpareConsumptionReportTotalsAndReady(t *testing.T) {
-	h := newSpareHarness(t)
-	h.addPart(7, "SP-0007", "摄像机电源", "个")
-	ctx := context.Background()
-	start := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
-	for i := 0; i < ForecastMonthWindow; i++ {
-		at := start.AddDate(0, i, 0)
-		month := at.Format("2006-01")
-		h.addEvent(uint64(200+i), "S01", `{"spare_part_id":7,"qty":2}`, at.Add(time.Hour))
-		h.addEvent(uint64(300+i), "S02", `{"spare_part_id":7,"qty":1}`, at.Add(2*time.Hour))
-		if _, err := h.svc.ComputeMonthlyConsumption(ctx, month); err != nil {
-			t.Fatalf("compute %s: %v", month, err)
-		}
-	}
-
-	report, err := h.svc.SpareConsumptionReport(ctx, spareTestScope, SpareConsumptionQuery{})
-	if err != nil {
-		t.Fatalf("report: %v", err)
-	}
-	if report.Accumulation.State != AccumulationStateReady {
-		t.Fatalf("state = %q, want ready", report.Accumulation.State)
-	}
-	if report.Accumulation.MonthsAccumulated != ForecastMonthWindow {
-		t.Fatalf("months_accumulated = %d, want %d", report.Accumulation.MonthsAccumulated, ForecastMonthWindow)
-	}
-	wantLatest := start.AddDate(0, ForecastMonthWindow-1, 0).Format("2006-01")
-	if report.Accumulation.LatestPeriod != wantLatest {
-		t.Fatalf("latest_period = %q, want %q", report.Accumulation.LatestPeriod, wantLatest)
-	}
-	if want := ForecastMonthWindow * 3; report.Totals.ActualQty != want {
-		t.Fatalf("totals.actual_qty = %d, want %d（2+1 每月 × 12）", report.Totals.ActualQty, want)
-	}
-	if report.Totals.Parts != 1 || report.Totals.Sections != 2 {
-		t.Fatalf("totals = %+v, want parts=1 sections=2", report.Totals)
-	}
-	if len(report.Rows) != ForecastMonthWindow*2 {
-		t.Fatalf("rows = %d, want %d", len(report.Rows), ForecastMonthWindow*2)
-	}
-
-	// 按中心过滤：只剩那个中心的行。
-	only, err := h.svc.SpareConsumptionReport(ctx, spareTestScope, SpareConsumptionQuery{SectionCode: "S02"})
-	if err != nil {
-		t.Fatalf("report S02: %v", err)
-	}
-	if only.Totals.Sections != 1 || only.Totals.ActualQty != ForecastMonthWindow {
-		t.Fatalf("S02 报表 = %+v, want sections=1 actual=%d", only.Totals, ForecastMonthWindow)
-	}
-}
-
-// TestSpareConsumptionReportRejectsBadPeriod：期间格式错误是 400 而不是空报表。
-func TestSpareConsumptionReportRejectsBadPeriod(t *testing.T) {
-	h := newSpareHarness(t)
-	for _, q := range []SpareConsumptionQuery{
-		{FromPeriod: "2026-13"},
-		{ToPeriod: "202611"},
-		{FromPeriod: "2026-12", ToPeriod: "2026-01"},
-	} {
-		if _, err := h.svc.SpareConsumptionReport(context.Background(), spareTestScope, q); !isErrInvalid(err) {
-			t.Fatalf("query %+v → %v, want ErrInvalid", q, err)
-		}
-	}
-}
 
 // ---------------------------------------------------------------------------
 // 登记领用
@@ -686,9 +590,8 @@ func TestRecordPartIssueValidation(t *testing.T) {
 func TestSpareUseCasesReportNotWiredWhenPortMissing(t *testing.T) {
 	svc := New(Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	ctx := context.Background()
-	if _, err := svc.SpareConsumptionReport(ctx, spareTestScope, SpareConsumptionQuery{}); !isNotWired(err) {
-		t.Fatalf("report → %v, want ErrNotWiredYet", err)
-	}
+	// 报表入口已随 GET /spare-forecasts 下线（PRD-001 §2.3.3），这里只剩累积链
+	// 与领用链的 not-wired 断言。
 	if _, err := svc.ComputeMonthlyConsumption(ctx, ""); !isNotWired(err) {
 		t.Fatalf("compute → %v, want ErrNotWiredYet", err)
 	}

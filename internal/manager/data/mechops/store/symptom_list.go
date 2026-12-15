@@ -106,6 +106,16 @@ func (r *Repo) ListSymptoms(ctx context.Context, q biz.SymptomQuery) ([]biz.Symp
 		if len(q.Domains) > 0 {
 			db = db.Where("sc.dom IN ?", q.Domains)
 		}
+		// T-51 F 读面行级隔离（PRD-001 §2.2.5）：F 拿到 alerts:list 之后症状列表
+		// 也要收窄。判据是 **FA 成员**：症状挂在功能体上，没有自己的 resource 列，
+		// "这条症状背后有没有一台我能看的设备"只能查 mechops_fa_members。
+		//
+		// ⚠️ 必须留在 filter() 里 —— COUNT 与分页 SELECT 共用同一份谓词（同 parent_id）。
+		// 空串不拼（非 F 的 SQL 逐字节不变）。
+		if q.FieldUserID != "" {
+			db = db.Where("i.fa_id IN (SELECT m.fa_id FROM mechops_fa_members m WHERE m.delete_marker = 0 AND m.resource_id IN "+
+				biz.FieldScopedResourceIDsSubquery+")", q.FieldUserID, q.FieldUserID)
+		}
 		return db
 	}
 

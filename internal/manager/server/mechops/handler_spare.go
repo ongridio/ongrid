@@ -3,15 +3,9 @@ package mechops
 // ---------------------------------------------------------------------------
 // T-55 备件消耗基线（FR-606 的数据侧）+ T-37 领用扣减（FR-504）
 //
-// 两个端点，一读一写：
+// 端点（PRD-001 §2.3.3 删掉了读的那半边，写的那半边保留）：
 //
-//	GET  /v1/mechops/spare-forecasts           消耗基线报表
 //	POST /v1/mechops/orders/{id}/part-issues   领用（多行 + 原子扣减）
-//
-// 读端点的响应**不是** {items,total} 而是报表结构（accumulation / rows /
-// totals / truncated / notes），与 GET /collect/quality 的 QualityReport 同形：
-// {items,total} 表达不了"数据积累中"这个状态，前端就只能靠 total==0 去猜，
-// 而 0 行的原因可能是"还没积累"也可能是"筛选没命中"。
 //
 // 写端点挂在工单下面（而不是 T-37 的 POST /spare-issues）：领用必须关联工单，
 // 路径本身就把这条约束说清楚了。**T-37 起它真的扣库存了**（一个事务里扣减 +
@@ -25,58 +19,18 @@ import (
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
 	auditmw "github.com/ongridio/ongrid/internal/manager/server/middleware"
-	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 )
 
-// spareForecasts  GET /v1/mechops/spare-forecasts?section_code=&part_id=&from_period=&to_period=
+// PRD-001 §2.3.3（裁决③）：`spareForecasts`（GET /spare-forecasts）已删除。
 //
-// 权限：mechops:resources:list（A/S/V/F 四角色都持有的台账读键）。
-// 备件消耗基线是台账物资数据的读延伸，现场技师（F）也该看得到自己领过的
-// 耗用曲线；引入 mechops:spare:list 会在 /permissions/me 里多出一个没有
-// 页面能加载的可见项，而 keys 的引入点属 T-36/T-37。
-//
-// 响应：报表结构（见 SpareConsumptionReport）。
-//
-//	accumulation.months_accumulated  已积累月份数（表里有的不重复月份数）
-//	accumulation.months_required     12
-//	accumulation.state               ready（>=12）| accumulating
-//	accumulation.latest_period       最新月份，表空时 ""
-//	rows / totals / truncated / notes
-//
-// 「第 N/12 月」的 N 由前端按 **N = min(months_accumulated + 1, 12)** 计算：
-// N 表示"正在积累第 N 个月"，表空时 months_accumulated=0 → 第 1/12 月。
-//
-// 表空时返回 **200** + state=accumulating + rows=[]：这是验收项
-// 「表空时显示数据积累中而不是报错」。
-func (h *Handler) spareForecasts(w http.ResponseWriter, r *http.Request) {
-	sc, err := h.svc.Scope(r.Context())
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	q := r.URL.Query()
-	partID, err := svc.UintPtr(q.Get("part_id"))
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	var pid uint64
-	if partID != nil {
-		pid = *partID
-	}
-	report, err := h.svc.Domain().SpareConsumptionReport(r.Context(), sc, biz.SpareConsumptionQuery{
-		SectionCode: q.Get("section_code"),
-		PartID:      pid,
-		FromPeriod:  q.Get("from_period"),
-		ToPeriod:    q.Get("to_period"),
-	})
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, report)
-}
+// 这是本轮**唯一一处"删端点留数据"**的裁决，三条理由写在这里：
+//  ① 表 `mechops_spare_forecasts` 在说明书 §5.1 的 40 张表内，属一期范围；
+//  ② 累积是时间函数：`months_required = 12` 只有"从今天开始逐月攒"才可能达标，
+//     删 worker 等于把 FR-606 的二期前置条件永久推后 12 个月；
+//  ③ 被删的是**对外查询入口**（FR-606 标 P2/二期），且前端零调用。
+// 响应曾经是报表结构（accumulation / rows / totals / truncated / notes）而不是
+// {items,total} —— 二期把它加回来时请照 `GET /collect/quality` 的形状，别套信封。
 
 // recordPartIssue  POST /v1/mechops/orders/{id}/part-issues
 //
@@ -127,9 +81,22 @@ func (h *Handler) recordPartIssueAt(w http.ResponseWriter, r *http.Request, chan
 		writeErr(w, r, err)
 		return
 	}
-	out, err := h.svc.Domain().IssueParts(r.Context(), sc, orderID, &in)
+	h.issuePartsAt(w, r, sc, channel, orderID, &in)
+}
+
+// issuePartsAt 是两条领件路由（`POST /orders/{id}/part-issues` 与
+// `POST /h5/spare/issue`）共用的"调用 + 审计"段。
+//
+// 抽出来的理由只有一条：审计形状必须**只有一份**。H5 那条路由把请求体整形成
+// `IssuePartsInput` 之后落到同一个用例，如果审计各写一份，"领件审计长什么样"
+// 就有两个答案，而事后复盘要按同一个字段集筛。
+func (h *Handler) issuePartsAt(
+	w http.ResponseWriter, r *http.Request, sc biz.Scope, channel string,
+	orderID uint64, in *biz.IssuePartsInput,
+) {
+	out, err := h.svc.Domain().IssueParts(r.Context(), sc, orderID, in)
 	if err != nil {
-		h.auditPartIssueFailure(r, orderID, &in, err)
+		h.auditPartIssueFailure(r, orderID, in, err)
 		writeErr(w, r, err)
 		return
 	}

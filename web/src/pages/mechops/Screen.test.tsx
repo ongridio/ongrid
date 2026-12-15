@@ -22,7 +22,8 @@ const emptyFaPayload = {
 const payload = {
   computed_at: '2026-12-06T10:00:00Z',
   degraded: false,
-  kpi: { total: 73, online: 70, offline: 3, availability_pct: 95.9 },
+  // data_trust_pct 是 FR-105 / §5.4 新增的 KPI 键（后端 map[string]float64 扩键）。
+  kpi: { total: 73, online: 70, offline: 3, availability_pct: 95.9, unknown: 4, data_trust_pct: 96.25 },
   segments: [{ resource_type: 'camera', total: 10, online: 9, degraded: 0, offline: 1 }],
   // 后端按 section + route_seq 排好序；前端只按这个顺序画，不重排。
   topology: [
@@ -159,5 +160,62 @@ describe('mechops screen error semantics', () => {
 
     expect(await screen.findByText(/暂无点位上图/)).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: '路网态势示意（降级态）' })).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// FR-105 / §5.4 / §3.10 P1：数据可信度
+//
+// 「可用率 99% 但可信度 60%」意思是「算法只算清了六成时间」。两个数必须同屏，
+// 而且低于 95% 时要有一条黄条把那句话说出来 —— 否则那个 99% 会被当成真实水位。
+// 缺键（旧 payload）显示「—」且不弹黄条：0% 是"完全没有可信数据"，缺字段是
+// "不知道"，把后者画成前者就是谎报。
+// ---------------------------------------------------------------------------
+
+describe('mechops screen data trust KPI', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    server.use(http.get(SCREEN_FA_URL, () => HttpResponse.json(emptyFaPayload)));
+  });
+
+  it('shows 数据可信度 with two decimals and no banner when it is at or above 95', async () => {
+    server.use(http.get(SCREEN_URL, () => HttpResponse.json(payload)));
+
+    renderScreen();
+
+    expect(await screen.findByText('数据可信度')).toBeInTheDocument();
+    // 2 位小数：96.25 而不是 96.3，也不是 96%。
+    expect(screen.getByText('96.25%')).toBeInTheDocument();
+    expect(screen.queryByText(/低于 95%/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/可用率仅供参考/)).not.toBeInTheDocument();
+  });
+
+  it('warns with a status banner when the data trust is below 95', async () => {
+    server.use(http.get(SCREEN_URL, () => HttpResponse.json({
+      ...payload,
+      kpi: { ...payload.kpi, data_trust_pct: 82.31 },
+    })));
+
+    renderScreen();
+
+    expect(await screen.findByText('数据可信度')).toBeInTheDocument();
+    expect(screen.getByText('82.31%')).toBeInTheDocument();
+    // role="status"：这是持续存在的状态说明，不是突发事件，读屏不该被 alert 打断。
+    const banner = screen.getByRole('status');
+    expect(banner).toHaveTextContent('数据可信度 82.31% 低于 95%，可用率仅供参考');
+  });
+
+  it('renders a dash instead of 0% when the backend does not report data trust', async () => {
+    const { data_trust_pct: _dropped, ...kpiWithoutTrust } = payload.kpi as Record<string, number>;
+    server.use(http.get(SCREEN_URL, () => HttpResponse.json({ ...payload, kpi: kpiWithoutTrust })));
+
+    renderScreen();
+
+    expect(await screen.findByText('数据可信度')).toBeInTheDocument();
+    // 「—」不是 0%：缺字段是"不知道"，0% 是"完全没有可信数据"。
+    expect(screen.queryByText('0.00%')).not.toBeInTheDocument();
+    expect(screen.getByText('—')).toBeInTheDocument();
+    expect(screen.queryByText(/低于 95%/)).not.toBeInTheDocument();
   });
 });

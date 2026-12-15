@@ -1,7 +1,7 @@
 import { AgentSidePanel } from '@/components/AgentSidePanel';
 import { AssistantRoute } from '@/lib/assistantPage';
 import { lazy, type ReactNode } from 'react';
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import { safeLoginReturn } from '@/lib/loginReturn';
 import { Layout } from '@/components/Layout';
 import { ChatLayout } from '@/components/ChatLayout';
@@ -129,6 +129,33 @@ function PublicOnly({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+/**
+ * FaRedirectWithId 把 /mechops/fa/:id 转到 /mechops/functional-assets/:id。
+ *
+ * 为什么需要一个小软组件：`<Navigate to=".../:id">` **不会插值**，字面量的
+ * `:id` 会被当成路径段发出去（页面就 404 到列表了）。只有 useParams 才知道
+ * 真正的 id。
+ */
+export function FaRedirectWithId() {
+  const { id } = useParams<{ id: string }>();
+  return <Navigate to={`/mechops/functional-assets/${encodeURIComponent(id ?? '')}`} replace />;
+}
+
+/**
+ * MECHOPS_FA_REDIRECTS 是附录 C #4 的两条旧路径重定向（`/mechops/fa` 是功能体
+ * 建模上线前的写法，旧书签与旧文档里还有）。
+ *
+ * 导出成数据而不是把两条 `<Route>` 内联进 JSX：FaRedirect.test.tsx 用**同一份
+ * 定义**复刻路由，改错目标地址测试立刻红 —— 测试里再手抄一遍路径就测不出来了。
+ *
+ * 两条都放在 MechopsPageGuard 组内：守卫按精确路径匹配 menu[]，重定向路由不在
+ * menu 里 → fail-open 放行，跳过去后由目标路由自己再判一次（PageGuard 口径 ②）。
+ */
+export const MECHOPS_FA_REDIRECTS: { path: string; element: ReactNode }[] = [
+  { path: '/mechops/fa', element: <Navigate to="/mechops/functional-assets" replace /> },
+  { path: '/mechops/fa/:id', element: <FaRedirectWithId /> },
+];
+
 export default function App() {
   const location = useLocation();
   return (
@@ -248,6 +275,11 @@ export default function App() {
               已经判过一次（见 PageGuard 的口径 ②）。 */}
           <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
           <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
+          {/* 附录 C #4：`/mechops/fa` 与 `/mechops/fa/:id` 是旧路径，重定向到
+              功能体建模。定义在 MECHOPS_FA_REDIRECTS 里（测试共用同一份）。 */}
+          {MECHOPS_FA_REDIRECTS.map((r) => (
+            <Route key={r.path} path={r.path} element={r.element} />
+          ))}
           {/* T-52：系统设置。它**在** menu[] 里（key=settings），所以整页守卫对
               非 admin 会画 403 空态，而不是"页面正常 + 一堆红报错"。 */}
           <Route path="/mechops/settings" element={<MeChOpsSettingsPage />} />

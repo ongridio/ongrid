@@ -286,12 +286,20 @@ func TestQAT48ReadSurfaceMatrix(t *testing.T) {
 			}
 		}
 	}
+	// F 的两条 keys 在本轮变了（PRD-001 §2.4）：F 拿到 alerts:list（M3 读），
+	// 所以 golden-cases / models 两个**聚合读面**变成 200（同 §2.2.5
+	// 登记的中心粒度报表族）；evidence-cards 挂 diagnosis:list，F 仍无该键 → 403。
+	wantField := map[string]int{
+		"/v1/mechops/ai-eval/golden-cases":                                        http.StatusOK,
+		"/v1/mechops/ai-eval/models":                                              http.StatusOK,
+		"/v1/mechops/ai-eval/models/rootcause.quality.v1/evidence-cards":           http.StatusForbidden,
+	}
 	field := qaT48HTTPRouter(t, biz.RoleField, newQAT48HTTPRepo(now))
 	for _, path := range qaT48Reads {
 		rec := httptest.NewRecorder()
 		field.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("F GET %s = %d，want 403", path, rec.Code)
+		if want := wantField[path]; rec.Code != want {
+			t.Errorf("F GET %s = %d，want %d", path, rec.Code, want)
 		}
 	}
 }

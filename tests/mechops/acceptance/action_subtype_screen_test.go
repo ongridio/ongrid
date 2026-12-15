@@ -2,7 +2,6 @@ package acceptance
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -19,102 +18,16 @@ import (
 var processStartedAt = time.Now()
 
 // ---------------------------------------------------------------------------
-// SRS 8.1 #59 — order action: expectation / result / rollback, no retry chain
-// ---------------------------------------------------------------------------
-
-// TestSRS81_59_OrderActionRecordsAndDoesNotRetry is SRS 8.1 #59 (FR-503, v0.9).
+// SRS 8.1 #59 — **验收对象已下线**（PRD-001 §2.3.2 / 裁决③）
 //
-// ① POST /orders/{id}/actions（skill 固定返回成功）→ action 事件的
-// payload_json 含**预期、结果、回滚方式**三键且均非空；
-// ② 换 skill 固定返回失败 → skill 调用次数 =1（不自动连环重试）、事件记录
-// result=failed 且含回滚方式、工单 status 不变（现场保留）。
-func TestSRS81_59_OrderActionRecordsAndDoesNotRetry(t *testing.T) {
-	h := newHarnessWith(t, fixtures.SectionABOptions())
-	inc := h.DS.IncidentsIn(fixtures.DomA)[0]
-
-	created := h.do(http.MethodPost, "/v1/mechops/orders", map[string]any{
-		"incident_id": inc.ID, "level_code": "P3", "title": "动作夹具工单",
-	}, super)
-	if created.Status != http.StatusOK {
-		t.Fatalf("create order: status = %d (body %.300s)", created.Status, created.Body)
-	}
-	var order mechops.WorkOrder
-	created.JSON(t, &order)
-
-	params := map[string]any{
-		"expectation": "服务恢复到 online",
-		"rollback":    "回滚到上一版镜像",
-	}
-
-	// ① 成功路径
-	ok := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/actions", map[string]any{
-		"skill_key": "fx_restart", "params": params,
-	}, super)
-	if ok.Status != http.StatusOK {
-		t.Fatalf("action (success): status = %d (body %.300s)", ok.Status, ok.Body)
-	}
-	payload := h.lastActionPayload(t, order.ID)
-	for _, key := range []string{"expectation", "result", "rollback"} {
-		if payload[key] == nil || payload[key] == "" {
-			t.Errorf("① 成功路径的 action 事件缺 %q（payload=%v）", key, payload)
-		}
-	}
-
-	// ② 失败路径：skill 返回错误
-	h.Skills.SetErr(errors.New("skill exploded"))
-	callsBefore := h.Skills.Calls()
-	failed := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/actions", map[string]any{
-		"skill_key": "fx_restart", "params": params,
-	}, super)
-	if failed.Status == http.StatusOK {
-		t.Fatalf("action (failure): status = %d, want non-2xx", failed.Status)
-	}
-	if got := h.Skills.Calls() - callsBefore; got != 1 {
-		t.Fatalf("② skill 调用次数 = %d, want 1（不自动连环重试）", got)
-	}
-
-	payload = h.lastActionPayload(t, order.ID)
-	if payload["rollback"] == nil || payload["rollback"] == "" {
-		t.Errorf("② 失败事件缺回滚方式（payload=%v）", payload)
-	}
-	if payload["result"] != "failed" {
-		t.Errorf("② 失败事件的 result = %v, want \"failed\"（payload=%v；实现把错误放在 error 字段、result 留 null）",
-			payload["result"], payload)
-	}
-	if payload["error"] == nil || payload["error"] == "" {
-		t.Errorf("② 失败事件缺 error 描述（payload=%v）", payload)
-	}
-
-	// 工单状态不变（现场保留）
-	got := h.do(http.MethodGet, "/v1/mechops/orders/"+uitoa(order.ID), nil, super)
-	var detail struct {
-		Order struct {
-			Status string `json:"status"`
-		} `json:"order"`
-	}
-	got.JSON(t, &detail)
-	if detail.Order.Status != order.Status {
-		t.Fatalf("工单状态 %q → %q，失败动作必须保留现场", order.Status, detail.Order.Status)
-	}
-}
-
-// lastActionPayload returns the payload_json of the newest action event.
-func (h *harness) lastActionPayload(t *testing.T, orderID uint64) map[string]any {
-	t.Helper()
-	var rows []mechops.WorkOrderEvent
-	if err := h.DB.Where("order_id = ? AND event_type = ?", orderID, mechops.WOEventAction).
-		Order("id asc").Find(&rows).Error; err != nil {
-		t.Fatalf("load action events: %v", err)
-	}
-	if len(rows) == 0 {
-		t.Fatal("no action event recorded")
-	}
-	out := map[string]any{}
-	if err := json.Unmarshal([]byte(rows[len(rows)-1].PayloadJSON), &out); err != nil {
-		t.Fatalf("decode payload %q: %v", rows[len(rows)-1].PayloadJSON, err)
-	}
-	return out
-}
+// `POST /orders/{id}/actions` 属 FR-404（标 P2/二期），本轮删除；它的验收用例
+// （action 事件的 expectation / result / rollback 三键 + "不自动连环重试"）随之
+// 删除。保留的两处兼容物：
+//   · 审计常量 `mechops_order_action`（历史 audit_logs 行里有这个 action）；
+//   · 工单事件类型 `action` 与 `IsValidWOEventType` 里那一支
+//     （`mechops_work_order_events` 是 append-only 事实日志，历史行必须仍合法）。
+// 二期把端点写回来时，这条验收的断言可以直接复原（口径在 #59 原文里）。
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // SRS 8.1 #60 — new business_app SUBTYPE is configuration only

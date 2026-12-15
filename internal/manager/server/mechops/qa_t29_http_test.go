@@ -557,7 +557,8 @@ func TestQAHTTPSymptomOrderEndToEnd(t *testing.T) {
 	}
 }
 
-// TestQAHHTTPGateOrderOverHTTP 三种 blocker 的 HTTP 码：P1 单逐关推进。
+// TestQAHHTTPGateOrderOverHTTP 两种 blocker 的 HTTP 码：P1 单逐关推进，
+// 第三关（复盘）不存在 —— 两道补齐即 200（FR-405：复盘是关闭后 24h 内的事）。
 func TestQAHTTPGateOrderOverHTTP(t *testing.T) {
 	s := qaNewStack(t)
 	created := s.do(t, http.MethodPost, "/v1/mechops/orders", qaHTTPCreateBodyP1)
@@ -573,9 +574,9 @@ func TestQAHTTPGateOrderOverHTTP(t *testing.T) {
 		wantBlock []string
 	}{
 		{`{"to_status":"closed"}`, "mechops.resolution_required",
-			[]string{biz.CloseBlockerResolution, biz.CloseBlockerLabel, biz.CloseBlockerReview}},
+			[]string{biz.CloseBlockerResolution, biz.CloseBlockerLabel}},
 		{`{"to_status":"closed","resolution":"已处置"}`, "mechops.label_required",
-			[]string{biz.CloseBlockerLabel, biz.CloseBlockerReview}},
+			[]string{biz.CloseBlockerLabel}},
 	}
 	for i, step := range steps {
 		rec := s.closeOrder(t, id, step.body)
@@ -602,15 +603,17 @@ func TestQAHTTPGateOrderOverHTTP(t *testing.T) {
 		}
 	}
 
-	// 打三问后只剩复盘 → mechops.conflict。
+	// 打三问 → **200**：P1 未复盘可关单（复盘不再是第三道门禁）。
+	// 这条是正向用例：把 review_missing 加回 checkCloseGates，它会立刻变成 409 红。
 	if rec := s.do(t, http.MethodPost, "/v1/mechops/alerts/9001/label",
 		`{"is_true":"true","root_cause_confirmed":"confirmed","rework":"no"}`); rec.Code != http.StatusOK {
 		t.Fatalf("标注 status = %d（body=%s）", rec.Code, rec.Body.String())
 	}
 	rec := s.closeOrder(t, id, `{"to_status":"closed","resolution":"已处置"}`)
-	if rec.Code != http.StatusConflict || qaDecodeErr(t, rec).Code != "mechops.conflict" {
-		t.Fatalf("只缺复盘 status/code = %d/%q, want 409/mechops.conflict（body=%s）",
-			rec.Code, qaDecodeErr(t, rec).Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("两道门禁都满足后关单 status = %d, want 200（body=%s）。"+
+			"说明书 FR-405 是「关闭后 24h 内复盘」，关单前拦复盘会让这句验收不可实现",
+			rec.Code, rec.Body.String())
 	}
 }
 

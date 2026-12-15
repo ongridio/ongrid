@@ -78,11 +78,16 @@ export function PageForbidden({
           前者是因为"你这个人没有授权"，换个人就能看见；后者是系统里真的没有
           记录，换谁看都是空的。运维在电话里问「是没数据还是我没权限」时，
           这句话就是答案。
+
+          ⚠️ 正文必须与区域级 403（_shared.tsx 的 emptyReasonMeta.forbidden.hint）
+          **逐字相同**：说明书 §3.11 的原话是「无权限访问该资源，请联系管理员」。
+          两个地方各写一套，同一个问题就会有两个答案。上面的标题保留「没有这个
+          页面的访问权限」，用来区分"整页被拒"与"某个区块无权限"。
         */}
         <div className="text-xs leading-relaxed text-zinc-500">
           {tr(
-            '这是权限问题，不是没有数据：当前账号在该中心没有这个页面的读权限（403），换一个有权限的账号就能看到数据。请让管理员在「用户 × 中心」上给你授予对应角色。',
-            'This is a permission problem, not missing data: your account has no read grant for this page in that centre (403), so a permitted account would see the data. Ask an administrator to grant you the matching role for that centre.',
+            '无权限访问该资源，请联系管理员',
+            'You have no permission to access this resource. Contact an administrator.',
           )}
         </div>
         {objAct ? (

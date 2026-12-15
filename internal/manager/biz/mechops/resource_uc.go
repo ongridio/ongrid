@@ -492,35 +492,6 @@ func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery
 	return out, nil
 }
 
-// ListCandidates returns discovery candidates for promotion (FR-104).
-func (s *Service) ListCandidates(ctx context.Context, p Page, status string) ([]*DiscoveryCandidate, int64, error) {
-	p.Normalize()
-	return s.dep.Resources.ListCandidates(ctx, p, status)
-}
-
-// PromoteCandidate turns a discovery candidate into a ledger resource. It
-// never overwrites an existing resource_code.
-func (s *Service) PromoteCandidate(ctx context.Context, sc Scope, id uint64, in *mechops.Resource) (*mechops.Resource, error) {
-	cand, err := s.dep.Resources.GetCandidate(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if cand.PromotedTo != nil {
-		return nil, conflict("candidate already promoted")
-	}
-	if in.IP == "" {
-		in.IP = cand.IPAddress
-	}
-	created, err := s.CreateResource(ctx, sc, in)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.dep.Resources.MarkCandidatePromoted(ctx, id, created.ID); err != nil {
-		return nil, err
-	}
-	return created, nil
-}
-
 func isDuplicate(err error) bool {
 	if err == nil {
 		return false

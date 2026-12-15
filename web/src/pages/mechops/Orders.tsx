@@ -129,7 +129,7 @@ export default function MeChOpsOrders() {
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('处置工单', 'Work orders')}
-        subtitle={tr('一张工单可承载多资源；P1/P2 未复盘不得关闭', 'One order may cover many resources; P1/P2 cannot close without a review')}
+        subtitle={tr('一张工单可承载多资源；关闭后 24 小时内完成复盘', 'One order may cover many resources; review within 24h of closing')}
         actions={
           <>
             <Button variant="ghost" onClick={() => void load()}><RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}</Button>

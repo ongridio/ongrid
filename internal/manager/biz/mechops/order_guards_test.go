@@ -1,7 +1,7 @@
 package mechops
 
 // ---------------------------------------------------------------------------
-// T-29 T02 验收：24h 判重矩阵 + 关单三门前禁的顺序 + force 的边界
+// T-29 T02 验收：24h 判重矩阵 + 关单门禁的顺序 + force 的边界
 //
 // 五组断言，逐条对应设计 §3.2 / §3.4 / §6.2：
 //
@@ -10,7 +10,8 @@ package mechops
 //	B. checkOrderDedupe 走完整用例：命中 / 不命中 / 建议单 / NULL fa / 空族；
 //	C. force 必须带 ≥4 字理由（没有理由 → 400），带理由 → 放行且**留下
 //	   duplicate_of**（半年后要靠它回答"为什么同一故障有两张单"）；
-//	D. 关单三门前禁的**顺序**：缺处置措施时不报标注；缺标注时不报复盘；
+//	D. 关单门禁的**顺序**：缺处置措施时不报标注；两道都补齐就放行（P1 未复盘
+//	   不再拦，PRD-001 FR-405 把复盘改成了「关闭后 24h 内」）；
 //	E. force **不放宽**关单门禁：带 force 建的单，没有标注照样 409。
 //
 // 为什么这些用例要写在一起：它们共享同一条不变量 —— "谁占位、谁放行"。
@@ -269,7 +270,7 @@ func TestDedupeForceBypassesAndReportsDuplicateOf(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// D. 关单三门前禁的顺序
+// D. 关单门禁的顺序
 // ---------------------------------------------------------------------------
 
 // gateOrder 造一张 resolved 的单（可选 incident / level / resolution / review）。
@@ -283,12 +284,12 @@ func (h *dedupeHarness) gateOrder(id uint64, incidentID *uint64, level, resoluti
 	return o
 }
 
-func TestCloseGateOrderIsResolutionThenLabelThenReview(t *testing.T) {
+func TestCloseGateOrderIsResolutionThenLabel(t *testing.T) {
 	h := newDedupeHarness(t)
 	inc := h.incident(9001, 12, "unreachable", "dom-a")
 	ctx := context.Background()
 
-	// ① 三样都缺（P1）→ 只报处置措施，但 blockers 给全集。
+	// ① 两样都缺（P1，且复盘也缺）→ 只报处置措施，但 blockers 给全集。
 	h.gateOrder(1, &inc.ID, mechops.LevelP1, "", "{}")
 	err := h.svc.checkCloseGates(ctx, h.orders.orders[1])
 	if !errors.Is(err, ErrResolutionRequired) {
@@ -301,9 +302,9 @@ func TestCloseGateOrderIsResolutionThenLabelThenReview(t *testing.T) {
 	if !errors.As(err, &gateErr) {
 		t.Fatalf("err = %T, want *CloseGateError", err)
 	}
-	want := []string{CloseBlockerResolution, CloseBlockerLabel, CloseBlockerReview}
+	want := []string{CloseBlockerResolution, CloseBlockerLabel}
 	if len(gateErr.Blockers) != len(want) {
-		t.Fatalf("blockers = %v, want %v（一次给全集，用户不必来回三趟）", gateErr.Blockers, want)
+		t.Fatalf("blockers = %v, want %v（一次给全集，用户不必来回两趟）", gateErr.Blockers, want)
 	}
 	for i := range want {
 		if gateErr.Blockers[i] != want[i] {
@@ -320,32 +321,30 @@ func TestCloseGateOrderIsResolutionThenLabelThenReview(t *testing.T) {
 	if errors.As(err, &gateErr); gateErr.Primary != CloseBlockerLabel {
 		t.Fatalf("primary = %q, want %q", gateErr.Primary, CloseBlockerLabel)
 	}
+	if len(gateErr.Blockers) != 1 {
+		t.Fatalf("blockers = %v, want 只有 [%s]（复盘不是关单前置）", gateErr.Blockers, CloseBlockerLabel)
+	}
 
-	// ③ 补上标注 → 报复盘（P1，既有 mechops.conflict，不细分）。
+	// ③ 补上标注 → **放行**：P1 没复盘也必须能关单。
+	//    说明书 FR-405 是「关闭后 24 小时内复盘」，复盘是关单后的欠账；
+	//    留一道 review_missing 会把「关闭后 24h 内」变成「关闭前必须先做」。
 	if _, err := h.svc.PutAlertLabel(ctx, superScope(), inc.ID, validAnswer()); err != nil {
 		t.Fatalf("PutAlertLabel: %v", err)
 	}
-	err = h.svc.checkCloseGates(ctx, h.orders.orders[1])
-	if err == nil {
-		t.Fatal("P1 没复盘却放行了")
-	}
-	if !errors.Is(err, errs.ErrConflict) {
-		t.Fatalf("err = %v, want errs.ErrConflict（复盘缺口不细分）", err)
-	}
-	if errors.Is(err, ErrResolutionRequired) || errors.Is(err, ErrLabelRequired) {
-		t.Fatalf("err = %v：复盘缺口不该命中前两个哨兵", err)
+	if err := h.svc.checkCloseGates(ctx, h.orders.orders[1]); err != nil {
+		t.Fatalf("P1 未复盘却被拦下：%v（FR-405：复盘在关单之后，24h 内）", err)
 	}
 
-	// ④ 全部满足 → 放行。
+	// ④ 复盘填了同样放行（复盘的写入不再影响关单结论）。
 	h.orders.orders[1].ReviewJSON = `{"root_cause_class":"power"}`
 	if err := h.svc.checkCloseGates(ctx, h.orders.orders[1]); err != nil {
-		t.Fatalf("三样都满足却仍被拦：%v", err)
+		t.Fatalf("两样都满足却仍被拦：%v", err)
 	}
 
-	// ⑤ P3 不需要复盘：标注 + 处置措施齐了就放行。
+	// ⑤ P3 走同一条路径：标注 + 处置措施齐了就放行。
 	h.gateOrder(2, &inc.ID, mechops.LevelP3, "已复位", "{}")
 	if err := h.svc.checkCloseGates(ctx, h.orders.orders[2]); err != nil {
-		t.Fatalf("P3 不该要求复盘：%v", err)
+		t.Fatalf("P3 的关单门禁只有两道：%v", err)
 	}
 }
 

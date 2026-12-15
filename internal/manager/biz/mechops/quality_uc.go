@@ -559,7 +559,7 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 	const maxTargetPages = 20
 	tPage := Page{Page: 1, PageSize: targetPageSize}
 	for {
-		targets, total, err := s.dep.Collect.ListTargets(ctx, tPage, nil, "", nil)
+		targets, total, err := s.dep.Collect.ListTargets(ctx, tPage, nil, "", nil, "")
 		if err != nil {
 			return nil, nil, err
 		}

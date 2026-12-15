@@ -55,7 +55,7 @@ func TestRouteKeysInjectedAndSettled(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatal("RouteKeys 未注入：装配期/测试必须调 mechopsperm.SetRouteKeys，否则本条断言是空转")
 	}
-	// 45 − 2：45 个键里有 2 个的端点由后续任务交付（D-2 记账），其余 43 个
+	// 45 − 2：45 个键里有 2 个的端点由后续任务/二期交付（D-2 记账），其余 43 个
 	// 必须各有一条路由在用。少一个 = 有人删了守卫或改了键名（那个端点从此
 	// 对所有人 403），多一个 = 键面漏登记。
 	if want := mechopsperm.KeyCount - len(mechopsperm.PendingEndpoints); len(got) != want {
@@ -65,9 +65,11 @@ func TestRouteKeysInjectedAndSettled(t *testing.T) {
 	// 再独立钉一次字面量：KeyCount 与 PendingEndpoints 一起被人改动时，
 	// 上面那条仍然自洽，这一条不会。T-51 的验收原文是「45 − 5 = 40」，
 	// T-52 结算一条欠账后是「45 − 4 = 41」，T-44/T-45 再结算两条后是
-	// 「45 − 2 = 43」，T-49/T-50 结算 performance:list 后是「45 − 1 = 44」。
-	if len(got) != 44 {
-		t.Fatalf("RouteKeys 覆盖 %d 个键, want the frozen 44", len(got))
+	// 「45 − 2 = 43」，T-49/T-50 结算 performance:list 后是「45 − 1 = 44」，
+	// PRD-001 §2.3.2 删掉 `POST /orders/{id}/actions` 后 orders:action 进欠账表，
+	// 于是回到「45 − 2 = 43」（RouteKeys 只看守卫键集合，6 条新 H5 路由零新键）。
+	if len(got) != 43 {
+		t.Fatalf("RouteKeys 覆盖 %d 个键, want the frozen 43", len(got))
 	}
 }
 

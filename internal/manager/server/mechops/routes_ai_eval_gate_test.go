@@ -276,12 +276,19 @@ func TestT48GatePermissionMatrix(t *testing.T) {
 			}
 		}
 	}
+	// F 在本轮（PRD-001 §2.4 M3）拿到了 alerts:list ⇒ golden-cases / models 两条
+	// 聚合读面放行；evidence-cards 挂 diagnosis:list，F 仍无该键 ⇒ 403。
+	wantField := map[string]int{
+		"/v1/mechops/ai-eval/golden-cases":  http.StatusOK,
+		"/v1/mechops/ai-eval/models":        http.StatusOK,
+		"/v1/mechops/ai-eval/models/rootcause.quality.v1/evidence-cards": http.StatusForbidden,
+	}
 	field := newGateRouter(t, biz.RoleField, newGateRouteRepo(now))
 	for _, path := range gateReadPaths {
 		rec := httptest.NewRecorder()
 		field.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("F 读 %s 得到 %d，want 403", path, rec.Code)
+		if want := wantField[path]; rec.Code != want {
+			t.Errorf("F 读 %s 得到 %d，want %d", path, rec.Code, want)
 		}
 	}
 }

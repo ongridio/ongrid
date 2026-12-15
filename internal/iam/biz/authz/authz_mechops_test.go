@@ -103,6 +103,13 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 		{RoleMechopsOperator, "mechops:resources:export", "write", true},
 		{RoleMechopsOperator, "mechops:resources:write", "write", false},
 		{RoleMechopsOperator, "mechops:iam:list", "read", false},
+		// PRD-001 §2.4 M9：平台管理对 D 是「—」，所以两个审计键都不该有。
+		{RoleMechopsOperator, "mechops:audit:list", "read", false},
+		{RoleMechopsOperator, "mechops:audit:export", "write", false},
+		// §2.4 M5「执行」/ M6「回填」/ M8「使用」：D 新增的三个键。
+		{RoleMechopsOperator, "mechops:inspection:write", "write", true},
+		{RoleMechopsOperator, "mechops:knowledge:write", "write", true},
+		{RoleMechopsOperator, "mechops:h5:use", "read", true},
 		// Section (S 路段管理员): domain-scoped writes and exports are granted,
 		// config-class and A/D-only triage keys are not. T-51 gives S the
 		// plan key and takes nothing away.
@@ -114,11 +121,21 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 		{RoleMechopsSection, "mechops:collect:write", "write", false},
 		{RoleMechopsSection, "mechops:status:manual", "write", false},
 		{RoleMechopsSection, "mechops:iam:list", "read", false},
+		// §2.4 M9：S 也收回两个审计键；M4「域内读写」给她 orders:action。
+		{RoleMechopsSection, "mechops:audit:list", "read", false},
+		{RoleMechopsSection, "mechops:audit:export", "write", false},
+		{RoleMechopsSection, "mechops:orders:action", "write", true},
 		{RoleMechopsViewer, "mechops:resources:list", "read", true},
 		{RoleMechopsViewer, "mechops:alerts:ack", "write", false},
 		// V is denied the three exports (P0-3.1) and performance (P0-3.2).
 		{RoleMechopsViewer, "mechops:resources:export", "write", false},
 		{RoleMechopsViewer, "mechops:performance:list", "read", false},
+		// §2.4 M9 + M8：V 收回 audit:list，换来 h5:use（只读入口）。
+		// 她的"H5 只读"由写键缺失表达 —— 下面两条必须一直是 false。
+		{RoleMechopsViewer, "mechops:audit:list", "read", false},
+		{RoleMechopsViewer, "mechops:h5:use", "read", true},
+		{RoleMechopsViewer, "mechops:orders:write", "write", false},
+		{RoleMechopsViewer, "mechops:inspection:write", "write", false},
 		// F executes, never plans (P0-1.2).
 		{RoleMechopsField, "mechops:h5:use", "read", true},
 		{RoleMechopsField, "mechops:inspection:write", "write", true},
@@ -150,8 +167,9 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 // stayed green. Now both sides read mechopsperm, and this test proves the rows
 // that actually get seeded are exactly the rows the matrix declares.
 func TestSeededPoliciesMatchSharedMatrix(t *testing.T) {
-	if got := len(mechopsPolicies()); got != 126 {
-		t.Fatalf("mechops p rows = %d, want 126 (45/26/30/15/10)", got)
+	// PRD-001 §2.4：45 / 27 / 30 / 15 / 13 = 130。
+	if got := len(mechopsPolicies()); got != 130 {
+		t.Fatalf("mechops p rows = %d, want 130 (45/27/30/15/13)", got)
 	}
 	want := map[string]bool{}
 	for _, p := range mechopsperm.ExpectedPolicies() {
@@ -407,4 +425,142 @@ func groupingRows(t *testing.T, enf *Enforcer, user, org uint64) map[string]bool
 		}
 	}
 	return out
+}
+
+// TestSeedConvergesMechopsRolePolicies 是 PRD-001 §2.2.4 的收敛验收。
+//
+// 场景：库里残留着一条"矩阵里已经没有"的 p 行（现实中是上一版二进制播下的
+// `p, mechops_viewer, *, mechops:audit:list, read`）。AddPolicy 只加不删，所以
+// 只要 SeedRolePolicies 不做收敛，那条旧行就会一直在 —— 于是
+// `MechopsGrantsOf(viewer)` 仍返回 audit:list，enforce 档照样放行，"收紧了矩阵"
+// 等于什么都没发生。
+//
+// 用例同时证明三件事：
+//  1. 陈旧行被删（且返回的计数为 1）；
+//  2. 平台角色行数不变（边界：subject ∈ 5 个 mechops 白名单角色）；
+//  3. `MechopsGrantsOf(viewer)` 不含 audit:list。
+func TestSeedConvergesMechopsRolePolicies(t *testing.T) {
+	enf := newTestEnforcer(t)
+	ctx := context.Background()
+
+	// 先播一遍，拿到"干净"的基线行数。
+	if err := enf.SeedRolePolicies(ctx); err != nil {
+		t.Fatalf("first seed: %v", err)
+	}
+	baseTotal := policyLen(enf)
+	platformRows := platformPolicyRows(t, enf)
+
+	// 手工塞**多条**陈旧 mechops 行 —— 本轮 §2.4 收紧的 5 处 (sub,obj,act) 里
+	// 挑 3 条（D/S 的 audit:export + V 的 audit:list）。
+	//
+	// ⚠️ 为什么不能只种一条（这是本用例第一版被 QA 打回的根因）：casbin 的
+	// `RemovePolicy` 对 model 内部切片做**原地左移**，所以"边遍历边删"会跳过紧邻
+	// 的下一条 —— 单行输入永远看不出跳元素。同时种 3 条（且彼此相邻）才是这个
+	// 缺陷的最小复现形状。
+	stale := [][4]string{
+		{RoleMechopsOperator, "*", "mechops:audit:export", "write"},
+		{RoleMechopsSection, "*", "mechops:audit:export", "write"},
+		{RoleMechopsViewer, "*", "mechops:audit:list", "read"},
+	}
+	for _, row := range stale {
+		ok, err := enf.e.AddPolicy(row[0], row[1], row[2], row[3])
+		if err != nil {
+			t.Fatalf("plant stale row %v: %v", row, err)
+		}
+		if !ok {
+			t.Fatalf("plant stale row %v: AddPolicy returned false（那条行本来就在？）", row)
+		}
+	}
+	if got := policyLen(enf); got != baseTotal+len(stale) {
+		t.Fatalf("planted row count = %d, want %d", got, baseTotal+len(stale))
+	}
+
+	// 收敛：SeedRolePolicies 尾部会调 PruneMechopsPolicies。
+	if err := enf.SeedRolePolicies(ctx); err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	// **一次调用删净**：不是"多跑几轮就行"。少删一条 = D/S 仍能导出审计，
+	// §2.4 M9 就只是注释里的一句话。
+	if got := policyLen(enf); got != baseTotal {
+		t.Fatalf("after convergence = %d rows, want %d（一次调用必须删净全部 %d 条陈旧行）",
+			got, baseTotal, len(stale))
+	}
+	for _, row := range stale {
+		if hasPolicyRow(t, enf, row[0], row[1], row[2], row[3]) {
+			t.Errorf("陈旧行 %v 仍在 p 表里 —— 收敛漏删（边遍历边删会跳元素？）", row)
+		}
+	}
+	if platformPolicyRows(t, enf) != platformRows {
+		t.Fatalf("平台角色行数从 %d 变成了 %d —— 收敛边界越界（它只该碰 mechops 白名单角色）",
+			platformRows, platformPolicyRows(t, enf))
+	}
+	// 平台角色的通配行必须仍在（边界 ③：obj 不以 mechops: 开头的一行都不碰）。
+	if !hasPolicyRow(t, enf, iammodel.MembershipRoleMember, "*", "*", "write") {
+		t.Fatal("member 的 (\"*\",\"*\",\"write\") 通配行被删了 —— 收敛碰了平台角色")
+	}
+
+	grants, err := enf.MechopsGrantsOf(ctx, RoleMechopsViewer)
+	if err != nil {
+		t.Fatalf("grants: %v", err)
+	}
+	if _, ok := grants["mechops:audit:list"]; ok {
+		t.Fatal("MechopsGrantsOf(viewer) 仍含 audit:list —— 陈旧 p 行没删掉，收紧无效")
+	}
+	// D / S 的 audit:export 也必须是干净的：它们不是"viewer 那条"的顺带产物，
+	// 而是同一个缺陷会残留的另一半（跳元素时漏掉的正是紧邻的那条）。
+	for _, role := range []string{RoleMechopsOperator, RoleMechopsSection} {
+		g, gerr := enf.MechopsGrantsOf(ctx, role)
+		if gerr != nil {
+			t.Fatalf("grants %s: %v", role, gerr)
+		}
+		if _, ok := g["mechops:audit:export"]; ok {
+			t.Errorf("MechopsGrantsOf(%s) 仍含 audit:export —— §2.4 M9 对 D/S 是「—」", role)
+		}
+	}
+	// 反向：viewer 本轮新增的键仍在（收敛不是"把整行删掉"）。
+	if _, ok := grants["mechops:h5:use"]; !ok {
+		t.Fatal("viewer 丢了 h5:use —— 收敛删多了")
+	}
+
+	// 幂等：再跑一次，零删除、行数不变。
+	n, err := enf.PruneMechopsPolicies()
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("无差异时删了 %d 行，want 0（幂等被破坏）", n)
+	}
+	if got := policyLen(enf); got != baseTotal {
+		t.Fatalf("idempotent prune changed the row count: %d, want %d", got, baseTotal)
+	}
+}
+
+// platformPolicyRows 数"非 mechops 角色"的 p 行 —— 收敛的边界必须让它一动不动。
+func platformPolicyRows(t *testing.T, enf *Enforcer) int {
+	t.Helper()
+	rows, err := enf.e.GetPolicy()
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	n := 0
+	for _, row := range rows {
+		if len(row) == 4 && !mechopsRoleNames[row[0]] {
+			n++
+		}
+	}
+	return n
+}
+
+func hasPolicyRow(t *testing.T, enf *Enforcer, sub, dom, obj, act string) bool {
+	t.Helper()
+	rows, err := enf.e.GetPolicy()
+	if err != nil {
+		t.Fatalf("get policy: %v", err)
+	}
+	for _, row := range rows {
+		if len(row) == 4 && row[0] == sub && row[1] == dom && row[2] == obj && row[3] == act {
+			return true
+		}
+	}
+	return false
 }

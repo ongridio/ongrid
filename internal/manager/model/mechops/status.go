@@ -78,4 +78,16 @@ type AvailabilityPoint struct {
 	MTBFHours       float64 `json:"mtbf_hours"`
 	MTTRMinutes     float64 `json:"mttr_minutes"`
 	AckP95Seconds   float64 `json:"ack_p95_seconds"`
+	// DataTrustPct 是设备层的「数据可信度」= (up+down) / (up+down+unknown) × 100
+	// （PRD-001 §2.6.3 / FR-105），0~100 保留两位。
+	//
+	// **同一份计数的第二个人格，零新增查询**：本响应里 availability_pct 的分母是
+	// up+down+unknown（unknown 已进分母），所以这里只要把 unknown 那半边单独算出来
+	// 就能回答"这个数有多可信"。denom == 0 → 0，与同响应的 availability_pct 同一个
+	// 缺值约定（**0 而不是 null**：这一层一直用 0，不在一个响应里出现两种写法）。
+	//
+	// ⚠️ 与 FA 层（/fa/availability）的 data_trust_pct 的缺值约定**不同**（那边是
+	// null），因为两层的 availability_pct 本来就不一样（FA 层 null、设备层 0）。
+	// 这不是不一致，是"每一层与它自己的 availability_pct 保持一致"。
+	DataTrustPct float64 `json:"data_trust_pct"`
 }

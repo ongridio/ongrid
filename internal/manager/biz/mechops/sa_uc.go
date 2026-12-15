@@ -73,6 +73,30 @@ type FAAvailability struct {
 	// "没有可算的时间"与"可用率为 0"是两件事，前端要能分别显示。
 	AvailabilityPct *float64       `json:"availability_pct"`
 	StateSeconds    FAStateSeconds `json:"state_seconds"`
+
+	// ---- PRD-001 §2.6.2（FR-105 / FR-703）新增的五个字段，**只加不改** ----
+	//
+	// DataTrustPct 是「数据可信度 = 状态已知时长 ÷ 应知时长」，0~100 保留两位。
+	// CountedSec == 0（整窗都在检修 / 窗口为空）时是 **null**，与
+	// AvailabilityPct 同一个缺值约定 —— 不在一个响应里出现两种"没有数"的写法。
+	//
+	// 为什么必须与 availability_pct 分成两个数：availability_pct 现在**不含**
+	// unknown（`AvailabilityRate(online, degraded, offline)`，见 §2.6.4 的裁决），
+	// 而 FR-105 要求"缺数据不等于正常"。两个数并排放在同一屏上，
+	// 「可用率 99%、可信度 60%」自己就能解释清楚，不必改那个已经在验收留痕里的数。
+	DataTrustPct *float64 `json:"data_trust_pct"`
+	// ImpactMinutes 是「等效不可用分钟」= (应知秒 − 可用秒) ÷ 60，即
+	// down×1.0 + degraded×0.5 + unknown×1.0。与 SA 的系数表逐字同源
+	// （FaStateAvailabilityFactor），所以 SA = 1 − impact/(应知秒/60) 可手工复算
+	// —— 这正是 FR-105「月度 SA 手工复算误差 ≤0.1pp」的前提。
+	ImpactMinutes float64 `json:"impact_minutes"`
+	// DownMinutes / DegradedMinutes 是**原始驻留分钟**（不加权），供 FR-406 的
+	// 「停机损失 = FA 不可用分钟 × 影响系数」直接取用（down_minutes 即不可用分钟）。
+	DownMinutes     float64 `json:"down_minutes"`
+	DegradedMinutes float64 `json:"degraded_minutes"`
+	// ShouldKnowSeconds 是上面的分母，给出来是为了让人能手工复算（它就是
+	// CountedSec 的别名，两者恒等；加这个名字是因为前端不该理解 "counted"）。
+	ShouldKnowSeconds float64 `json:"should_know_seconds"`
 }
 
 // FaSaQuery is the input of Service.FAAvailability.
@@ -95,6 +119,16 @@ type FaSaReport struct {
 	// Truncated 表示还有 FA 没算进来（超过 Limit）。不静默截断：
 	// 报表少几台功能体而没有任何提示，比报错更难查。
 	Truncated bool `json:"truncated"`
+
+	// ---- PRD-001 §2.6.2 的汇总字段（按时长加权，不是把 pct 求平均）----
+	//
+	// DataTrustPct = Σknown / ΣshouldKnow。**不能**写成"各 item 的 pct 算术平均"：
+	// 一台只采了 1 小时的功能体与一台采了 30 天的权重必须不同，否则数据中心
+	// 的可信度会被几台"刚开始采"的设备拉到地板上。
+	DataTrustPct      *float64 `json:"data_trust_pct"`
+	ShouldKnowSeconds float64  `json:"should_know_seconds"`
+	// ImpactMinutes 是 Σ items（等效不可用分钟可加）。
+	ImpactMinutes float64 `json:"impact_minutes"`
 }
 
 // ComputeFAAvailability replays the state timeline of one FA over [from, to].
@@ -173,7 +207,78 @@ func ComputeFAAvailability(fa *mechops.FunctionalAsset, history []*mechops.FaSta
 		pct := roundSa(out.AvailSec / out.CountedSec * 100)
 		out.AvailabilityPct = &pct
 	}
+	// PRD-001 §2.6.2：两个纯函数填五个新字段。走纯函数（而不是在这里再算一遍）
+	// 是为了让"可信度/影响分钟"有唯一公式、可单测、可被前端与报表复算。
+	out.DataTrustPct, _, out.ShouldKnowSeconds = ComputeDataTrust(out.StateSeconds)
+	out.ImpactMinutes, out.DownMinutes, out.DegradedMinutes = ComputeImpactMinutes(out.StateSeconds)
+	out.ImpactMinutes = roundSa(out.ImpactMinutes)
+	out.DownMinutes = roundSa(out.DownMinutes)
+	out.DegradedMinutes = roundSa(out.DegradedMinutes)
+	out.ShouldKnowSeconds = roundSa(out.ShouldKnowSeconds)
 	return out
+}
+
+// ComputeDataTrust 返回 (trust_pct, known_seconds, should_know_seconds)。
+//
+//	可信度 = 状态已知时长 ÷ 应知时长 × 100
+//	应知 = known + unknown；**maintenance 分子分母都不进**（"检修不背锅"，与 SA 同一
+//	条边界，判据复用 FaStateAvailabilityFactor 的 counted 位而不是再写一遍状态表）
+//	known = normal + degraded + down
+//	shouldKnow == 0 → trust 为 nil
+//
+// 为什么 trust 是 `*float64` 而不是返回 0：**"没有可算的时间"与"可信度 0%"是两件
+// 事**，同 availability_pct 的约定（整窗检修必须是 null 而不是 0）。
+//
+// unknown 只进分母 → 缺数据必然拉低可信度。这是 FR-105 边界第 1 条"缺数据不等于
+// 正常"唯一可被算出来的形态。
+func ComputeDataTrust(stateSec FAStateSeconds) (trust *float64, known, shouldKnow float64) {
+	for state, sec := range stateSec {
+		_, counted := FaStateAvailabilityFactor(state)
+		if !counted {
+			continue
+		}
+		shouldKnow += sec
+		switch state {
+		case mechops.FaStateNormal, mechops.FaStateDegraded, mechops.FaStateDown:
+			known += sec
+		}
+	}
+	if shouldKnow <= 0 {
+		return nil, known, 0
+	}
+	pct := roundSa(known / shouldKnow * 100)
+	return &pct, known, shouldKnow
+}
+
+// ComputeImpactMinutes 返回 (impact, downMinutes, degradedMinutes)。
+//
+//	影响分钟数（等效不可用分钟）= (应知秒 − 可用秒) ÷ 60
+//
+// 可用秒用 FaStateAvailabilityFactor 的系数（normal 1 / degraded 0.5 / down 0 /
+// unknown 0），所以展开就是 `down×1.0 + degraded×0.5 + unknown×1.0`（无 unknown
+// 时正是设计 §2.6.1 写的那两条）。**必须用同一个系数表**：用它才能保证
+// `SA = 1 − impact/(应知秒/60)` 手工可复算（FR-105 的 ≤0.1pp）。
+//
+// downMinutes / degradedMinutes 是**原始驻留分钟**（不加权），给 FR-406 的
+// 「停机损失 = FA 不可用分钟 × 影响系数」直接取用。
+func ComputeImpactMinutes(stateSec FAStateSeconds) (impact, downMin, degradedMin float64) {
+	shouldKnow, avail := 0.0, 0.0
+	for state, sec := range stateSec {
+		factor, counted := FaStateAvailabilityFactor(state)
+		if !counted {
+			continue
+		}
+		shouldKnow += sec
+		avail += sec * factor
+	}
+	impact = (shouldKnow - avail) / 60
+	if impact < 0 {
+		// 浮点累加的极小负值（-1e-13）不该变成"负的不可用分钟"。
+		impact = 0
+	}
+	downMin = stateSec[mechops.FaStateDown] / 60
+	degradedMin = stateSec[mechops.FaStateDegraded] / 60
+	return impact, downMin, degradedMin
 }
 
 func addStateSeconds(dst FAStateSeconds, state string, d time.Duration) {
@@ -250,13 +355,33 @@ func (s *Service) FAAvailability(ctx context.Context, sc Scope, q FaSaQuery) (Fa
 		fas = rows
 	}
 
+	// 汇总口径（PRD-001 §2.6.2）：可信度按时长加权、影响分钟可加。
+	// 单条模式（q.FaID != 0）也走这一段 —— 于是"单条与汇总口径相同"这条
+	// 既有纪律（sa_uc.go 的 FAAvailability 注释）对新字段同样成立：单条时
+	// 汇总值恰好等于那一条的值。
+	knownTotal, shouldTotal := 0.0, 0.0
+	impactTotal := 0.0
 	for _, fa := range fas {
 		history, err := s.dep.FAStateHistory.ListFAStateHistoryWindow(ctx, fa.ID, q.From, q.To)
 		if err != nil {
 			return rep, err
 		}
-		rep.Items = append(rep.Items, ComputeFAAvailability(fa, history, q.From, q.To))
+		item := ComputeFAAvailability(fa, history, q.From, q.To)
+		rep.Items = append(rep.Items, item)
+		if _, known, should := ComputeDataTrust(item.StateSeconds); should > 0 {
+			knownTotal += known
+			shouldTotal += should
+		}
+		if impact, _, _ := ComputeImpactMinutes(item.StateSeconds); impact > 0 {
+			impactTotal += impact
+		}
 	}
 	rep.Total = len(rep.Items)
+	rep.ShouldKnowSeconds = roundSa(shouldTotal)
+	rep.ImpactMinutes = roundSa(impactTotal)
+	if shouldTotal > 0 {
+		pct := roundSa(knownTotal / shouldTotal * 100)
+		rep.DataTrustPct = &pct
+	}
 	return rep, nil
 }

@@ -167,20 +167,35 @@ func marshalJSONForTest(t *testing.T, v any) string {
 	return string(b)
 }
 
-// ① 组别：6 条都在 H5 组、都不在 PC 组。
+// ① 组别：T-39 的 6 条 + PRD-001 §2.4 的 6 条 = **12 条**，都在 H5 组、都不在 PC 组。
+//
+// PRD-001 §2.5 的清单从 6 条长到 12 条（§6.2 补齐的 `/h5/me`、`POST /h5/orders`、
+// `/h5/orders/{id}/result`、`/h5/resources/{code}`、`/h5/spare/issue`、`/h5/sync`）。
+// 逐条的守卫键断言在 routes_h5_spec62_test.go（那一份是 §6.2 的完整 16 条表）。
 func TestH5FieldRoutesLiveInTheH5GroupOnly(t *testing.T) {
 	// 用"未知角色"的服务器：守卫会在 handler 之前 403，于是"路由在不在"这件事
 	// 与"handler 能不能跑"解耦 —— 否则为了证明存在性还得先备齐每个端点的假端口。
 	s := newH5FieldServer(t, "no-such-role", false, nil)
 	routes := []struct {
 		method, path string
+		wantH5       int
 	}{
-		{http.MethodGet, "/v1/mechops/h5/inspection/tasks"},
-		{http.MethodPost, "/v1/mechops/h5/inspection/runs"},
-		{http.MethodPost, "/v1/mechops/h5/inspection/runs/9/results"},
-		{http.MethodGet, "/v1/mechops/h5/orders"},
-		{http.MethodPost, "/v1/mechops/h5/orders/1/part-issues"},
-		{http.MethodGet, "/v1/mechops/h5/stock-levels"},
+		// T-39 的 6 条
+		{http.MethodGet, "/v1/mechops/h5/inspection/tasks", http.StatusForbidden},
+		{http.MethodPost, "/v1/mechops/h5/inspection/runs", http.StatusForbidden},
+		{http.MethodPost, "/v1/mechops/h5/inspection/runs/9/results", http.StatusForbidden},
+		{http.MethodGet, "/v1/mechops/h5/orders", http.StatusForbidden},
+		{http.MethodPost, "/v1/mechops/h5/orders/1/part-issues", http.StatusForbidden},
+		{http.MethodGet, "/v1/mechops/h5/stock-levels", http.StatusForbidden},
+		// PRD-001 §2.4 的 6 条（§6.2 补齐）
+		// `/h5/me` 是**空键**身份端点（同 POST /h5/session）：它不挂 obj:act，所以
+		// 未知角色也会进 handler → 「路由存在」的信号是"不是 404"，而不是 403。
+		{http.MethodGet, "/v1/mechops/h5/me", http.StatusOK},
+		{http.MethodPost, "/v1/mechops/h5/orders", http.StatusForbidden},
+		{http.MethodPost, "/v1/mechops/h5/orders/1/result", http.StatusForbidden},
+		{http.MethodGet, "/v1/mechops/h5/resources/CAM-701", http.StatusForbidden},
+		{http.MethodPost, "/v1/mechops/h5/spare/issue", http.StatusForbidden},
+		{http.MethodPost, "/v1/mechops/h5/sync", http.StatusForbidden},
 	}
 	for _, rt := range routes {
 		// PC 组：路由不存在 → 404。这是"没塞进 PC 组"的唯一证明方式：
@@ -192,13 +207,13 @@ func TestH5FieldRoutesLiveInTheH5GroupOnly(t *testing.T) {
 			t.Fatalf("%s %s 在 PC 组返回 %d, want 404（H5 端点不能挂在 PC 组）",
 				rt.method, rt.path, recPC.Code)
 		}
-		// H5 组：路由存在 → 403（缺权限键），不是 404。
+		// H5 组：路由存在（403 = 缺键，200 = 空键身份端点）；404 才是没挂上。
 		reqH5 := httptest.NewRequest(rt.method, rt.path, strings.NewReader("{}"))
 		recH5 := httptest.NewRecorder()
 		s.router.ServeHTTP(recH5, reqH5)
-		if recH5.Code != http.StatusForbidden {
-			t.Fatalf("%s %s 在 H5 组返回 %d, want 403（路由存在、只是缺键；404 才是没挂上）",
-				rt.method, rt.path, recH5.Code)
+		if recH5.Code != rt.wantH5 {
+			t.Fatalf("%s %s 在 H5 组返回 %d, want %d（body=%s）",
+				rt.method, rt.path, recH5.Code, rt.wantH5, recH5.Body.String())
 		}
 	}
 }
@@ -232,6 +247,23 @@ func TestH5FieldRoutesUseTheSamePermissionKeysAsPC(t *testing.T) {
 	// inspection:write 只有 S/F，viewer 没有。
 	if rec := viewer.send(t, http.MethodPost, "/v1/mechops/h5/inspection/runs/9/results", `{"results":[]}`); rec.Code != http.StatusForbidden {
 		t.Fatalf("viewer 合并结果 = %d, want 403（inspection:write）", rec.Code)
+	}
+
+	// PRD-001 §2.4.6 的两条新断言（§2.2.3 的"V 只读"）：
+	//
+	//	`POST /h5/reports` → 403：写路由从 h5:use 重挂到 orders:write。V 现在持
+	//	   h5:use（能进 H5），但这条写路由不认那把钥匙 —— 这正是重挂的目的
+	//	  （不重挂，V 拿到 h5:use 的那一刻就能建单）。
+	//	`GET /h5/devices/{code}` → 不是 403：V 持 h5:use，键级放行。为什么这里
+	//	  只断言"不是 403"而不是 200：这个 harness 的 domain 没有 Resources 端口
+	//	  （BindH5Device 会返回 501 not_wired），而"键过了没有"才是本条要证明的事。
+	//	  真的 200 在 routes_h5_spec62_test.go（那一份装了资源端口）。
+	if rec := viewer.send(t, http.MethodPost, "/v1/mechops/h5/reports",
+		`{"resource_code":"CAM-701","fault_type":"camera"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer 报修 = %d, want 403（orders:write，不是 h5:use）", rec.Code)
+	}
+	if rec := viewer.send(t, http.MethodGet, "/v1/mechops/h5/devices/CAM-701", ""); rec.Code == http.StatusForbidden {
+		t.Fatalf("viewer 读设备卡 = 403：h5:use 没生效（§2.4 M8「V 只读」要她能扫码看设备卡）")
 	}
 }
 

@@ -121,16 +121,25 @@ type projIncidentRow struct {
 }
 
 // ---------------------------------------------------------------------------
-// SRS 8.1 #27 — P1 review guard on the resolved→closed edge
+// SRS 8.1 #27 — P1 复盘：从"关单前置"改为"关闭后 24h 内"（PRD-001 FR-405）
 // ---------------------------------------------------------------------------
 
-// TestSRS81_27_P1ReviewGuard is SRS 8.1 #27 (FR-504 / D-5).
+// TestSRS81_27_P1ReviewAfterClose is SRS 8.1 #27 (FR-504 / D-5) 的现行为。
 //
-// P1 工单 resolved 未复盘直接 resolved→closed → 首次 409 mechops.conflict；
-// 分别以 A / D / S（本路段）token 提交 POST /orders/{id}/review → 均 200；
-// S（跨路段）提交 1 次 → 403 mechops.forbidden + denied 行 =1；
-// 复盘后重试 close → 200、status=closed。
-func TestSRS81_27_P1ReviewGuard(t *testing.T) {
+// SRS 8.1 #27 原来表述为「P1 resolved 未复盘直接 resolved→closed → 409」，与说明书
+// FR-405 的「**关闭后 24 小时内**复盘」直接冲突，PRD-001 裁决① 已把它按说明书
+// 改掉（说明书把这句放在 FR-405 而不是 FR-401；FR-401 的验收只写「未填处置措施
+// 不能关闭」；FR-405 的三条验收都以"关单之后还能提交复盘"为前提）。
+//
+// 本用例保留 #27 里**仍然成立**的那一半（复盘的权限矩阵与 denied 计数），并钉住
+// 新语义：
+//
+//	已标注 + 有处置措施、**未复盘**的 P1 关单 → 200、status=closed
+//	关单那一刻冻结 review_due_at（24h 欠账的计时起点），review.state = pending
+//	关单后 A / D / S（本路段）提交 POST /orders/{id}/review → 均 200（closed 放开）
+//	S（跨路段）提交 1 次 → 403 mechops.forbidden + denied 行 =1
+//	补了复盘 → review.state = done
+func TestSRS81_27_P1ReviewAfterClose(t *testing.T) {
 	h := newHarnessWith(t, fixtures.SectionABOptions())
 	inc := h.DS.IncidentsIn(fixtures.DomA)[0]
 
@@ -155,25 +164,38 @@ func TestSRS81_27_P1ReviewGuard(t *testing.T) {
 		}
 	}
 
-	// 未复盘直接 close → 409。**必须先标注**：T-21 的标注门禁排在复盘门禁
-	// 之前（标注是全量条件、复盘是分级条件），不先标注的话这里拿到的是
-	// mechops.label_required 而不是本用例要验的 mechops.conflict。
+	// 关单必须先把两道门禁补齐：标注（T-21）+ 处置措施（T-29）。复盘**不用**补
+	// —— 它是关单后 24h 内的欠账（FR-405），不是关单前置。
 	h.putAlertLabel(inc.ID, super)
-	// T-29：第一个 blocker 是"处置措施未填"，所以本次请求带上 resolution
-	// （handler 先写这一列再走状态机）—— 这样 409 才会落到"复盘缺失"上，
-	// 也就是本用例真正要验的那道分级门禁。
-	closeAttempt := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
+	closed := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
 		map[string]any{
-			"to_status": "closed", "note": "skip review",
+			"to_status": "closed", "note": "未复盘直接关单",
 			"resolution": "已更换交换机并复测",
 		}, super)
-	if closeAttempt.Status != http.StatusConflict {
-		t.Fatalf("未复盘 close: status = %d, want 409 (body %.300s)", closeAttempt.Status, closeAttempt.Body)
+	if closed.Status != http.StatusOK {
+		t.Fatalf("P1 未复盘关单: status = %d, want 200 (body %.300s)。"+
+			"说明书 FR-405 是「关闭后 24h 内复盘」，关单前拦复盘会与说明书直接冲突",
+			closed.Status, closed.Body)
 	}
-	var env errorEnvelope
-	closeAttempt.JSON(t, &env)
-	if env.Code != "mechops.conflict" {
-		t.Fatalf("未复盘 close: code = %q, want mechops.conflict", env.Code)
+	var closeDetail struct {
+		Order struct {
+			Status      string     `json:"status"`
+			ReviewDueAt *time.Time `json:"review_due_at"`
+		} `json:"order"`
+		Review struct {
+			State string `json:"state"`
+		} `json:"review"`
+	}
+	closed.JSON(t, &closeDetail)
+	if closeDetail.Order.Status != "closed" {
+		t.Fatalf("关单后 status = %q, want closed", closeDetail.Order.Status)
+	}
+	// 门禁摘掉之后，"24h 内复盘"全靠这一列计时。
+	if closeDetail.Order.ReviewDueAt == nil {
+		t.Fatal("关单时没冻结 review_due_at：这张单会永远显示 not_closed，FR-405 没有计时起点")
+	}
+	if closeDetail.Review.State != "pending" {
+		t.Fatalf("刚关单（未复盘）的 review.state = %q, want pending", closeDetail.Review.State)
 	}
 
 	reviewBody := map[string]any{
@@ -183,7 +205,8 @@ func TestSRS81_27_P1ReviewGuard(t *testing.T) {
 		"sla_met":          true,
 	}
 
-	// A / D / S（本路段）均可提交复盘
+	// A / D / S（本路段）均可提交复盘 —— 关单之后同样可用（SubmitReview 早就
+	// 对 closed 放开，这正是"摘掉门禁却仍能复盘"的落地路径）。
 	for _, who := range []struct {
 		name   string
 		caller caller
@@ -213,23 +236,22 @@ func TestSRS81_27_P1ReviewGuard(t *testing.T) {
 		t.Fatalf("跨路段复盘的 denied 行 = %d, want 1", got)
 	}
 
-	// 复盘后重试 close → 200、status=closed。
-	// T-29：处置措施随流转一起写入（被拒的那次不落库），所以重试时要一并带上。
-	closed := h.do(http.MethodPost, "/v1/mechops/orders/"+uitoa(order.ID)+"/events",
-		map[string]any{
-			"to_status": "closed", "note": "复盘完成",
-			"resolution": "已更换交换机并复测",
-		}, super)
-	if closed.Status != http.StatusOK {
-		t.Fatalf("复盘后 close: status = %d (body %.300s)", closed.Status, closed.Body)
+	// 补了复盘 → review.state 立刻从 pending 变 done（补了就不算逾期，没有标记要清）。
+	final := h.do(http.MethodGet, "/v1/mechops/orders/"+uitoa(order.ID), nil, super)
+	if final.Status != http.StatusOK {
+		t.Fatalf("GET order: status = %d (body %.300s)", final.Status, final.Body)
 	}
-	var detail struct {
-		Order struct {
-			Status string `json:"status"`
-		} `json:"order"`
+	var finalDetail struct {
+		Review struct {
+			State      string     `json:"state"`
+			ReviewedAt *time.Time `json:"reviewed_at"`
+		} `json:"review"`
 	}
-	closed.JSON(t, &detail)
-	if detail.Order.Status != "closed" {
-		t.Fatalf("最终 status = %q, want closed", detail.Order.Status)
+	final.JSON(t, &finalDetail)
+	if finalDetail.Review.State != "done" {
+		t.Fatalf("关单后补复盘，review.state = %q, want done", finalDetail.Review.State)
+	}
+	if finalDetail.Review.ReviewedAt == nil {
+		t.Fatal("关单后复盘成功却没写 review.reviewed_at")
 	}
 }

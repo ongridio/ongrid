@@ -338,6 +338,9 @@ func (s *Service) ListAlerts(ctx context.Context, sc Scope, q IncidentQuery) ([]
 	// ParentID 原样透传（>0 才加谓词，0 = 不过滤）。校验只有一条：它是
 	// alert_incidents 的 id，0 不是合法 id，所以 0 等价于"不过滤"。
 	// 负值不可能出现（uint64），非法字符串在 handler 层就 400 了。
+	// T-51 F 读面行级隔离：F 拿到 alerts:list 之后列表必须与设备同一可见集。
+	// fieldUserIDForRows 对非 F 恒返回 ""，所以那一路的 SQL 一个字都不变。
+	q.FieldUserID = fieldUserIDForRows(sc)
 	return s.dep.Alerts.ListIncidents(ctx, q)
 }
 
@@ -365,6 +368,11 @@ func (s *Service) GetAlert(ctx context.Context, sc Scope, id uint64) (*AlertDeta
 		return nil, err
 	}
 	if err := requireDomain(sc, res.Dom); err != nil {
+		return nil, err
+	}
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）：列表被收窄到"我的设备"，详情也必须
+	// 是同一个集合 —— 否则"列表看不到、详情能打开"就是一条越权（拿 id 即可）。
+	if err := s.requireResourceVisible(ctx, sc, res, ActionAlertRead); err != nil {
 		return nil, err
 	}
 	detail := &AlertDetail{Incident: inc, Resource: res, Orders: []*mechops.WorkOrder{}}
@@ -477,18 +485,59 @@ func (s *Service) ResolveAlert(ctx context.Context, sc Scope, id uint64, reason 
 }
 
 // ListAlertEvents returns one incident's event chain.
-func (s *Service) ListAlertEvents(ctx context.Context, p Page, incidentID uint64) ([]*AlertEventRow, int64, error) {
+//
+// T-51：加了 sc 形参。事件链挂 `alerts:list`（F 在 T-51 拿到该键），所以它必须
+// 过与 `GET /alerts/{id}` 完全相同的行级守卫 —— 否则"详情 403、事件链 200"等于
+// 把同一条告警的标题与时间线从侧门放出去。
+func (s *Service) ListAlertEvents(ctx context.Context, sc Scope, p Page, incidentID uint64) ([]*AlertEventRow, int64, error) {
 	p.Normalize()
 	if incidentID == 0 {
 		return nil, 0, invalid("incident_id is required")
+	}
+	if err := s.guardIncidentRead(ctx, sc, incidentID); err != nil {
+		return nil, 0, err
 	}
 	return s.dep.Alerts.ListEvents(ctx, p, incidentID)
 }
 
 // ListDeliveries returns the notification delivery rows of one incident.
-func (s *Service) ListDeliveries(ctx context.Context, p Page, incidentID uint64) ([]*DeliveryRow, int64, error) {
+//
+// T-51：同 ListAlertEvents 的守卫。`incident_id == 0`（全量投递）在库里是
+// "不加谓词"的查询，它给不出可判定的单条对象 —— 对 F 一律拒（fail-closed），
+// 非 F 的行为一个字不变（那是既有的中心级读面）。
+func (s *Service) ListDeliveries(ctx context.Context, sc Scope, p Page, incidentID uint64) ([]*DeliveryRow, int64, error) {
 	p.Normalize()
+	if incidentID == 0 {
+		if fieldUserIDForRows(sc) != "" {
+			return nil, 0, fmtForbidden()
+		}
+		return s.dep.Alerts.ListDeliveries(ctx, p, incidentID)
+	}
+	if err := s.guardIncidentRead(ctx, sc, incidentID); err != nil {
+		return nil, 0, err
+	}
 	return s.dep.Alerts.ListDeliveries(ctx, p, incidentID)
+}
+
+// guardIncidentRead 是「告警的附属读面」的行级守卫（事件链 / 投递记录）：
+// 与 GetAlert 同一条判据，顺序也相同（先中心级、再行级）。
+func (s *Service) guardIncidentRead(ctx context.Context, sc Scope, incidentID uint64) error {
+	inc, err := s.dep.Alerts.GetIncident(ctx, incidentID)
+	if err != nil {
+		return err
+	}
+	resourceID := incidentResourceID(inc)
+	if resourceID == 0 {
+		return notFound("incident has no resource_id label")
+	}
+	res, err := s.dep.Resources.GetResource(ctx, resourceID)
+	if err != nil {
+		return err
+	}
+	if err := requireDomain(sc, res.Dom); err != nil {
+		return err
+	}
+	return s.requireResourceVisible(ctx, sc, res, ActionAlertRead)
 }
 
 func (s *Service) alertWithDomain(ctx context.Context, sc Scope, id uint64) (*IncidentRow, error) {

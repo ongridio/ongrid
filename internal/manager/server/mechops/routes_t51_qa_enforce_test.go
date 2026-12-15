@@ -267,7 +267,7 @@ func TestQAPlatformMemberIsRoleUnresolvedInEnforce(t *testing.T) {
 }
 
 // TestQAPlatformMemberKeepsNothingAcrossTheWholeSurface 把上面那条从"一个端点"
-// 扩到"44 键全量"：平台 member 在 enforce 档一个键都拿不到。
+// 扩到"45 键全量"：平台 member 在 enforce 档一个键都拿不到。
 //
 // 为什么值得单写：现网 member 靠通配拿 36 键，任何"漏收一个键"的实现都会在
 // 单端点用例上看起来正常。全量断言把"漏"变成必红。
@@ -639,10 +639,17 @@ func TestQAFieldNeverHoldsAnExportKey(t *testing.T) {
 			t.Fatalf("%s 没有 mechops:alerts:export —— 导出能力被关死了", role)
 		}
 	}
+	// PRD-001 §2.4 之后的口径：键面 45 不动，其中 **43 个键**各有一条路由在守，
+	// 另外 2 个是记账的欠账（symptoms:write 待 T-26 后续、orders:action 的端点
+	// 已按 §2.3.2 下线属 FR-404 二期）。原文那半句"44 + alerts:export"是 T-51
+	// 时代的算法（在 alerts:export 之前是 44 键），现在要按"43 + 2 欠账"读。
 	if mechopsperm.KeyCount != 45 {
-		t.Fatalf("KeyCount = %d, want 45（44 + alerts:export）", mechopsperm.KeyCount)
+		t.Fatalf("KeyCount = %d, want 45（键面冻结：45 = 43 有路由 + 2 欠账）", mechopsperm.KeyCount)
 	}
-	if len(mechopsperm.ExpectedPolicies()) != 126 {
-		t.Fatalf("p 行 = %d, want 126（45+26+30+15+10）", len(mechopsperm.ExpectedPolicies()))
+	if got := mechopsperm.KeyCount - len(mechopsperm.PendingEndpoints); got != 43 {
+		t.Fatalf("有路由的键 = %d, want 43（45 − 2 欠账）", got)
+	}
+	if len(mechopsperm.ExpectedPolicies()) != 130 {
+		t.Fatalf("p 行 = %d, want 130（45+27+30+15+13，PRD-001 §2.4）", len(mechopsperm.ExpectedPolicies()))
 	}
 }

@@ -1,15 +1,15 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Pencil, Plus, Radar, RefreshCw, RotateCcw, Trash2, Upload, Wrench, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, RotateCcw, Trash2, Upload, Wrench, X } from 'lucide-react';
 import { Button, Card, Input, Label, PageHeader, PaginationFooter, SearchInput, Select, Textarea } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
   listResources, listResourceTypes, resourcesExportUrl, deleteResource, createResource,
   updateResource, importResources, siteTree, manualStatus, auditByResource, listMetricDefs, queryMetrics,
-  listCandidates, promoteCandidate, printResourceQr,
+  printResourceQr,
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
   RESOURCE_TYPE_LABELS, STATUS_LABELS, SUBTYPE_LABELS,
-  type DiscoveryCandidate, type MetricDef, type ResourceTimeline, type MeResource, type ResourceType, type Site,
+  type MetricDef, type ResourceTimeline, type MeResource, type ResourceType, type Site,
 } from '@/api/mechops';
 import { Sparkline } from '@/components/Sparkline';
 import QRCode from 'qrcode';
@@ -339,141 +339,6 @@ function manualStatusErrorText(err: unknown, tr: Translator): string {
 }
 
 /**
- * ManualStatusPanel is the inline form for 标记维护 / 解除维护. It follows the
- * same card-in-page shape as ResourceForm and the import panel, so the ledger
- * keeps one interaction language instead of opening a second modal style.
- */
-/**
- * DiscoveryCandidatesPanel is FR-104's 人工确认 step: the network scan writes
- * candidates, an operator decides which ones become ledger rows. Promotion is
- * the only write here and it is deliberately explicit - every promoted asset
- * needs a unique code, a display name, a type and a site, and the backend
- * refuses a duplicate code rather than overwriting the existing ledger row.
- */
-function DiscoveryCandidatesPanel({
-  candidates,
-  loading,
-  error,
-  target,
-  draft,
-  setDraft,
-  promoteError,
-  busy,
-  types,
-  siteOptions,
-  onPromote,
-  onSubmit,
-  onCancelPromote,
-  onReload,
-  onClose,
-}: {
-  candidates: DiscoveryCandidate[];
-  loading: boolean;
-  error: unknown;
-  target: DiscoveryCandidate | null;
-  draft: { resource_code: string; name: string; resource_type: string; site_id: string };
-  setDraft: (next: { resource_code: string; name: string; resource_type: string; site_id: string }) => void;
-  promoteError: string;
-  busy: boolean;
-  types: ResourceType[];
-  siteOptions: FlatSite[];
-  onPromote: (c: DiscoveryCandidate) => void;
-  onSubmit: () => void;
-  onCancelPromote: () => void;
-  onReload: () => void;
-  onClose: () => void;
-}) {
-  const { tr } = useI18n();
-  return (
-    <Card className="p-4">
-      <div className="mb-3 flex items-center justify-between">
-        <div>
-          <h2 className="text-sm font-medium text-zinc-300">{tr('发现候选', 'Discovered candidates')}</h2>
-          <p className="mt-0.5 text-[11px] text-zinc-500">
-            {tr('扫描到的设备不会自动入库；确认填写资产编号与点位后才进入台账。',
-              'Scanned devices are never auto-imported; confirm a code and a site to add one.')}
-          </p>
-        </div>
-        <div className="flex gap-2">
-          <Button size="sm" variant="ghost" onClick={onReload}>{tr('刷新', 'Refresh')}</Button>
-          <Button variant="ghost" size="sm" aria-label={tr('关闭候选面板', 'Close the candidate panel')} onClick={onClose}>
-            <X size={14} />
-          </Button>
-        </div>
-      </div>
-
-      {loading ? (
-        <p className="text-[11px] text-zinc-600">{tr('加载中…', 'Loading…')}</p>
-      ) : error ? (
-        <p className="text-[11px] text-red-300">{errorText(error)}</p>
-      ) : candidates.length === 0 ? (
-        <p className="text-[11px] text-zinc-600">
-          {tr('没有待确认的候选。设备被发现后会出现在这里。', 'No pending candidate. Discovered devices show up here.')}
-        </p>
-      ) : (
-        <MeTable head={[tr('IP', 'IP'), tr('MAC', 'MAC'), tr('置信度', 'Confidence'), tr('最近发现', 'Last seen'), '']}>
-          {candidates.map((c) => (
-            <tr key={c.id} className="border-b border-zinc-800/40 last:border-0">
-              <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-300">{c.ip_address}</td>
-              <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-500">{c.mac || '—'}</td>
-              <td className="px-3 py-2 tabular-nums text-zinc-400">{Math.round((c.confidence ?? 0) * 100)}%</td>
-              <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(c.last_seen_at)}</td>
-              <td className="px-3 py-2 text-left">
-                <Button size="sm" variant="ghost" onClick={() => onPromote(c)}>
-                  {tr('提升为资产', 'Promote')}
-                </Button>
-              </td>
-            </tr>
-          ))}
-        </MeTable>
-      )}
-
-      {target ? (
-        <div className="mt-3 rounded border border-zinc-800/60 p-3">
-          <div className="mb-2 text-xs text-zinc-400">
-            {tr(`提升 ${target.ip_address}（MAC ${target.mac || '—'}）`, `Promote ${target.ip_address} (MAC ${target.mac || '—'})`)}
-          </div>
-          <div className="grid gap-3 md:grid-cols-4">
-            <div>
-              <Label htmlFor="promote-code">{tr('资产编号', 'resource_code')}</Label>
-              <Input id="promote-code" className="mt-1" value={draft.resource_code}
-                onChange={(e) => setDraft({ ...draft, resource_code: e.target.value })} />
-            </div>
-            <div>
-              <Label htmlFor="promote-name">{tr('名称', 'name')}</Label>
-              <Input id="promote-name" className="mt-1" value={draft.name}
-                onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-            </div>
-            <div>
-              <Label htmlFor="promote-type">{tr('资源类型', 'resource_type')}</Label>
-              <Select id="promote-type" className="mt-1 w-full" value={draft.resource_type}
-                onValueChange={(v) => setDraft({ ...draft, resource_type: v })}
-                aria-label={tr('资源类型', 'resource_type')}
-                options={types.map((t) => ({
-                  value: t.name,
-                  label: tr(t.display_name_zh, t.display_name_en || t.name),
-                }))} />
-            </div>
-            <div>
-              <Label htmlFor="promote-site">{tr('点位', 'site')}</Label>
-              <Select id="promote-site" className="mt-1 w-full" value={draft.site_id}
-                onValueChange={(v) => setDraft({ ...draft, site_id: v })}
-                aria-label={tr('点位', 'site')}
-                options={siteOptions.map((s) => ({ value: String(s.id), label: s.label }))} />
-            </div>
-          </div>
-          {promoteError ? <p className="mt-2 text-[11px] text-red-300">{promoteError}</p> : null}
-          <div className="mt-2 flex gap-2">
-            <Button size="sm" disabled={busy} onClick={onSubmit}>{tr('确认提升', 'Promote')}</Button>
-            <Button size="sm" variant="ghost" onClick={onCancelPromote}>{tr('取消', 'Cancel')}</Button>
-          </div>
-        </div>
-      ) : null}
-    </Card>
-  );
-}
-
-/**
  * ResourceTimelinePanel is FR-303's 资源时间线: current status, the metric
  * trend of one dictionary metric over the last six hours, and a merged
  * newest-first list of status transitions and audit rows.
@@ -716,6 +581,11 @@ function mergeTimeline(timeline: ResourceTimeline | null, tr: Translator): Timel
   return out.slice(0, 40);
 }
 
+/**
+ * ManualStatusPanel is the inline form for 标记维护 / 解除维护. It follows the
+ * same card-in-page shape as ResourceForm and the import panel, so the ledger
+ * keeps one interaction language instead of opening a second modal style.
+ */
 function ManualStatusPanel({
   row,
   releasing,
@@ -1060,16 +930,6 @@ export default function MeChopsResources() {
   const [trend, setTrend] = useState<number[]>([]);
   const [trendError, setTrendError] = useState('');
 
-  // FR-104 发现候选：SNMP/LLDP 扫到的设备先落到候选表，人工确认后才进台账。
-  // 提升是写路径，所以表单里 code/name/type/site 四项都必须明确填写。
-  const [candidateOpen, setCandidateOpen] = useState(false);
-  const [candidates, setCandidates] = useState<DiscoveryCandidate[]>([]);
-  const [candidateError, setCandidateError] = useState<unknown>(null);
-  const [candidateLoading, setCandidateLoading] = useState(false);
-  const [promoteTarget, setPromoteTarget] = useState<DiscoveryCandidate | null>(null);
-  const [promoteDraft, setPromoteDraft] = useState({ resource_code: '', name: '', resource_type: '', site_id: '' });
-  const [promoteError, setPromoteError] = useState('');
-
   // 权限：/permissions/me 的 objs 里有没有 mechops:status:manual。视图还没
   // 取到或取失败时 hasObjAct 返回 true（fail-open）——「禁用」解释不了原因，
   // 而后端的 403 会明确说清；真正的拦截永远在服务端。
@@ -1327,71 +1187,6 @@ export default function MeChopsResources() {
     }
   }
 
-  /**
-   * openCandidates loads the pending discovery candidates (FR-104). The panel is
-   * a read-mostly view: promotion is the only write and it goes through the
-   * promote endpoint, which refuses a candidate that was already promoted.
-   */
-  async function openCandidates() {
-    setCandidateOpen(true);
-    setPromoteTarget(null);
-    setPromoteError('');
-    setCandidateError(null);
-    setCandidateLoading(true);
-    try {
-      const res = await listCandidates({ page: 1, page_size: 20, status: 'pending' });
-      setCandidates(res.items ?? []);
-    } catch (err) {
-      setCandidateError(err);
-    } finally {
-      setCandidateLoading(false);
-    }
-  }
-
-  /** openPromote seeds the promote form from the candidate's observed address. */
-  function openPromote(c: DiscoveryCandidate) {
-    setPromoteTarget(c);
-    setPromoteError('');
-    setPromoteDraft({
-      // 候选只给了 IP/MAC，资产编号必须唯一且可读：用 IP 末段拼一个默认值，
-      // 运维可以改；名称默认用 IP，避免一屏「未命名设备」。
-      resource_code: `AUTO-${c.ip_address.replace(/\./g, '-')}`,
-      name: c.ip_address,
-      resource_type: types[0]?.name ?? '',
-      site_id: '',
-    });
-  }
-
-  async function submitPromote() {
-    if (!promoteTarget) return;
-    const d = promoteDraft;
-    if (!d.resource_code.trim() || !d.name.trim() || !d.resource_type || !d.site_id.trim()) {
-      setPromoteError(tr('资产编号、名称、类型、点位为必填项', 'resource_code, name, type and site_id are required'));
-      return;
-    }
-    setBusy(true);
-    setPromoteError('');
-    try {
-      await promoteCandidate(promoteTarget.id, {
-        resource_code: d.resource_code.trim(),
-        name: d.name.trim(),
-        resource_type: d.resource_type,
-        site_id: Number(d.site_id),
-        ip: promoteTarget.ip_address,
-      });
-      setNotice({ tone: 'ok', text: tr(`候选 ${promoteTarget.ip_address} 已提升为资产`, `Candidate ${promoteTarget.ip_address} promoted to the ledger`) });
-      setPromoteTarget(null);
-      await openCandidates();
-      await load();
-    } catch (err) {
-      setPromoteError(isConflict(err)
-        ? tr('该候选已被提升，或资产编号已存在', 'The candidate is already promoted, or the resource code exists')
-        : errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   // 趋势：选定指标后取最近 6 小时、60s 步长。失败只影响趋势区，时间线照常
   // 可读 —— 指标后端（Prometheus）和台账/审计库是两条独立依赖。
   useEffect(() => {
@@ -1627,9 +1422,6 @@ export default function MeChopsResources() {
             <Button variant="ghost" onClick={() => { setImportOpen((v) => !v); setImportReceipt(null); setImportError(''); }}>
               <Upload size={14} className="mr-1" />{tr('批量导入', 'Import')}
             </Button>
-            <Button variant="ghost" onClick={() => void openCandidates()}>
-              <Radar size={14} className="mr-1" />{tr('发现候选', 'Discovered')}
-            </Button>
             <Button onClick={openCreate}>
               <Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}
             </Button>
@@ -1710,27 +1502,6 @@ export default function MeChopsResources() {
             busy={busy}
             onSubmit={() => void submitForm()}
             onCancel={closeForm}
-          />
-        ) : null}
-
-        {/* 发现候选（FR-104）：SNMP/LLDP 扫到的设备先确认，再进台账。 */}
-        {candidateOpen ? (
-          <DiscoveryCandidatesPanel
-            candidates={candidates}
-            loading={candidateLoading}
-            error={candidateError}
-            target={promoteTarget}
-            draft={promoteDraft}
-            setDraft={setPromoteDraft}
-            promoteError={promoteError}
-            busy={busy}
-            types={types}
-            siteOptions={sites}
-            onPromote={openPromote}
-            onSubmit={() => void submitPromote()}
-            onCancelPromote={() => { setPromoteTarget(null); setPromoteError(''); }}
-            onReload={() => void openCandidates()}
-            onClose={() => { setCandidateOpen(false); setPromoteTarget(null); }}
           />
         ) : null}
 

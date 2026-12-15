@@ -285,42 +285,14 @@ func (h *harness) resourceCountByPrefix(prefix string) int64 {
 	return n
 }
 
-// TestSRS81_07_PromoteCandidateNeverOverwrites is SRS 8.1 #7 (FR-104).
+// PRD-001 §2.3.1（裁决③）：`TestSRS81_07_PromoteCandidateNeverOverwrites` 已删除
+// —— SRS 8.1 #7 的验收对象（`POST /discovery/candidates/{id}/promote`）不存在了。
 //
-// 对 resource_code 已存在的候选 POST /discovery/candidates/{id}/promote →
-// 409 mechops.conflict；mechops_resources 行数不变（不覆盖台账）。
-func TestSRS81_07_PromoteCandidateNeverOverwrites(t *testing.T) {
-	h := newHarnessWith(t, fixtures.ResourceCRUDOptions())
-
-	if len(h.DS.Candidates) == 0 {
-		t.Fatal("fixture has no discovery candidate")
-	}
-	candidateID := h.DS.Candidates[0].ID
-	existing := h.DS.ResourcesIn(fixtures.DomA)[0]
-
-	before := h.countRows("mechops_resources")
-	got := h.do(http.MethodPost,
-		"/v1/mechops/discovery/candidates/"+uitoa(candidateID)+"/promote",
-		map[string]any{
-			"resource_code": existing.ResourceCode,
-			"name":          "候选提升",
-			"resource_type": "camera",
-			"subtype":       "bullet",
-			"site_id":       h.DS.DomAStationID,
-		}, super)
-
-	if got.Status != http.StatusConflict {
-		t.Fatalf("promote over existing code: status = %d, want 409 (body %s)", got.Status, got.Body)
-	}
-	var env errorEnvelope
-	got.JSON(t, &env)
-	if env.Code != "mechops.conflict" {
-		t.Fatalf("code = %q, want mechops.conflict", env.Code)
-	}
-	if after := h.countRows("mechops_resources"); after != before {
-		t.Fatalf("resource rows %d → %d, promote must not write", before, after)
-	}
-}
+// 说明书全文没有 discovery 概念（已 grep spec.txt：0 命中），FR-102 只写"变更后
+// 自动验证可达性 / 点表 diff / 冒烟"。被删的是**机电台账侧**那条"发现候选转台账"
+// 的越界链路；平台侧的网络发现（`/network-discovery/candidates*`、
+// `internal/manager/*/device/network_discovery*`、fixtures 里的候选 seed）
+// 一行没动 —— 它们不属于本域。
 
 // TestSRS81_08_CollectIntervalFloor is SRS 8.1 #8 (FR-201).
 //

@@ -402,3 +402,66 @@ func TestLoadDBPool(t *testing.T) {
 		}
 	}
 }
+
+// TestMechOpsStateThresholdDefaults 钉住状态机三个阈值的默认值（PRD-001 T-A7）。
+//
+// 说明书 FR-205 要求"去抖 2 分钟"、"超时判定 2 分钟"，且两条**不能叠加**；
+// FR-201 要求"T0 设备离线 ≤2 分钟发现"。判定链（workers.ScanStaleResources 每
+// StatusEvalIntervalSeconds 扫一次 → EvaluateState 要求
+// `failures >= DegradedConsecutiveFailures && now-offlineRef >= OfflineTimeout`）
+// 决定了 DegradedConsecutiveFailures 会把发现时间额外叠加 (N-1)×30s，所以它必须
+// 是 1（见 internal/manager/biz/mechops/state.go 的判据）。
+//
+// 这三行数字被改回旧值（180/3/60）时本用例立刻红 —— 旧值下 T0 设备最坏
+// 120+90 = 210s 才判离线，"2 分钟内变 offline"直接失效。
+func TestMechOpsStateThresholdDefaults(t *testing.T) {
+	for _, k := range []string{
+		"ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS",
+		"ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS",
+		"ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES",
+	} {
+		t.Setenv(k, "")
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MechOps.OfflineTimeoutSeconds != 120 {
+		t.Errorf("MechOps.OfflineTimeoutSeconds default = %d, want 120（FR-205「超时判定 2 分钟」）",
+			cfg.MechOps.OfflineTimeoutSeconds)
+	}
+	if cfg.MechOps.StateDebounceSeconds != 120 {
+		t.Errorf("MechOps.StateDebounceSeconds default = %d, want 120（FR-205「去抖窗口 2 分钟」）",
+			cfg.MechOps.StateDebounceSeconds)
+	}
+	if cfg.MechOps.DegradedConsecutiveFailures != 1 {
+		t.Errorf("MechOps.DegradedConsecutiveFailures default = %d, want 1（要和超时窗相与而非叠加，"+
+			"N=3 会让最坏发现时间变成 120+90=210s）", cfg.MechOps.DegradedConsecutiveFailures)
+	}
+}
+
+// TestMechOpsStateThresholdEnvStillWins 确认 env 覆盖名没变、显式配置仍然生效
+// （默认值改动**只**影响未显式设置的部署，不能顺手把运维写死的值覆盖掉）。
+func TestMechOpsStateThresholdEnvStillWins(t *testing.T) {
+	t.Setenv("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS", "300")
+	t.Setenv("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS", "45")
+	t.Setenv("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES", "4")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MechOps.OfflineTimeoutSeconds != 300 {
+		t.Errorf("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS 覆盖失效：%d, want 300",
+			cfg.MechOps.OfflineTimeoutSeconds)
+	}
+	if cfg.MechOps.StateDebounceSeconds != 45 {
+		t.Errorf("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS 覆盖失效：%d, want 45",
+			cfg.MechOps.StateDebounceSeconds)
+	}
+	if cfg.MechOps.DegradedConsecutiveFailures != 4 {
+		t.Errorf("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES 覆盖失效：%d, want 4",
+			cfg.MechOps.DegradedConsecutiveFailures)
+	}
+}

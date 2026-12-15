@@ -78,7 +78,7 @@ func (r *Repo) GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget
 	return &out, nil
 }
 
-func (r *Repo) ListTargets(ctx context.Context, p biz.Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error) {
+func (r *Repo) ListTargets(ctx context.Context, p biz.Page, edgeID *uint64, state string, profileID *uint64, fieldUserID string) ([]*mechops.CollectTarget, int64, error) {
 	q := r.ctx(ctx).Model(&mechops.CollectTarget{}).Where("delete_marker = 0")
 	if edgeID != nil {
 		q = q.Where("edge_id = ?", *edgeID)
@@ -88,6 +88,12 @@ func (r *Repo) ListTargets(ctx context.Context, p biz.Page, edgeID *uint64, stat
 	}
 	if profileID != nil {
 		q = q.Where("profile_id = ?", *profileID)
+	}
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）：采集目标行带着 resource_id（哪台
+	// 设备在采），所以 F 拿到 collect:list 之后必须与设备列表同一可见集。
+	// 空串不拼（非 F 的 SQL 逐字节不变）。
+	if fieldUserID != "" {
+		q = q.Where("resource_id IN "+biz.FieldScopedResourceIDsSubquery, fieldUserID, fieldUserID)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {

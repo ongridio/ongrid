@@ -18,11 +18,14 @@ import (
 // That drift is exactly what T-51 exists to remove (the old copies had already
 // diverged by 8 keys and a whole role while every test stayed green).
 //
-// 44 keys as of T-51. Five of them (PendingEndpoints) have no route yet; they are
-// still created because `Allowed()` treats the set as closed — a key that does
-// not exist is refused at step ①, so building keys ahead of endpoints is the
-// safe direction. Routes-first would make the endpoint "borrow" a key, and
-// borrowed keys are the debt this increment pays off.
+// 45 keys (mechopsperm.KeyCount) — T-51 closed the surface at 45 (44 + the
+// alerts:export split out by P0-3.1), and PRD-001 §2.4 keeps it at 45 (zero
+// added, zero removed). `PendingEndpoints` (2 as of PRD-001 §2.3.2:
+// symptoms:write + orders:action) have no route yet; they are still created
+// because `Allowed()` treats the set as closed — a key that does not exist is
+// refused at step ①, so building keys ahead of endpoints is the safe direction.
+// Routes-first would make the endpoint "borrow" a key, and borrowed keys are
+// the debt this increment pays off.
 var allObjActs = mechopsperm.Keys
 
 // AllObjActs returns the permission keys (read-only copy).
@@ -687,7 +690,7 @@ func (s *Service) AuditByResource(ctx context.Context, sc Scope, resourceID uint
 			out["audit"] = rows
 		}
 	}
-	if rows, _, err := s.dep.Status.ListHistory(ctx, Page{Page: 1, PageSize: 200}, resourceID, fromT, toT); err == nil {
+	if rows, _, err := s.dep.Status.ListHistory(ctx, Page{Page: 1, PageSize: 200}, resourceID, fromT, toT, ""); err == nil {
 		out["status_history"] = rows
 	}
 	return out, nil

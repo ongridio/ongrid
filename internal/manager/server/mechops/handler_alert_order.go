@@ -351,13 +351,14 @@ func (h *Handler) resolveAlert(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listAlertEvents(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
 	q := r.URL.Query()
 	incidentID, err := svc.UintPtr(q.Get("incident_id"))
 	if err != nil || incidentID == nil {
 		writeErr(w, r, invalidErr("incident_id is required"))
 		return
 	}
-	items, total, err := h.svc.Domain().ListAlertEvents(r.Context(),
+	items, total, err := h.svc.Domain().ListAlertEvents(r.Context(), sc,
 		svc.Page(q.Get("page"), q.Get("page_size")), *incidentID)
 	if err != nil {
 		writeErr(w, r, err)
@@ -367,13 +368,14 @@ func (h *Handler) listAlertEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listDeliveries(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
 	q := r.URL.Query()
 	incidentID, _ := svc.UintPtr(q.Get("incident_id"))
 	var id uint64
 	if incidentID != nil {
 		id = *incidentID
 	}
-	items, total, err := h.svc.Domain().ListDeliveries(r.Context(),
+	items, total, err := h.svc.Domain().ListDeliveries(r.Context(), sc,
 		svc.Page(q.Get("page"), q.Get("page_size")), id)
 	if err != nil {
 		writeErr(w, r, err)
@@ -920,30 +922,10 @@ func (h *Handler) reviewOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "review_json": out.ReviewJSON})
 }
 
-func (h *Handler) orderAction(w http.ResponseWriter, r *http.Request) {
-	sc, _ := h.svc.Scope(r.Context())
-	id, err := pathID(r, "id")
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	var in struct {
-		SkillKey string         `json:"skill_key"`
-		Params   map[string]any `json:"params"`
-	}
-	if err := decode(r, &in); err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	out, err := h.svc.Domain().RunOrderAction(r.Context(), sc, id, in.SkillKey, in.Params)
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	auditSuccess(r, auditmodel.ActionMechopsOrderAction, strconv.FormatUint(id, 10), in.SkillKey,
-		map[string]any{"skill_key": in.SkillKey})
-	writeJSON(w, http.StatusOK, map[string]any{"result": out})
-}
+// PRD-001 §2.3.2（裁决③）：`orderAction`（POST /orders/{id}/actions，FR-404）
+// 已删除。审计常量 `auditmodel.ActionMechopsOrderAction` **保留**：历史
+// audit_logs 行里已有 `mechops_order_action` 这个 action 字符串，删常量会让
+// 审计查询的取值集合对不上。
 
 // ---------------------------------------------------------------------------
 // F. audit
@@ -1085,14 +1067,8 @@ func (h *Handler) extensionPoints(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
 }
 
-func (h *Handler) extensionSkills(w http.ResponseWriter, r *http.Request) {
-	items, err := h.svc.Domain().ListSkills(r.Context())
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
-}
+// PRD-001 §2.3.2（裁决③）：`extensionSkills`（GET /extension-points/skills，
+// FR-404 的技能清单）已删除。`extensionPoints`（FR-906，非二期）保留。
 
 // ---------------------------------------------------------------------------
 // 规则生命周期（FR-403 治理 / T-19）

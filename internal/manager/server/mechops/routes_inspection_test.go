@@ -527,7 +527,9 @@ func TestInspectionPermissionMatrix(t *testing.T) {
 		roleLabel string
 	}{
 		{"admin", true, true, "A"},
-		{"operator", true, false, "O"},
+		// PRD-001 §2.4 M5：D 拿「执行」⇒ inspection:write。旧值是 false（D 只能
+		// 看计划不能交 run），本轮按说明书矩阵放开。
+		{"operator", true, true, "O"},
 		{"section", true, true, "S（计划的下发者）"},
 		{"viewer", true, false, "V"},
 		{"mechops_field", true, true, "F（执行巡检）"},

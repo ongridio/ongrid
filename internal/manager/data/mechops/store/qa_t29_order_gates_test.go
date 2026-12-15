@@ -1,8 +1,9 @@
 package store
 
 // ---------------------------------------------------------------------------
-// QA（Edward）独立验证 T-29：判重窗口语义 / `resolution` 写入路径 / 三道关单门禁 /
-// 症状转单。
+// QA（Edward）独立验证 T-29：判重窗口语义 / `resolution` 写入路径 / 关单门禁
+// （两道记录类：处置措施 → 三问标注；复盘已按说明书 FR-405 降级为关闭后 24h 内，
+// 不再是关单前置）/ 症状转单。
 //
 // 全部走**真库**（newLedgerDB → mechops Migrate + alert Migrate）、真 store
 // （New(db)）、真 biz 用例（biz.New），不修改任何生产代码与既有测试。
@@ -502,12 +503,13 @@ func TestQAForceSemantics(t *testing.T) {
 // ④ 门禁顺序与 details.blockers 全集
 // ---------------------------------------------------------------------------
 
-// TestQAGateOrderAndBlockers 三缺 → 缺标注 → 缺复盘 → 全满足，逐级推进。
+// TestQAGateOrderAndBlockers 三缺 → 缺标注 → 两道都补齐即放行（P1 未复盘可关单，
+// 复盘降级为「关闭后 24h 内」→ 关单后仍可 SubmitReview）。
 func TestQAGateOrderAndBlockers(t *testing.T) {
 	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
-	o := q.mustCreate(t, qaIncID, mechops.LevelP1) // P1：三道门禁都会命中
+	o := q.mustCreate(t, qaIncID, mechops.LevelP1) // P1：两道门禁都会命中（复盘不算）
 	q.advanceToResolved(t, o.ID)
 
 	assertGate := func(err error, primary string, blockers []string) {
@@ -522,43 +524,39 @@ func TestQAGateOrderAndBlockers(t *testing.T) {
 		if strings.Join(gate.Blockers, ",") != strings.Join(blockers, ",") {
 			t.Fatalf("blockers = %v, want %v（必须是全集，不能只报第一个）", gate.Blockers, blockers)
 		}
-		// 三个哨兵的映射：primary 决定 errors.Is 命中谁。
+		// 两个哨兵的映射：primary 决定 errors.Is 命中谁。
 		if primary == biz.CloseBlockerResolution && !errors.Is(err, biz.ErrResolutionRequired) {
 			t.Fatal("primary=resolution 时 errors.Is(ErrResolutionRequired) 必须为真")
 		}
 		if primary == biz.CloseBlockerLabel && !errors.Is(err, biz.ErrLabelRequired) {
 			t.Fatal("primary=label 时 errors.Is(ErrLabelRequired) 必须为真")
 		}
-		if primary == biz.CloseBlockerReview {
-			if errors.Is(err, biz.ErrResolutionRequired) || errors.Is(err, biz.ErrLabelRequired) {
-				t.Fatal("primary=review 时不该命中前两个哨兵")
-			}
-		}
 		if !errors.Is(err, errs.ErrConflict) {
-			t.Fatal("三种 blocker 都必须 Is(errs.ErrConflict)（mapError 漏配时兜底 409 而不是 500）")
+			t.Fatal("两种 blocker 都必须 Is(errs.ErrConflict)（mapError 漏配时兜底 409 而不是 500）")
 		}
 	}
 
 	_, err := q.transit(t, o.ID, mechops.OrderClosed)
 	assertGate(err, biz.CloseBlockerResolution,
-		[]string{biz.CloseBlockerResolution, biz.CloseBlockerLabel, biz.CloseBlockerReview})
+		[]string{biz.CloseBlockerResolution, biz.CloseBlockerLabel})
 
 	_, err = q.transit(t, o.ID, mechops.OrderClosed, "已处置")
-	assertGate(err, biz.CloseBlockerLabel,
-		[]string{biz.CloseBlockerLabel, biz.CloseBlockerReview})
+	assertGate(err, biz.CloseBlockerLabel, []string{biz.CloseBlockerLabel})
 
+	// 打三问 → **P1 未复盘也能关单**。说明书 FR-405 的原话是「关闭后 24 小时内
+	// 复盘」，复盘是关单后的欠账；review_missing 当门禁会把这句话变成
+	// 「关闭前必须先复盘」，与 FR-405 的验收（逾期标记 / 复盘率可统计）冲突。
 	q.label(t, qaIncID)
-	_, err = q.transit(t, o.ID, mechops.OrderClosed, "已处置")
-	assertGate(err, biz.CloseBlockerReview, []string{biz.CloseBlockerReview})
+	if _, err := q.transit(t, o.ID, mechops.OrderClosed, "已处置"); err != nil {
+		t.Fatalf("打三问后 P1 未复盘仍关不掉：%v（FR-405：复盘在关单后，不在关单前）", err)
+	}
 
-	// P1 复盘：SubmitReview 后放行。
+	// 关单之后 SubmitReview 仍然可用（它早就对 closed 放开），这是 FR-405 的
+	// 「关闭后 24h 内复盘」在代码里的唯一入口 —— 门禁摘了，这条路径必须通。
 	if _, err := q.svc.SubmitReview(context.Background(), qaScope(), o.ID, biz.ReviewInput{
 		RootCauseClass: "power_module", Timeline: []string{"t0 发现", "t1 更换"}, SLAMet: true,
 	}); err != nil {
-		t.Fatalf("SubmitReview: %v", err)
-	}
-	if _, err := q.transit(t, o.ID, mechops.OrderClosed, "已处置"); err != nil {
-		t.Fatalf("三样都满足后仍关不掉：%v", err)
+		t.Fatalf("关单后 SubmitReview: %v（门禁摘了却提交不了复盘，等于把 FR-405 关死）", err)
 	}
 }
 

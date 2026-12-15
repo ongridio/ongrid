@@ -187,10 +187,13 @@ func TestPermissionsMePayload(t *testing.T) {
 	// 注意：`Allowed()` 在 casbin 无策略时走 roleFallback，所以"没有 mechops
 	// dom 的 viewer"依然能看到只读菜单 —— 这是 FR-702 的口径，不是越权。
 	// T-51 追加 mechops:spare:list 与 mechops:knowledge:list（V 列 +2，零减）。
+	// PRD-001 §2.4：V 列去掉 audit:list（M9 平台管理「—」）、加上 h5:use
+	// （M8「只读」—— 她因此能进 H5、能扫码看设备卡；写面仍 403，因为
+	// orders:write / inspection:write 她都没有）。仍是 15 项，wantObjs 不变。
 	viewerObjs := []string{
 		"mechops:types:list", "mechops:sites:list", "mechops:resources:list",
 		"mechops:collect:list", "mechops:status:list", "mechops:alerts:list",
-		"mechops:diagnosis:list", "mechops:orders:list", "mechops:audit:list",
+		"mechops:diagnosis:list", "mechops:orders:list", "mechops:h5:use",
 		"mechops:views:list", "mechops:screen:view", "mechops:fa:list",
 		"mechops:inspection:list", "mechops:spare:list", "mechops:knowledge:list",
 	}
@@ -373,9 +376,12 @@ func TestExtensionPointsCatalogue(t *testing.T) {
 		}
 	}
 
-	skills := h.do(http.MethodGet, "/v1/mechops/extension-points/skills", nil, super)
-	if skills.Status != http.StatusOK {
-		t.Fatalf("skills: status = %d (body %.200s)", skills.Status, skills.Body)
+	// PRD-001 §2.3.2：`GET /extension-points/skills` 已删除（FR-404 属二期），
+	// 所以这里原本"技能清单 200"的断言改为**反向断言**：端点必须已经不存在
+	// （404），否则"删端点"这件事会静默回滚。`GET /extension-points`（FR-906）
+	// 上一段刚刚断言过 6 条，仍然在。
+	if skills := h.do(http.MethodGet, "/v1/mechops/extension-points/skills", nil, super); skills.Status == http.StatusOK {
+		t.Fatalf("GET /extension-points/skills 已按 PRD-001 §2.3.2 下线，仍返回 200（body %.200s）", skills.Body)
 	}
 }
 

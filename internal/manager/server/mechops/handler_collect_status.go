@@ -83,6 +83,7 @@ func (h *Handler) deleteProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listTargets(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
 	q := r.URL.Query()
 	edgeID, err := svc.UintPtr(q.Get("edge_id"))
 	if err != nil {
@@ -94,7 +95,7 @@ func (h *Handler) listTargets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	items, total, err := h.svc.Domain().ListCollectTargets(r.Context(),
+	items, total, err := h.svc.Domain().ListCollectTargets(r.Context(), sc,
 		svc.Page(q.Get("page"), q.Get("page_size")), edgeID, q.Get("state"), profileID)
 	if err != nil {
 		writeErr(w, r, err)

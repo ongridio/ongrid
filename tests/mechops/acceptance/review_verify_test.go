@@ -12,7 +12,9 @@ package acceptance
 //	③ review_timing 四档边界（含 reviewed_at == closed_at 与 == due_at）
 //	④ review_incomplete 不含返修/根因：现场报修单（无 incident、无 label 行）
 //	   填了备件之后必须为 false
-//	⑤ 关单门禁仍是三道：P3 单成本全空 + 没复盘照样能关；P1 单缺复盘仍 409
+//	⑤ 关单门禁只有两道（处置措施 → 三问标注）：P3 单成本全空照样能关；**P1 单
+//	   未复盘也能关**（说明书 FR-405 是「关闭后 24h 内复盘」）→ 关单后提交复盘
+//	   200 且 review_state 从 pending 变 done；超 24h 未复盘 → overdue
 //	⑥ mttr 用 resolved_at，不是 time.Now()
 //	⑦ 知识候选：status 只有 pending_review 一个值；超过 5 条拒绝
 //	⑧ review_state 四桶在 HTTP 侧互斥且穷尽（pending 与 overdue 互补）
@@ -431,16 +433,16 @@ func TestVerifyReportOrderReviewNotIncomplete(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ⑤ 关单门禁仍是三道
+// ⑤ 关单门禁只有两道；复盘是「关闭后 24h 内」（PRD-001 FR-405）
 // ---------------------------------------------------------------------------
 
-func TestVerifyCloseGatesStillThree(t *testing.T) {
+func TestVerifyCloseGatesTwoAndReviewAfterClose(t *testing.T) {
 	h := newHarnessWith(t, fixtures.SectionABOptions())
 	inc := vfyFirstIncident(t, h)
 	h.putAlertLabel(inc, super)
 
 	// P3 单：四列成本全空、复盘一次都没做 → 仍必须能关单。
-	// 成本与复盘**都不是**关单前置（成本本就没有门禁；复盘只对 P1/P2）。
+	// 成本**从来不是**关单前置；复盘按 FR-405 也从门禁降级为关闭后 24h 内的欠账。
 	p3 := vfyCreateOrder(t, h, inc, mechops.LevelP3)
 	vfyAdvanceTo(t, h, p3, mechops.OrderResolved)
 
@@ -450,14 +452,14 @@ func TestVerifyCloseGatesStillThree(t *testing.T) {
 		t.Fatalf("P3 不带处置措施关单 = %d, want 409", nope.Status)
 	}
 	if got := strings.Join(vfyBlockerSet(t, nope), ","); got != biz.CloseBlockerResolution {
-		t.Fatalf("P3 的 blockers = %q, want 只有 %q（成本与复盘不是关单前置）",
+		t.Fatalf("P3 的 blockers = %q, want 只有 %q（成本不是关单前置，复盘也不是）",
 			got, biz.CloseBlockerResolution)
 	}
 
 	okResp := vfyTransition(t, h, p3, mechops.OrderClosed, map[string]any{"resolution": "已更换电源模块并复测"})
 	if okResp.Status != http.StatusOK {
 		t.Fatalf("P3 单（成本全空、未复盘）关单 = %d, want 200（body %.300s）。"+
-			"新增第 4 道门禁会让所有在途单永远关不掉 —— T-29 踩过的坑", okResp.Status, okResp.Body)
+			"新增第 3 道门禁会让所有在途单永远关不掉 —— T-29 踩过的坑", okResp.Status, okResp.Body)
 	}
 	d := vfyGetDetail(t, h, p3)
 	if d.Order.Status != mechops.OrderClosed {
@@ -478,20 +480,111 @@ func TestVerifyCloseGatesStillThree(t *testing.T) {
 		t.Fatalf("刚关单的 state = %q, want pending", d.Review.State)
 	}
 
-	// P1 单：缺复盘仍必须 409 review_missing —— 第三道门禁还在（没被删掉）。
+	// P1 单：**未复盘也能关单**。说明书 FR-405 的原话是「关闭后 24 小时内复盘」，
+	// 这句话落在 FR-405（复盘）而不是 FR-401（关闭），且 FR-401 的验收原文只写
+	// 「未填处置措施不能关闭」；FR-405 的三条验收（逾期标记 / 知识候选需审核入库 /
+	// 复盘率可统计）全部以"关单之后还能提交复盘"为前提。留一道 review_missing
+	// 会让这四条验收同时不可实现。
 	p1 := vfyCreateOrder(t, h, inc, mechops.LevelP1)
 	vfyAdvanceTo(t, h, p1, mechops.OrderResolved)
-	missingReview := vfyTransition(t, h, p1, mechops.OrderClosed, map[string]any{"resolution": "已处置"})
-	if missingReview.Status != http.StatusConflict {
-		t.Fatalf("P1 未复盘关单 = %d, want 409（复盘门禁被删了）", missingReview.Status)
+	closed := vfyTransition(t, h, p1, mechops.OrderClosed, map[string]any{"resolution": "已处置"})
+	if closed.Status != http.StatusOK {
+		t.Fatalf("P1 未复盘关单 = %d, want 200（body %.300s）。"+
+			"FR-405 是「关闭后 24h 内复盘」，关单前拦复盘与说明书直接冲突",
+			closed.Status, closed.Body)
 	}
-	if got := strings.Join(vfyBlockerSet(t, missingReview), ","); got != biz.CloseBlockerReview {
-		t.Fatalf("P1 的 blockers = %q, want [%q]", got, biz.CloseBlockerReview)
+	before := vfyGetDetail(t, h, p1)
+	if before.Order.Status != mechops.OrderClosed {
+		t.Fatalf("P1 关单后 status = %q", before.Order.Status)
 	}
-	// 补一版复盘之后能关。
+	if before.Review.State != string(biz.ReviewStatePending) {
+		t.Fatalf("P1 刚关单（未复盘）的 state = %q, want pending —— "+
+			"门禁摘了但复盘窗口必须还在，否则整条 FR-405 变成「关单即消失」",
+			before.Review.State)
+	}
+
+	// 关单之后 POST /orders/{id}/review 必须 200（SubmitReview 早就对 closed 放开，
+	// 这里的价值是把"摘了门禁之后这条路真的通"钉住）。
 	vfyReviewOK(t, h, p1, `{"root_cause_class":"x","parts_used":{"status":"none"}}`)
+	after := vfyGetDetail(t, h, p1)
+	if after.Review.State != string(biz.ReviewStateDone) {
+		t.Fatalf("关单后补复盘，state = %q, want done（补了就不算逾期，没有标记要清）",
+			after.Review.State)
+	}
+	if after.Order.ReviewedAt == nil {
+		t.Fatal("关单后复盘成功却没写 reviewed_at 列")
+	}
+	if after.Review.Timing != string(biz.ReviewTimingOnTime) {
+		t.Fatalf("24h 内补的复盘 timing = %q, want on_time", after.Review.Timing)
+	}
+}
+
+// 关单后超 24h 未复盘 → review_state=overdue（FR-405「逾期计入绩效」的取数前提）。
+//
+// 这条是 ⑤ 的另一半：门禁摘掉之后，"不盘会怎样"必须由 review_state 接住 —— 否则
+// 复盘就从"关单前必须做"直接变成"没人管"，比原来的门禁更难验收。
+func TestVerifyReviewOverdueAfter24h(t *testing.T) {
+	h := newHarnessWith(t, fixtures.SectionABOptions())
+	inc := vfyFirstIncident(t, h)
+	h.putAlertLabel(inc, super)
+
+	p1 := vfyCreateOrder(t, h, inc, mechops.LevelP1)
+	vfyAdvanceTo(t, h, p1, mechops.OrderResolved)
 	if resp := vfyTransition(t, h, p1, mechops.OrderClosed, map[string]any{"resolution": "已处置"}); resp.Status != http.StatusOK {
-		t.Fatalf("P1 补了复盘后关单 = %d（body %.300s）", resp.Status, resp.Body)
+		t.Fatalf("P1 未复盘关单 = %d, want 200（body %.300s）", resp.Status, resp.Body)
+	}
+	fresh := vfyGetDetail(t, h, p1)
+	if fresh.Review.DueAt == nil {
+		t.Fatal("关单时没冻结 review_due_at，下面的 overdue 断言无从谈起")
+	}
+	if fresh.Review.State != string(biz.ReviewStatePending) {
+		t.Fatalf("刚关单的 state = %q, want pending", fresh.Review.State)
+	}
+
+	// 把这行推到"31 小时前关的单"（due 一并前移：真实行上 due = closed_at + 24h，
+	// 且关单那一刻就冻结 —— 这里用 raw SQL 造的是"时间过去了 31 小时"）。
+	now := time.Now().UTC().Truncate(time.Second)
+	vfySQL(t, h, "UPDATE mechops_work_orders SET closed_at = ?, review_due_at = ? WHERE id = ?",
+		now.Add(-31*time.Hour), now.Add(-7*time.Hour), p1)
+
+	d := vfyGetDetail(t, h, p1)
+	if d.Review.State != string(biz.ReviewStateOverdue) {
+		t.Fatalf("关单后 31h 未复盘，state = %q, want overdue（FR-405 的「逾期」标记）", d.Review.State)
+	}
+	if d.Review.Timing != "" {
+		t.Fatalf("未复盘时 timing = %q, want 空串（空串是「还没复盘」，不是第四种及时性）", d.Review.Timing)
+	}
+
+	// 逾期单要能被 ?review_state=overdue 捞出来，否则 T-52 的催办无从下手。
+	resp := h.do(http.MethodGet, "/v1/mechops/orders?page=1&page_size=200&review_state=overdue", nil, super)
+	if resp.Status != http.StatusOK {
+		t.Fatalf("GET orders?review_state=overdue = %d（body %.300s）", resp.Status, resp.Body)
+	}
+	var list struct {
+		Items []mechops.WorkOrder `json:"items"`
+	}
+	resp.JSON(t, &list)
+	found := false
+	for _, o := range list.Items {
+		if o.ID == p1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("逾期单 %d 没出现在 ?review_state=overdue 列表里", p1)
+	}
+
+	// 补一版复盘 → 立刻变 done（"补了就不算逾期"，没有标记要清）。
+	vfyReviewOK(t, h, p1, `{"root_cause_class":"x","parts_used":{"status":"none"}}`)
+	done := vfyGetDetail(t, h, p1)
+	if done.Review.State != string(biz.ReviewStateDone) {
+		t.Fatalf("逾期后补复盘，state = %q, want done", done.Review.State)
+	}
+	if done.Review.Timing != string(biz.ReviewTimingLate) {
+		t.Fatalf("逾期后补复盘的 timing = %q, want late（迟到要有据可查，进绩效）", done.Review.Timing)
+	}
+	if done.Review.LateMinutes <= 0 {
+		t.Fatalf("逾期后补复盘的 late_minutes = %d, want > 0", done.Review.LateMinutes)
 	}
 }
 

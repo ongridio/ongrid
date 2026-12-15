@@ -16,7 +16,6 @@ package spareverify
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -171,13 +170,57 @@ func (s *stack) compute(period string) biz.ConsumptionComputeResult {
 	return res
 }
 
-func (s *stack) report() *biz.SpareConsumptionReport {
+// reportView 是本文件对"报表读法"的复刻。
+//
+// PRD-001 §2.3.3 删掉了 `Service.SpareConsumptionReport`（它唯一的调用方是已下线
+// 的 `GET /spare-forecasts`），但 **store 侧的读方法与读模型全部保留** —— 月度
+// 累积 worker 与二期报表共用同一个 repo。所以这里改成直接读 store：要证明的那
+// 件事（"空表 → accumulating 且 rows 是空数组"、"12 个月 → ready"、"合计 = 各
+// 事实行之和"）一字不减，只是不再经过那层被删掉的 HTTP/biz 入口。
+func (s *stack) report(sectionCode string) *biz.SpareConsumptionReport {
 	s.t.Helper()
-	r, err := s.domain.SpareConsumptionReport(context.Background(), biz.Scope{IsSuperuser: true}, biz.SpareConsumptionQuery{})
+	ctx := context.Background()
+	months, err := s.repo.CountForecastMonths(ctx, sectionCode)
 	if err != nil {
-		s.t.Fatalf("report: %v", err)
+		s.t.Fatalf("count forecast months: %v", err)
 	}
-	return r
+	rows, total, err := s.repo.ListForecasts(ctx, biz.ForecastQuery{
+		SectionCode: sectionCode, Limit: 2000,
+	})
+	if err != nil {
+		s.t.Fatalf("list forecasts: %v", err)
+	}
+	if rows == nil {
+		rows = []biz.SpareForecastRow{}
+	}
+	report := &biz.SpareConsumptionReport{
+		Rows:      rows,
+		Truncated: total > int64(len(rows)),
+	}
+	if months > biz.ForecastMonthWindow {
+		months = biz.ForecastMonthWindow
+	}
+	report.Accumulation = biz.Accumulation{
+		MonthsAccumulated: months,
+		MonthsRequired:    biz.ForecastMonthWindow,
+		State:             biz.AccumulationStateAccumulating,
+	}
+	if months >= biz.ForecastMonthWindow {
+		report.Accumulation.State = biz.AccumulationStateReady
+	}
+	if len(rows) > 0 {
+		report.Accumulation.LatestPeriod = rows[0].PeriodMonth
+	}
+	parts := map[uint64]struct{}{}
+	sections := map[string]struct{}{}
+	for _, row := range rows {
+		report.Totals.ActualQty += row.ActualQty
+		parts[row.SparePartID] = struct{}{}
+		sections[row.SectionCode] = struct{}{}
+	}
+	report.Totals.Parts = len(parts)
+	report.Totals.Sections = len(sections)
+	return report
 }
 
 // forecastRow reads one fact row straight out of the table (not through the
@@ -499,8 +542,9 @@ func TestVerifyRerunPreservesPredictedValues(t *testing.T) {
 func TestVerifyEmptyTableReportIsHTTP200WithFirstMonth(t *testing.T) {
 	s := newStack(t)
 
-	// biz 层：空表不报错，状态是 accumulating，N = 1。
-	report := s.report()
+	// store 层（原 biz 层报表入口已按 PRD-001 §2.3.3 下线）：空表不报错，
+	// 状态是 accumulating，N = 1。
+	report := s.report("")
 	if report.Rows == nil || len(report.Rows) != 0 {
 		t.Fatalf("rows = %v, want []（空数组，不是 null、不是 nil）", report.Rows)
 	}
@@ -520,39 +564,15 @@ func TestVerifyEmptyTableReportIsHTTP200WithFirstMonth(t *testing.T) {
 		t.Fatalf("totals = %+v, want 全 0", report.Totals)
 	}
 
-	// HTTP 层：真路由 + 真 store 上的空表必须是 200。
+	// HTTP 层：`GET /spare-forecasts` 已按 PRD-001 §2.3.3 下线 ⇒ 必须 **404**
+	// （不是 200）。这条反向断言是"删端点"这件事唯一的回归闸门：端点被悄悄加
+	// 回来时会立刻红。原来那三条"200 + 报表形状 + 无 items/total 信封"的断言
+	// 没有对象了 —— 但报表形状仍在 `biz.SpareConsumptionReport` 的类型里，
+	// 二期把它写回端点时可以直接复用。
 	rec := httptest.NewRecorder()
 	s.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/mechops/spare-forecasts", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /spare-forecasts 空表 status = %d, want 200（body=%s）", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		Accumulation biz.Accumulation       `json:"accumulation"`
-		Rows         []biz.SpareForecastRow `json:"rows"`
-		Totals       biz.ConsumptionTotals  `json:"totals"`
-		Truncated    bool                   `json:"truncated"`
-		Notes        []string               `json:"notes"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode: %v（body=%s）", err, rec.Body.String())
-	}
-	if body.Rows == nil || len(body.Rows) != 0 {
-		t.Fatalf("rows = %s, want []（不是 null，也不是 404/500）", rec.Body.String())
-	}
-	if body.Accumulation.State != biz.AccumulationStateAccumulating || body.Accumulation.MonthsAccumulated != 0 {
-		t.Fatalf("accumulation = %+v, want accumulating/0", body.Accumulation)
-	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
-		t.Fatalf("decode raw: %v", err)
-	}
-	for _, banned := range []string{"items", "total"} {
-		if _, ok := raw[banned]; ok {
-			t.Fatalf("报表响应里出现了 %q（该用 accumulation/rows/totals）", banned)
-		}
-	}
-	if _, ok := raw["rows"]; !ok {
-		t.Fatalf("响应缺 rows 字段：%s", rec.Body.String())
+	if rec.Code == http.StatusOK {
+		t.Fatalf("GET /spare-forecasts 已下线（FR-606 属二期），仍返回 200（body=%s）", rec.Body.String())
 	}
 }
 
@@ -608,23 +628,10 @@ func TestVerifyRecordPartIssueChainsIntoReport(t *testing.T) {
 		t.Fatalf("汇总行 = %+v, want actual_qty=2 section=S01", row)
 	}
 
-	// 报表（经 HTTP）带出备件展示列与合计。
-	rec := httptest.NewRecorder()
-	s.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
-		"/v1/mechops/spare-forecasts?section_code=S01", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200（body=%s）", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		Accumulation biz.Accumulation       `json:"accumulation"`
-		Rows         []biz.SpareForecastRow `json:"rows"`
-		Totals       biz.ConsumptionTotals  `json:"totals"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode: %v（body=%s）", err, rec.Body.String())
-	}
+	// 报表读法（直读 store；HTTP 入口已按 PRD-001 §2.3.3 下线）带出备件展示列与合计。
+	body := s.report("S01")
 	if len(body.Rows) != 1 {
-		t.Fatalf("rows = %d, want 1（body=%s）", len(body.Rows), rec.Body.String())
+		t.Fatalf("rows = %d, want 1", len(body.Rows))
 	}
 	if body.Rows[0].ActualQty != 2 || body.Rows[0].SectionCode != "S01" {
 		t.Fatalf("报表行 = %+v, want actual_qty=2 section=S01", body.Rows[0])

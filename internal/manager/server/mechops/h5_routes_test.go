@@ -77,3 +77,51 @@ func TestH5RoutesExistWhenWeComIsConfigured(t *testing.T) {
 		t.Fatalf("配齐企微后 H5 登录返回 %d, want 401（路由存在、缺身份）", rec.Code)
 	}
 }
+
+// h5Spec62AllPaths 是 §6.2 的 16 条（PRD-001 §2.4.1）。它在这条用例里的作用
+// 只有一个：证明**整组**是随企微配置一起挂/不挂的 —— 逐条 401 vs 404。
+//
+// 这不是 routes_h5_spec62_test.go 的重复：那一份证明的是"键对不对"，
+// 这一份证明的是"装配条件对不对"（配齐企微才挂 H5 组）。两条一起才是
+// "16 条都在、都在正确的条件下"。
+var h5Spec62AllPaths = []struct{ method, path string }{
+	{http.MethodPost, "/v1/mechops/h5/session"},
+	{http.MethodGet, "/v1/mechops/h5/me"},
+	{http.MethodGet, "/v1/mechops/h5/devices/CAM-701"},
+	{http.MethodGet, "/v1/mechops/h5/resources/CAM-701"},
+	{http.MethodPost, "/v1/mechops/h5/reports"},
+	{http.MethodPost, "/v1/mechops/h5/orders"},
+	{http.MethodPost, "/v1/mechops/h5/orders/1/result"},
+	{http.MethodGet, "/v1/mechops/h5/reports/preview"},
+	{http.MethodGet, "/v1/mechops/h5/inspection/tasks"},
+	{http.MethodPost, "/v1/mechops/h5/inspection/runs"},
+	{http.MethodPost, "/v1/mechops/h5/inspection/runs/9/results"},
+	{http.MethodGet, "/v1/mechops/h5/orders"},
+	{http.MethodPost, "/v1/mechops/h5/orders/1/part-issues"},
+	{http.MethodPost, "/v1/mechops/h5/spare/issue"},
+	{http.MethodGet, "/v1/mechops/h5/stock-levels"},
+	{http.MethodPost, "/v1/mechops/h5/sync"},
+}
+
+// TestH5Spec62GroupMountsAllSixteenTogether：配齐企微 ⇒ 16 条全部存在（401），
+// 未配齐 ⇒ 16 条全部不存在（404）。少一条就是"有人单独挂了一条 H5 路由"，
+// 那条会绕过企微装配条件（在生产上表现为"现场端点对全网开放"）。
+func TestH5Spec62GroupMountsAllSixteenTogether(t *testing.T) {
+	if len(h5Spec62AllPaths) != 16 {
+		t.Fatalf("清单 %d 条，want 16（§6.2）", len(h5Spec62AllPaths))
+	}
+	enabled := mountLikeProduction(t, true)
+	disabled := mountLikeProduction(t, false)
+	for _, p := range h5Spec62AllPaths {
+		rec := httptest.NewRecorder()
+		enabled.ServeHTTP(rec, httptest.NewRequest(p.method, p.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("配齐企微后 %s %s 返回 %d, want 401（路由存在、缺身份）", p.method, p.path, rec.Code)
+		}
+		rec = httptest.NewRecorder()
+		disabled.ServeHTTP(rec, httptest.NewRequest(p.method, p.path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("未配企微时 %s %s 返回 %d, want 404（H5 整组不该挂）", p.method, p.path, rec.Code)
+		}
+	}
+}

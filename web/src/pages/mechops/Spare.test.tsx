@@ -558,7 +558,8 @@ describe('MeChOpsSpare 读权限', () => {
     render(<MeChOpsSpare />);
 
     expect(await screen.findByText('没有这个页面的访问权限')).toBeInTheDocument();
-    expect(screen.getByText(/这是权限问题，不是没有数据/)).toBeInTheDocument();
+    // 与区域级 403 逐字相同（说明书 §3.11 原话）。
+    expect(screen.getByText('无权限访问该资源，请联系管理员')).toBeInTheDocument();
     expect(screen.getByText(/mechops:spare:list/)).toBeInTheDocument();
     // 三个 Tab 与空表都不该出现：它们会让人以为"备件库是空的"。
     expect(screen.queryByRole('tab', { name: '库存' })).not.toBeInTheDocument();

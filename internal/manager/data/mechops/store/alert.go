@@ -384,6 +384,15 @@ func (r *Repo) ListIncidents(ctx context.Context, q biz.IncidentQuery) ([]*biz.I
 	if q.ResourceID > 0 {
 		db = db.Where("s.primary_resource_id = ?", q.ResourceID)
 	}
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）：F 拿到 alerts:list 之后，告警列表
+	// 必须与设备列表同一个可见集（我名下工单的设备 ∪ 我扫过的设备）。
+	//
+	// ⚠️ FieldUserID == "" 时**一个字都不拼**，非 F 的 SQL 与改动前逐字节相同
+	// —— 这是"隔离只做加法"的反向保证（断言见 isolation_predicate_test.go）。
+	if q.FieldUserID != "" {
+		db = db.Where("s.primary_resource_id IN "+biz.FieldScopedResourceIDsSubquery,
+			q.FieldUserID, q.FieldUserID)
+	}
 	db = db.Where("i.deleted_at IS NULL")
 	var total int64
 	if err := db.Count(&total).Error; err != nil {

@@ -72,6 +72,20 @@ type FieldReportInput struct {
 	// 同一个键重复提交只建一张单。没有它，一次"提交成功但响应丢了"的重试
 	// 就会变成两张单，而现场看到的第一张可能已经派人出发了。
 	ClientOpID string `json:"client_op_id,omitempty"`
+	// ClientReportedAt 是"现场真正遇到这个故障的时刻"（PRD-001 §2.4.5 的"补传
+	// 按原时间戳"）。离线队列把 queued_at 带上来，补传时用它写
+	// `fault_started_at`，并把原值记进 created 事件 payload。
+	//
+	// 三条边界（写死，别放宽）：
+	//   · 必须落在 [now-7d, now+60s]（与 H5 本地缓存的 24h TTL 相比留足了余量；
+	//     60s 允许"手机时钟比服务端快一点"）；越界或缺失 → 退回 now（现行为不变）；
+	//   · **不改 created_at**：它是审计与 24h 判重的时间锚（判重窗按 closed_at /
+	//     在途状态，不按创建时刻），改它会给"补传一张 6 小时前的单"打开改判重
+	//     窗口的口子；
+	//   · 只有 `fault_started_at` 是 MTTR / `downtime_minutes` 的分子起点
+	//     （order_uc.go 用 `now - fault_started_at`）—— 这才是"原时间戳"的业务
+	//     含义：补传不该污染 MTTR。
+	ClientReportedAt *time.Time `json:"client_reported_at,omitempty"`
 }
 
 // FieldReportResult carries the created order plus the in-flight orders that
@@ -91,6 +105,12 @@ type FieldReportResult struct {
 	// 所以两条口径的窗口函数必须共用（orderDedupeWindowStart），过滤键则各自
 	// 成立：共用是为了不出现"预检说没有、提交说 409"的错位。
 	ExistingOrders []*mechops.WorkOrder `json:"existing_orders"`
+	// Replayed 表示这次提交命中了 client_op_id 幂等（返回的是既有单）。
+	//
+	// 为什么用例必须自己回答：`POST /h5/sync` 的逐条回执要区分 created 与
+	// replayed（"这条补传是新建还是重放"），而调用方只看响应体是猜不出来的 ——
+	// 工单里没有任何一列能证明"这张单是这次的请求建的"。
+	Replayed bool `json:"replayed"`
 }
 
 // ReportFaultFromField 建一条现场报修工单，并带出同组设备的在途单。
@@ -140,10 +160,10 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		if existing, gerr := s.dep.Orders.GetOrderByClientOpID(ctx, opID); gerr == nil && existing != nil {
 			if open, oerr := s.existingOpenOrdersFor(ctx, res); oerr == nil {
 				s.appendReplayNote(ctx, existing, sc, desc)
-				return &FieldReportResult{Order: existing, ExistingOrders: open}, nil
+				return &FieldReportResult{Order: existing, ExistingOrders: open, Replayed: true}, nil
 			}
 			s.appendReplayNote(ctx, existing, sc, desc)
-			return &FieldReportResult{Order: existing}, nil
+			return &FieldReportResult{Order: existing, Replayed: true}, nil
 		}
 	}
 
@@ -160,6 +180,20 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		return nil, invalid("invalid level_code")
 	}
 
+	// "补传按原时间戳"的落点（PRD-001 §2.4.5）：合法窗口内用上报时刻，否则 now。
+	// 三个边界见 FieldReportInput.ClientReportedAt 的注释；越界**不报错**（现场
+	// 的手机时钟不可信，为了它把一条真实报修打成 400 是更坏的选择）。
+	now := time.Now().UTC()
+	faultStartedAt := now
+	reportedAt := ""
+	if at := in.ClientReportedAt; at != nil && !at.IsZero() {
+		utc := at.UTC()
+		if !utc.Before(now.Add(-7*24*time.Hour)) && !utc.After(now.Add(60*time.Second)) {
+			faultStartedAt = utc
+			reportedAt = utc.Format(time.RFC3339)
+		}
+	}
+
 	title := res.Name + " · " + faultTypeLabel(faultType)
 	order := &mechops.WorkOrder{
 		OrderNo:           NewOrderNo(),
@@ -174,7 +208,9 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		Dom:               res.Dom,
 		// 现场报修时故障已经在发生，用上报时刻作为故障起点：宁可略微低估
 		// 停机时长，也不要留空导致 MTTR 算不出来。
-		FaultStartedAt:  ptrTime(time.Now().UTC()),
+		// 离线补传带了合法的 client_reported_at 时用它（见 FieldReportInput 的
+		// 那段边界说明）：这是"补传按原时间戳"的唯一落点。
+		FaultStartedAt:  ptrTime(faultStartedAt),
 		ImpactScopeJSON: marshalJSON([]uint64{res.ID}),
 		AttachmentsJSON: "[]",
 		PropsJSON: marshalJSON(map[string]any{
@@ -199,7 +235,7 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
-		PayloadJSON: marshalJSON(map[string]any{"source": "field_report", "fault_type": faultType}),
+		PayloadJSON: createdEventPayload(faultType, reportedAt),
 		Note:        "现场报修",
 	}
 	if err := s.dep.Orders.CreateOrder(ctx, order, ev); err != nil {
@@ -208,12 +244,24 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		// 现场需要的是"这张单已经在了"。
 		if opID != "" {
 			if existing, gerr := s.dep.Orders.GetOrderByClientOpID(ctx, opID); gerr == nil && existing != nil {
-				return &FieldReportResult{Order: existing, ExistingOrders: open}, nil
+				return &FieldReportResult{Order: existing, ExistingOrders: open, Replayed: true}, nil
 			}
 		}
 		return nil, err
 	}
 	return &FieldReportResult{Order: order, ExistingOrders: open}, nil
+}
+
+// createdEventPayload 是 field_report 建单事件的 payload。
+//
+// reportedAt 非空时才写 client_reported_at —— 只有"补传带了合法原时间戳"这一
+// 种情况才有它，而 null/空串会让读侧分不清"没带"与"带了但值为空"。
+func createdEventPayload(faultType, reportedAt string) string {
+	payload := map[string]any{"source": "field_report", "fault_type": faultType}
+	if reportedAt != "" {
+		payload["client_reported_at"] = reportedAt
+	}
+	return marshalJSON(payload)
 }
 
 // appendReplayNote 在幂等重放命中一张已关闭的工单时，把这次补传的内容记成

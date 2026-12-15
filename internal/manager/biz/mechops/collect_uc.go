@@ -139,9 +139,13 @@ func (s *Service) DeleteCollectProfile(ctx context.Context, id uint64) error {
 }
 
 // ListCollectTargets returns the target page.
-func (s *Service) ListCollectTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error) {
+//
+// T-51：加了 sc 形参。采集目标行带着 resource_id（哪台设备在用哪个模板），
+// F 在 T-51 拿到 collect:list 之后必须与设备列表同一可见集 —— 否则现场能
+// 从 `?resource_id=` 之外的一列读到全中心在采哪些设备。
+func (s *Service) ListCollectTargets(ctx context.Context, sc Scope, p Page, edgeID *uint64, state string, profileID *uint64) ([]*mechops.CollectTarget, int64, error) {
 	p.Normalize()
-	return s.dep.Collect.ListTargets(ctx, p, edgeID, state, profileID)
+	return s.dep.Collect.ListTargets(ctx, p, edgeID, state, profileID, fieldUserIDForRows(sc))
 }
 
 // CreateCollectTarget binds a resource to a profile on one edge. A resource
@@ -512,7 +516,7 @@ func (s *Service) CollectHealth(ctx context.Context, edgeID *uint64) ([]*Collect
 	if edgeID != nil {
 		targets, err = s.dep.Collect.TargetsByEdge(ctx, *edgeID)
 	} else {
-		targets, _, err = s.dep.Collect.ListTargets(ctx, Page{Page: 1, PageSize: 200}, nil, "", nil)
+		targets, _, err = s.dep.Collect.ListTargets(ctx, Page{Page: 1, PageSize: 200}, nil, "", nil, "")
 	}
 	if err != nil {
 		return nil, 0, err

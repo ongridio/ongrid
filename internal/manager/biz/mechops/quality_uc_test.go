@@ -45,7 +45,7 @@ func (f *qualityCollectFake) ListProfiles(_ context.Context, p Page, _, _ string
 	return f.profiles, int64(len(f.profiles)), nil
 }
 
-func (f *qualityCollectFake) ListTargets(_ context.Context, p Page, _ *uint64, _ string, _ *uint64) ([]*mechops.CollectTarget, int64, error) {
+func (f *qualityCollectFake) ListTargets(_ context.Context, p Page, _ *uint64, _ string, _ *uint64, _ string) ([]*mechops.CollectTarget, int64, error) {
 	return f.targets, int64(len(f.targets)), nil
 }
 

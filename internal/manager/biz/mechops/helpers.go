@@ -87,24 +87,9 @@ func jsonUnmarshalStrings(raw string, out *[]string) error {
 	return json.Unmarshal([]byte(raw), out)
 }
 
-// actionParam reads one operator-supplied action-spec key (expectation /
-// rollback) out of the params map, tolerating a missing or non-string value.
-func actionParam(params map[string]any, key string) string {
-	if params == nil {
-		return ""
-	}
-	if v, ok := params[key].(string); ok {
-		return strings.TrimSpace(v)
-	}
-	return ""
-}
-
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
+// PRD-001 §2.3.2：`actionParam` 与 `errString` 随 `RunOrderAction` 一并删除 ——
+// 它们的唯一调用方是那条（已下线的）`POST /orders/{id}/actions`，读的是动作
+// 规格里的 expectation / rollback 两个键。二期交付 FR-404 时按需写回来。
 
 func jsonUnmarshalMaps(raw string, out *[]map[string]any) error {
 	return json.Unmarshal([]byte(raw), out)

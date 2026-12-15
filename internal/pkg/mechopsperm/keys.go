@@ -180,11 +180,21 @@ func KeySet() map[string]struct{} {
 // removed here in the same commit that added the guards, which is exactly what
 // TestPendingEndpointsAreHonest exists to force.
 //
+// NOTE (as of PRD-001 §2.3.2): `mechops:orders:action` 本轮**新进欠账表**。
+// 它的端点 `POST /orders/{id}/actions` 按裁决③删除（FR-404 标 P2/二期），而键
+// 面冻结在 45（删键会连锁 KeyCount × 5 处矩阵 + 播种 + 9 处测试字面量），所以
+// 正确做法是**记账而不是删键**：键留在一期闭集内（casbin 可以提前授权），端点
+// 由二期交付。S 仍按 §2.4 M4「域内读写」持有该键，F 不持。
+//
 // 剩下的一条不是遗漏：
 //
 //	symptoms:write  T-26 后续（POST /symptoms/{id}/ack 还没做）
 var PendingEndpoints = map[string]string{
 	"mechops:symptoms:write": "T-26 后续（POST /symptoms/{id}/ack）",
+	// FR-404 二期（处置动作，P2）。端点 `POST /orders/{id}/actions` 已按裁决③
+	// 下线（routes.go 的注释里留了同一句话），二期交付时把这一行删掉并降
+	// PendingEndpointsMax（同提交，否则 TestPendingEndpointsAreHonest 会红）。
+	"mechops:orders:action": "FR-404 二期（处置动作，P2）",
 }
 
 // PendingEndpointsMax is the maximum allowed debt (D-2). It is not "roughly
@@ -194,10 +204,11 @@ var PendingEndpoints = map[string]string{
 // forgot to record it, and neither should pass silently.
 //
 // 5 → 4 at T-52 (settings:write settled), 4 → 2 at T-44/T-45 (the two
-// knowledge keys settled), 2 → 1 at T-49/T-50 (performance:list settled).
+// knowledge keys settled), 2 → 1 at T-49/T-50 (performance:list settled),
+// 1 → 2 at PRD-001 §2.3.2 (orders:action's endpoint deleted, debt recorded).
 // The number is the *cap*, not "how many are left": it must keep equalling
 // len(PendingEndpoints) or the gate becomes a rubber stamp.
-const PendingEndpointsMax = 1
+const PendingEndpointsMax = 2
 
 // ---------------------------------------------------------------------------
 // Route keys (the gate's input)

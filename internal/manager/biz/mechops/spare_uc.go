@@ -56,6 +56,10 @@ const partIssuePageSize = 500
 // spareReportRowLimit 是报表一次返回的最大行数。超过时 truncated=true 并在
 // notes 里写明"命中 M 行，仅返回前 N 行"，不静默丢数据（做法同 ListScreenSites
 // 的 "showing N of M"）。
+//
+// PRD-001 §2.3.3 之后它暂时没有生产调用点（唯一的调用方 SpareConsumptionReport
+// 随 GET /spare-forecasts 下线）。**保留**：它是报表读法的一部分口径，二期把
+// 用例写回来时会用到；删掉它等于把"截断必须显式"这条约束一起删了。
 const spareReportRowLimit = 2000
 
 // spareNoteMaxRunes 与 mechops_work_order_events.note 的 size:1024 对齐。
@@ -311,7 +315,8 @@ func clampMonths(n int) uint8 {
 // 报表（读模型）
 // ---------------------------------------------------------------------------
 
-// SpareConsumptionQuery is the filter set of GET /spare-forecasts.
+// SpareConsumptionQuery is the filter set of the spare-consumption report
+// (GET /spare-forecasts 已按 PRD-001 §2.3.3 下线；类型保留给二期与 store 侧读方法).
 type SpareConsumptionQuery struct {
 	SectionCode string
 	PartID      uint64
@@ -359,95 +364,14 @@ const (
 	AccumulationStateReady        = "ready"
 )
 
-// SpareConsumptionReport 读取备件消耗基线报表。
+// PRD-001 §2.3.3（裁决③）：`Service.SpareConsumptionReport` 已删除 —— 它唯一
+// 的调用方是 `GET /spare-forecasts` 的 handler。
 //
-// 表空时**必须**返回 200 + state=accumulating：这是验收项「表空时报表显示
-// 数据积累中而不是报错」。所以这里对空结果不返回任何错误，也不返回 nil。
-//
-// sc 的中心维度（T-51 P1-2）：事实行没有 dom 列，section_code 也不是 casbin
-// 的 dom（后者形如 "dom:<orgID>"），所以按"路段 → 中心"用库位表当映射来源
-// （见 ForecastQuery.Doms 的说明）。超管（Doms==nil）不加这个谓词。
-//
-// `CountForecastMonths` **不按中心过滤**：它回答的是"这套基线累计了几个月"，
-// 是数据集成熟度而不是某个中心的业务数据（一个标量，且它只影响 accumulation
-// 那一栏的文案）。真要按中心算，得给 12 个月窗口再造一套分母 —— 那不是本期的事。
-func (s *Service) SpareConsumptionReport(ctx context.Context, sc Scope, q SpareConsumptionQuery) (*SpareConsumptionReport, error) {
-	if s.dep.Spares == nil {
-		return nil, fmt.Errorf("%w: mechops.spare_not_wired", errs.ErrNotWiredYet)
-	}
-	if q.FromPeriod != "" && !validPeriod(q.FromPeriod) {
-		return nil, invalid("from_period must be YYYY-MM, got %q", q.FromPeriod)
-	}
-	if q.ToPeriod != "" && !validPeriod(q.ToPeriod) {
-		return nil, invalid("to_period must be YYYY-MM, got %q", q.ToPeriod)
-	}
-	if q.FromPeriod != "" && q.ToPeriod != "" && q.FromPeriod > q.ToPeriod {
-		return nil, invalid("from_period %q is after to_period %q", q.FromPeriod, q.ToPeriod)
-	}
-
-	months, err := s.dep.Spares.CountForecastMonths(ctx, q.SectionCode)
-	if err != nil {
-		return nil, fmt.Errorf("mechops: count forecast months: %w", err)
-	}
-	rows, total, err := s.dep.Spares.ListForecasts(ctx, ForecastQuery{
-		SectionCode: q.SectionCode,
-		PartID:      q.PartID,
-		FromPeriod:  q.FromPeriod,
-		ToPeriod:    q.ToPeriod,
-		Limit:       spareReportRowLimit,
-		Doms:        domPushdown(sc),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("mechops: list spare forecasts: %w", err)
-	}
-	if rows == nil {
-		rows = []SpareForecastRow{}
-	}
-
-	report := &SpareConsumptionReport{
-		Rows:      rows,
-		Truncated: total > int64(len(rows)),
-	}
-	if months > ForecastMonthWindow {
-		months = ForecastMonthWindow
-	}
-	report.Accumulation = Accumulation{
-		MonthsAccumulated: months,
-		MonthsRequired:    ForecastMonthWindow,
-		State:             AccumulationStateAccumulating,
-	}
-	if months >= ForecastMonthWindow {
-		report.Accumulation.State = AccumulationStateReady
-	}
-	if len(rows) > 0 {
-		report.Accumulation.LatestPeriod = rows[0].PeriodMonth
-	}
-
-	// 合计：行是事实行，直接求和即可。"全域"就是所有行，不需要另一套口径。
-	parts := map[uint64]struct{}{}
-	sections := map[string]struct{}{}
-	for _, row := range rows {
-		report.Totals.ActualQty += row.ActualQty
-		parts[row.SparePartID] = struct{}{}
-		sections[row.SectionCode] = struct{}{}
-	}
-	report.Totals.Parts = len(parts)
-	report.Totals.Sections = len(sections)
-
-	report.Notes = []string{
-		"actual_qty 为领用出库的月度汇总；本期不产生任何预测值（FR-606 属二期）。",
-		"每一行都是事实行（某备件在某中心某 UTC 自然月的实际领用），全域数字由各行求和得出，" +
-			"表内不存在空串 section_code 的派生汇总行，因此不会重复计数。",
-		"领用流水时间戳按写入进程时区落库；若部署时区非 UTC，月界可能偏移（已登记 ISSUE-17）。",
-		"「第 N/12 月」的 N = min(months_accumulated + 1, 12)，表空时为第 1/12 月。",
-	}
-	if report.Truncated {
-		report.Notes = append(report.Notes,
-			fmt.Sprintf("命中 %d 行，仅返回前 %d 行；请用 section_code / part_id / 期间收窄条件。",
-				total, len(rows)))
-	}
-	return report, nil
-}
+// **保留**的是报表的读模型（SpareConsumptionQuery / SpareConsumptionReport /
+// Accumulation / ConsumptionTotals）与 store 侧的 `ListForecasts` /
+// `CountForecastMonths`：worker 的月度累积与二期报表共用同一个 repo 与同一套
+// 读方法，删它们会牵动累积链（`spare.go` 的 Accumulate 走的是同一个 repo）。
+// 二期把用例按原样写回来即可（形状与口径都在上面那些类型里）。
 
 // ---------------------------------------------------------------------------
 // 登记领用（可测的写入路径）

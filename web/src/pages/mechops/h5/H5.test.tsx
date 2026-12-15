@@ -9,15 +9,18 @@
 import { StrictMode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { http, HttpResponse } from 'msw';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
 import H5DeviceCard from './H5DeviceCard';
 import H5Entry, { extractScannedCode } from './H5Entry';
 import H5Gate from './H5Gate';
-import H5Report from './H5Report';
+import { FieldSessionProvider, H5Shell } from './H5Shell';
+import H5Report, { offlineReportPayload } from './H5Report';
 import { H5_DEVICE_CACHE_TTL_MS, saveH5Device } from './h5DeviceCache';
+import { enqueueReport } from '@/lib/offlineQueue';
 
 const SESSION_URL = '/api/v1/mechops/h5/session';
 const DEVICE_URL = '/api/v1/mechops/h5/devices/:code';
@@ -102,6 +105,27 @@ describe('H5Gate', () => {
 });
 
 describe('H5Entry', () => {
+  const ME_URL = '/api/v1/mechops/h5/me';
+
+  const mePayload = (todos: Record<string, unknown>) => ({
+    user_id: 1007,
+    user_name: '张三',
+    worker_no: 'W-1001',
+    role: 'mechops_field',
+    roles: { S01: 'mechops_field' },
+    field_scope: true,
+    permissions: ['mechops:h5:use'],
+    can: { report: true, fill_result: true, inspect: true, issue_parts: true },
+    todos,
+  });
+
+  beforeEach(() => {
+    // 入口页会读一次 /h5/me（待办合计）。不给 handler 就是 unhandled request。
+    server.use(http.get(ME_URL, () => HttpResponse.json(mePayload({
+      open_orders: 3, runnable_plans: 2, running_runs: 1,
+    }))));
+  });
+
   it('输入设备编码后进入设备卡路由', async () => {
     render(
       <MemoryRouter initialEntries={['/mechops/h5']}>
@@ -218,9 +242,12 @@ describe('H5Report', () => {
         HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
       ),
       http.post(REPORT_URL, async ({ request }) => {
-        const body = (await request.json()) as { resource_code: string; fault_type: string };
+        const body = (await request.json()) as { resource_code: string; fault_type: string; client_reported_at?: string };
         expect(body.resource_code).toBe('HF-RSU-001');
         expect(body.fault_type).toBe('camera');
+        // 在线首提**不传** client_reported_at（FR-804 的"原时间戳"只对补传有意义）：
+        // 服务端此刻收到的就是现场此刻报的，多传一个客户端时钟只会引入时钟偏差。
+        expect(body.client_reported_at).toBeUndefined();
         return HttpResponse.json(
           {
             order: {
@@ -347,5 +374,228 @@ describe('H5Report offline queue', () => {
     expect(queued[0].fault_type).toBe('camera');
     // 幂等键必须随队列入库：补传时后端靠它去重。
     expect(queued[0].client_op_id).toBeTruthy();
+  });
+
+  // FR-804「补传按原时间戳」：补传时必须把**入队那一刻**交给服务端，否则一张
+  // 6 小时前在隧道里报的单会被记成"刚报的"，而 fault_started_at 是 MTTR /
+  // downtime_minutes 的分子起点 —— MTTR 会被系统性低估。
+  it('sends the original queued_at as client_reported_at when flushing', async () => {
+    localStorage.removeItem('ongrid.h5.reportQueue');
+    // 5 小时前入队（在 24h TTL 内），时间戳固定由这个常量算出来，不依赖真实时钟。
+    const queuedAt = Date.now() - 5 * 3600 * 1000;
+    enqueueReport(
+      {
+        client_op_id: 'op-offline-0001',
+        resource_code: 'HF-RSU-001',
+        fault_type: 'power',
+        description: '隧道内无信号时报的',
+      },
+      queuedAt,
+    );
+
+    let posted: Record<string, unknown> | null = null;
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
+      ),
+      http.post(REPORT_URL, async ({ request }) => {
+        posted = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            order: {
+              id: 9, order_no: 'MO-OFFLINE-1', title: '报修', status: 'pending',
+              created_at: '2026-12-12T08:00:00Z', level_code: 'P3', primary_resource_id: 12,
+            },
+            existing_orders: [],
+          },
+          { status: 201 }
+        );
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5/devices/HF-RSU-001/report']}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code/report" element={<H5Report />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    // 进页面就会补传一次（useEffect 首跑），不需要点任何按钮。
+    await waitFor(() => expect(posted).not.toBeNull());
+    expect(posted!.client_reported_at).toBe(new Date(queuedAt).toISOString());
+    // 幂等键与队列里那一条一致：补传重放不会变成第二张单。
+    expect(posted!.client_op_id).toBe('op-offline-0001');
+    expect(posted!.fault_type).toBe('power');
+    // 补传成功 → 该条从队列移除（不然下次进页面又补一遍）。
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('ongrid.h5.reportQueue') ?? '[]')).toHaveLength(0));
+  });
+
+  it('drops client_reported_at instead of throwing when queued_at is unusable', async () => {
+    // 时间戳不可解析时（手改过 localStorage、或值超出 Date 范围）：整个字段不传，
+    // 服务端退回 now。**不能抛**：new Date(x).toISOString() 抛的 RangeError 会被
+    // flushReports 判成"不可重试"，一条坏数据就会把整条队列卡死。
+    // （走不到页面路径的原因：loadQueue 的 TTL 过滤已经用 NaN 比较把 queued_at
+    //  非数字的条目丢掉了，所以要直接钉这个纯函数。）
+    const bad = offlineReportPayload({
+      client_op_id: 'op-bad-1',
+      resource_code: 'HF-RSU-001',
+      fault_type: 'power',
+      description: '坏时间戳',
+      queued_at: Number.NaN,
+    });
+    expect('client_reported_at' in bad).toBe(false);
+    expect(bad.client_op_id).toBe('op-bad-1');
+
+    // 正常时间戳：epoch 毫秒 → RFC3339（后端 time.Parse 的口径）。
+    const at = Date.parse('2026-12-12T02:00:00.000Z');
+    const ok = offlineReportPayload({
+      client_op_id: 'op-ok-1',
+      resource_code: 'HF-RSU-001',
+      fault_type: 'power',
+      description: '正常',
+      queued_at: at,
+    });
+    expect(ok.client_reported_at).toBe('2026-12-12T02:00:00.000Z');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// §2.4.2「我有几件事要办」：GET /h5/me 的 todos
+//
+// 三个字段服务端给的是 *int —— **null 是"不知道"，0 是"没有"**。所以 null 只能
+// 被跳过，不能被当成 0 加进去（那会把"查不到在办工单"显示成「待办 0 件」= 你没活
+// 干）；三个全 null 时整行不渲染。整条端点挂了也不能阻塞首页：现场要扫码/手输码。
+// ---------------------------------------------------------------------------
+describe('H5Entry todos from /h5/me', () => {
+  const ME_URL = '/api/v1/mechops/h5/me';
+
+  const renderEntry = () =>
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5']}>
+        <Routes>
+          <Route path="/mechops/h5" element={<H5Entry />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+  const me = (todos: Record<string, unknown>) => ({
+    user_id: 1007, user_name: '张三', worker_no: 'W-1001', role: 'mechops_field',
+    roles: { S01: 'mechops_field' }, field_scope: true,
+    permissions: ['mechops:h5:use'], can: { report: true, fill_result: true, inspect: true, issue_parts: true },
+    todos,
+  });
+
+  it('adds the three todo counters up into 待办 N 件', async () => {
+    server.use(http.get(ME_URL, () => HttpResponse.json(me({
+      open_orders: 3, runnable_plans: 2, running_runs: 1,
+    }))));
+
+    renderEntry();
+
+    expect(await screen.findByTestId('h5-todos')).toHaveTextContent('待办 6 件');
+  });
+
+  it('counts only the fields the server actually reported', async () => {
+    // open_orders 是 null（那个数据源没装配）→ 只有巡检那两项进合计。
+    server.use(http.get(ME_URL, () => HttpResponse.json(me({
+      open_orders: null, runnable_plans: 2, running_runs: null,
+    }))));
+
+    renderEntry();
+
+    expect(await screen.findByTestId('h5-todos')).toHaveTextContent('待办 2 件');
+  });
+
+  it('renders no todo line at all when every counter is null', async () => {
+    server.use(http.get(ME_URL, () => HttpResponse.json(me({
+      open_orders: null, runnable_plans: null, running_runs: null,
+    }))));
+
+    renderEntry();
+
+    // 「待办 0 件」会是假话，所以宁可不显示。
+    expect(screen.queryByTestId('h5-todos')).toBeNull();
+    expect(screen.queryByText(/待办/)).toBeNull();
+    // 入口本身照常可用。
+    expect(screen.getByLabelText(/设备编码|Device code/)).toBeInTheDocument();
+  });
+
+  it('keeps the entry usable when /h5/me fails', async () => {
+    server.use(http.get(ME_URL, () => new HttpResponse('boom', { status: 500 })));
+
+    renderEntry();
+
+    await userEvent.type(screen.getByLabelText(/设备编码|Device code/), 'HF-RSU-001');
+    await userEvent.click(screen.getByRole('button', { name: /查看设备|Open device/ }));
+    expect(await screen.findByText('device-page')).toBeInTheDocument();
+    expect(screen.queryByTestId('h5-todos')).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// §2.4.7 / FR-805：覆盖层水印 = 工号 + 时间（HH:mm）
+//
+// 只有工号的截图回答不了"什么时候拍的"。页头仍只显示工号（h5-worker-no）——
+// 时间只在水印上。
+// ---------------------------------------------------------------------------
+describe('H5Shell watermark with time', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('stamps the worker number and HH:mm on the overlay watermark', () => {
+    vi.useFakeTimers({ now: new Date('2026-12-20T09:05:00'), toFake: ['Date'] });
+
+    render(
+      <FieldSessionProvider workerNo="W-1001">
+        <H5Shell>
+          <div>body</div>
+        </H5Shell>
+      </FieldSessionProvider>,
+    );
+
+    expect(screen.getByTestId('h5-watermark')).toHaveTextContent(/W-1001 \d{2}:\d{2}/);
+    expect(screen.getByTestId('h5-watermark')).toHaveTextContent('W-1001 09:05');
+    // 页头只有工号，没有时间。
+    expect(screen.getByTestId('h5-worker-no')).toHaveTextContent(/^W-1001$/);
+  });
+
+  it('refreshes the watermark minute every 60 seconds', () => {
+    vi.useFakeTimers({
+      now: new Date('2026-12-20T09:05:00'),
+      toFake: ['Date', 'setInterval', 'clearInterval'],
+    });
+
+    render(
+      <FieldSessionProvider workerNo="W-1001">
+        <H5Shell>
+          <div>body</div>
+        </H5Shell>
+      </FieldSessionProvider>,
+    );
+
+    expect(screen.getByTestId('h5-watermark')).toHaveTextContent('W-1001 09:05');
+
+    // advanceTimersByTime 同时推进被 fake 的 Date，所以走完 60s 时钟就是 09:06。
+    act(() => { vi.advanceTimersByTime(60_000); });
+
+    // 分钟位跟上来了：水印不是"打开那一刻"的死文本。
+    expect(screen.getByTestId('h5-watermark')).toHaveTextContent('W-1001 09:06');
+  });
+
+  it('renders no watermark without a worker number (existing behaviour kept)', () => {
+    render(
+      <FieldSessionProvider workerNo="">
+        <H5Shell>
+          <div>body</div>
+        </H5Shell>
+      </FieldSessionProvider>,
+    );
+
+    expect(screen.queryByTestId('h5-watermark')).toBeNull();
+    expect(screen.queryByTestId('h5-worker-no')).toBeNull();
   });
 });

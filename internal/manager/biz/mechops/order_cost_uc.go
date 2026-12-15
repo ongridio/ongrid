@@ -312,8 +312,11 @@ func (s *Service) costRatesConfigured(ctx context.Context) (bool, error) {
 //  5. 重新读整单返回（响应里的 cost 段必须是从库里读回来的派生值，不是内存里
 //     的意图值）。
 //
-// ⚠️ **关单门禁仍然恰好三道，成本不是第四道**（T-29 的三道：处置措施 →
-// 三问标注 → P1/P2 复盘，一个字不加）。四条理由：
+// ⚠️ **关单门禁仍然恰好两道，成本不是第三道**（T-29 的两道记录类门禁：处置
+// 措施 → 三问标注，一个字不加；`emergency_unreplaced` 是实物类，在
+// TransitionOrder 里单独判，不在这两道里。P1/P2 复盘原为第三道，已按说明书
+// FR-405「关闭后 24h 内复盘」摘除 —— 见 order_guards.go checkCloseGates）。
+// 四条理由：
 //
 //   - `checkCloseGates` 只在 `resolved→closed` 这条边上生效，而且**没有旁路**
 //     （`force` 只放宽建单判重，不放宽任何关单门禁）。加一道成本门禁 = 加一道

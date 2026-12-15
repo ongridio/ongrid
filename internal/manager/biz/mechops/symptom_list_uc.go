@@ -86,6 +86,10 @@ func (s *Service) ListSymptoms(ctx context.Context, sc Scope, q SymptomQuery) ([
 	if domains, filtered := domFilter(sc); filtered {
 		q.Domains = domains
 	}
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）：症状挂在功能体上，F 拿到
+	// alerts:list 之后"哪些 FA 的症状算我的"由 FA 成员里有我的设备决定。
+	// 非 F 恒为 ""，SQL 一个字不变。
+	q.FieldUserID = fieldUserIDForRows(sc)
 
 	rows, total, err := s.dep.Symptoms.ListSymptoms(ctx, q)
 	if err != nil {

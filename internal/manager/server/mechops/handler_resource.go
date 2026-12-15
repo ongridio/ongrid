@@ -412,35 +412,3 @@ func (h *Handler) exportResources(w http.ResponseWriter, r *http.Request) {
 		"status": q.Get("status"), "site_code": q.Get("site_code"), "section_code": q.Get("section_code"),
 	})
 }
-
-func (h *Handler) listCandidates(w http.ResponseWriter, r *http.Request) {
-	p := svc.Page(r.URL.Query().Get("page"), r.URL.Query().Get("page_size"))
-	items, total, err := h.svc.Domain().ListCandidates(r.Context(), p, r.URL.Query().Get("status"))
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	writeItems(w, items, total)
-}
-
-func (h *Handler) promoteCandidate(w http.ResponseWriter, r *http.Request) {
-	sc, _ := h.svc.Scope(r.Context())
-	id, err := pathID(r, "id")
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	var in mechops.Resource
-	if err := decode(r, &in); err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	out, err := h.svc.Domain().PromoteCandidate(r.Context(), sc, id, &in)
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	auditSuccess(r, auditmodel.ActionMechopsResourcePromote, strconv.FormatUint(out.ID, 10), out.Name,
-		map[string]any{"candidate_id": id, "resource_code": out.ResourceCode})
-	writeJSON(w, http.StatusOK, out)
-}

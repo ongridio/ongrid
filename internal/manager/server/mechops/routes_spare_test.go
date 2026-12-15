@@ -314,77 +314,16 @@ func (s *spareServer) post(t *testing.T, path, body string) *httptest.ResponseRe
 }
 
 // ---------------------------------------------------------------------------
-// ① 空表：200 + rows:[] + accumulating
+// ① PRD-001 §2.3.3（裁决③）：`GET /spare-forecasts` 已下线
+//
+// 三条端点级用例（空表 accumulating / 权限 403 / 报表形状）随之删除 —— 它们
+// 测的对象不存在了。**数据侧仍然积累**：`mechops_spare_forecasts` 表、model、
+// store 与 T-55 的月度累积 worker 全部保留（下面 ③ 仍然断言"领件事件被月度
+// 聚合扫到"）。累积是时间函数（months_required = 12），删 worker 等于把
+// FR-606 的二期前置条件永久推后 12 个月。
+//
+// 权限键 `mechops:spare:list` 不受影响：它仍被 18 条备件读路由使用。
 // ---------------------------------------------------------------------------
-
-func TestSpareForecastsReturnsAccumulatingOnEmptyTable(t *testing.T) {
-	s := newSpareServer(t, "admin")
-	rec := s.get(t, "/v1/mechops/spare-forecasts")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200（body=%s）", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		Accumulation biz.Accumulation       `json:"accumulation"`
-		Rows         []biz.SpareForecastRow `json:"rows"`
-		Totals       biz.ConsumptionTotals  `json:"totals"`
-		Truncated    bool                   `json:"truncated"`
-		Notes        []string               `json:"notes"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode: %v（body=%s）", err, rec.Body.String())
-	}
-	if body.Rows == nil || len(body.Rows) != 0 {
-		t.Fatalf("rows = %v, want []（不是 null）", body.Rows)
-	}
-	if body.Accumulation.State != biz.AccumulationStateAccumulating {
-		t.Fatalf("state = %q, want accumulating", body.Accumulation.State)
-	}
-	if body.Accumulation.MonthsAccumulated != 0 {
-		t.Fatalf("months_accumulated = %d, want 0", body.Accumulation.MonthsAccumulated)
-	}
-	if body.Accumulation.MonthsRequired != biz.ForecastMonthWindow {
-		t.Fatalf("months_required = %d, want %d", body.Accumulation.MonthsRequired, biz.ForecastMonthWindow)
-	}
-	if body.Totals.ActualQty != 0 || body.Totals.Parts != 0 || body.Totals.Sections != 0 {
-		t.Fatalf("totals = %+v, want 全 0", body.Totals)
-	}
-	if body.Truncated {
-		t.Fatal("空表不该 truncated")
-	}
-	if len(body.Notes) == 0 {
-		t.Fatal("notes 必须声明口径")
-	}
-	// 响应里不能出现 {items,total} 那个信封：它是列表的形状，套在报表上
-	// 会让前端把 accumulation 漏掉。
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
-		t.Fatalf("decode raw: %v", err)
-	}
-	for _, banned := range []string{"items", "total"} {
-		if _, ok := raw[banned]; ok {
-			t.Fatalf("报表响应不该有 %q 字段（用报表结构，不是 {items,total}）", banned)
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
-// ② 权限：没有 resources:list 的角色 → 403
-// ---------------------------------------------------------------------------
-
-func TestSpareForecastsRequiresResourcesList(t *testing.T) {
-	s := newSpareServer(t, "guest") // 未知角色：roleFallback 无条目 → fail-closed
-	rec := s.get(t, "/v1/mechops/spare-forecasts")
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403（body=%s）", rec.Code, rec.Body.String())
-	}
-	var body errorBody
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if body.Code != "mechops.forbidden" {
-		t.Fatalf("code = %q, want mechops.forbidden", body.Code)
-	}
-}
 
 func TestPartIssueRequiresOrdersWrite(t *testing.T) {
 	s := newSpareServer(t, "viewer") // V 没有 orders:write
@@ -444,19 +383,10 @@ func TestPartIssueIsPickedUpByMonthlyAggregation(t *testing.T) {
 	if res.RowsUpserted != 1 {
 		t.Fatalf("rows = %d, want 1（登记的事件应汇总成一行）", res.RowsUpserted)
 	}
-	report, err := s.domain.SpareConsumptionReport(ctx, biz.Scope{IsSuperuser: true}, biz.SpareConsumptionQuery{})
-	if err != nil {
-		t.Fatalf("report: %v", err)
-	}
-	if len(report.Rows) != 1 {
-		t.Fatalf("报表行 = %d, want 1", len(report.Rows))
-	}
-	if report.Rows[0].ActualQty != 2 || report.Rows[0].SectionCode != "S01" {
-		t.Fatalf("报表行 = %+v, want actual_qty=2 section=S01", report.Rows[0])
-	}
-	if report.Rows[0].PartCode != "SP-0007" {
-		t.Fatalf("备件展示列没带上：%+v", report.Rows[0])
-	}
+	// 报表入口（Service.SpareConsumptionReport）已随 GET /spare-forecasts 下线
+	// （PRD-001 §2.3.3），所以原来那三条"报表行 = 1 / actual_qty=2 / part_code
+	// 带上了"的断言一并删除。**累积链仍然是活的**：上面 res.RowsUpserted==1
+	// 已经证明"领件事件 → 月度聚合 → 事实行"这一段没有因为删端点而失效。
 }
 
 // ---------------------------------------------------------------------------
@@ -516,14 +446,16 @@ func TestSpareRoutesAreMountedOnThePCRouter(t *testing.T) {
 		})
 		return found
 	}
-	if !walk(pc, http.MethodGet, "/v1/mechops/spare-forecasts") {
-		t.Fatal("GET /spare-forecasts 必须挂在 PC 组")
+	// PRD-001 §2.3.3：`GET /spare-forecasts` 已删除 ⇒ 两组都不该再有它。
+	// 这条断言反向写（而不是删掉）：万一有人把端点加回来，「端点下线」这件事
+	// 会立刻红，而不是静默地回到越界状态。
+	if walk(pc, http.MethodGet, "/v1/mechops/spare-forecasts") {
+		t.Fatal("GET /spare-forecasts 已按 PRD-001 §2.3.3 下线（FR-606 属二期），不该再被注册")
 	}
 	if !walk(pc, http.MethodPost, "/v1/mechops/orders/{id}/part-issues") {
 		t.Fatal("POST /orders/{id}/part-issues 必须挂在 PC 组")
 	}
-	if walk(h5, http.MethodGet, "/v1/mechops/spare-forecasts") ||
-		walk(h5, http.MethodPost, "/v1/mechops/orders/{id}/part-issues") {
-		t.Fatal("T-55 的两个端点不该出现在 H5 组（H5 领件属 T-39）")
+	if walk(h5, http.MethodPost, "/v1/mechops/orders/{id}/part-issues") {
+		t.Fatal("领件端点在 H5 组由 /h5/orders/{id}/part-issues 承载（T-39），不该重复挂")
 	}
 }

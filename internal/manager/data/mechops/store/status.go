@@ -19,7 +19,7 @@ func (r *Repo) GetCurrent(ctx context.Context, resourceID uint64) (*mechops.Stat
 	return &out, nil
 }
 
-func (r *Repo) ListCurrent(ctx context.Context, p biz.Page, domains []string, status, sectionCode, resourceType, subtype string) ([]*mechops.StatusCurrent, int64, error) {
+func (r *Repo) ListCurrent(ctx context.Context, p biz.Page, domains []string, status, sectionCode, resourceType, subtype, fieldUserID string) ([]*mechops.StatusCurrent, int64, error) {
 	q := r.ctx(ctx).Table("mechops_status_current sc").
 		Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0")
 	if len(domains) > 0 {
@@ -36,6 +36,10 @@ func (r *Repo) ListCurrent(ctx context.Context, p biz.Page, domains []string, st
 	}
 	if subtype != "" {
 		q = q.Where("r.subtype = ?", subtype)
+	}
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）。空串不拼 —— 非 F 的 SQL 逐字节不变。
+	if fieldUserID != "" {
+		q = q.Where("sc.resource_id IN "+biz.FieldScopedResourceIDsSubquery, fieldUserID, fieldUserID)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -95,7 +99,7 @@ func (r *Repo) AppendHistory(ctx context.Context, h *mechops.StatusHistory) erro
 	return r.ctx(ctx).Create(h).Error
 }
 
-func (r *Repo) ListHistory(ctx context.Context, p biz.Page, resourceID uint64, from, to *time.Time) ([]*mechops.StatusHistory, int64, error) {
+func (r *Repo) ListHistory(ctx context.Context, p biz.Page, resourceID uint64, from, to *time.Time, fieldUserID string) ([]*mechops.StatusHistory, int64, error) {
 	q := r.ctx(ctx).Model(&mechops.StatusHistory{})
 	if resourceID != 0 {
 		q = q.Where("resource_id = ?", resourceID)
@@ -105,6 +109,12 @@ func (r *Repo) ListHistory(ctx context.Context, p biz.Page, resourceID uint64, f
 	}
 	if to != nil {
 		q = q.Where("observed_at <= ?", *to)
+	}
+	// T-51 F 读面行级隔离（PRD-001 §2.2.5）：`resource_id == 0` 的"全量历史"
+	// 读面最需要这一句 —— 列表被隔离而历史没有，等于把同一条信息从侧门漏出去。
+	// 空串不拼（非 F 的 SQL 逐字节不变）。
+	if fieldUserID != "" {
+		q = q.Where("resource_id IN "+biz.FieldScopedResourceIDsSubquery, fieldUserID, fieldUserID)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -387,9 +397,16 @@ func (r *Repo) Availability(ctx context.Context, q biz.AvailabilityQuery) ([]mec
 		if row.DownCnt > 0 {
 			mttr = spanHours * 60 / float64(row.DownCnt)
 		}
+		// PRD-001 §2.6.3：可信度用的是**同一段 SQL 已有的三个计数**（up/down/unknown），
+		// 零新增查询。known = up + down（up 已含 degraded），unknown 只进分母。
+		trust := 0.0
+		if denom > 0 {
+			trust = float64(row.UpCnt+row.DownCnt) / float64(denom) * 100
+		}
 		out = append(out, mechops.AvailabilityPoint{
 			Bucket: row.Bucket, Key: row.Grp,
 			AvailabilityPct: round2(pct), MTBFHours: round2(mtbf), MTTRMinutes: round2(mttr),
+			DataTrustPct: round2(trust),
 		})
 	}
 	return out, nil

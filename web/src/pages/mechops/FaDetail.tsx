@@ -24,26 +24,35 @@ import {
   FA_CRITICALITY_MAX, FA_CRITICALITY_MIN, FA_LEVEL_MAX, FA_LEVEL_MIN,
   FA_MEMBER_MAX, FA_MEMBER_MIN, FA_PATTERN_HINTS, FA_PATTERN_LABELS, FA_PATTERN_ORDER,
   FA_REDUNDANCY_LABELS, FA_STATE_LABELS,
-  addFAMember, confirmFA, createFA, getFA, listFAs, listFaTemplates, listResources, listSites,
+  addFAMember, confirmFA, createFA, faAvailability, getFA, listFAs, listFaTemplates, listResources, listSites,
   removeFAMember, updateFA,
-  type FaDetail, type FaMember, type FaPattern, type FaTemplateView, type FunctionalAsset,
+  type FaDetail, type FaMember, type FaPattern, type FaSaReport, type FaTemplateView, type FunctionalAsset,
   type MeResource, type Site,
 } from '@/api/mechops';
 import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
-  InTableEmpty, MeTable, PageEmpty, StaleBanner, blockState, errorText, formatTime,
+  InTableEmpty, KpiCard, MeTable, PageEmpty, StaleBanner, blockState, errorText, formatTime,
 } from './_shared';
 import { FaTemplateApply } from './FaTemplateApply';
 
 const FA_WRITE = 'mechops:fa:write';
+
+/**
+ * SA_WINDOW_DAYS 是可用率/可信度区块的回看窗口（近 30 天）。
+ *
+ * 不传 from/to 是 400（后端故意不给默认窗口：一个"默认本月"的 SA 接口会在跨月
+ * 那天被误读成上个月的报表），所以窗口必须由前端明确算出来。
+ */
+const SA_WINDOW_DAYS = 30;
 
 /** stateTone mirrors the 5-state FA dictionary (same palette as the list page). */
 const stateTone: Record<string, string> = {
   normal: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
   degraded: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
   down: 'border-red-500/30 bg-red-500/10 text-red-300',
-  maintenance: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
-  unknown: 'border-zinc-600/50 bg-zinc-700/30 text-zinc-400',
+  // §3.11 的五态色表：maintenance 灰、unknown 灰 + 虚线（与列表页 / FaStateBadge 同源）。
+  maintenance: 'border-zinc-600/50 bg-zinc-700/30 text-zinc-300',
+  unknown: 'border-zinc-600/50 border-dashed bg-zinc-700/30 text-zinc-400',
 };
 
 /** BasicForm is the editable half of ① 基本信息. */
@@ -100,6 +109,12 @@ export default function MeChopsFaDetail() {
   });
   const [applying, setApplying] = useState(false);
 
+  // FR-105 / §5.4：近 30 天可用率 + 数据可信度 + 影响分钟。与详情是**两条独立
+  // 依赖**（一条读 master，一条读状态历史），所以失败只影响本块，不把整页打空。
+  const [saReport, setSaReport] = useState<FaSaReport | null>(null);
+  const [saError, setSaError] = useState<unknown>(null);
+  const [saLoading, setSALoading] = useState(false);
+
   const { view } = useMechopsPermissions();
   const canWrite = hasObjAct(view, FA_WRITE);
 
@@ -146,6 +161,34 @@ export default function MeChopsFaDetail() {
   }, [faID]);
 
   useEffect(() => { void load(); }, [load]);
+
+  /**
+   * loadSA fetches the weighted availability of this FA over the last 30 days.
+   *
+   * 刻意不在 load() 里：可用率来自状态历史，主数据来自 master，两条链挂了应该
+   * 分开表现（主数据读不到才叫"页面坏了"，可用率读不到只是"这块暂时没有数"）。
+   */
+  const loadSA = useCallback(async () => {
+    if (!faID) return;
+    setSALoading(true);
+    try {
+      const to = new Date();
+      const from = new Date(to.getTime() - SA_WINDOW_DAYS * 24 * 3600 * 1000);
+      const rep = await faAvailability({
+        fa_id: faID,
+        from: from.toISOString(),
+        to: to.toISOString(),
+      });
+      setSaReport(rep);
+      setSaError(null);
+    } catch (err) {
+      setSaError(err);
+    } finally {
+      setSALoading(false);
+    }
+  }, [faID]);
+
+  useEffect(() => { void loadSA(); }, [loadSA]);
 
   const state = blockState({ error, rowCount: detail ? 1 : 0, loading });
 
@@ -600,6 +643,82 @@ export default function MeChopsFaDetail() {
                 {busy ? tr('保存中…', 'Saving…') : tr('保存基本信息', 'Save basic information')}
               </Button>
             </div>
+          )}
+        </Card>
+
+        {/* ①′ 近 30 天可用率与数据可信度（FR-105 / §5.4） ------------------- */}
+        <Card className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-medium text-zinc-300">
+              {tr('近 30 天可用率与数据可信度', 'Availability and data trust, last 30 days')}
+            </h2>
+            <div className="text-[11px] text-zinc-500">
+              {saReport
+                ? `${formatTime(saReport.window_from)} → ${formatTime(saReport.window_to)}`
+                : tr(`窗口：近 ${SA_WINDOW_DAYS} 天`, `Window: last ${SA_WINDOW_DAYS} days`)}
+            </div>
+          </div>
+
+          {saError ? (
+            // 失败只降级本块：主数据与成员管理照常可读。用 role="alert" 因为这块
+            // 是用户主动看的报表面，"没有数"与"读失败"必须分得开。
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+              <span>
+                {tr('可用率取数失败：', 'Failed to load availability: ')}
+                {errorText(saError)}
+              </span>
+              <Button size="sm" variant="ghost" onClick={() => void loadSA()}>{tr('重试', 'Retry')}</Button>
+            </div>
+          ) : saLoading && !saReport ? (
+            <p className="text-[11px] text-zinc-600">{tr('加载中…', 'Loading…')}</p>
+          ) : !saReport?.items?.length ? (
+            <p className="text-[11px] text-zinc-600">
+              {tr('该窗口内没有状态历史，算不出可用率（缺数据 ≠ 一直可用）。',
+                'No state history in this window, so availability cannot be computed (missing data is not uptime).')}
+            </p>
+          ) : (
+            (() => {
+              const item = saReport.items[0];
+              const pctText = (v: number | null | undefined): string =>
+                (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(2)}%` : '—');
+              const minText = (v: number | undefined): string =>
+                (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(2)} min` : '—');
+              return (
+                <>
+                  <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+                    {/* availability_pct 为 null 是「没有可算的时间」，不是 0% ——
+                        「—」与「0.00%」在运维眼里是两个完全不同的结论。 */}
+                    <KpiCard
+                      label={tr('可用率', 'Availability')}
+                      value={pctText(item.availability_pct)}
+                      hint={item.counted_seconds > 0
+                        ? `${tr('应知', 'should know')} ${(item.should_know_seconds / 3600).toFixed(1)} h`
+                        : tr('窗口内没有可算的时间', 'Nothing to count in this window')}
+                    />
+                    <KpiCard
+                      label={tr('数据可信度', 'Data trust')}
+                      value={pctText(item.data_trust_pct)}
+                      hint={tr('已知 ÷ 应知；unknown 只进分母', 'Known ÷ should know; unknown counts only in the denominator')}
+                    />
+                    <KpiCard
+                      label={tr('影响分钟', 'Impact minutes')}
+                      value={minText(item.impact_minutes)}
+                      hint={tr(`不可用 + 降级 × 0.5（降级 ${minText(item.degraded_minutes)}）`,
+                        `Down + degraded × 0.5 (degraded ${minText(item.degraded_minutes)})`)}
+                    />
+                    <KpiCard
+                      label={tr('不可用分钟', 'Down minutes')}
+                      value={minText(item.down_minutes)}
+                      hint={tr('FR-406 停机损失的取数口径', 'The input for FR-406 downtime loss')}
+                    />
+                  </div>
+                  <p className="text-[11px] text-zinc-600">
+                    {tr('检修（maintenance）与已退役（retired）不进分子也不进分母；缺数据只进分母，所以缺数据必然拉低可信度。',
+                      'Maintenance and retired are out of both the numerator and the denominator; missing data only counts in the denominator, so missing data always lowers the trust figure.')}
+                  </p>
+                </>
+              );
+            })()
           )}
         </Card>
 

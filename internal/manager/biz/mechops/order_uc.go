@@ -2,6 +2,7 @@ package mechops
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -331,11 +332,15 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	if !ok {
 		return nil, conflict("illegal transition %s -> %s", o.Status, toStatus)
 	}
-	// 关单三门前禁（T-29 把它们收进 checkCloseGates，顺序与理由见 order_guards.go）：
+	// 关单**两道门禁**（收在 checkCloseGates，顺序与理由见 order_guards.go）：
 	//
 	//	1. 处置措施（全量，零依赖）—— T-29 新增
 	//	2. 三问标注（全量，需读 mechops_alert_labels）—— T-21
-	//	3. P1/P2 复盘（分级，本地字段）—— 更早既有
+	//
+	// 复盘（P1/P2）**不再是关单前置**：说明书把它写在 FR-405「关闭后 24 小时内
+	// 复盘」，而 SubmitReview 早就对 closed 放开 —— 所以门禁是唯一的阻塞点，
+	// 已按 PRD-001 §2.1（裁决①）摘除。第四道门禁 emergency_unreplaced 仍单独判
+	// （见下面的 checkEmergencyReplaceBack）。
 	//
 	// 只在 resolved→closed 这条边上（toStatus == closed 时，edges 已保证 from
 	// 状态是 resolved）：工单关闭是全仓唯一一条关单路径，也是 PRD 5.4
@@ -352,7 +357,7 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 	// 有人问"为什么这张单没写处置措施就关了"，不能有一个"他按了强制"的答案）。
 	if toStatus == mechops.OrderClosed {
 		// T-37 的第四道门禁（R-36-4「仅应急」替代件未换回不允许关单）排在
-		// 前面：它要人去现场换件，而另外三道填几行字就过了 —— 先报耗时最长
+		// 前面：它要人去现场换件，而另外两道填几行字就过了 —— 先报耗时最长
 		// 的那一条，用户可以在安排换件的同时把表单填掉（见 order_guards.go
 		// checkEmergencyReplaceBack 的说明）。
 		//
@@ -421,6 +426,131 @@ func (s *Service) TransitionOrder(ctx context.Context, sc Scope, id uint64, toSt
 		return nil, err
 	}
 	return s.GetOrder(ctx, sc, id)
+}
+
+// ---------------------------------------------------------------------------
+// H5 填处置结果（PRD-001 §2.4.3，FR-804 的服务端落点）
+// ---------------------------------------------------------------------------
+
+// SubmitOrderResultInput 是 `POST /h5/orders/{id}/result` 的请求体。
+type SubmitOrderResultInput struct {
+	// ToStatus 只许 processing | resolved（缺省 resolved）。
+	ToStatus string `json:"to_status"`
+	// Resolution 在 resolved 时必填（trim 后非空）。
+	Resolution string `json:"resolution"`
+	Note       string `json:"note"`
+	// ClientOpID 是幂等键（可选）。命中同一张单最近事件里的同名键时返回
+	// replayed=true 且不再流转。
+	ClientOpID string `json:"client_op_id"`
+}
+
+// SubmitOrderResult 是 H5 的"填处置结果"薄用例。
+//
+// 为什么它是一个**新用例**而不是直接调 TransitionOrder：`TransitionOrder` 只判
+// requireDomain（中心级），**没有** requireOrderAccess（行级）。PC 侧靠
+// `orders:write` + 前端不可见兜底，而 H5 是"按工号拿到的 cookie"，必须显式补
+// 那一道 —— 否则现场 F 能用猜到的 id 改掉同中心别人的单（P0-4.1 的同类）。
+// 放在薄用例里而不是改进 TransitionOrder：那样会改变 PC 侧的行为（S/D/A 在
+// 同一中心改任何单都不该受限，而 F 本来就只该改自己的）。
+//
+// 状态机不新造：`to_status` 只放 `processing` / `resolved`，合法边由
+// `orderTransitions` 给（`assigned → resolved` 无此边 → 409 mechops.conflict，
+// 前端据此先发一次 processing）。**关单与取消不给 H5**：关单门禁（处置措施 /
+// 三问 / 应急件）是 PC 的责任面，放开会绕过它。
+func (s *Service) SubmitOrderResult(ctx context.Context, sc Scope, id uint64, in SubmitOrderResultInput) (*OrderDetail, bool, error) {
+	toStatus := strings.TrimSpace(in.ToStatus)
+	if toStatus == "" {
+		toStatus = mechops.OrderResolved
+	}
+	switch toStatus {
+	case mechops.OrderProcessing, mechops.OrderResolved:
+	default:
+		return nil, false, invalid("to_status must be one of processing|resolved")
+	}
+	resolution := strings.TrimSpace(in.Resolution)
+	if toStatus == mechops.OrderResolved && resolution == "" {
+		// 它同时是关单门禁第一道（处置措施）的输入：现场这一步填了，PC 关单才
+		// 不会撞 resolution_missing。所以这里必填而不是"可选"。
+		return nil, false, invalid("resolution is required when completing")
+	}
+
+	o, err := s.dep.Orders.GetOrder(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	// 顺序即语义：中心级（跨中心 403 out_of_center）先判，行级（同中心但不是我的
+	// 单 403 out_of_assignee）后判 —— 与 GetOrder / TransitionOrder 同一个顺序。
+	if err := requireDomain(sc, o.Dom); err != nil {
+		return nil, false, withTarget(err, TargetWorkOrder, uitoa(o.ID))
+	}
+	if err := requireOrderAccess(sc, o, ActionOrderDetailRead); err != nil {
+		return nil, false, err
+	}
+
+	// 幂等：不新增表/列，只**读**最近事件看这个 client_op_id 有没有写过。
+	// 命中即返回当前详情 + replayed=true（"这张单已经填过了，别再来一次"）。
+	// 冲突语义留给状态机：同一张单被两个人同时填，后到者的状态已不是
+	// processing/escalated → 409（这就是 FR-804 的"已被他人更新"在服务端的落点）。
+	opID := strings.TrimSpace(in.ClientOpID)
+	if opID != "" {
+		if events, eerr := s.dep.Orders.ListOrderEvents(ctx, id); eerr == nil {
+			for i := len(events) - 1; i >= 0; i-- {
+				if eventHasClientOpID(events[i], opID) {
+					detail, derr := s.GetOrder(ctx, sc, id)
+					if derr != nil {
+						return nil, false, derr
+					}
+					return detail, true, nil
+				}
+			}
+		}
+		// 读事件失败不阻断写：幂等是"锦上添花"，真实流转才是这条请求的目的。
+	}
+
+	detail, err := s.TransitionOrder(ctx, sc, id, toStatus, strings.TrimSpace(in.Note), resolution)
+	if err != nil {
+		return nil, false, err
+	}
+	if opID != "" {
+		// 幂等锚写进本次流转事件（TransitionOrder 已经写过事件，这里补一条
+		// note 事件）：改 TransitionOrder 的签名会动 20+ 调用点，而"多一条 note
+		// 事件"与"改 20 处调用点"相比，前者是可接受的最小侵入。
+		//
+		// 只写 client_op_id，不复制业务正文：正文在 resolution 列与流转事件里。
+		ev := &mechops.WorkOrderEvent{
+			OrderID:     id,
+			EventType:   mechops.WOEventNote,
+			FromStatus:  toStatus,
+			ToStatus:    toStatus,
+			ActorID:     &sc.UserID,
+			ActorName:   sc.UserName,
+			Source:      mechops.EventSourceAPI,
+			PayloadJSON: marshalJSON(map[string]any{"client_op_id": opID, "channel": "h5"}),
+			Note:        "h5: client_op_id 幂等锚",
+		}
+		if aerr := s.dep.Orders.AppendOrderEvent(ctx, ev); aerr != nil {
+			// 幂等锚写失败不该把一次成功的流转打成失败（现场会以为没提交上，
+			// 然后重试 → 状态机会返回 409，反而更糟）。只记日志。
+			s.log.Warn("mechops: h5 client_op_id anchor not persisted", "order", id, "err", aerr)
+		}
+	}
+	return detail, false, nil
+}
+
+// eventHasClientOpID 判断一条工单事件的 payload 里是否带同一个 client_op_id。
+//
+// 解析失败一律当"没有"（不是错误）：这条判据只用于幂等重放，把一条读不懂的
+// 历史 payload 当成错误会让"填结果"整条路 500。
+func eventHasClientOpID(ev *mechops.WorkOrderEvent, opID string) bool {
+	if ev == nil || strings.TrimSpace(ev.PayloadJSON) == "" {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
+		return false
+	}
+	got, ok := payload["client_op_id"].(string)
+	return ok && strings.TrimSpace(got) == opID
 }
 
 // ReviewInput is the POST /orders/{id}/review payload (FR-504).
@@ -553,56 +683,14 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 	return o, nil
 }
 
-// ListSkills returns the registered EP-6 action skills.
-func (s *Service) ListSkills(ctx context.Context) ([]SkillInfo, error) {
-	if s.dep.Skills == nil {
-		return []SkillInfo{}, nil
-	}
-	return s.dep.Skills.List(ctx)
-}
-
-// RunOrderAction executes one EP-6 skill action and records it as an event.
-// Failed actions keep the scene: no automatic retry chain (FR-503).
-func (s *Service) RunOrderAction(ctx context.Context, sc Scope, id uint64, skillKey string, params map[string]any) (map[string]any, error) {
-	o, err := s.dep.Orders.GetOrder(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if err := requireDomain(sc, o.Dom); err != nil {
-		return nil, err
-	}
-	if s.dep.Skills == nil {
-		return nil, fmtErrNotImplemented()
-	}
-	result, err := s.dep.Skills.Run(ctx, skillKey, params, sc.UserID)
-	// #59: the action event must be auditable on its own — what the operator
-	// expected, what actually happened, and how to undo it. expectation /
-	// rollback come from the action spec (params), result from the skill.
-	// #59: a failed action must be readable as "failed" from result alone —
-	// the error text goes in `error`, but `result` is the outcome field an
-	// operator/报表 reads first.
-	var resultField any = result
-	if err != nil {
-		resultField = "failed"
-	}
-	payload := marshalJSON(map[string]any{
-		"skill_key":   skillKey,
-		"params":      params,
-		"expectation": actionParam(params, "expectation"),
-		"result":      resultField,
-		"rollback":    actionParam(params, "rollback"),
-		"error":       errString(err),
-	})
-	ev := &mechops.WorkOrderEvent{
-		EventType: mechops.WOEventAction, FromStatus: o.Status, ToStatus: o.Status,
-		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceSkill,
-		PayloadJSON: payload, Note: skillKey,
-	}
-	if e := s.dep.Orders.UpdateOrder(ctx, o, ev); e != nil {
-		s.log.Warn("mechops: action event not persisted", "order", id, "err", e)
-	}
-	if err != nil {
-		return map[string]any{"error": err.Error()}, err
-	}
-	return result, nil
-}
+// PRD-001 §2.3.2（裁决③）：`ListSkills` 与 `RunOrderAction` 已删除。
+//
+// 它们唯一的路由是 `GET /extension-points/skills` 与 `POST /orders/{id}/actions`，
+// 两者都属 FR-404（标 P2/二期），PRD 的阅读指引写明"凡二期能力不得计入一期验收"。
+//
+// **保留不动**（历史兼容，不许再产生新行）：
+//   - 审计常量 `auditmodel.ActionMechopsOrderAction`（历史 audit_logs 行有
+//     `mechops_order_action` 这个 action 字符串）；
+//   - 工单事件类型 `mechops.WOEventAction` 与 `IsValidWOEventType` 里那一支
+//     （`mechops_work_order_events` 是 append-only 事实日志，历史行的
+//     `event_type='action'` 必须仍被判为合法，否则读路径会把它当脏数据）。

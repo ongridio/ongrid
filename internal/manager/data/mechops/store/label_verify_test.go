@@ -237,9 +237,14 @@ func TestVerifyAcceptance1GateBlocksCloseUntilLabeled(t *testing.T) {
 	}
 }
 
-// 门禁排在复盘门禁之前：P1 且没复盘、没标注时，先报 label_required。
-// 反过来说，用户不会"先补复盘、提交、再发现还要标注"来回两趟。
-func TestVerifyGateOrderIsLabelBeforeReview(t *testing.T) {
+// 标注门禁先报，标完即放行：P1 且没标注、没复盘时先报 label_required；标注之后
+// 两道门禁都满足 → 直接关单成功（**P1 没复盘也放行**）。
+//
+// 原来这里证明的是"标注排在复盘之前，两条门禁都还在"。说明书 FR-405 把复盘挪到
+// 了「关闭后 24h 内」，复盘不再是关单前置，于是这条用例的另一半变成反向证据：
+// 标注补齐后不再有第三道 409（把 review_missing 加回来，第二个 TransitionOrder
+// 立刻重新报 conflict，本用例变红）。
+func TestVerifyGateOrderLabelFirstThenCloseWithoutReview(t *testing.T) {
 	t.Parallel()
 	e := newVfyEnv(t)
 	ctx := context.Background()
@@ -254,16 +259,23 @@ func TestVerifyGateOrderIsLabelBeforeReview(t *testing.T) {
 
 	_, err := e.svc.TransitionOrder(ctx, e.admin(), order.ID, mechops.OrderClosed, "关单")
 	if !errors.Is(err, biz.ErrLabelRequired) {
-		t.Fatalf("err = %v, want ErrLabelRequired（标注是全量条件，必须排在复盘之前）", err)
+		t.Fatalf("err = %v, want ErrLabelRequired（标注是全量条件，且排在最前）", err)
 	}
 
-	// 标注后，复盘门禁才浮出来 —— 证明两条门禁都还在，只是顺序如此。
+	// 标注后 → 关单成功。P1 未复盘不再是 blocker（FR-405：复盘在关单之后 24h 内）。
 	if _, err := e.svc.PutAlertLabel(ctx, e.admin(), inc.ID, vfyAnswer(mechops.IsTrueTrue)); err != nil {
 		t.Fatalf("PutAlertLabel: %v", err)
 	}
-	_, err = e.svc.TransitionOrder(ctx, e.admin(), order.ID, mechops.OrderClosed, "关单")
-	if !errors.Is(err, errs.ErrConflict) || errors.Is(err, biz.ErrLabelRequired) {
-		t.Fatalf("err = %v, want mechops.conflict（P1 没复盘）", err)
+	detail, err := e.svc.TransitionOrder(ctx, e.admin(), order.ID, mechops.OrderClosed, "关单")
+	if err != nil {
+		t.Fatalf("标注补齐后关单仍失败：%v（FR-405：复盘不是关单前置）", err)
+	}
+	if detail.Order.Status != mechops.OrderClosed {
+		t.Fatalf("关单后 status = %s, want closed", detail.Order.Status)
+	}
+	// 关单那一刻必须冻结复盘截止时刻 —— 门禁摘掉之后，"24h 内复盘"全靠这一列。
+	if detail.Order.ReviewDueAt == nil {
+		t.Fatal("关单时没冻结 review_due_at：这张单会永远显示 not_closed，FR-405 失去计时起点")
 	}
 }
 

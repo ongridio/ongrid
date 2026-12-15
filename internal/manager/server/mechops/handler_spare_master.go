@@ -24,10 +24,12 @@ package mechops
 //
 // 三条路由层的规矩（每条都有对应的 400/404 用例）：
 //
-//  ① 全部写成 `{id}`/`{bid}` **两段以上**的路径，`/spare-parts` 与
-//     `/spare-forecasts` 是两个不同前缀段，不存在被通配段吃掉的问题（chi 按
-//     整段字面匹配）。唯一需要留意的是 `/fault-bindings`：它是**顶层段**而不是
+//  ① 全部写成 `{id}`/`{bid}` **两段以上**的路径，与同级的前缀段
+//     （`/stock-locations`、`/replenishments` 等）互不吃掉（chi 按整段字面匹配）。
+//     唯一需要留意的是 `/fault-bindings`：它是**顶层段**而不是
 //     `/spare-parts/fault-bindings`，因为工单详情手里只有故障码、没有备件 id。
+//     （原文此处拿 `/spare-forecasts` 当"另一个前缀段"的旁证 —— 那个端点已按
+//     PRD-001 §2.3.3 下线，注释改为指向仍存在的同级段。）
 //  ② 读用 `resources:list`（A/O/S/V/F 五角色都有），写用新键
 //     `mechops:stock:write`（A/S，见 permissions_uc.go 的说明）。
 //  ③ 每个写端点都留一条审计：这些动作改的是"现场拿什么件"的依据，事后要能

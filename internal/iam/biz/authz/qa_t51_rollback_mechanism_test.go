@@ -96,8 +96,9 @@ func TestQAHistoricalFieldRowIsLiveEvenInCasbin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("grants: %v", err)
 	}
-	if len(grants) != 10 {
-		t.Fatalf("mechops_field 的 p 行展开 = %d 键，want 10（手册 §5.3 ② 的「新增 p 行在 off 档也存在」）", len(grants))
+	// PRD-001 §2.4 之后 F 是 13 键（+collect:list / status:list / alerts:list）。
+	if len(grants) != 13 {
+		t.Fatalf("mechops_field 的 p 行展开 = %d 键，want 13（手册 §5.3 ② 的「新增 p 行在 off 档也存在」）", len(grants))
 	}
 	if _, ok := grants["mechops:inspection:plan"]; ok {
 		t.Fatal("F 拿到了 inspection:plan —— 计划/执行分权失效（P0-1.2）")

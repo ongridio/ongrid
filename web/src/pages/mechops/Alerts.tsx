@@ -9,6 +9,7 @@ import {
   type AlertEvent, type AlertLevel, type Incident,
 } from '@/api/mechops';
 import { LevelChip, MeTable, PageEmpty, StaleBanner, blockState, formatTime, relativeTime } from './_shared';
+import { RootCausePanel } from './RootCausePanel';
 
 const statusOptions = [
   { value: '', label: '全部状态' },
@@ -242,6 +243,10 @@ export default function MeChopsAlerts() {
                   onClick={() => void act('escalate')}>{tr('升级', 'Escalate')}</Button>
                 <Button size="sm" variant="danger" onClick={() => void act('resolve')}>{tr('人工恢复', 'Resolve')}</Button>
               </div>
+              {/* 根因 Top-5（FR-402 / FR-604 / §3.10 P3）：独立取数、独立失败，
+                  自成一个区块组件（400 行的 Alerts 不该再长）。放在事件链之前：
+                  「为什么会这样」比「已经发生了什么」更值得先看到。 */}
+              <RootCausePanel incidentId={selected.id} />
               <div>
                 <div className="mb-1 text-xs text-zinc-500">{tr('事件链', 'Event chain')}</div>
                 <ul className="max-h-56 space-y-1 overflow-auto text-[11px]">

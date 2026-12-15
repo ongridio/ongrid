@@ -484,16 +484,16 @@ func newService(opts Options) *Service {
 		cfg.RuleEvalSeconds = 10
 	}
 	if cfg.OfflineTimeoutSeconds <= 0 {
-		cfg.OfflineTimeoutSeconds = 180
+		cfg.OfflineTimeoutSeconds = 120
 	}
 	if cfg.DegradedFailures <= 0 {
-		cfg.DegradedFailures = 3
+		cfg.DegradedFailures = 1
 	}
 	// StateDebounceSeconds is deliberately NOT coerced: SRS 8.3 lets a test /
 	// benchmark run compress the return-to-online window to 0, and 0 is also a
 	// legitimate operator choice ("return to online on the first good sample").
 	// The production default comes from ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS
-	// (internal/pkg/config defaults it to 60), so removing the coercion here
+	// (internal/pkg/config defaults it to 120), so removing the coercion here
 	// does not change shipped behaviour — it only removes the silent override
 	// that made the injection point unreachable (#12).
 	if cfg.HistoryRetentionDays <= 0 {

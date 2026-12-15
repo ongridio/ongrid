@@ -327,6 +327,40 @@ func FieldVisibleResourceArgs(userID string) []any {
 	return []any{userID, userID}
 }
 
+// FieldScopedResourceIDsSubquery is the "device id set" form of the predicate
+// above — the SAME visible set, expressed as a SELECT so an arbitrary resource
+// foreign key can be `IN`-ed into it.
+//
+// 为什么要第二个形态（PRD-001 §2.2.5）：告警 / 状态 / 采集三个读面在拿到
+// `alerts:list` / `status:list` / `collect:list` 之前只有 dom 过滤；把这三个键
+// 授给 F 而不补谓词，现场就能看到全中心的告警与状态，直接违反 §1.3「F 只能看
+// 派给自己的工单和自己扫码的设备」。判据**不新造**：它就是把
+// FieldVisibleResourceIDsClause 包进一层 SELECT，所以"列表可见"和"明细可见"
+// 永远是同一个集合。
+//
+// ⚠️ 占位符顺序固定为 (userID, userID)，与 FieldVisibleResourceArgs 一致。
+// store 侧的绑定写法一律是：
+//
+//	db.Where("<col> IN "+FieldScopedResourceIDsSubquery, arg, arg)
+//
+// 且**只在 userID != "" 时**才拼这一句 —— 空串时 SQL 必须与改动前逐字节相同，
+// 这是"隔离只做加法"的反向保证（非 F 的路径零变化）。
+const FieldScopedResourceIDsSubquery = `(SELECT id FROM mechops_resources WHERE delete_marker = 0 AND (id IN (SELECT primary_resource_id FROM mechops_work_orders WHERE assignee_id = ? AND delete_marker = 0) OR last_scanned_by = ?))`
+
+// fieldUserIDForRows answers "should this list read carry the row-level
+// predicate?". It is the list-read twin of ResourceQueryForField: the same
+// three-way verdict (pure F → yes / mixed role → yes / anyone else → no), so a
+// role that is not F in any centre gets a byte-identical query.
+//
+// 空串 = 不加谓词（非 F、无角色，或"我在任何中心都不是 F"）。
+func fieldUserIDForRows(sc Scope) string {
+	doms, all := sc.fieldDoms()
+	if all || (len(doms) > 0 && !sc.AllDomains()) {
+		return FieldUserID(sc)
+	}
+	return ""
+}
+
 // normalizeScannedBy trims and lowercases a scanned-by value on read, so a
 // row written by an older integration (mixed case) still matches.
 func normalizeScannedBy(raw string) string {

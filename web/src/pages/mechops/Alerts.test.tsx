@@ -108,11 +108,10 @@ describe('mechops alerts four-state rendering', () => {
     renderAlerts();
 
     expect(await screen.findByText('无权查看')).toBeInTheDocument();
-    // T51-14 起 forbidden 文案必须**先说是权限问题、不是没有数据**（403 空态与
-    // 区域级空态用同一套口径）。断言这两句话而不是整段，是为了让文案能改措辞
-    // 但改不掉口径。
-    expect(screen.getByText(/这是权限问题，不是没有数据/)).toBeInTheDocument();
-    expect(screen.getByText(/没有这项权限（403）/)).toBeInTheDocument();
+    // 403 的正文逐字对齐说明书 §3.11「无权限访问该资源，请联系管理员」，并且
+    // 与整页 403（PageGuard 的 PageForbidden）一字不差 —— 区域级与整页级两种
+    // 说法会让"到底是没数据还是我没权限"在同一个产品里有两个答案。
+    expect(screen.getByText('无权限访问该资源，请联系管理员')).toBeInTheDocument();
     // A failed request must never be reported as "no data".
     expect(screen.queryByText('暂无告警')).not.toBeInTheDocument();
     expect(screen.queryByText('筛选无结果')).not.toBeInTheDocument();
@@ -287,5 +286,171 @@ describe('mechops alert level catalog', () => {
     expect(screen.getByText('四级告警级别目录')).toBeInTheDocument();
     expect(screen.queryByText('30 min → P1')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// FR-402 / FR-604 / §3.10 P3：症状详情的「根因 Top-5 + 贡献值 + 回退标注」
+//
+// 三条不能退的约束（每条都有对应用例）：
+//   1. 贡献值条的分母是 max_score（后端预算表的刻度上限），不是 100；
+//      Σ contribution 必须能与 score 对照（后端不变量的自检在界面上看得见）。
+//   2. 非语义检索（retrieval_mode != knowledge）与 fault_code 轴必须标注回退 ——
+//      不标注，运维会把「只有模板兜底」读成「知识库给出的根因」。
+//   3. 根因读失败只能让这一块变成一行重试，**不许**把事件链带崩。
+// ---------------------------------------------------------------------------
+
+const EVENTS_URL = '/api/v1/mechops/alert-events';
+const DELIVERIES_URL = '/api/v1/mechops/notifications/deliveries';
+const ROOT_CAUSE_URL = '/api/v1/mechops/diagnosis/root-causes';
+
+const rcCandidate = (over: Record<string, unknown> = {}) => ({
+  rank: 1,
+  resource_id: 101,
+  resource_code: 'CAM-G3-001',
+  resource_name: 'G3 主线摄像机 1',
+  resource_type: 'camera',
+  distance: 0,
+  axis: 'fault_code',
+  fault_code: 'camera_offline',
+  fault_family: 'perception',
+  title: '电源模块失效',
+  basis: 'fault_history',
+  factors: [],
+  evidence: [],
+  raw_score: 90,
+  contribution: 50,
+  ...over,
+});
+
+const rcView = (over: Record<string, unknown> = {}) => ({
+  incident_id: 11,
+  anchor_resource_id: 101,
+  axis: 'fault_code',
+  fault_code: 'camera_offline',
+  fault_family: 'perception',
+  retrieval_mode: 'knowledge',
+  score: 100,
+  max_score: 100,
+  candidates_total: 3,
+  scoring_version: 'rc-1',
+  generated_at: '2026-12-06T10:05:00Z',
+  degraded: [],
+  candidates: [
+    rcCandidate(),
+    rcCandidate({ rank: 2, resource_id: 102, resource_code: 'SW-G3-001', title: '交换机端口震荡', basis: 'active_incident', contribution: 30, raw_score: 70 }),
+    rcCandidate({ rank: 3, resource_id: 103, resource_code: 'RSU-G3-001', title: 'RSU 通信链路抖动', basis: 'topology_neighbour', contribution: 20, raw_score: 60 }),
+  ],
+  ...over,
+});
+
+/** openDetail clicks the only row so the detail card (and the root-cause block) mounts. */
+async function openDetail() {
+  const user = userEvent.setup();
+  // findByText 必须在 act 之外 await：放进 act 的回调里会让 act 一直挂在等待
+  // 上，整个用例退化成"什么都没渲染出来"。
+  const row = await screen.findByText('G3 摄像机离线');
+  await act(async () => { await user.click(row); });
+}
+
+describe('mechops alert root causes (FR-402 / FR-604)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    server.use(
+      http.get(SITES_URL, () => HttpResponse.json(sitesPayload)),
+      http.get(LEVELS_URL, () => HttpResponse.json(levelsPayload)),
+      http.get(ALERTS_URL, () => HttpResponse.json({ items: [incident], total: 1 })),
+      http.get(EVENTS_URL, () => HttpResponse.json({
+        items: [{ id: 1, event_type: 'fired', message: '温度超限触发', occurred_at: '2026-12-06T09:00:00Z' }],
+        total: 1,
+      })),
+      http.get(DELIVERIES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+    );
+  });
+
+  it('lists the top-5 with contributions and self-checks Σ against score', async () => {
+    server.use(http.get(ROOT_CAUSE_URL, () => HttpResponse.json(rcView())));
+
+    renderAlerts();
+    await openDetail();
+
+    expect(await screen.findByText('根因 Top-5')).toBeInTheDocument();
+    // 三行候选、各自的标题与出处徽标。
+    expect(screen.getByText('电源模块失效')).toBeInTheDocument();
+    expect(screen.getByText('交换机端口震荡')).toBeInTheDocument();
+    expect(screen.getByText('RSU 通信链路抖动')).toBeInTheDocument();
+    expect(screen.getByText('CAM-G3-001')).toBeInTheDocument();
+    expect(screen.getByText('fault_history')).toBeInTheDocument();
+    // 贡献值条的分母是 max_score，数值与「合计/总分」的对照都要看得见。
+    expect(screen.getByText('贡献 50/100')).toBeInTheDocument();
+    expect(screen.getByText('贡献 30/100')).toBeInTheDocument();
+    expect(screen.getByText('贡献 20/100')).toBeInTheDocument();
+    expect(screen.getByText('贡献值合计 100/100')).toBeInTheDocument();
+    // Σ contribution == score → 没有回退标注，也没有降级原因。
+    expect(screen.queryByText(/回退：/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/降级原因/)).not.toBeInTheDocument();
+  });
+
+  it('labels a non-semantic retrieval mode and the fault_code axis as fallbacks', async () => {
+    server.use(http.get(ROOT_CAUSE_URL, () => HttpResponse.json(rcView({
+      retrieval_mode: 'template_only',
+      axis: 'fault_code',
+      score: 40,
+      max_score: 40,
+      candidates: [rcCandidate({ contribution: 40, basis: 'template' })],
+    }))));
+
+    renderAlerts();
+    await openDetail();
+
+    expect(await screen.findByText('回退：template_only')).toBeInTheDocument();
+    expect(screen.getByText('fault_code 回退')).toBeInTheDocument();
+    // max_score 不是 100 时，贡献值条的分母必须跟着变（写死 100 就会画成 40%）。
+    expect(screen.getByText('贡献 40/40')).toBeInTheDocument();
+    expect(screen.getByText('贡献值合计 40/40')).toBeInTheDocument();
+  });
+
+  it('says topology is missing instead of pretending the ranking used one', async () => {
+    server.use(http.get(ROOT_CAUSE_URL, () => HttpResponse.json(rcView({
+      retrieval_mode: 'matched_local',
+      degraded: ['topology_unavailable', 'no_history'],
+    }))));
+
+    renderAlerts();
+    await openDetail();
+
+    expect(await screen.findByText('未建拓扑：候选仅基于故障码与历史')).toBeInTheDocument();
+    expect(screen.getByText(/降级原因：topology_unavailable、no_history/)).toBeInTheDocument();
+  });
+
+  it('keeps the event chain alive when the root-cause call fails', async () => {
+    server.use(http.get(ROOT_CAUSE_URL, () => new HttpResponse('boom', { status: 500 })));
+
+    renderAlerts();
+    await openDetail();
+
+    expect(await screen.findByText(/根因取数失败/)).toBeInTheDocument();
+    // 事件链与投递记录照常渲染 —— 根因是另一条依赖，不许把它带崩。
+    expect(await screen.findByText('温度超限触发')).toBeInTheDocument();
+    expect(screen.getByText('通知投递')).toBeInTheDocument();
+    expect(screen.queryByText('电源模块失效')).not.toBeInTheDocument();
+  });
+
+  it('403 on root causes renders the shared forbidden copy, not a generic failure', async () => {
+    server.use(http.get(ROOT_CAUSE_URL, () => HttpResponse.json(
+      { error: 'forbidden', code: 'mechops.forbidden' }, { status: 403 },
+    )));
+
+    renderAlerts();
+    await openDetail();
+
+    expect(await screen.findByText('无权查看')).toBeInTheDocument();
+    expect(screen.getByText('无权限访问该资源，请联系管理员')).toBeInTheDocument();
+    // 无权限 ≠ 无根因：不能退化成「无根因候选」或「加载失败」。
+    expect(screen.queryByText('无根因候选')).not.toBeInTheDocument();
+    expect(screen.queryByText(/根因取数失败/)).not.toBeInTheDocument();
+    // 事件链不受影响。
+    expect(await screen.findByText('温度超限触发')).toBeInTheDocument();
   });
 });

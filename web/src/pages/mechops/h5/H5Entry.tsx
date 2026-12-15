@@ -5,10 +5,11 @@
 // 所以这里检测全局 wx，有就用、没有就**明说**退化为手输，而不是放一个点了没
 // 反应的扫码图标 —— 现场技师遇到哑按钮会以为是自己手机的问题。
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ClipboardList, Package, ScanLine } from 'lucide-react';
 import { tr } from '@/i18n/locale';
+import { fetchH5Me, type H5MeTodos } from '@/api/h5';
 
 type WeComJSBridge = {
   scanQRCode?: (opts: {
@@ -45,11 +46,40 @@ export function extractScannedCode(raw: string): string {
   }
 }
 
+/**
+ * todoCount 把 /h5/me 的三个待办字段合成一个可显示的数字。
+ *
+ * 三个字段都可能是 `null`（服务端给 *int）：`null` 是"不知道/那个数据源没装配"，
+ * `0` 是"没有"。所以 null 必须**被跳过**而不是当 0 加进去 —— 否则"查不到在办
+ * 工单"会显示成「待办 0 件」，那是在说"你没活干"。三个全是 null 时返回 null，
+ * 整行不渲染（宁可不显示，也不给一个可能是假话的数字）。
+ */
+export function todoCount(todos?: H5MeTodos | null): number | null {
+  if (!todos) return null;
+  const values = [todos.open_orders, todos.runnable_plans, todos.running_runs]
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (values.length === 0) return null;
+  return values.reduce((acc, v) => acc + v, 0);
+}
+
 export default function H5Entry() {
   const navigate = useNavigate();
   const [code, setCode] = useState('');
   const [scanHint, setScanHint] = useState('');
   const canScan = typeof window !== 'undefined' && typeof window.wx?.scanQRCode === 'function';
+  const [todos, setTodos] = useState<H5MeTodos | null>(null);
+
+  // /h5/me 是入口页的"我有几件事要办"（§2.4.2）。它是**装饰性**的：取不到就
+  // 不显示那一行 —— 首页的扫码与手输设备码不能因为一次身份端点抖动而不可用。
+  useEffect(() => {
+    let alive = true;
+    fetchH5Me()
+      .then((me) => { if (alive) setTodos(me?.todos ?? null); })
+      .catch(() => { if (alive) setTodos(null); });
+    return () => { alive = false; };
+  }, []);
+
+  const pending = todoCount(todos);
 
   const open = (raw: string) => {
     const next = raw.trim();
@@ -80,6 +110,12 @@ export default function H5Entry() {
         <p className="text-xs text-zinc-400">
           {tr('也可以直接输入设备编码（如 HF-RSU-001）。', 'Or type the device code (e.g. HF-RSU-001).')}
         </p>
+        {/* 待办合计（§2.4.2 的 todos）。数据来自 GET /h5/me，取不到就不画这一行。 */}
+        {pending !== null ? (
+          <p className="text-xs text-emerald-300" data-testid="h5-todos">
+            {tr(`待办 ${pending} 件`, `${pending} to-do item(s)`)}
+          </p>
+        ) : null}
       </div>
 
       <div className="space-y-3">

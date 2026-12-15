@@ -27,6 +27,7 @@ import MeChopsFaDetail from './FaDetail';
 // 这些断言都能失败：把任一 guard 去掉，对应用例立刻红。
 
 const FA_URL = '/api/v1/mechops/fa';
+const AVAIL_URL = '/api/v1/mechops/fa/availability';
 const TPL_URL = '/api/v1/mechops/fa/templates';
 const RESOURCES_URL = '/api/v1/mechops/resources';
 const SITES_URL = '/api/v1/mechops/sites';
@@ -99,6 +100,38 @@ const childRow = (over: Row = {}): Row => ({
   ...over,
 });
 
+// FR-105 / §5.4：GET /fa/availability 的响应（FaSaReport 形状，字段名以
+// biz/mechops/sa_uc.go 的 json tag 为准）。可用率、可信度、影响分钟、不可用分钟
+// 四个数各自取值不同，才能证明它们没有互相串位。
+const saReport = (over: Row = {}): Row => ({
+  window_from: '2026-11-07T00:00:00Z',
+  window_to: '2026-12-07T00:00:00Z',
+  total: 1,
+  truncated: false,
+  data_trust_pct: 88.5,
+  should_know_seconds: 2592000,
+  impact_minutes: 1533.33,
+  items: [{
+    fa_id: 12,
+    fa_code: 'FA-TUNNEL-01',
+    fa_type: 'tunnel',
+    site_code: 'SITE-T1',
+    section_code: 'SEC-1',
+    window_from: '2026-11-07T00:00:00Z',
+    window_to: '2026-12-07T00:00:00Z',
+    counted_seconds: 2592000,
+    available_seconds: 2500000,
+    availability_pct: 96.45,
+    state_seconds: { normal: 2500000, unknown: 92000 },
+    data_trust_pct: 88.5,
+    impact_minutes: 1533.33,
+    down_minutes: 120,
+    degraded_minutes: 2826.67,
+    should_know_seconds: 2592000,
+  }],
+  ...over,
+});
+
 const permissionPayload = (objs: string[]) => ({
   doms: ['dom-a'],
   objs,
@@ -139,7 +172,9 @@ describe('mechops functional asset detail', () => {
     clearMechopsPermissions();
     useAuth.setState({ token: 'test-token', refreshToken: null, email: 'op@example.com', role: 'user' });
     server.use(
-      // 模板目录必须注册在 /fa/:id 之前：:id 会吃掉 "templates" 这一段。
+      // 静态段一律注册在 /fa/:id 之前：`:id` 会把 "templates" / "availability"
+      // 一起吃掉（后端 routes.go:101 的那条注释讲的是同一件事）。
+      http.get(AVAIL_URL, () => HttpResponse.json(saReport())),
       http.get(TPL_URL, () => HttpResponse.json({ items: [tpl()], total: 1 })),
       http.get(FA_URL, () => HttpResponse.json({ items: [], total: 0 })),
       http.get(RESOURCES_URL, () => HttpResponse.json({
@@ -319,5 +354,100 @@ describe('mechops functional asset detail', () => {
     expect(patched).toMatchObject({ pattern: 'channel' });
     // 没有成功提示：失败不能同时给出「已保存」
     expect(screen.queryByText('基本信息已保存。')).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// FR-105 / §5.4：详情页的近 30 天可用率与数据可信度
+//
+// 列表接口（GET /fa）不返回 SA 字段，加一列就要 N+1 次请求，所以这几个数落在
+// 详情页。块的独立性同样要钉住：可用率取数失败只降级这一块，主数据照常可读。
+// ---------------------------------------------------------------------------
+describe('mechops functional asset availability block', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    clearMechopsPermissions();
+    useAuth.setState({ token: 'test-token', refreshToken: null, email: 'op@example.com', role: 'user' });
+    server.use(
+      http.get(TPL_URL, () => HttpResponse.json({ items: [tpl()], total: 1 })),
+      // 子功能体列表（GET /fa?parent_fa_id=…）与详情是两条请求：少一个就会让整页
+      // 落到错误态，那样断言全都在测一件错的事。
+      http.get(FA_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(RESOURCES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(SITES_URL, () => HttpResponse.json({ items: [], total: 0 })),
+      http.get(PERMISSIONS_URL, () => HttpResponse.json(permissionPayload(['mechops:fa:list']))),
+    );
+  });
+
+  it('shows availability, data trust, impact minutes and down minutes for the last 30 days', async () => {
+    const seen: URLSearchParams[] = [];
+    server.use(
+      // 静态段在前：/fa/:id 会把 "availability" 这一段当成 id 吃掉。
+      http.get(AVAIL_URL, ({ request }) => {
+        seen.push(new URL(request.url).searchParams);
+        return HttpResponse.json(saReport());
+      }),
+      http.get(`${FA_URL}/:id`, () => HttpResponse.json(faDetail())),
+    );
+
+    await renderDetail();
+    await screen.findByText('FA-TUNNEL-01');
+
+    expect(await screen.findByText('近 30 天可用率与数据可信度')).toBeInTheDocument();
+    // 四个数各自不同 → 串位会立刻被断言抓到。
+    expect(screen.getByText('96.45%')).toBeInTheDocument();
+    expect(screen.getByText('88.50%')).toBeInTheDocument();
+    expect(screen.getByText('1533.33 min')).toBeInTheDocument();
+    expect(screen.getByText('120.00 min')).toBeInTheDocument();
+
+    // 窗口必须由前端显式给出（后端对缺 from/to 直接 400，不给默认窗口）。
+    const q = seen.at(-1)!;
+    expect(q.get('fa_id')).toBe('12');
+    expect(q.get('from')).toBeTruthy();
+    expect(q.get('to')).toBeTruthy();
+    const spanDays = (new Date(q.get('to')!).getTime() - new Date(q.get('from')!).getTime()) / 86400000;
+    expect(Math.round(spanDays)).toBe(30);
+  });
+
+  it('does not turn "nothing to count" into 0%', async () => {
+    server.use(
+      http.get(AVAIL_URL, () => HttpResponse.json(saReport({
+        data_trust_pct: null,
+        items: [{
+          ...(saReport().items as Row[])[0],
+          availability_pct: null,
+          data_trust_pct: null,
+          counted_seconds: 0,
+          should_know_seconds: 0,
+        }],
+      }))),
+      http.get(`${FA_URL}/:id`, () => HttpResponse.json(faDetail())),
+    );
+
+    await renderDetail();
+    await screen.findByText('FA-TUNNEL-01');
+
+    expect(await screen.findByText('近 30 天可用率与数据可信度')).toBeInTheDocument();
+    // availability_pct / data_trust_pct 为 null 时显示「—」：0.00% 会被读成
+    // "可用率真的掉到零"，而 null 的语义是"窗口内没有可算的时间"。
+    expect(screen.queryByText('0.00%')).not.toBeInTheDocument();
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('keeps the rest of the page readable when the availability call fails', async () => {
+    server.use(
+      http.get(AVAIL_URL, () => new HttpResponse('boom', { status: 500 })),
+      http.get(`${FA_URL}/:id`, () => HttpResponse.json(faDetail())),
+    );
+
+    await renderDetail();
+    await screen.findByText('FA-TUNNEL-01');
+
+    expect(await screen.findByText(/可用率取数失败/)).toBeInTheDocument();
+    // 主数据与成员管理照常渲染 —— 这是另一条依赖。
+    expect(screen.getByText('① 基本信息')).toBeInTheDocument();
+    expect(screen.getByText('② 成员管理')).toBeInTheDocument();
+    expect(screen.getByText('FA-TUNNEL-01')).toBeInTheDocument();
   });
 });

@@ -3,9 +3,15 @@ package mechops
 // ---------------------------------------------------------------------------
 // 现场端（H5）端点（T-24）
 //
-//	POST /h5/session         {code}  → 换身份、种 HttpOnly cookie
-//	GET  /h5/devices/{code}         → 设备卡（不在台账/不在可见范围 → 403 device_unbound）
-//	POST /h5/reports                → 现场报修（T-26）：建单并带出同组设备的在途单
+//	POST /h5/session                {code}  → 换身份、种 HttpOnly cookie
+//	GET  /h5/me                             → 身份 + 权限 + 可办事项（PRD-001 §2.4.2）
+//	GET  /h5/devices/{code}                 → 设备卡（F：不在可见范围 → 409 device_unbound）
+//	GET  /h5/resources/{code}               → 同上（别名，§2.4.4）
+//	POST /h5/reports                        → 现场报修（T-26）：建单并带出同组设备的在途单
+//	POST /h5/orders                         → 同上（别名）
+//	POST /h5/orders/{id}/result             → 填处置结果（§2.4.3）
+//	POST /h5/spare/issue                    → 领件（§2.4.4，请求体整形后落到 IssueParts）
+//	POST /h5/sync                           → 离线补传（§2.4.5，逐条回执，恒 200）
 //
 // T-39（H5 巡检与领件）再挂 6 条。它们**全部是"同一个 biz 用例的第二条路由"**，
 // 不是路由复用：`cmd/ongrid/http.go` 只对 H5 组开 `AllowCookie`，企微内嵌浏览器
@@ -17,9 +23,11 @@ package mechops
 // ---------------------------------------------------------------------------
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -27,6 +35,7 @@ import (
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
 )
 
 func (h *Handler) h5Session(w http.ResponseWriter, r *http.Request) {
@@ -260,4 +269,423 @@ func (h *Handler) h5PartIssue(w http.ResponseWriter, r *http.Request) {
 // 直接复用 PC 的 handler：它的查询参数与响应形状完全一样，另写一份只会分叉。
 func (h *Handler) h5StockLevels(w http.ResponseWriter, r *http.Request) {
 	h.listStockLevels(w, r)
+}
+
+// ---------------------------------------------------------------------------
+// PRD-001 §2.4：§6.2 补齐的 4 个新 handler + 3 条路径别名
+//
+// 六条新路由里有两条是别名（`GET /h5/resources/{code}` 共用 h5Device、
+// `POST /h5/orders` 共用 h5Report），所以这里只多 4 个函数。
+// ---------------------------------------------------------------------------
+
+// h5Me  GET /v1/mechops/h5/me
+//
+// 权限键为空（与 `POST /h5/session`、`GET /permissions/me` 同形：身份端点不挂
+// obj:act）。H5 用 cookie 鉴权，PC 的 `/permissions/me` 只认 Authorization
+// header —— 所以这一条是现场端唯一的"我是谁、我能点什么、我有几件事要办"。
+//
+// todos 里任一数据源未装配或查询失败 → 该字段是 JSON null（`*int`），不是 0：
+// null 是"不知道"，0 是"没有"，两者必须可区分（§2.4.2 的失败降级）。
+func (h *Handler) h5Me(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().H5Me(r.Context(), sc)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// h5OrderResult  POST /v1/mechops/h5/orders/{id}/result
+//
+// 键：`mechops:orders:write`（与 `POST /orders` / 领件同键）。响应形状与
+// `transitionOrder`（`POST /orders/{id}/events`）一致，多一个 `replayed` ——
+// 客户端按同一个解构读，只多认一个布尔。
+//
+// 审计多 `channel: "h5"`（与 `h5CreateInspectionRun` 同形）：现场绕过 PC 填结果
+// 这件事，事后要能一眼看出来。
+func (h *Handler) h5OrderResult(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in biz.SubmitOrderResultInput
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	detail, replayed, err := h.svc.Domain().SubmitOrderResult(r.Context(), sc, id, in)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	toStatus := strings.TrimSpace(in.ToStatus)
+	if toStatus == "" {
+		toStatus = mechops.OrderResolved
+	}
+	auditSuccess(r, auditmodel.ActionMechopsOrderTransition, strconv.FormatUint(id, 10), "",
+		map[string]any{
+			"to_status":          toStatus,
+			"resolution_written": strings.TrimSpace(in.Resolution) != "",
+			"replayed":           replayed,
+			"channel":            "h5",
+		})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"order":    detail.Order,
+		"events":   detail.Events,
+		"cost":     detail.Cost,
+		"sla":      detail.SLA,
+		"review":   detail.Review,
+		"replayed": replayed,
+	})
+}
+
+// h5SpareIssue  POST /v1/mechops/h5/spare/issue
+//
+// 与 `POST /h5/orders/{id}/part-issues` / `POST /orders/{id}/part-issues` 落到
+// **同一个 `IssueParts` 用例**：同事务、同 `ShortageError` 409、同
+// `WOEventPartIssued`、同汇总重算。差别只有请求体形状（H5 的领件页手里是
+// "件码 + 库位 + 数量"，不是逐行数组）与审计的 `channel`。
+//
+// 整形规则（每一支都有明确结果，不留悬空）：
+//
+//	order_id == 0      → 400（"领用必须关联工单"在路由层也有表达）
+//	location_id == 0   → 400（不支持 location_code：LocationQuery 没有 code 过滤，
+//	                     客户端已有 GET /h5/stock-levels 能拿到 {id, location_code}）
+//	part_code / part_id 二者互斥：都给且不一致 → 400；part_code 未命中 → 404
+//	两者都没给 → 400（qty 单独没有意义）
+func (h *Handler) h5SpareIssue(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		OrderID    uint64 `json:"order_id"`
+		PartCode   string `json:"part_code"`
+		PartID     uint64 `json:"part_id"`
+		Qty        int    `json:"qty"`
+		LocationID uint64 `json:"location_id"`
+		Note       string `json:"note"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	if in.OrderID == 0 {
+		writeErr(w, r, invalidErr("order_id is required"))
+		return
+	}
+	if in.LocationID == 0 {
+		writeErr(w, r, invalidErr("location_id is required"))
+		return
+	}
+	partCode := strings.TrimSpace(in.PartCode)
+	partID := in.PartID
+	switch {
+	case partCode != "" && partID != 0:
+		// 两个都给：必须指向同一个备件，否则"我到底领了哪个"没有唯一答案。
+		resolved, rerr := h.svc.Domain().PartIDByCode(r.Context(), partCode)
+		if rerr != nil {
+			writeErr(w, r, rerr)
+			return
+		}
+		if resolved != partID {
+			writeErr(w, r, invalidErr("part_code and part_id disagree"))
+			return
+		}
+	case partCode != "":
+		resolved, rerr := h.svc.Domain().PartIDByCode(r.Context(), partCode)
+		if rerr != nil {
+			writeErr(w, r, rerr)
+			return
+		}
+		partID = resolved
+	case partID != 0:
+		// 直接给 id：不校验存在性 —— IssueParts 会判（同一条用例里判一次即可）。
+	default:
+		writeErr(w, r, invalidErr("part_code or part_id is required"))
+		return
+	}
+	note := strings.TrimSpace(in.Note)
+	issueIn := &biz.IssuePartsInput{
+		Items: []biz.IssueLineInput{{
+			SparePartID: partID,
+			LocationID:  in.LocationID,
+			Qty:         in.Qty,
+			Note:        note,
+		}},
+		Note: note,
+	}
+	h.issuePartsAt(w, r, sc, "h5", in.OrderID, issueIn)
+}
+
+// ---------------------------------------------------------------------------
+// POST /h5/sync：离线补传（PRD-001 §2.4.5）
+// ---------------------------------------------------------------------------
+
+// h5SyncItem 是离线队列的一条。前端只有两种（`web/src/lib/offlineQueue.ts`）：
+// `QueuedReport` 与 `QueuedInspection`，所以这里把两者的字段并成一个结构而不是
+// 用 json.RawMessage 二次解码 —— 未知字段被忽略，两种形状都能解。
+//
+// 领件**不入队**（扣减是库存变动，离线扣 = 本地扣），所以没有领件的字段；
+// 收到那种 kind 逐条回执 `unsupported`。
+type h5SyncItem struct {
+	Kind       string `json:"kind"`
+	ClientOpID string `json:"client_op_id"`
+	// ---- report ----
+	ResourceCode string `json:"resource_code"`
+	FaultType    string `json:"fault_type"`
+	Description  string `json:"description"`
+	// ---- inspection_run ----
+	PlanID    uint64            `json:"plan_id"`
+	RunID     uint64            `json:"run_id"`
+	StartedAt *time.Time        `json:"started_at"`
+	Results   []biz.CheckResult `json:"results"`
+	// ---- 公共 ----
+	QueuedAt *time.Time `json:"queued_at"`
+}
+
+// h5SyncReceipt 是逐条回执。
+//
+// `state` 闭集 = created | replayed | merged | skipped | conflict | forbidden |
+// unsupported | failed（`skipped` 留给"巡检项已被他人完成"的合并语义，来自
+// MergeInspectionRunResults 的 skipped_codes）。
+type h5SyncReceipt struct {
+	ClientOpID string   `json:"client_op_id"`
+	Kind       string   `json:"kind"`
+	State      string   `json:"state"`
+	OrderID    uint64   `json:"order_id,omitempty"`
+	OrderNo    string   `json:"order_no,omitempty"`
+	RunID      uint64   `json:"run_id,omitempty"`
+	Applied    []string `json:"applied,omitempty"`
+	Skipped    []string `json:"skipped,omitempty"`
+	Code       string   `json:"code,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+}
+
+// h5SyncMaxItems 是单次补传的条数上限（与客户端的队列上限 200 对齐：分片由
+// 客户端做）。空批量与超限都是 400 —— 前者通常是客户端 bug，后者要分片。
+const h5SyncMaxItems = 200
+
+// h5Sync  POST /v1/mechops/h5/sync
+//
+// ⚠️ **两层键校验，改的时候两层都要看**（PRD-001 §2.4.5 的 R-5）：
+//
+//	第一层（路由级）= `mechops:h5:use`（H5 入口键）。
+//	第二层（逐条）  = report / order_result → orders:write；
+//	                  inspection_run        → inspection:write。
+//
+// 为什么不能在路由上挂写键：一个批量入口只有一把钥匙，挂 `orders:write` 会让
+// "只有 orders:write 没有 inspection:write"的账号丢掉巡检补传。
+// 为什么又不能只挂 `h5:use`：V 也持 `h5:use`（M8 的只读入口），只挂它就能让
+// 只读角色借 sync 建单。**两层都做才既正确又不越权**。
+//
+// 响应**恒 200**（除非整批超限/为空）：单条失败绝不让整批失败 —— 现场一次补传
+// 十几条，挂一条就要整批重发，而那条会一直失败。逐条结果在 `results[]` 里。
+//
+// 审计：整批写 **1 条** `mechops_h5_sync`（聚合计数）。批量写没法用单槽
+// `auditSuccess` 写 N 条（`WithSlot` 一次请求一条），而"谁在什么时候一次补传了
+// 多少条、几条被拒"已经足够可查；逐条明细由各用例自己写的事实日志承载。
+func (h *Handler) h5Sync(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		Items []h5SyncItem `json:"items"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	if len(in.Items) == 0 {
+		writeErr(w, r, invalidErr("items is required (an empty sync batch is a client bug)"))
+		return
+	}
+	if len(in.Items) > h5SyncMaxItems {
+		writeErr(w, r, invalidErr(fmt.Sprintf("at most %d items per sync; shard on the client", h5SyncMaxItems)))
+		return
+	}
+
+	results := make([]h5SyncReceipt, 0, len(in.Items))
+	counts := map[string]int{}
+	kinds := map[string]int{}
+	for _, item := range in.Items {
+		receipt := h.syncOne(r, sc, item, kinds)
+		counts[receipt.State]++
+		results = append(results, receipt)
+	}
+	// 计数口径（与设计 §2.4.5 的响应样例一致）：
+	//   synced     = created + merged + replayed（落库了的，含幂等重放）
+	//   duplicated = replayed
+	//   failed     = conflict + forbidden + failed
+	//   unsupported / skipped 不进这三个数 —— 它们不是"失败"也不是"同步成功"。
+	synced := counts["created"] + counts["merged"] + counts["replayed"]
+	failed := counts["conflict"] + counts["forbidden"] + counts["failed"]
+	auditSuccess(r, auditctx.ActionMechopsH5Sync, "", "",
+		map[string]any{
+			"channel":     "h5",
+			"items":       len(in.Items),
+			"synced":      synced,
+			"replayed":    counts["replayed"],
+			"merged":      counts["merged"],
+			"unsupported": counts["unsupported"],
+			"conflict":    counts["conflict"],
+			"forbidden":   counts["forbidden"],
+			"failed":      failed,
+			"kinds":       kinds,
+		})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"results":    results,
+		"synced":     synced,
+		"duplicated": counts["replayed"],
+		"failed":     failed,
+	})
+}
+
+// syncOne 处理一条离线队列项，恒返回一条回执（不返回 error —— 单条失败是
+// 回执里的 state，不是整批失败）。
+func (h *Handler) syncOne(r *http.Request, sc biz.Scope, item h5SyncItem, kinds map[string]int) h5SyncReceipt {
+	ctx := r.Context()
+	kind := strings.ToLower(strings.TrimSpace(item.Kind))
+	opID := strings.TrimSpace(item.ClientOpID)
+	receipt := h5SyncReceipt{ClientOpID: opID, Kind: kind}
+	kinds[kind]++
+
+	// 第一层之后是**逐条键校验**（见 h5Sync 的注释：两层缺一不可）。
+	// 只有三种 kind 有归属键；其它 kind 直接 unsupported，不去猜它该挂什么键。
+	var key string
+	switch kind {
+	case "report", "order_result":
+		key = "mechops:orders:write"
+	case "inspection_run":
+		key = "mechops:inspection:write"
+	default:
+		receipt.State = "unsupported"
+		receipt.Reason = fmt.Sprintf("unsupported item kind %q", item.Kind)
+		return receipt
+	}
+	if ok, _ := h.svc.Domain().AllowedReason(ctx, sc, key); !ok {
+		receipt.State = "forbidden"
+		receipt.Code = "mechops.forbidden"
+		receipt.Reason = "missing " + key
+		return receipt
+	}
+
+	switch kind {
+	case "report":
+		return h.syncReport(r, sc, item, receipt)
+	case "inspection_run":
+		return h.syncInspectionRun(r, sc, item, receipt)
+	default:
+		// order_result：键过了，但离线队列里没有这种条目（§2.4.5 实测：
+		// offlineQueue.ts 只有 report 与 inspection_run）。**不猜**它的语义 ——
+		// 填结果有专门的端点 `POST /h5/orders/{id}/result`，那条在联网时走。
+		receipt.State = "unsupported"
+		receipt.Reason = "order_result is not accepted from the offline queue"
+		return receipt
+	}
+}
+
+// syncReport 走 ReportFaultFromField（同一条用例，client_op_id 幂等）。
+//
+// "补传按原时间戳"落在 queued_at → ClientReportedAt：用例侧做窗口校验
+// （[now-7d, now+60s]），越界退回 now。
+func (h *Handler) syncReport(
+	r *http.Request, sc biz.Scope, item h5SyncItem, receipt h5SyncReceipt,
+) h5SyncReceipt {
+	out, err := h.svc.Domain().ReportFaultFromField(r.Context(), sc, biz.FieldReportInput{
+		ResourceCode:     item.ResourceCode,
+		FaultType:        item.FaultType,
+		Description:      item.Description,
+		ClientOpID:       item.ClientOpID,
+		ClientReportedAt: item.QueuedAt,
+	})
+	if err != nil {
+		receipt.State, receipt.Code, receipt.Reason = syncFailure(err)
+		return receipt
+	}
+	receipt.State = "created"
+	if out.Replayed {
+		receipt.State = "replayed"
+	}
+	if out.Order != nil {
+		receipt.OrderID = out.Order.ID
+		receipt.OrderNo = out.Order.OrderNo
+	}
+	return receipt
+}
+
+// syncInspectionRun：`run_id > 0` → 合并到既有 run；`run_id == 0` → 新建。
+//
+// 新建**强制 Source = h5_offline**（与 `h5CreateInspectionRun` 同一条规矩，不信
+// 客户端声明的 source）：source 是报表区分"计划巡检 vs 现场自主"的唯一依据。
+func (h *Handler) syncInspectionRun(
+	r *http.Request, sc biz.Scope, item h5SyncItem, receipt h5SyncReceipt,
+) h5SyncReceipt {
+	ctx := r.Context()
+	if item.RunID > 0 {
+		out, err := h.svc.Domain().MergeInspectionRunResults(ctx, sc, item.RunID,
+			&biz.InspectionMergeInput{Results: item.Results})
+		if err != nil {
+			receipt.State, receipt.Code, receipt.Reason = syncFailure(err)
+			return receipt
+		}
+		receipt.State = "merged"
+		receipt.RunID = out.RunID
+		receipt.Applied = out.AppliedCodes
+		receipt.Skipped = out.SkippedCodes
+		return receipt
+	}
+	opID := strings.TrimSpace(item.ClientOpID)
+	in := &biz.InspectionRunInput{
+		PlanID:    item.PlanID,
+		Source:    mechops.InspectionSourceH5Offline,
+		StartedAt: item.StartedAt,
+		Results:   item.Results,
+	}
+	if opID != "" {
+		in.ClientOpID = &opID
+	}
+	out, replayed, err := h.svc.Domain().CreateInspectionRun(ctx, sc, in)
+	if err != nil {
+		receipt.State, receipt.Code, receipt.Reason = syncFailure(err)
+		return receipt
+	}
+	receipt.State = "created"
+	if replayed {
+		receipt.State = "replayed"
+	}
+	receipt.RunID = out.ID
+	return receipt
+}
+
+// syncFailure 把一条用例的 error 折成回执的 (state, code, reason)。
+//
+// 只区分三类，因为客户端只有三种处置：**冲突**（这张单/这条 run 的状态变了，
+// 去拉到最新再决定）、**权限**（找调度要权限）、**其它失败**（重试或丢弃）。
+// 用 mapError 同一个映射取 code —— 回执里的 code 与 HTTP 层的 code 必须是同一
+// 个字符串，否则"同一个错误两个名字"。
+func syncFailure(err error) (state, code, reason string) {
+	status, mapped := mapError(err)
+	switch status {
+	case http.StatusConflict:
+		return "conflict", mapped, err.Error()
+	case http.StatusForbidden:
+		return "forbidden", "mechops.forbidden", err.Error()
+	default:
+		return "failed", mapped, err.Error()
+	}
 }

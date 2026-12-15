@@ -221,8 +221,9 @@ describe('机电运维绩效五维', () => {
     );
 
     expect(await screen.findByText('没有这个页面的访问权限')).toBeInTheDocument();
-    // 无权限 ≠ 无数据，而且要说清缺的是哪个键。
-    expect(screen.getByText(/这是权限问题，不是没有数据/)).toBeInTheDocument();
+    // 无权限 ≠ 无数据：正文是说明书 §3.11 的原话（与区域级 403 逐字相同），
+    // 缺的是哪个键由下面那行 obj:act 给出。
+    expect(screen.getByText('无权限访问该资源，请联系管理员')).toBeInTheDocument();
     expect(screen.getByText(/mechops:performance:list/)).toBeInTheDocument();
     // 页面正文一次都不许渲染（否则就是"看起来坏了的界面"）。
     expect(screen.queryByText('五维矩阵')).not.toBeInTheDocument();

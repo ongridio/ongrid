@@ -40,9 +40,33 @@ func TestBindH5DeviceRejectsUnbound(t *testing.T) {
 	if _, err := svc.BindH5Device(ctx, sc, "CAM-NOT-EXIST"); !errors.Is(err, errs.ErrConflict) {
 		t.Fatalf("未入账设备返回 %v, want conflict", err)
 	}
-	// 非 F 的 scope 直接拒：接线错误不该退化成"无隔离地读设备"。
+	// PRD-001 §2.2.3（§2.4 M8）：非 F **不再**被身份守卫拒 —— D/S/V/A 也要能扫码看
+	// 设备卡（V 只看，写面由键挡住）。所以这一句从"非 F 一律 403"变成**双分支**：
+	//
+	//	有该设备的中心 → 读得到（走 GetResourceByCode + requireDomain，等同
+	//	                  GET /scan/{code} 的读法）
+	//	没有中心        → 403（res.Domain 不在 Domains 里 = out_of_center，
+	//	                  不是原来的"身份不对"）
+	//
+	// 无中心的 scope（Domains 为空、非超管）在 domAllowed 里恒 false，所以这条
+	// 断言仍然成立 —— 但它证明的已经不是"非 F 被拒"，而是"域校验照旧"。
 	if _, err := svc.BindH5Device(ctx, Scope{UserID: 42, Role: RoleOperator}, "CAM-MINE"); !errors.Is(err, errs.ErrForbidden) {
-		t.Fatalf("operator 调用 H5 返回 %v, want forbidden", err)
+		t.Fatalf("无中心的 operator 调用 H5 返回 %v, want forbidden（out_of_center）", err)
+	}
+	// 反向：给了中心的非 F 必须读得到（否则就是 §2.4 M8 只写在纸上）。
+	withDom := Scope{UserID: 42, Role: RoleOperator, Domains: []string{"dom-a"}}
+	if _, err := svc.BindH5Device(ctx, withDom, "CAM-MINE"); err != nil {
+		t.Fatalf("有中心的 operator 读设备卡被拒：%v（§2.2.3 的双分支没生效）", err)
+	}
+	// 非 F 读**别人的**设备也读得到：他没有行级隔离（行级只约束 F），但他也没有
+	// 写面 —— 这是 §2.4 的授权边界，不是漏洞。
+	if _, err := svc.BindH5Device(ctx, withDom, "CAM-OTHER"); err != nil {
+		t.Fatalf("有中心的 operator 读他人设备被拒：%v（行级隔离只约束 F）", err)
+	}
+	// 台账里没有的 code → 404 mechops.not_found（PC 读面的既有契约），不是 F 的
+	// 409 device_unbound。
+	if _, err := svc.BindH5Device(ctx, withDom, "CAM-NOT-EXIST"); !errors.Is(err, errs.ErrNotFound) {
+		t.Fatalf("非 F 读未入账设备返回 %v, want not_found（与 GET /scan/{code} 一致）", err)
 	}
 }
 

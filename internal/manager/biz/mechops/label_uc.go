@@ -410,10 +410,11 @@ func (s *Service) ExportLabels(ctx context.Context, sc Scope, q LabelExportQuery
 
 // labelMissing 是"这张单关单前还差标注吗"的唯一点查。
 //
-// T-29 把它从 requireAlertLabel 里抽出来：关单现在有三道门禁，它们要**一次
-// 收集全部未满足项**（409 的 details.blockers 要给全集），所以判定必须能返回
-// 一个布尔值而不是直接抛错。requireAlertLabel 保留为薄包装（单门禁调用方仍然
-// 读得懂），行为一个字不变。
+// T-29 把它从 requireAlertLabel 里抽出来：关单现在有两道记录类门禁（处置措施
+// → 三问标注；P1/P2 复盘已按说明书 FR-405 降级为关闭后 24h 内，见
+// order_guards.go checkCloseGates），它们要**一次收集全部未满足项**（409 的
+// details.blockers 要给全集），所以判定必须能返回一个布尔值而不是直接抛错。
+// requireAlertLabel 保留为薄包装（单门禁调用方仍然读得懂），行为一个字不变。
 //
 // 三条分支的义务：
 //   - 没有关联 incident → 不差（现场报修 / 台账整改天生没有告警可标）；

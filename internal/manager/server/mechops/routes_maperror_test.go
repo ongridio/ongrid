@@ -88,15 +88,18 @@ func TestMapErrorTable(t *testing.T) {
 			Blockers: []string{biz.CloseBlockerResolution, biz.CloseBlockerLabel},
 		}, http.StatusConflict, "mechops.resolution_required"},
 		// 同一个载体、不同 primary → 落到 T-21 既有的 label_required。
-		// 这一行钉住"三门前禁一次收集、code 只报第一个"的对外契约。
+		// 这一行钉住"门禁一次收集、code 只报第一个"的对外契约。
 		{"close gate label primary", &biz.CloseGateError{
 			OrderID: 88, IncidentID: 9001, Primary: biz.CloseBlockerLabel,
-			Blockers: []string{biz.CloseBlockerLabel, biz.CloseBlockerReview},
+			Blockers: []string{biz.CloseBlockerLabel},
 		}, http.StatusConflict, "mechops.label_required"},
-		// 复盘缺口的 primary → 不细分，仍是 mechops.conflict（既有语义不变）。
-		{"close gate review primary", &biz.CloseGateError{
-			OrderID: 88, IncidentID: 9001, Primary: biz.CloseBlockerReview,
-			Blockers: []string{biz.CloseBlockerReview},
+		// 未知 primary（第三道记录类门禁将来新增、但 Error() 忘了补 case）→
+		// 不细分，仍是 mechops.conflict。复盘档 `review_missing` 已按说明书
+		// FR-405 摘除，这条 default 分支因此只作兜底：宁可退化成 conflict，
+		// 也不要漏成 500。
+		{"close gate unknown primary", &biz.CloseGateError{
+			OrderID: 88, IncidentID: 9001, Primary: "future_blocker",
+			Blockers: []string{"future_blocker"},
 		}, http.StatusConflict, "mechops.conflict"},
 	}
 

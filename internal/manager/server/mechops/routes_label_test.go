@@ -260,11 +260,20 @@ func TestGetAlertLabelRequiresOrdersList(t *testing.T) {
 }
 
 func TestLabelRateRequiresAlertsList(t *testing.T) {
-	// F 没有 alerts:list：全局质量报表不在他的菜单里（既有矩阵的意图）。
+	// PRD-001 §2.4 M3：F 本轮拿到 alerts:list（「读本 FA」）。label rate 是
+	// **中心粒度的聚合报表**（无设备标识行），与 §2.2.5 明确登记"允许留在中心
+	// 粒度"的那一族同型，所以对 F 变成 200。
+	//
+	// 键级拒绝的验证改用"F 仍然没有的那个键"：alerts 域的**写**键（下面第二条
+	// 断言读的仍是只读面，所以这里换成"F 打了 alerts:write 的端点 → 403"）。
 	s := newLabelServer(t, "mechops_field")
 	rec := s.do(t, http.MethodGet, "/v1/mechops/alerts/labels/rate", "")
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403（body=%s）", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（F 持 alerts:list，body=%s）", rec.Code, rec.Body.String())
+	}
+	// F 仍没有 alerts:write：改规则内容不是现场动作。
+	if rec := s.do(t, http.MethodPost, "/v1/mechops/rule-templates", `{}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("F 打 POST /rule-templates = %d, want 403（alerts:write 不在 F 的矩阵列里）", rec.Code)
 	}
 
 	// viewer 有 alerts:list 但没有 alerts:write —— 报表是只读的，应该 200。
@@ -527,8 +536,17 @@ func TestLabelRoutesAddNoPermissionKeys(t *testing.T) {
 	if !scopeSvc.Allowed(context.Background(), fieldScope, "mechops:orders:write") {
 		t.Fatal("F 没有 orders:write：关单门禁与它的补偿动作必须在同一个权限域内")
 	}
-	if scopeSvc.Allowed(context.Background(), fieldScope, "mechops:alerts:list") {
-		t.Fatal("F 拿到了 alerts:list：标注的聚合视图刻意不在一线（用 alerts 键会让 F 陷入死锁）")
+	// PRD-001 §2.4 M3：F 本轮拿到 alerts:list（「读本 FA」）。
+	// T-21 当年的理由是"用 alerts 键会让 F 陷入死锁"—— 那个理由针对的是**标注
+	// 写面**用 alerts:write，本轮的 alerts:list 只用于三个**读**面，且三个读面
+	// 各补了行级谓词（§2.2.5），所以它既不造成死锁也不放开全域（读面已收窄）。
+	if !scopeSvc.Allowed(context.Background(), fieldScope, "mechops:alerts:list") {
+		t.Fatal("F 没有 alerts:list（§2.4 M3「读本 FA」）")
+	}
+	// 真正的死锁防线不变：标注写面仍然挂 orders 域键，F 有它们。
+	if !scopeSvc.Allowed(context.Background(), fieldScope, "mechops:orders:write") ||
+		!scopeSvc.Allowed(context.Background(), fieldScope, "mechops:orders:list") {
+		t.Fatal("F 没有 orders 域键：标注写面与关单门禁会死锁")
 	}
 }
 

@@ -303,11 +303,19 @@ func TestAIEvalMergeShadowEmptyTable(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestAIEvalMergeShadowRequiresAlertsList(t *testing.T) {
-	// F（现场技师）没有 alerts:list —— 运维质量指标不是现场动作入口。
+	// PRD-001 §2.4 M3：F 本轮拿到 alerts:list（「读本 FA」），所以 merge/shadow
+	// 这个**中心粒度聚合报表**（无设备标识行，与 §2.2.5 登记的
+	// quality-board / labels rate 同族）对 F 变成 200。
+	//
+	// 键级拒绝的验证券换成"F 仍没有的那个键"：诊断域 diagnosis:list
+	// （root-cause/quality 挂它），下面第二条断言就是它。
 	s := newAIEvalServer(t, biz.RoleField, &routeAIEvalRepo{})
 	rec := s.get(t, "/v1/mechops/ai-eval/merge/shadow")
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d，want 403（body=%s）", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d，want 200（F 持 alerts:list，body=%s）", rec.Code, rec.Body.String())
+	}
+	if rec := s.get(t, "/v1/mechops/ai-eval/root-cause/quality"); rec.Code != http.StatusForbidden {
+		t.Fatalf("F 读 root-cause/quality = %d，want 403（diagnosis:list 不在 F 的矩阵列里）", rec.Code)
 	}
 	// 有 alerts:list 的四个角色都能读。
 	for _, role := range []string{biz.RoleAdmin, biz.RoleOperator, biz.RoleSection, biz.RoleViewer} {

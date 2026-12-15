@@ -245,7 +245,20 @@ type SymptomBlockState =
   | { kind: 'forbidden' }
   | { kind: 'ready'; items: SymptomListItem[]; total: number };
 
-/** LEVEL_TONE 是级别徽标的语义色（P1 最重）。 */
+/**
+ * LEVEL_TONE 是**大屏降噪色**，不是告警级别色表。
+ *
+ * 全局的告警级别色表在 _shared.tsx 的 levelTone（P1 红 / P2 橙 / P3 黄 / P4 蓝，
+ * 说明书 §3.11）。这里故意不照搬：
+ *
+ *   - 这一块是"某个功能体的症状列表"（下一级信息），主语不是"告警级别"。
+ *     大屏一屏 40+ 行症状如果全按高饱和级别色铺开，就是一片糊；
+ *   - 所以 P3/P4 在这里落在 zinc（降噪），只有 P1/P2 保留语义色 —— 大屏上
+ *     需要被一眼抓到的只有最重的两档。
+ *
+ * 改动前请确认 §3.11 的色表是否也改（W8 建议在说明书里补一句"功能体面板的
+ * 症状级别色为大屏降噪色，不适用告警级别色表"）。
+ */
 const LEVEL_TONE: Record<string, string> = {
   P1: 'border-rose-500/40 bg-rose-500/10 text-rose-200',
   P2: 'border-amber-500/40 bg-amber-500/10 text-amber-200',

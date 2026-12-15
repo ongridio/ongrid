@@ -7,8 +7,11 @@ package mechops
 // 每个都用 QA 自己的判别式：
 //
 //	A. 权限矩阵：F（现场技师）两边都 403；A/O/S/V 四个角色两边都 200
-//	B. 键面冻结：KeyCount 45 / RouteKeys 44 / 欠账 1 条**一个都没动**，
+//	B. 键面冻结：KeyCount 45 / RouteKeys 43 / 欠账 2 条**一个都没动**，
 //	   且新增的两条路由**没有引入任何含 ai/eval 的新键**
+//	   （PRD-001 §2.3.2 删掉 `POST /orders/{id}/actions`，orders:action 进欠账表：
+//	   RouteKeys 44 → 43、欠账 1 → 2；6 条新 H5 路由零新键，所以这两个数只受
+//	   删除影响。）
 //	C. 只读面：两个端点只注册了 GET（没有 POST/PATCH/DELETE 的同名前缀路由），
 //	   handler 里没有审计 action、没有写调用
 //
@@ -124,13 +127,24 @@ var qaS3DPaths = []string{
 // ---------------------------------------------------------------------------
 
 func TestQAS3DPermissionMatrix(t *testing.T) {
-	// F（现场技师）两边都 403。
+	// F（现场技师）在本轮（PRD-001 §2.4 M3）拿到了 alerts:list，所以
+	// merge/shadow 的键级拒绝不再成立 —— 它读的是**中心粒度的聚合报表**
+	// （无设备标识行），与 §2.2.5 明确登记"允许留在中心粒度"的那一族同型
+	// （overview / availability / collect health / quality-board / labels rate）。
+	// root-cause/quality 挂 diagnosis:list，F 仍然没有该键 → 403 不变。
+	//
+	// 逐条期望值写死在这里而不是 loop 一个 403：把两种答案写成一个期望值会得到
+	// 一条看似严谨、实际没在测权限的用例（同 routes_t51_qa_field_surface 的理由）。
+	wantField := map[string]int{
+		"/v1/mechops/ai-eval/merge/shadow":       http.StatusOK,
+		"/v1/mechops/ai-eval/root-cause/quality": http.StatusForbidden,
+	}
 	fieldRouter := qaS3DRouter(t, biz.RoleField)
 	for _, path := range qaS3DPaths {
 		rec := httptest.NewRecorder()
 		fieldRouter.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("F 读 %s 得到 %d，want 403（body=%s）", path, rec.Code, rec.Body.String())
+		if want := wantField[path]; rec.Code != want {
+			t.Errorf("F 读 %s 得到 %d，want %d（body=%s）", path, rec.Code, want, rec.Body.String())
 		}
 	}
 	// A/O/S/V 四个非现场角色都 200。
@@ -162,17 +176,17 @@ func TestQAS3DKeySurfaceFrozen(t *testing.T) {
 	keys := RouteKeys()
 	mechopsperm.SetRouteKeys(keys)
 
-	if len(keys) != 44 {
-		t.Errorf("RouteKeys = %d 条，want 44（T-51 之后冻结）", len(keys))
+	if len(keys) != 43 {
+		t.Errorf("RouteKeys = %d 条，want 43（45 − 2 欠账；PRD-001 §2.3.2 把 orders:action 记进欠账）", len(keys))
 	}
 	if mechopsperm.KeyCount != 45 {
 		t.Errorf("mechopsperm.KeyCount = %d，want 45（本期不新建键）", mechopsperm.KeyCount)
 	}
-	if len(mechopsperm.PendingEndpoints) != 1 {
-		t.Errorf("欠账 %d 条，want 1（只剩 symptoms:write）", len(mechopsperm.PendingEndpoints))
+	if len(mechopsperm.PendingEndpoints) != 2 {
+		t.Errorf("欠账 %d 条，want 2（symptoms:write + orders:action）", len(mechopsperm.PendingEndpoints))
 	}
-	if mechopsperm.PendingEndpointsMax != 1 {
-		t.Errorf("PendingEndpointsMax = %d，want 1", mechopsperm.PendingEndpointsMax)
+	if mechopsperm.PendingEndpointsMax != 2 {
+		t.Errorf("PendingEndpointsMax = %d，want 2", mechopsperm.PendingEndpointsMax)
 	}
 	if _, ok := mechopsperm.PendingEndpoints["mechops:symptoms:write"]; !ok {
 		t.Error("欠账表里少了 mechops:symptoms:write")

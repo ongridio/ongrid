@@ -14,6 +14,7 @@ package mechops
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
@@ -287,5 +288,81 @@ func TestRecordedRoleIsNotTheDecisionSource(t *testing.T) {
 	off.RBACMode = string(mechopsperm.ModeOff)
 	if !svc.Allowed(context.Background(), off, "mechops:iam:list") {
 		t.Fatal("off 档丢了旧路径：平台 admin 应该仍拿到 iam:list（回滚保证）")
+	}
+}
+
+// TestFieldUserIDForRowsIsTheSameThreeWayVerdict 是 PRD-001 §2.2.5 的
+// "判据只有一处" 断言：告警 / 状态 / 采集 / 症状四个读面共用
+// fieldUserIDForRows，它的三态结论必须与设备列表的 ResourceQueryForField
+// 逐条相同 —— 否则同一台设备在设备列表里看不见、在告警列表里看得见。
+func TestFieldUserIDForRowsIsTheSameThreeWayVerdict(t *testing.T) {
+	cases := []struct {
+		name string
+		sc   Scope
+		want string
+	}{
+		{
+			name: "纯 F（单值回落）",
+			sc:   Scope{UserID: 42, Role: RoleField, Domains: []string{"dom-a"}},
+			want: "42",
+		},
+		{
+			name: "混合角色（A 中心 S + B 中心 F）",
+			sc: Scope{
+				UserID: 42, Domains: []string{"dom-a", "dom-b"},
+				MechopsRoles: map[string]string{"dom-a": RoleSection, "dom-b": RoleField},
+			},
+			want: "42",
+		},
+		{
+			name: "非 F（S）—— 不加谓词",
+			sc:   Scope{UserID: 42, Role: RoleSection, Domains: []string{"dom-a"}},
+			want: "",
+		},
+		{
+			name: "非 F（V）—— 不加谓词",
+			sc:   Scope{UserID: 42, Role: RoleViewer, Domains: []string{"dom-a"}},
+			want: "",
+		},
+		{
+			name: "所有中心都不是 F —— 不加谓词",
+			sc: Scope{
+				UserID: 42, Domains: []string{"dom-a", "dom-b"},
+				MechopsRoles: map[string]string{"dom-a": RoleSection, "dom-b": RoleOperator},
+			},
+			want: "",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := fieldUserIDForRows(c.sc); got != c.want {
+				t.Fatalf("fieldUserIDForRows = %q, want %q", got, c.want)
+			}
+			// 与设备列表那条路径必须同结论（同一份判据的两处出口）。
+			if got := ResourceQueryForField(c.sc, ResourceQuery{}).FieldUserID; got != c.want {
+				t.Fatalf("ResourceQueryForField.FieldUserID = %q, want %q（两条读面判据不同源）", got, c.want)
+			}
+		})
+	}
+}
+
+// TestFieldScopedSubqueryMatchesTheDeviceClause 钉住"新谓词 = 旧谓词包一层
+// SELECT"这件事。两条 SQL 只要有一处判据不同（比如漏了 delete_marker），
+// 设备列表与告警列表就会给出两个答案，而这种错在单条断言里看不出来。
+func TestFieldScopedSubqueryMatchesTheDeviceClause(t *testing.T) {
+	if !strings.Contains(FieldScopedResourceIDsSubquery, "mechops_work_orders") ||
+		!strings.Contains(FieldScopedResourceIDsSubquery, "last_scanned_by") {
+		t.Fatalf("子查询丢了可见集的两半：%s", FieldScopedResourceIDsSubquery)
+	}
+	if !strings.Contains(FieldScopedResourceIDsSubquery, "delete_marker = 0") {
+		t.Fatalf("子查询漏了 delete_marker（软删的设备会漏进别的读面）：%s", FieldScopedResourceIDsSubquery)
+	}
+	// 占位符必须正好两个 —— 绑参个数写错的后果是"永远返回空集"或参数错位，
+	// 两者在 HTTP 上都是 200 空列表。
+	if got := strings.Count(FieldScopedResourceIDsSubquery, "?"); got != 2 {
+		t.Fatalf("子查询占位符 = %d, want 2（assignee_id 与 last_scanned_by 各一个）", got)
+	}
+	if got := len(FieldVisibleResourceArgs("42")); got != 2 {
+		t.Fatalf("FieldVisibleResourceArgs = %d 个参数, want 2", got)
 	}
 }

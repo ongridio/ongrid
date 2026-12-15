@@ -52,6 +52,15 @@ const basePath = "/v1/mechops"
 // 端点数不要写死在这个注释里：它会漂（T-51 开工时注释写 115，实际 `h.r(`
 // 调用 128 处）。要数字就数代码（`grep -c 'h.r(' routes.go`），或者读
 // RouteKeys() —— 那个集合是注册期记下来的，不可能和路由表不一致。
+//
+// PRD-001 之后的**真实**注册数（按 `grep -c $'^\th\.r(r,'` 数）：
+// PC 组 211 条 + H5 组 16 条 = **227** 条端点。
+//
+// ⚠️ 别把这两个数字抄进注释的第二处 —— 上面那句"要数字就数代码"就是为它写的。
+// 还要写清两种口径的差额：按注释 52-53 行给的那个 `grep -c` 模式数，会**多算 2 处**
+// （那两行注释里就带着这个模式本身的字面量），所以那条命令给的是 229；真实注册行
+// 是 227。设计文档 §0 的 229 用的是 grep 口径（含注释），对着 227 读会以为少了两条。
+// 因此：**任何新注释都不要把这个模式原样抄进来**，否则计数会被自己抬高。
 func (h *Handler) Register(r chi.Router) {
 	// A. resource catalog & ledger
 	h.r(r, "GET", "/resource-types", "mechops:types:list", h.listResourceTypes)
@@ -80,8 +89,16 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/scan/{code}", "mechops:resources:list", h.scanResource)
 	h.r(r, "POST", "/resources/import", "mechops:resources:write", h.importResources)
 	h.r(r, "GET", "/resources/export", "mechops:resources:export", h.exportResources)
-	h.r(r, "GET", "/discovery/candidates", "mechops:resources:write", h.listCandidates)
-	h.r(r, "POST", "/discovery/candidates/{id}/promote", "mechops:resources:write", h.promoteCandidate)
+	// PRD-001 §2.3.1（裁决③）：`GET /discovery/candidates` 与
+	// `POST /discovery/candidates/{id}/promote` 两条**已删除**。
+	//
+	// 说明书全文没有 discovery 概念（FR-102 只写"变更后自动验证可达性 / 点表 diff
+	// / 冒烟"），而平台侧的网络发现（`/network-discovery/candidates*`、
+	// `internal/manager/*/device/network_discovery*`）一行没动 —— 删的是机电台账
+	// 里那条"把发现候选转成台账资源"的越界链路。
+	//
+	// 审计常量 `auditctx.ActionMechopsResourcePromote` **保留**（历史 audit_logs
+	// 行里已有该 action 字符串，删常量会让审计查询的取值集合对不上）。
 	// FR-102 生命周期与变更事件。GET 用 resources:list，写用 resources:write：
 	// 生命周期是台账的一部分，不该要一个新键才能看。
 	h.r(r, "PATCH", "/resources/{id}/lifecycle", "mechops:resources:write", h.setResourceLifecycle)
@@ -122,10 +139,15 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "PATCH", "/ledger-checks/{id}/items/{itemId}", "mechops:ledger:write", h.updateLedgerItem)
 	h.r(r, "POST", "/ledger-checks/{id}/submit", "mechops:ledger:write", h.submitLedgerCheck)
 
-	// A5. 备件消耗基线（T-55 / FR-606 数据侧）。读用 **mechops:spare:list**
-	// （T51-07 重挂；此前借的是 resources:list）。响应是报表结构，不是
-	// {items,total}（见 handler_spare.go）。
-	h.r(r, "GET", "/spare-forecasts", "mechops:spare:list", h.spareForecasts)
+	// A5. **`GET /spare-forecasts` 已按 PRD-001 §2.3.3（裁决③）删除**。
+	//
+	// 三条理由（写在这里，因为"为什么留表不留端点"半年后一定会被再问一次）：
+	//   ① 表 `mechops_spare_forecasts` 在说明书 §5.1 的 40 张表内，属一期范围内的
+	//      数据对象 —— 保留表、model、store 与 T-55 的月度累积 worker；
+	//   ② 累积是**时间函数**：`months_required = 12` 只有"从今天开始逐月攒"才可能
+	//      达标，删 worker 等于把 FR-606 的二期前置条件永久推后 12 个月；
+	//   ③ 被删的是**对外查询入口**（FR-606 标 P2/二期），且前端零调用。
+	// 键 `mechops:spare:list` 仍被 18 条备件读路由使用，RouteKeys 不受影响。
 
 	// A6. 备件主数据、故障绑定与替代（T-36 / FR-503）。
 	//
@@ -386,7 +408,16 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/orders/{id}/assign", "mechops:orders:write", h.assignOrder)
 	h.r(r, "POST", "/orders/{id}/events", "mechops:orders:write", h.transitionOrder)
 	h.r(r, "POST", "/orders/{id}/review", "mechops:orders:write", h.reviewOrder)
-	h.r(r, "POST", "/orders/{id}/actions", "mechops:orders:action", h.orderAction)
+	// PRD-001 §2.3.2（裁决③）：`POST /orders/{id}/actions` 已删除（FR-404 标
+	// P2/二期，PRD 的阅读指引写明"凡二期能力不得计入一期验收"）。
+	//
+	// 连带删掉：handler `orderAction`、biz `RunOrderAction`、以及同一批下线的
+	// `GET /extension-points/skills`（见下）。
+	// **保留**：审计常量 `mechops_order_action` 与工单事件类型 `action`
+	// （`mechops_work_order_events` 是 append-only 事实日志，历史行必须仍被
+	// 判为合法）；权限键 `mechops:orders:action` 保留在 45 键闭集内并记进
+	// `mechopsperm.PendingEndpoints`（欠账 2 / Max 2）—— S 仍按 §2.4 M4
+	// 「域内读写」持有它，端点由二期交付。
 	// T-55 备件领用：写在工单下（领用必须关联工单），用 orders:write。
 	// V 没有该键 —— 与"V 不能改工单"的既有语义一致。T-37 的
 	// POST /spare-issues（带库存原子扣减）落地时复用同一个 biz 用例。
@@ -566,48 +597,105 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/reports/cost-analysis", "mechops:performance:list", h.costAnalysis)
 
 	// I. extension points
+	//
+	// `GET /extension-points`（FR-906，非二期）保留；`GET /extension-points/skills`
+	// 按 PRD-001 §2.3.2 删除（它是 FR-404 的技能清单，二期能力的前置）。
 	h.r(r, "GET", "/extension-points", "mechops:types:list", h.extensionPoints)
-	h.r(r, "GET", "/extension-points/skills", "mechops:orders:list", h.extensionSkills)
 }
 
-// r registers one method+path with its obj:act guard.
-// RegisterH5 mounts the field (H5) endpoints.
+// RegisterH5 mounts the field (H5) endpoints —— **16 条**（PRD-001 §2.4.1）。
 //
 // 单独一个入口而不是并进 Register：H5 路由组要**额外允许 cookie 鉴权**
 // （企微内嵌浏览器拿不到 Authorization header），而 PC 组必须保持"只认
 // header"。两组用不同的中间件实例，注册入口分开才不会被误并。
+//
+// 三条规矩（沿用 T-39 定下的、PRD-001 §2.4 之后仍然成立的三条）：
+//
+//	① 每条都是"同一个 biz 用例的第二条路由"：复用发生在用例层，不在路由层
+//	   （H5 组要 AllowCookie，PC 组不能开）。
+//	② **权限键与 PC 完全同键**，只有 `h5:use` 是 H5 专有的入口键。否则
+//	   `/permissions/me` 会给同一个账号两个答案，现场看到的按钮与 PC 不一致。
+//	③ 段数不冲突：`/h5/inspection/runs/{id}/results` 是 5 段（与 3 段的
+//	   `/h5/inspection/runs` 不同）；`/h5/orders/{id}/result` 与
+//	   `/h5/orders/{id}/part-issues` 同级但字面不同（chi 按整段匹配）。
+//
+// PRD-001 §2.2.3 的**键重挂**（`h5:use` 回归"H5 入口/只读面"语义）：
+//
+//	POST /h5/reports            h5:use  → orders:write     （与 POST /orders 同键）
+//	GET  /h5/reports/preview    h5:use  → orders:list      （与 GET /orders 同键）
+//	GET  /h5/inspection/tasks   h5:use  → inspection:list  （与 GET /inspection/* 同键）
+//
+// 为什么必须重挂：`h5:use` 的 act 桶是 **read**，而它原来同时承载
+// `POST /h5/reports`（写）。V 在 §2.4 M8 里是"只读"—— 给她 h5:use 让她能进 H5、
+// 能扫码看设备卡，可只要写路由还挂在同一个键上，她立刻就能建单。重挂之后
+// `h5:use` 只留在**纯读/入口**路由（devices / resources / sync）与空键的
+// 身份端点（session / me）上，V 的写面全部 403（键级短路 + denied 审计）。
+//
+// `GET /h5/me` 与 `POST /h5/session` 用**空键**：身份端点不挂 obj:act
+// （与 `GET /permissions/me` 同形，见 Register 里的那条先例）。
 func (h *Handler) RegisterH5(r chi.Router) {
-	// 登录端点不挂 obj:act：它用 OAuth code 换身份，调用者此时还没有任何权限。
+	// ---- 身份（空键）----
+	// 登录端点用 OAuth code 换身份，调用者此时还没有任何权限。
 	h.r(r, "POST", "/h5/session", "", h.h5Session)
-	// 设备卡读要 h5:use —— 只有 F 有这个键。
-	h.r(r, "GET", "/h5/devices/{code}", "mechops:h5:use", h.h5Device)
-	// 现场报修（T-26）：同样只授 F。方法内部还会再校验一次 IsFieldScope ——
-	// 路由键被误授给别的角色时，那一层是最后一道。
-	h.r(r, "POST", "/h5/reports", "mechops:h5:use", h.h5Report)
-	// 报修页第一屏的预检：同组设备 24h 内有没有在途单（T-26）。
-	// 单独一条 GET 而不是塞进设备卡响应：设备卡会被离线缓存 7 天，
-	// 而"在途单"必须是最新的 —— 缓存里带着一条已关闭的单会误导现场。
-	h.r(r, "GET", "/h5/reports/preview", "mechops:h5:use", h.h5ReportPreview)
+	// PRD-001 §2.4.2：H5 用 cookie，PC 的 /permissions/me 只认 header，所以现场端
+	// 必须自带一份"我是谁 / 我能点什么 / 我有几件事要办"。
+	h.r(r, "GET", "/h5/me", "", h.h5Me)
 
-	// ---- T-39：H5 巡检与领件（6 条，0 个新权限键）----
-	//
-	// 三条规矩：
-	//
-	//  ① **每条都是"同一个 biz 用例的第二条路由"**。PC 端点仍留在 Register 里，
-	//     两条路由共用一个用例 —— 复用发生在用例层，不在路由层（H5 组要
-	//     AllowCookie，PC 组不能开）。
-	//  ② **权限键与 PC 完全同键**：领件在两边都是 `orders:write`，库存读在两边
-	//     都是 `spare:list`（T51-07 与 PC 的 18 条备件读同批重挂）。否则
-	//     `/permissions/me` 会给同一个账号两个答案，而现场看到的按钮与
-	//     PC 看到的按钮就会不一致。
-	//  ③ **`/h5/inspection/runs/{id}/results` 必须是 5 段**（runs/{id}/results），
-	//     与 `/h5/inspection/runs`（3 段）段数不同，chi 按整段匹配，不会被吃掉。
-	h.r(r, "GET", "/h5/inspection/tasks", "mechops:h5:use", h.h5InspectionTasks)
+	// ---- 设备卡（h5:use = 只读入口）----
+	// 两条路径共用同一个 handler：`/h5/resources/{code}` 是 §6.2 的措辞，
+	// `/h5/devices/{code}` 是已有的措辞，**两条都留**（旧路径不许断）。
+	// 非 F 走 GetResourceByCode + requireDomain，不写 last_scanned_by（§2.2.3）。
+	h.r(r, "GET", "/h5/devices/{code}", "mechops:h5:use", h.h5Device)
+	h.r(r, "GET", "/h5/resources/{code}", "mechops:h5:use", h.h5Device)
+
+	// ---- 现场报修 ----
+	// 重挂到 orders:write（原来借 h5:use）。`POST /h5/orders` 是别名，同一个
+	// handler；`GET /h5/orders`（列表）已存在，方法不同不冲突。
+	// 方法内部还会再校验一次 IsFieldScope —— 路由键被误授时那一层是最后一道。
+	h.r(r, "POST", "/h5/reports", "mechops:orders:write", h.h5Report)
+	h.r(r, "POST", "/h5/orders", "mechops:orders:write", h.h5Report)
+
+	// ---- 填处置结果（PRD-001 §2.4.3）----
+	// 只放 processing / resolved，关单与取消是 PC 的责任面（关单门禁挂在 PC 上）。
+	h.r(r, "POST", "/h5/orders/{id}/result", "mechops:orders:write", h.h5OrderResult)
+
+	// ---- 报修页预检 ----
+	// 单独一条 GET 而不是塞进设备卡响应：设备卡会被离线缓存 7 天，而"在途单"
+	// 必须是最新的 —— 缓存里带着一条已关闭的单会误导现场。
+	// 键改成 orders:list（读的是"在途工单"，与 GET /orders 同键）。
+	h.r(r, "GET", "/h5/reports/preview", "mechops:orders:list", h.h5ReportPreview)
+
+	// ---- T-39：H5 巡检与领件 ----
+	// `/h5/inspection/tasks` 重挂 inspection:list（与 PC 的 GET /inspection/* 同键；
+	// V 有该键，与 §2.4 M5「读」一致）。
+	h.r(r, "GET", "/h5/inspection/tasks", "mechops:inspection:list", h.h5InspectionTasks)
 	h.r(r, "POST", "/h5/inspection/runs", "mechops:inspection:write", h.h5CreateInspectionRun)
 	h.r(r, "POST", "/h5/inspection/runs/{id}/results", "mechops:inspection:write", h.h5MergeInspectionRunResults)
 	h.r(r, "GET", "/h5/orders", "mechops:orders:list", h.h5Orders)
 	h.r(r, "POST", "/h5/orders/{id}/part-issues", "mechops:orders:write", h.h5PartIssue)
+	// 领件的第二条别名（§2.4.4）：请求体整形后落到同一个 IssueParts 用例。
+	h.r(r, "POST", "/h5/spare/issue", "mechops:orders:write", h.h5SpareIssue)
+	// 库存读在两边都是 spare:list（与 PC 的 18 条备件读同批重挂）。
 	h.r(r, "GET", "/h5/stock-levels", "mechops:spare:list", h.h5StockLevels)
+
+	// ---- 离线补传（PRD-001 §2.4.5）----
+	//
+	// ⚠️ **这一条是两层键校验，改它之前先读完这段**（R-5，最容易被人"顺手简化"）。
+	//
+	// 路由级只挂 `mechops:h5:use`（H5 入口键）。**逐条**按 item 的归属键再判一次：
+	//
+	//	report / order_result → mechops:orders:write
+	//	inspection_run        → mechops:inspection:write
+	//
+	// 为什么不在路由上挂写键：一个批量入口只有一把钥匙。挂 `orders:write` 会让
+	// "只有 orders:write 没有 inspection:write"的账号丢掉巡检补传（而现场补传
+	// 最常失败的恰恰是巡检批）。为什么又不能只挂 `h5:use`：V 也持 `h5:use`
+	// （§2.4 M8 的只读入口），只挂它就能让只读角色借 sync 建单。
+	//
+	// 两层都做才既正确又不越权。`h5Sync`（handler_h5.go）里的逐条判定与这里的
+	// 路由键缺一不可；`routes_h5_spec62_test.go` 有一条"viewer 用 sync 提交
+	// report → 该条 forbidden"的用例把这个不变量钉住。
+	h.r(r, "POST", "/h5/sync", "mechops:h5:use", h.h5Sync)
 }
 
 // routeKeyLog records every guard key registered through h.r.

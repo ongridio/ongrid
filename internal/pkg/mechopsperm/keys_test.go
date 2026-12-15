@@ -67,12 +67,13 @@ func TestEveryKeyIsHeldByAtLeastOneRole(t *testing.T) {
 // for two releases, which is why the matrix now lives in one package and the
 // counts are asserted here, next to the data.
 func TestGrantsMatchFrozenCounts(t *testing.T) {
+	// PRD-001 §2.4 对齐后的冻结值：A 45 / D 27 / S 30 / V 15 / F 13。
 	wantPerRole := map[string]int{
 		RoleAdmin:    45,
-		RoleOperator: 26,
+		RoleOperator: 27,
 		RoleSection:  30,
 		RoleViewer:   15,
-		RoleField:    10,
+		RoleField:    13,
 	}
 	if len(Grants) != len(wantPerRole) {
 		t.Fatalf("roles = %d, want %d (A/D/S/V/F)", len(Grants), len(wantPerRole))
@@ -94,22 +95,23 @@ func TestGrantsMatchFrozenCounts(t *testing.T) {
 			seen[key] = true
 		}
 	}
-	if total != 126 {
-		t.Fatalf("total p rows = %d, want 126 (45/26/30/15/10)", total)
+	if total != 130 {
+		t.Fatalf("total p rows = %d, want 130 (45/27/30/15/13)", total)
 	}
-	if got := len(ExpectedPolicies()); got != 126 {
-		t.Fatalf("ExpectedPolicies() = %d rows, want 126", got)
+	if got := len(ExpectedPolicies()); got != 130 {
+		t.Fatalf("ExpectedPolicies() = %d rows, want 130", got)
 	}
 }
 
-// TestRoleBoundariesThatMatter pins the three boundaries the whole design turns
-// on. Each one is a P0 acceptance criterion, so each gets its own error text.
+// TestRoleBoundariesThatMatter pins the boundaries the whole design turns on.
+// Each one is a P0 acceptance criterion (or a PRD-001 §2.4 rule), so each gets
+// its own error text.
 func TestRoleBoundariesThatMatter(t *testing.T) {
-	// P0-3.1: the exports are denied to V (and only to V). alerts:export is the
-	// fourth one: before T-51 the two alert exports were guarded by alerts:list,
-	// which V holds, so this criterion was only 3/5 true.
+	// P0-3.1: the three data-export keys are denied to V (and only to V).
+	// alerts:export is the third one: before T-51 the two alert exports were
+	// guarded by alerts:list, which V holds, so this criterion was only 2/3 true.
 	for _, key := range []string{
-		"mechops:resources:export", "mechops:status:export", "mechops:audit:export",
+		"mechops:resources:export", "mechops:status:export",
 		"mechops:alerts:export",
 	} {
 		if roleHolds(RoleViewer, key) {
@@ -120,6 +122,21 @@ func TestRoleBoundariesThatMatter(t *testing.T) {
 		}
 		if !roleHolds(RoleSection, key) || !roleHolds(RoleOperator, key) {
 			t.Errorf("%q must be held by S and D (exporting is triage work)", key)
+		}
+	}
+	// PRD-001 §2.4 M9「平台管理」：D / S / V 都是「—」，所以两个审计键只属 A。
+	//
+	// 这是本轮**唯一一处收授权**（上一条的 audit:export 原来在 D/S 手里）。
+	// 只改矩阵不删 casbin 陈旧行等于没有收紧 —— 那条收敛在
+	// authz.PruneMechopsPolicies（§2.2.4），这里钉的是矩阵本身。
+	for _, key := range []string{"mechops:audit:list", "mechops:audit:export"} {
+		if !roleHolds(RoleAdmin, key) {
+			t.Errorf("A must hold %q（M9 全权）", key)
+		}
+		for _, role := range []string{RoleOperator, RoleSection, RoleViewer, RoleField} {
+			if roleHolds(role, key) {
+				t.Errorf("%s must not hold %q（§2.4 M9 平台管理对该角色是「—」）", role, key)
+			}
 		}
 	}
 	// P0-3.2: performance is the one key V lacks beyond the exports.
@@ -142,15 +159,44 @@ func TestRoleBoundariesThatMatter(t *testing.T) {
 			t.Errorf("%s must not hold mechops:iam:list", role)
 		}
 	}
-	// F's own surface: h5:use is F-only, and F may not write master data.
-	if !roleHolds(RoleField, "mechops:h5:use") {
-		t.Error("F must hold mechops:h5:use")
-	}
-	for _, role := range []string{RoleOperator, RoleSection, RoleViewer} {
-		if roleHolds(role, "mechops:h5:use") {
-			t.Errorf("%s must not hold mechops:h5:use", role)
+	// §2.4 M8「现场端 H5」：h5:use 是**入口/只读面**键，五个角色全部持有。
+	//
+	// 本条替换了 T-51 的旧断言（"h5:use 只有 F，D/S/V 必须不持"）。改的理由不是
+	// 放宽：旧形态下 V 连设备卡都打不开，而一旦给她 h5:use，她就能 POST
+	// /h5/reports 建单 —— 键语义与路由语义错位。本轮的解法是把写/读路由挂回
+	// PC 同义键（orders:write / orders:list / inspection:list），h5:use 因此
+	// 回归"能进 H5、能看只读面"这一层（§2.2.3）。
+	for _, role := range Roles {
+		if !roleHolds(role, "mechops:h5:use") {
+			t.Errorf("%s must hold mechops:h5:use（M8 五角色全持入口键）", role)
 		}
 	}
+	// V 的"H5 只读"由**写键缺失**表达：她持 h5:use，但没有两条 H5 写键。
+	if roleHolds(RoleViewer, "mechops:orders:write") {
+		t.Error("viewer must not hold orders:write（否则 V 能在 H5 建单/填结果/领件）")
+	}
+	if roleHolds(RoleViewer, "mechops:inspection:write") {
+		t.Error("viewer must not hold inspection:write（否则 V 能在 H5 交巡检）")
+	}
+	// §2.4 M4 / M5 / M6：D 拿到执行与回填，S 拿到 orders:action。
+	if !roleHolds(RoleOperator, "mechops:inspection:write") {
+		t.Error("D must hold inspection:write（M5「执行」）")
+	}
+	if !roleHolds(RoleOperator, "mechops:knowledge:write") {
+		t.Error("D must hold knowledge:write（M6「回填」）")
+	}
+	if !roleHolds(RoleSection, "mechops:orders:action") {
+		t.Error("S must hold orders:action（M4「域内读写」）")
+	}
+	// §2.4 M2 / M3：F 拿到三个读键（三个读面同时补了行级谓词，§2.2.5）。
+	for _, key := range []string{
+		"mechops:collect:list", "mechops:status:list", "mechops:alerts:list",
+	} {
+		if !roleHolds(RoleField, key) {
+			t.Errorf("F must hold %q（§2.4 M2/M3「读」）", key)
+		}
+	}
+	// F may not write master data.
 	for _, key := range []string{
 		"mechops:resources:write", "mechops:types:write", "mechops:alerts:write",
 	} {

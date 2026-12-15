@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render } from '@testing-library/react';
-import { LevelChip, blockState, emptyReasonFor, isForbidden, relativeTime } from './_shared';
+import { render, screen } from '@testing-library/react';
+import {
+  LevelChip, PageEmpty, StatusChip, blockState, emptyReasonFor, isForbidden, relativeTime,
+} from './_shared';
 
 // relativeTime feeds the alert feeds on /mechops/alerts, /mechops/overview and
 // /mechops/screen. The units used to be hard-coded Chinese, so switching the UI
@@ -127,5 +129,99 @@ describe('mechops LevelChip', () => {
     expect(chip.textContent).toBe('P1');
     // The word is still available, just not as width.
     expect(chip.getAttribute('title')).toBe('P1 Critical');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// §2.9.2 三重表达（颜色 + 图标 + 文字）
+//
+// 语义不能只靠颜色传达（色弱 / 灰度截图 / 强光下的手机屏）。图标是 aria-hidden
+// 的，所以可访问名仍然只有文字 —— 上面两条 textContent 断言必须**一个字都不变**，
+// 新增的只是「有一个 svg[aria-hidden="true"] 在里面」这条回归检查。
+// ---------------------------------------------------------------------------
+describe('mechops chips carry an icon as the second encoding', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+  });
+
+  it('LevelChip renders an aria-hidden glyph and keeps the text as the accessible name', () => {
+    const { container } = render(<LevelChip level="P1" />);
+    const chip = container.firstElementChild as HTMLElement;
+    expect(chip.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    // 图标没有文本节点 → textContent 一个字不变。
+    expect(chip.textContent).toBe('P1 致命');
+  });
+
+  it('LevelChip compact still renders the glyph (the code alone is the identifier)', () => {
+    const { container } = render(<LevelChip level="P3" compact />);
+    const chip = container.firstElementChild as HTMLElement;
+    expect(chip.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    expect(chip.textContent).toBe('P3');
+  });
+
+  it('StatusChip renders an aria-hidden glyph and keeps the label text', () => {
+    const { container } = render(<StatusChip status="offline" />);
+    const chip = container.firstElementChild as HTMLElement;
+    expect(chip.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    expect(chip.textContent).toBe('离线');
+  });
+
+  it('paints maintenance zinc and unknown zinc + dashed (§3.11 five-state table)', () => {
+    // 检修是「已知且不计入可用率」的第三态：蓝色会被读成"在线"；
+    // unknown 与 maintenance 都是灰，只有虚线边框能把"不知道"和"在检修"分开。
+    const { container: m } = render(<StatusChip status="maintenance" />);
+    const maintenance = m.firstElementChild as HTMLElement;
+    expect(maintenance.className).toContain('zinc');
+    expect(maintenance.className).not.toContain('sky');
+    expect(maintenance.className).not.toContain('border-dashed');
+
+    const { container: u } = render(<StatusChip status="unknown" />);
+    const unknown = u.firstElementChild as HTMLElement;
+    expect(unknown.className).toContain('zinc');
+    expect(unknown.className).toContain('border-dashed');
+  });
+
+  it('paints P2 orange, P3 yellow and P4 sky (§3.11 alert level table)', () => {
+    const tone = (level: string): string => {
+      const { container } = render(<LevelChip level={level} />);
+      return (container.firstElementChild as HTMLElement).className;
+    };
+    expect(tone('P1')).toContain('red');
+    expect(tone('P2')).toContain('orange');
+    expect(tone('P3')).toContain('yellow');
+    expect(tone('P4')).toContain('sky');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// §2.9.3：403 文案逐字对齐说明书 §3.11「无权限访问该资源，请联系管理员」
+//
+// 这两句以前是「这是权限问题，不是没有数据：…」。意图没错（先说是权限问题），
+// 但正文必须回到说明书原文，并且**整页 403（PageGuard）与区域级 403（这里）
+// 必须逐字相同** —— 两种说法会让"是没数据还是我没权限"有两个答案。
+// PageGuard.test.tsx 锁的是同一个字面量。
+// ---------------------------------------------------------------------------
+describe('mechops 403 copy', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+  });
+
+  it('uses the spec sentence verbatim on a region-level 403', () => {
+    render(<PageEmpty reason="forbidden" />);
+    expect(screen.getByText('无权限访问该资源，请联系管理员')).toBeInTheDocument();
+    // 旧的解释性长句不再出现在正文里（它现在只是注释里的意图说明）。
+    expect(screen.queryByText(/这是权限问题，不是没有数据/)).not.toBeInTheDocument();
+    // 不暴露资源是否存在：文案里没有任何存在性线索。
+    expect(screen.queryByText(/不存在|not found/i)).not.toBeInTheDocument();
+  });
+
+  it('renders the same sentence in English', () => {
+    localStorage.setItem('ongrid-locale', 'en-US');
+    render(<PageEmpty reason="forbidden" />);
+    expect(
+      screen.getByText('You have no permission to access this resource. Contact an administrator.'),
+    ).toBeInTheDocument();
   });
 });

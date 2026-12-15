@@ -40,8 +40,11 @@ const stateTone: Record<string, string> = {
   normal: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
   degraded: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
   down: 'border-red-500/30 bg-red-500/10 text-red-300',
-  maintenance: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
-  unknown: 'border-zinc-600/50 bg-zinc-700/30 text-zinc-400',
+  // §3.11：maintenance 是灰（蓝色会被读成"在线"），unknown 是灰 + 虚线边框
+  // （"缺数据"与"在检修"必须可分）。与 FaStateBadge / Screen 的落点保持一致 ——
+  // 同一个状态在列表页与徽标上是两种颜色，运维会以为它们不是同一件事。
+  maintenance: 'border-zinc-600/50 bg-zinc-700/30 text-zinc-300',
+  unknown: 'border-zinc-600/50 border-dashed bg-zinc-700/30 text-zinc-400',
 };
 
 type FaDraft = {

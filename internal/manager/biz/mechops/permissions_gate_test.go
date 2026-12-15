@@ -35,11 +35,17 @@ import (
 // 点名表按「文件 + 分类」比对（行号只做导航），这一份是它的**严格细化**：
 // 六处、同一分类，粒度到函数，于是"同一个文件里删一处、加一处"也拦得住。
 var isFieldScopeSites = map[string]int{
-	// A 类：身份守卫（"这个会话必须是现场身份"）—— 4 处
+	// A 类：身份守卫（"这个会话必须是现场身份"）—— 5 处
 	"h5_uc.go:BindH5Device":             1, // A:h5
 	"report_uc.go:ReportFaultFromField": 1, // A:report
 	"report_uc.go:PreviewFieldReport":   1, // A:report
 	"permissions_uc.go:PermissionsMe":   1, // A:menu
+	// PRD-001 §2.4.2 的 `GET /h5/me`：`field_scope` 这一位问的正是"这个会话是
+	// 不是现场会话"（身份语义），所以它登记在 A 类而不是行级判据。
+	// ⚠️ 它**不是权限判据**：前端只拿它决定"写按钮是否可能出现"（§2.4.2 原话），
+	// 真正的写面判据仍是键（orders:write / inspection:write）。用 IsFieldScope 当
+	// 行级或键级判据是这条登记唯一可能被写歪的方向。
+	"h5_uc.go:H5Me": 1, // A:h5-me
 	// B 类：双守卫的"纯 F 一半"—— 2 处（另一半点名表在 §4.7.1 #9/#10）
 	"spare_stock_uc.go:checkIssueActor": 1, // B:issue-dual
 	"technician_uc.go:CreateTechnician": 1, // B:tech-create-dual
@@ -54,6 +60,7 @@ var isFieldScopeKinds = map[string]string{
 	"report_uc.go:ReportFaultFromField": "A:report",
 	"report_uc.go:PreviewFieldReport":   "A:report",
 	"permissions_uc.go:PermissionsMe":   "A:menu",
+	"h5_uc.go:H5Me":                     "A:h5-me",
 	"spare_stock_uc.go:checkIssueActor": "B:issue-dual",
 	"technician_uc.go:CreateTechnician": "B:tech-create-dual",
 }
@@ -80,12 +87,14 @@ func TestIsFieldScopeClassificationTableIsConsistent(t *testing.T) {
 			t.Errorf("位置表里的 %s 没有分类（R-12 ③ 要求 4 处 A 类 + 2 处 B 类）", site)
 		}
 	}
-	if total != 6 {
-		t.Fatalf("点名表共 %d 处，want 6", total)
+	// PRD-001 §2.4.2 加了第 7 处（h5_uc.go:H5Me，A:h5-me）：`GET /h5/me` 要回答
+	// "这个会话是不是现场会话"。两处数字同时改，形状仍是「5 处 A 类 + 2 处 B 类」。
+	if total != 7 {
+		t.Fatalf("点名表共 %d 处，want 7", total)
 	}
-	if kinds["A:h5"]+kinds["A:report"]+kinds["A:menu"] != 4 ||
+	if kinds["A:h5"]+kinds["A:report"]+kinds["A:menu"]+kinds["A:h5-me"] != 5 ||
 		kinds["B:issue-dual"]+kinds["B:tech-create-dual"] != 2 {
-		t.Fatalf("分类形状 = %v，want 4 处 A 类 + 2 处 B 类", kinds)
+		t.Fatalf("分类形状 = %v，want 5 处 A 类 + 2 处 B 类", kinds)
 	}
 }
 
@@ -117,8 +126,8 @@ func TestIsFieldScopeHasExactlySixProductionSites(t *testing.T) {
 	}
 	// 独立于 map 的第二个数字断言：即使有人把白名单整体改小，这一条仍会说
 	// "生产代码里就是 6 处"。两个数字都必须对，改代码改不出绿。
-	if total != 6 {
-		t.Fatalf("生产代码里 IsFieldScope() 共 %d 处，want 恰好 6 处", total)
+	if total != 7 {
+		t.Fatalf("生产代码里 IsFieldScope() 共 %d 处，want 恰好 7 处", total)
 	}
 }
 
