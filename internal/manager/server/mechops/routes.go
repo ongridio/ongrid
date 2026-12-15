@@ -648,7 +648,11 @@ func (h *Handler) Register(r chi.Router) {
 func (h *Handler) RegisterH5(r chi.Router) {
 	// ---- 身份（空键）----
 	// 登录端点用 OAuth code 换身份，调用者此时还没有任何权限。
-	h.r(r, "POST", "/h5/session", "", h.h5Session)
+	// H5 登录端点：匿名可达（用企微 OAuth code 换会话 cookie），**不能套 h.r/guard**——
+	// guard 的第一步就是 Scope()，而匿名请求没有 tenantctx → 401 mechops.unauthenticated
+	// （47 上配好企微后实测；RegisterH5 的其余路由仍走 guard）。它也是 H5 组里唯一列入
+	// auth.Options.PublicPaths 的路由（cmd/ongrid/http.go）。
+	r.Post(basePath+"/h5/session", h.h5Session)
 	// PRD-001 §2.4.2：H5 用 cookie，PC 的 /permissions/me 只认 header，所以现场端
 	// 必须自带一份"我是谁 / 我能点什么 / 我有几件事要办"。
 	h.r(r, "GET", "/h5/me", "", h.h5Me)
