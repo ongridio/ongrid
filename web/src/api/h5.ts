@@ -205,6 +205,7 @@ export type H5SyncItem = {
   resource_code?: string;
   fault_type?: string;
   description?: string;
+  photos?: H5ReportPhoto[];
   plan_id?: number;
   run_id?: number;
   started_at?: string;
@@ -346,10 +347,18 @@ export type H5ReportPreview = {
   existing_orders: H5OrderBrief[];
 };
 
+/** FR-802 现场拍照：浏览器侧压缩后的图片 data URL + 拍摄时刻。 */
+export type H5ReportPhoto = {
+  data_url: string;
+  captured_at?: string;
+};
+
 export type H5ReportInput = {
   resource_code: string;
   fault_type: H5FaultType;
   description: string;
+  /** 可选照片（最多 3 张，image/jpeg|png|webp data URL；FR-802 一键报修）。 */
+  photos?: H5ReportPhoto[];
   /**
    * client_op_id 是幂等键（T-27）：断网时这条报修先落在本地队列，联网补传
    * 时用同一个键重放。后端按它去重，重放不会变成第二张单。

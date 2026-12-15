@@ -42,6 +42,33 @@ function buildAuthorizeURL(corpID: string): string {
 
 const CORP_ID = (import.meta.env.VITE_WECOM_CORP_ID ?? '').trim();
 
+/**
+ * 离线身份缓存（FR-801「离线可看最近 7 天缓存」的整页刷新场景）：
+ * 有 Service Worker 兜底页面壳后，断网刷新/冷启动时 GET /h5/me 必然网络失败。
+ * 此时若本机有上次成功进入 H5 时留下的工号（仅用于水印与问候语，不是凭据），
+ * 允许直接进入现场端壳并展示 7 天缓存；真正的鉴权仍由服务端 HttpOnly cookie
+ * 在联网时校验。仅在网络不可达（status=0 / navigator.onLine=false）时启用，
+ * 401/403 等鉴权失败不会进入此分支。
+ */
+const IDENTITY_KEY = 'ongrid.h5.identity';
+function saveH5Identity(workerNo: string): void {
+  try {
+    if (workerNo) localStorage.setItem(IDENTITY_KEY, JSON.stringify({ workerNo, savedAt: Date.now() }));
+  } catch {
+    /* localStorage 不可用时忽略：只影响离线刷新恢复 */
+  }
+}
+function loadH5Identity(): string {
+  try {
+    const raw = localStorage.getItem(IDENTITY_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { workerNo?: string };
+    return typeof parsed.workerNo === 'string' ? parsed.workerNo : '';
+  } catch {
+    return '';
+  }
+}
+
 type Phase = 'idle' | 'exchanging' | 'ready' | 'error';
 
 /**
@@ -70,6 +97,15 @@ export default function H5Gate() {
   // 换过一次就不再换 —— 见文件头注释第 1 条。
   const exchanged = useRef(false);
 
+  // FR-801：注册 H5 应用壳 Service Worker（仅生产构建；开发/测试环境无 SW）。
+  // 作用仅限 /mechops/h5 页面壳与 /assets 静态资源的离线兜底，让断网时整页刷新/
+  // 冷启动也能打开已缓存的设备卡（数据缓存 7 天 TTL 由页面层负责）；不拦截 API。
+  useEffect(() => {
+    if (import.meta.env.PROD && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/h5-sw.js').catch(() => undefined);
+    }
+  }, []);
+
   useEffect(() => {
     const url = new URL(window.location.href);
     const code = url.searchParams.get('code');
@@ -81,11 +117,23 @@ export default function H5Gate() {
       fetchH5Me()
         .then((me) => {
           if (me) {
-            setWorkerNo(me.worker_no || me.user_name || '');
+            const no = me.worker_no || me.user_name || '';
+            saveH5Identity(no);
+            setWorkerNo(no);
             setPhase('ready');
           }
         })
-        .catch(() => undefined);
+        .catch((err: unknown) => {
+          // 断网刷新：用本机缓存的工号进入壳，页面数据走 7 天缓存；联网后正常鉴权。
+          const offline = !navigator.onLine || (err instanceof H5ApiError && err.status === 0);
+          if (offline) {
+            const cached = loadH5Identity();
+            if (cached) {
+              setWorkerNo(cached);
+              setPhase('ready');
+            }
+          }
+        });
       return;
     }
     if (exchanged.current) return;
@@ -98,7 +146,9 @@ export default function H5Gate() {
         url.searchParams.delete('code');
         url.searchParams.delete('state');
         window.history.replaceState({}, '', url.toString());
-        setWorkerNo(session.worker_no || session.user_name || '');
+        const no = session.worker_no || session.user_name || '';
+        saveH5Identity(no);
+        setWorkerNo(no);
         setPhase('ready');
       })
       .catch((err: unknown) => {

@@ -37,6 +37,8 @@ export type QueuedReport = {
   resource_code: string;
   fault_type: string;
   description: string;
+  /** FR-802 现场照片（AES-GCM 密文队列内；补传时随 /h5/sync 上传）。 */
+  photos?: { data_url: string; captured_at?: string }[];
   queued_at: number;
 };
 
@@ -457,6 +459,7 @@ export async function enqueueReport(
       resource_code: item.resource_code,
       fault_type: item.fault_type,
       description: item.description,
+      ...(item.photos && item.photos.length > 0 ? { photos: item.photos } : {}),
       queued_at: item.queued_at ?? now,
     };
     alive.push(entry);

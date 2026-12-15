@@ -54,7 +54,13 @@ type Log struct {
 	//
 	// 只在 status=denied 时有值且**不得为空**（空串与"没有这一行"无法区分）。
 	// 非 denied 的行是空串 —— 与加列之前逐字节等价。
-	DenyCode    string    `gorm:"size:32;not null;default:'';index:idx_audit_deny"`
+	DenyCode string `gorm:"size:32;not null;default:'';index:idx_audit_deny"`
+	// PrevHash / Hash 构成审计行防篡改哈希链（PRD FR-903「哈希链防篡改」：
+	// hash = sha256(prev_hash + 该行全部不可变字段的规范化编码)，写入在同一事务
+	// 内串行取前序 head（audit_chain_head 行锁）；校验由 VerifyChain 全表重算。
+	// 老库通过 AutoMigrate 加列后由 ensureChainReady 按 id 升序回填，老行默认 ''。
+	PrevHash    string    `gorm:"size:64;not null;default:''"`
+	Hash        string    `gorm:"size:64;not null;default:''"`
 	PayloadJSON string    `gorm:"type:text"`
 	RequestID   string    `gorm:"size:64;not null"`
 	CreatedAt   time.Time `gorm:"autoCreateTime"`

@@ -8,6 +8,7 @@ import (
 
 	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/audit"
 )
@@ -24,13 +25,36 @@ func New(db *gorm.DB) *Repo {
 	return &Repo{db: db}
 }
 
-// Insert persists one log row. OccurredAt + CreatedAt are stamped by the
-// caller (biz.Usecase) and GORM autoCreate respectively. Failure must
-// not propagate to business code — the caller wraps with a warn-log
-// (see biz.Usecase.Emit) to honour HLD-010's "audit write failure
-// must never block the request".
+// Insert persists one log row and links it into the tamper-evident hash chain
+// (PRD FR-903). The head row is locked (SELECT ... FOR UPDATE) inside the same
+// transaction so concurrent writers from multiple instances append in a single
+// serial order; the row's PrevHash/Hash are then written with the row id bound
+// in. OccurredAt + CreatedAt are stamped by the caller (biz.Usecase) and GORM
+// autoCreate respectively. Failure must not propagate to business code — the
+// caller wraps with a warn-log (see biz.Usecase.Emit) to honour HLD-010's
+// "audit write failure must never block the request".
 func (r *Repo) Insert(ctx context.Context, log *model.Log) error {
-	return dbx.WithContext(ctx, r.db).Create(log).Error
+	return dbx.WithContext(ctx, r.db).Transaction(func(tx *gorm.DB) error {
+		if err := ensureChainReady(tx); err != nil {
+			return err
+		}
+		var head model.ChainHead
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", 1).First(&head).Error; err != nil {
+			return err
+		}
+		log.PrevHash = head.Hash
+		log.Hash = ""
+		if err := tx.Create(log).Error; err != nil {
+			return err
+		}
+		log.Hash = ComputeChainHash(log)
+		if err := tx.Model(&model.Log{}).Where("id = ?", log.ID).
+			UpdateColumns(map[string]any{"prev_hash": log.PrevHash, "hash": log.Hash}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.ChainHead{}).Where("id = ?", 1).
+			Updates(map[string]any{"last_id": log.ID, "hash": log.Hash}).Error
+	})
 }
 
 // ListFilters captures all the GET /v1/admin/audit-logs querystring
@@ -95,7 +119,43 @@ func (r *Repo) List(ctx context.Context, f ListFilters) ([]model.Log, int64, err
 
 // DeleteOlderThan implements the retention sweep. Returns the number of
 // rows removed. Called from the daily retention goroutine in biz layer.
+//
+// 哈希链要求删除的必须是一个**前缀**：这里取 occurred_at < cutoff 的最大 id
+// 作为边界，删除 id <= 边界 的所有行，并把边界行的 hash 记到链头
+// （pruned_last_id / pruned_hash）作为新链起点，保证保留清理后 VerifyChain
+// 仍能通过且能发现前缀缺失。
 func (r *Repo) DeleteOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
-	res := dbx.WithContext(ctx, r.db).Where("occurred_at < ?", cutoff).Delete(&model.Log{})
-	return res.RowsAffected, res.Error
+	var deleted int64
+	err := dbx.WithContext(ctx, r.db).Transaction(func(tx *gorm.DB) error {
+		if err := ensureChainReady(tx); err != nil {
+			return err
+		}
+		var maxID uint64
+		if err := tx.Model(&model.Log{}).Where("occurred_at < ?", cutoff).
+			Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
+			return err
+		}
+		if maxID == 0 {
+			return nil
+		}
+		var head model.ChainHead
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", 1).First(&head).Error; err != nil {
+			return err
+		}
+		if maxID <= head.PrunedLastID {
+			return nil
+		}
+		var edge model.Log
+		if err := tx.Where("id = ?", maxID).First(&edge).Error; err != nil {
+			return err
+		}
+		res := tx.Where("id <= ?", maxID).Delete(&model.Log{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected
+		return tx.Model(&model.ChainHead{}).Where("id = ?", 1).
+			Updates(map[string]any{"pruned_last_id": maxID, "pruned_hash": edge.Hash}).Error
+	})
+	return deleted, err
 }

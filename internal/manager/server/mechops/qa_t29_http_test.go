@@ -475,17 +475,16 @@ func TestQAHTTPErrorBodyStaysTwoKeys(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 			t.Fatalf("decode %s: %v", c.path, err)
 		}
-		// PRD-001 §6.6 超集契约：{error, code, message}（message 与 error 同值），
-		// details/data 只允许出现在 T-29 的两类 409。
-		if len(raw) != 3 {
-			t.Fatalf("%s 的 body 键 = %v, want 只有 error/code/message（details 只允许出现在 T-29 的两类 409）",
-				c.path, raw)
+		// PRD-001 §6.6 契约：错误体固定含 code / message / data（data 无补充时为 null）；
+		// error 保留为 message 的兼容别名；details 只允许出现在有结构化补充的错误里。
+		if len(raw) != 4 {
+			t.Fatalf("%s 的 body 键 = %v, want {code,message,data,error}", c.path, raw)
 		}
 		if _, exists := raw["details"]; exists {
 			t.Fatalf("%s 的 body 里出现了 details", c.path)
 		}
-		if _, exists := raw["data"]; exists {
-			t.Fatalf("%s 的 body 里出现了 data", c.path)
+		if v, exists := raw["data"]; !exists || v != nil {
+			t.Fatalf("%s 的 data = %v (exists=%v), want null", c.path, v, exists)
 		}
 		if raw["message"] != raw["error"] {
 			t.Fatalf("%s 的 message=%v 与 error=%v 不一致", c.path, raw["message"], raw["error"])

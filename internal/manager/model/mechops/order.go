@@ -148,7 +148,7 @@ type WorkOrder struct {
 	RootCause       string     `gorm:"column:root_cause;size:512;not null;default:''" json:"root_cause"`
 	Resolution      string     `gorm:"column:resolution;size:1024;not null;default:''" json:"resolution"`
 	ImpactScopeJSON string     `gorm:"column:impact_scope_json;type:text;not null" json:"impact_scope_json"`
-	AttachmentsJSON string     `gorm:"column:attachments_json;type:text;not null" json:"attachments_json"`
+	AttachmentsJSON string     `gorm:"column:attachments_json;type:longtext;not null" json:"attachments_json"`
 	PropsJSON       string     `gorm:"column:props_json;type:text;not null" json:"props_json"`
 	ReviewJSON      string     `gorm:"column:review_json;type:text;not null" json:"review_json"`
 	// CreatedAt 带 idx_order_created（T-49）：绩效的同期群（cohort）是

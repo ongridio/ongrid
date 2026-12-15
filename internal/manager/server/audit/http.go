@@ -31,6 +31,28 @@ func NewHandler(uc *bizaudit.Usecase) *Handler { return &Handler{uc: uc} }
 // group. The handler enforces admin role on every call.
 func (h *Handler) Register(r chi.Router) {
 	r.Get("/v1/admin/audit-logs", h.list)
+	// PRD FR-903 哈希链防篡改：全链重算校验（只读，admin 限定）。
+	r.Get("/v1/admin/audit-logs/verify", h.verifyChain)
+}
+
+// verifyChain recomputes the audit hash chain and reports tamper evidence
+// (PRD FR-903「哈希链防篡改，篡改可发现」).
+func (h *Handler) verifyChain(w http.ResponseWriter, r *http.Request) {
+	t, ok := tenantctx.From(r.Context())
+	if !ok {
+		writeErr(w, errs.ErrUnauthorized)
+		return
+	}
+	if t.Role != "admin" && !t.IsSuperuser {
+		writeErr(w, errs.ErrForbidden)
+		return
+	}
+	out, err := h.uc.VerifyChain(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type wireLog struct {

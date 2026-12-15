@@ -2,6 +2,7 @@ package mechops
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -24,8 +25,8 @@ import (
 // is used as the reachability proxy and is documented as such.
 type ICMPAdapter struct{}
 
-func (a *ICMPAdapter) Key() string             { return "icmp" }
-func (a *ICMPAdapter) Protocols() []string     { return []string{ProtocolICMP} }
+func (a *ICMPAdapter) Key() string                   { return "icmp" }
+func (a *ICMPAdapter) Protocols() []string           { return []string{ProtocolICMP} }
 func (a *ICMPAdapter) Validate(map[string]any) error { return nil }
 
 func (a *ICMPAdapter) Collect(ctx context.Context, t Target) ([]Sample, error) {
@@ -87,8 +88,23 @@ func (a *HTTPProbeAdapter) Collect(ctx context.Context, t Target) ([]Sample, err
 	if err != nil {
 		return nil, err
 	}
+	// 设备侧 Web 入口普遍是自签证书，且 http://ip 常 301 到 https://ip
+	// （例如 10.6.54.253）。默认跟随重定向并跳过证书链校验（与 manager 侧
+	// probeHTTP 口径一致，见 collect_uc.go probeHTTP）；需要严格校验时在采集
+	// 模板 spec_json 里显式设 "insecure_skip_verify": false。
+	skipVerify := true
+	if v, ok := t.Spec["insecure_skip_verify"].(bool); ok {
+		skipVerify = v
+	}
+	tr := &http.Transport{
+		//nolint:gosec // G402: 设备健康探测关注可达性，默认接受自签证书（可按 spec 关闭）
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: skipVerify},
+		DisableKeepAlives: true,
+	}
+	client := &http.Client{Transport: tr, Timeout: timeoutOf(t)}
+	defer tr.CloseIdleConnections()
 	start := time.Now()
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := client.Do(req)
 	latency := float64(time.Since(start).Milliseconds())
 	now := time.Now()
 	if err != nil {
@@ -207,7 +223,7 @@ func (a *SNMPAdapter) Collect(ctx context.Context, t Target) ([]Sample, error) {
 		samples = append(samples, Sample{
 			Metric: metricName(t, o.Metric),
 			Value:  snmpValue(v) * scaleOr(o.Scale),
-			Ts:    now,
+			Ts:     now,
 		})
 	}
 	return samples, nil
@@ -269,8 +285,8 @@ func snmpValue(v gosnmp.SnmpPDU) float64 {
 // AgentPromAdapter scrapes a Prometheus text endpoint.
 type AgentPromAdapter struct{}
 
-func (a *AgentPromAdapter) Key() string         { return "agent_prom" }
-func (a *AgentPromAdapter) Protocols() []string { return []string{ProtocolAgentProm} }
+func (a *AgentPromAdapter) Key() string                   { return "agent_prom" }
+func (a *AgentPromAdapter) Protocols() []string           { return []string{ProtocolAgentProm} }
 func (a *AgentPromAdapter) Validate(map[string]any) error { return nil }
 
 func (a *AgentPromAdapter) Collect(ctx context.Context, t Target) ([]Sample, error) {
@@ -465,8 +481,8 @@ func decodeRegisters(buf []byte, r modbusRegister) float64 {
 // ONVIFAdapter posts a minimal WS-Security-free GetSystemDateAndTime request.
 type ONVIFAdapter struct{}
 
-func (a *ONVIFAdapter) Key() string         { return "onvif" }
-func (a *ONVIFAdapter) Protocols() []string { return []string{ProtocolONVIF} }
+func (a *ONVIFAdapter) Key() string                   { return "onvif" }
+func (a *ONVIFAdapter) Protocols() []string           { return []string{ProtocolONVIF} }
 func (a *ONVIFAdapter) Validate(map[string]any) error { return nil }
 
 const onvifProbeBody = `<?xml version="1.0" encoding="UTF-8"?>

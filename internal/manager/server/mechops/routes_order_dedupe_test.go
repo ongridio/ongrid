@@ -494,26 +494,30 @@ func TestErrorDetailsDoNotLeakToOtherEndpoints(t *testing.T) {
 	if err := json.Unmarshal(notFound.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	// PRD-001 §6.6 增补 message（与 error 同值）后的超集键集：error/code/message。
-	if len(raw) != 3 {
-		t.Fatalf("404 body 的键 = %v, want 只有 error/code/message（details 不该外溢）", raw)
+	// PRD-001 §6.6：错误体固定含 code / message / data（无补充时为 null），
+	// error 为 message 的兼容别名；details 只在有结构化补充时出现。
+	if len(raw) != 4 {
+		t.Fatalf("404 body 的键 = %v, want code/message/data/error（details 不该外溢）", raw)
 	}
 	if _, exists := raw["details"]; exists {
 		t.Fatal("404 里出现了 details：只有 T-29 的两类 409 允许带它")
+	}
+	if v, exists := raw["data"]; !exists || v != nil {
+		t.Fatalf("404 的 data=%v (exists=%v)，want null", v, exists)
 	}
 	if raw["message"] != raw["error"] {
 		t.Fatalf("404 的 message=%v 与 error=%v 不一致", raw["message"], raw["error"])
 	}
 
-	// 400：非法 status 过滤。同样只有两个键。
+	// 400：非法 status 过滤。同样四键（code/message/data/error）。
 	badReq := s.do(t, http.MethodGet, "/v1/mechops/orders?status=bogus", "")
 	if badReq.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400（body=%s）", badReq.Code, badReq.Body.String())
 	}
 	raw = map[string]any{}
 	_ = json.Unmarshal(badReq.Body.Bytes(), &raw)
-	if len(raw) != 3 {
-		t.Fatalf("400 body 的键 = %v, want 只有 error/code/message", raw)
+	if len(raw) != 4 {
+		t.Fatalf("400 body 的键 = %v, want code/message/data/error", raw)
 	}
 
 	// 409 的另一种可能（被判重之外的冲突）**也**不带 details —— 只有

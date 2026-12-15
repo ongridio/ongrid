@@ -7,8 +7,9 @@
 // 常见的浪费 —— 两个人各报一次，调度要花时间合并，而他们本来都在设备旁边。
 
 import { useEffect, useRef, useState } from 'react';
+import type { ChangeEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AlertTriangle, ArrowLeft, CheckCircle2 } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Camera, CheckCircle2, Mic, X } from 'lucide-react';
 import {
   H5ApiError,
   H5_FAULT_TYPES,
@@ -16,7 +17,7 @@ import {
   previewH5Report,
   submitH5Report,
 } from '@/api/h5';
-import type { H5FaultType, H5OrderBrief, H5ReportInput } from '@/api/h5';
+import type { H5FaultType, H5OrderBrief, H5ReportInput, H5ReportPhoto } from '@/api/h5';
 import { tr } from '@/i18n/locale';
 import {
   enqueueReport,
@@ -47,8 +48,70 @@ export function offlineReportPayload(item: QueuedReport): H5ReportInput {
     fault_type: item.fault_type as H5FaultType,
     description: item.description,
     client_op_id: item.client_op_id,
+    ...(item.photos && item.photos.length > 0 ? { photos: item.photos } : {}),
     ...(Number.isFinite(at.getTime()) ? { client_reported_at: at.toISOString() } : {}),
   };
+}
+
+/** FR-802 一键报修照片：最多 3 张，单张 data URL 上限与服务端一致。 */
+export const MAX_REPORT_PHOTOS = 3;
+const MAX_PHOTO_DATA_URL = 1_500_000;
+
+/**
+ * compressImageToDataURL 把现场拍的原始大图（手机常见 3–8MB）压到长边 ≤1280px 的
+ * JPEG data URL，保证离线队列（localStorage+AES-GCM）和服务端 attachments_json
+ * 都放得下。压缩失败时退回原图 data URL，由大小上限兜底。
+ */
+export async function compressImageToDataURL(file: File, maxEdge = 1280, quality = 0.72): Promise<string> {
+  const raw = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('photo read failed'));
+    reader.readAsDataURL(file);
+  });
+  if (typeof document === 'undefined') return raw;
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('photo decode failed'));
+      el.src = raw;
+    });
+    const w0 = img.width || 1;
+    const h0 = img.height || 1;
+    const scale = Math.min(1, maxEdge / Math.max(w0, h0));
+    const w = Math.max(1, Math.round(w0 * scale));
+    const h = Math.max(1, Math.round(h0 * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return raw;
+    ctx.drawImage(img, 0, 0, w, h);
+    return canvas.toDataURL('image/jpeg', quality);
+  } catch {
+    return raw;
+  }
+}
+
+/** Web Speech API 的最小类型（TS DOM lib 未内置 webkitSpeechRecognition）。 */
+type SpeechRecognitionLike = {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: { results?: ArrayLike<ArrayLike<{ transcript?: string }>> }) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+function getSpeechRecognition(): (new () => SpeechRecognitionLike) | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: new () => SpeechRecognitionLike;
+    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
 type Phase = 'loading' | 'form' | 'submitting' | 'done' | 'queued' | 'error';
@@ -71,6 +134,12 @@ export default function H5Report() {
   const [existing, setExisting] = useState<H5OrderBrief[]>([]);
   const [faultType, setFaultType] = useState<H5FaultType | ''>('');
   const [description, setDescription] = useState('');
+  const [photos, setPhotos] = useState<H5ReportPhoto[]>([]);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [listening, setListening] = useState(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const recRef = useRef<SpeechRecognitionLike | null>(null);
+  const speechCtor = getSpeechRecognition();
   const [orderNo, setOrderNo] = useState('');
   const [message, setMessage] = useState('');
   // 同一张报修的重试必须复用同一个幂等键：换一个键重试，后端就会当成
@@ -148,6 +217,72 @@ export default function H5Report() {
 
   const canSubmit = faultType !== '' || description.trim() !== '';
 
+  // FR-802 拍照：选图/拍照后压缩为 data URL（≤3 张），随报修（在线）或离线队列
+  // （密文）一并提交；补传时经 /h5/sync 进入工单 attachments_json。
+  const onPickPhotos = async (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []).slice(0, Math.max(0, MAX_REPORT_PHOTOS - photos.length));
+    e.target.value = '';
+    if (picked.length === 0) return;
+    setPhotoBusy(true);
+    try {
+      const added: H5ReportPhoto[] = [];
+      for (const file of picked) {
+        if (!file.type.startsWith('image/')) continue;
+        try {
+          const dataUrl = await compressImageToDataURL(file);
+          if (dataUrl.length > MAX_PHOTO_DATA_URL) {
+            setMessage(tr('照片过大，请重拍或换一张', 'Photo is too large, retake or choose another'));
+            continue;
+          }
+          added.push({ data_url: dataUrl, captured_at: new Date().toISOString() });
+        } catch {
+          setMessage(tr('照片读取失败，请重试', 'Could not read the photo, please retry'));
+        }
+      }
+      if (added.length > 0) setPhotos((prev) => [...prev, ...added].slice(0, MAX_REPORT_PHOTOS));
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
+  // FR-802 语音转文字（可选补充）：优先用浏览器 Web Speech API（企微/Chrome 支持时），
+  // 识别结果追加到补充说明（仍受 200 字上限约束）；不支持的环境给明确提示，不藏入口。
+  const toggleVoice = () => {
+    if (!speechCtor) return;
+    if (listening) {
+      recRef.current?.stop();
+      return;
+    }
+    try {
+      const rec = new speechCtor();
+      rec.lang = 'zh-CN';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (ev) => {
+        const list = ev.results;
+        let text = '';
+        if (list) {
+          for (let i = 0; i < list.length; i += 1) {
+            const alt = list[i]?.[0];
+            if (alt?.transcript) text += alt.transcript;
+          }
+        }
+        text = text.trim();
+        if (text) setDescription((prev) => `${prev}${prev ? ' ' : ''}${text}`.slice(0, 200));
+      };
+      rec.onerror = () => setListening(false);
+      rec.onend = () => {
+        setListening(false);
+        recRef.current = null;
+      };
+      recRef.current = rec;
+      setListening(true);
+      rec.start();
+    } catch {
+      setListening(false);
+    }
+  };
+
   const submit = async () => {
     if (!canSubmit) return;
     setPhase('submitting');
@@ -158,6 +293,7 @@ export default function H5Report() {
         fault_type: (faultType || 'other') as H5FaultType,
         description: description.trim(),
         client_op_id: opIdRef.current,
+        ...(photos.length > 0 ? { photos } : {}),
       });
       setOrderNo(out.order.order_no);
       setExisting(out.existing_orders ?? []);
@@ -170,6 +306,7 @@ export default function H5Report() {
           resource_code: code,
           fault_type: (faultType || 'other') as H5FaultType,
           description: description.trim(),
+          ...(photos.length > 0 ? { photos } : {}),
         });
         if (res.accepted) {
           setPendingCount((await loadQueue()).length);
@@ -356,6 +493,70 @@ export default function H5Report() {
           value={description}
           onChange={(e) => setDescription(e.target.value)}
         />
+        {speechCtor ? (
+          <button
+            type="button"
+            onClick={toggleVoice}
+            aria-label={tr('语音转文字', 'Voice to text')}
+            aria-pressed={listening}
+            data-testid="h5-voice-btn"
+            className={
+              listening
+                ? 'inline-flex items-center gap-1 rounded border border-red-500 px-3 py-1.5 text-[11px] text-red-200'
+                : 'inline-flex items-center gap-1 rounded border border-zinc-700 px-3 py-1.5 text-[11px] text-zinc-300'
+            }
+          >
+            <Mic className="h-3 w-3" aria-hidden />
+            {listening ? tr('正在听…（点击结束）', 'Listening… (tap to stop)') : tr('语音转文字（可选）', 'Voice to text (optional)')}
+          </button>
+        ) : (
+          <p className="text-[11px] text-zinc-500">
+            {tr('当前浏览器不支持语音转文字，可手工填写补充说明。', 'Voice input is not supported in this browser; type the details instead.')}
+          </p>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <p className="text-xs text-zinc-400">{tr('现场照片（可选，最多 3 张）', 'Photos (optional, up to 3)')}</p>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          multiple
+          className="hidden"
+          data-testid="h5-photo-input"
+          onChange={(e) => void onPickPhotos(e)}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => fileRef.current?.click()}
+            disabled={photoBusy || photos.length >= MAX_REPORT_PHOTOS}
+            data-testid="h5-photo-btn"
+            className="inline-flex items-center gap-1 rounded border border-zinc-700 px-3 py-2 text-xs text-zinc-200 disabled:opacity-40"
+          >
+            <Camera className="h-3.5 w-3.5" aria-hidden />
+            {photoBusy ? tr('处理中…', 'Processing…') : tr('拍照 / 选图', 'Take / choose photo')}
+          </button>
+          {photos.map((p, idx) => (
+            <span key={`${idx}-${p.captured_at ?? ''}`} className="relative inline-block">
+              <img
+                src={p.data_url}
+                alt={tr(`现场照片 ${idx + 1}`, `Photo ${idx + 1}`)}
+                className="h-16 w-16 rounded border border-zinc-700 object-cover"
+              />
+              <button
+                type="button"
+                aria-label={tr('移除照片', 'Remove photo')}
+                onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
+                className="absolute -right-1.5 -top-1.5 rounded-full border border-zinc-600 bg-zinc-900 p-0.5 text-zinc-300"
+              >
+                <X className="h-3 w-3" aria-hidden />
+              </button>
+            </span>
+          ))}
+        </div>
       </div>
 
       {message ? <p className="text-xs text-red-300">{message}</p> : null}

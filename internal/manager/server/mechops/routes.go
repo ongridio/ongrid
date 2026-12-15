@@ -880,7 +880,11 @@ func auditFailure(r *http.Request, action, resourceID string, err error, payload
 type errorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
+	// PRD-001 §6.6 接口约定：错误体固定含 code / message / data 三个键。
+	// data 无结构化补充时输出 null（不能 omitempty 丢键，否则客户端按
+	// code/message/data 解析会拿不到契约字段）；details 仍只在结构化补充
+	// 存在时出现；error 保留作为 message 的兼容别名。
+	Data    any    `json:"data"`
 	Error   string `json:"error"`
 	Details any    `json:"details,omitempty"`
 }

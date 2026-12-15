@@ -103,10 +103,11 @@ func TestOrderOccupiesDedupeSlotMatrix(t *testing.T) {
 		{"processing", mechops.OrderProcessing, longAgo, nil, true, "正在干"},
 		{"escalated", mechops.OrderEscalated, longAgo, nil, true, "升级中更需要让人看到既有单"},
 		{"resolved", mechops.OrderResolved, longAgo, nil, true, "已修待关时同故障再报 = 修复无效信号"},
-		// closed 只占 24h（自 closed_at 起）。
-		{"closed fresh", mechops.OrderClosed, longAgo, &freshClose, true, "关完立刻重报多半是返修"},
-		{"closed stale", mechops.OrderClosed, longAgo, &staleClose, false, "超过 24h 放行：反复发作的故障不该被永久堵死"},
-		{"closed without time", mechops.OrderClosed, longAgo, nil, false, "缺 closed_at 的脏数据：宁放行也不要用错时间拦真人"},
+		// closed（已闭环）永不占位：PRD FR-401「24 小时内未闭环 → 409」；
+		// 闭环即让位，返修/复发可以重新建单（2026-12-16 S-01 修正）。
+		{"closed fresh", mechops.OrderClosed, longAgo, &freshClose, false, "已闭环即让位：返修/复发可重新建单"},
+		{"closed stale", mechops.OrderClosed, longAgo, &staleClose, false, "闭环即让位（无冷却期）"},
+		{"closed without time", mechops.OrderClosed, longAgo, nil, false, "缺 closed_at 的 closed 行同样不占位"},
 		// cancelled 永不占位。
 		{"cancelled", mechops.OrderCancelled, longAgo, nil, false, "取消的常见原因就是误报本身"},
 		{"unknown status", "weird", longAgo, nil, false, "未知状态不占位（状态集合新增时默认放行而不是永拦）"},
@@ -138,8 +139,8 @@ func TestCheckOrderDedupeHitsOnlyLiveSameKey(t *testing.T) {
 		why      string
 	}{
 		{"processing", mechops.OrderProcessing, nil, "{}", true, "在途单占位"},
-		{"closed within cooldown", mechops.OrderClosed, timePtr(time.Now().Add(-time.Hour)), "{}", true, "24h 冷却内仍占位"},
-		{"closed beyond cooldown", mechops.OrderClosed, timePtr(time.Now().Add(-25 * time.Hour)), "{}", false, "冷却结束放行"},
+		{"closed within cooldown", mechops.OrderClosed, timePtr(time.Now().Add(-time.Hour)), "{}", false, "已闭环即让位（PRD：未闭环才 409）"},
+		{"closed beyond cooldown", mechops.OrderClosed, timePtr(time.Now().Add(-25 * time.Hour)), "{}", false, "已闭环即让位"},
 		{"cancelled", mechops.OrderCancelled, nil, "{}", false, "作废单不拦真单"},
 		{"suggestion order", mechops.OrderPending, nil, `{"source":"system_suggestion"}`, false, "建议单不占判重位"},
 	}

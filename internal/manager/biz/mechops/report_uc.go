@@ -87,6 +87,54 @@ type FieldReportInput struct {
 	//     （order_uc.go 用 `now - fault_started_at`）—— 这才是"原时间戳"的业务
 	//     含义：补传不该污染 MTTR。
 	ClientReportedAt *time.Time `json:"client_reported_at,omitempty"`
+	// Photos 是现场拍照（FR-802：一键报修支持至少拍一张照片）。每张是浏览器
+	// 侧压缩后的 data URL（image/jpeg|png|webp;base64,...），最多 3 张、单张
+	// data URL 不超过 1.5MB；写入工单 attachments_json（[{"type":"photo",...}]）。
+	// 离线队列同样携带该字段，补传时随 /h5/sync 一并落库。
+	Photos []ReportPhoto `json:"photos,omitempty"`
+}
+
+// ReportPhoto 是现场端上传的一张照片（压缩后的 data URL + 拍摄时刻）。
+type ReportPhoto struct {
+	DataURL    string `json:"data_url"`
+	CapturedAt string `json:"captured_at,omitempty"`
+}
+
+// maxReportPhotos / maxReportPhotoDataURL 是照片条数与单张体积上限。
+const (
+	maxReportPhotos          = 3
+	maxReportPhotoDataURLLen = 1_500_000 // ~1.1MB 二进制；浏览器侧压缩后通常 50–250KB
+)
+
+// normalizeReportPhotos 校验并规范化照片列表（FR-802）。只接受内联
+// image/jpeg、image/png、image/webp 的 base64 data URL；CapturedAt 仅接受
+// RFC3339，否则清空（拍摄时刻是辅助信息，不值得为它拒绝一张真实报修照片）。
+func normalizeReportPhotos(in []ReportPhoto) ([]map[string]any, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if len(in) > maxReportPhotos {
+		return nil, invalid("at most %d photos per report", maxReportPhotos)
+	}
+	out := make([]map[string]any, 0, len(in))
+	for i, p := range in {
+		raw := strings.TrimSpace(p.DataURL)
+		okPrefix := strings.HasPrefix(raw, "data:image/jpeg;base64,") ||
+			strings.HasPrefix(raw, "data:image/png;base64,") ||
+			strings.HasPrefix(raw, "data:image/webp;base64,")
+		if !okPrefix {
+			return nil, invalid("photos[%d]: data_url must be a base64 image data URL (jpeg/png/webp)", i)
+		}
+		if len(raw) > maxReportPhotoDataURLLen {
+			return nil, invalid("photos[%d]: photo is too large (max %d bytes of data URL)", i, maxReportPhotoDataURLLen)
+		}
+		item := map[string]any{"type": "photo", "data_url": raw}
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(p.CapturedAt)); err == nil {
+			item["captured_at"] = t.Format(time.RFC3339)
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 // FieldReportResult carries the created order plus the in-flight orders that
@@ -136,6 +184,14 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 	if faultType == "" && desc == "" {
 		// 两个都空 = "有人报了个故障但什么都没说"。这种工单派不下去。
 		return nil, invalid("fault_type or description is required")
+	}
+	photos, err := normalizeReportPhotos(in.Photos)
+	if err != nil {
+		return nil, err
+	}
+	attachmentsJSON := "[]"
+	if len(photos) > 0 {
+		attachmentsJSON = marshalJSON(photos)
 	}
 
 	res, err := s.dep.Resources.GetResourceByCode(ctx, code)
@@ -231,7 +287,7 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		// 那段边界说明）：这是"补传按原时间戳"的唯一落点。
 		FaultStartedAt:  ptrTime(faultStartedAt),
 		ImpactScopeJSON: marshalJSON([]uint64{res.ID}),
-		AttachmentsJSON: "[]",
+		AttachmentsJSON: attachmentsJSON,
 		PropsJSON: marshalJSON(map[string]any{
 			// 这三个键是这个例外的"出口"：有了它们，现场报修才能和告警工单
 			// 分开统计，漏报率才有分子。

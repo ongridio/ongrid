@@ -41,19 +41,17 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
-// OrderDedupeCooldown 是"关单后冷却"的窗口，也是全仓**唯一**的 24h 定义。
+// OrderDedupeCooldown 是工单判重/预检共用的时间窗常量（全仓唯一 24h 定义）。
 //
-// 语义（Q-1 裁定，见设计 §3.3 对三个候选锚点的逐条对比）：
+// 语义（2026-12-16 PRD-001 严格验收 S-01 修正后）：
 //
 //	pending/assigned/processing/escalated/resolved  永占位，**不看时间**
-//	cancelled                                       永不占位
-//	closed                                          自 closed_at 起冷却 24h
+//	cancelled / closed / unknown                   永不占位（闭环即让位）
 //
-// 为什么不是"创建后 24h 窗"：开了三天还没关的 P1 单会在第 25 小时起失去占位
-// 资格 → 同一故障可以再开一张 → 两张在途单，MTTR 双计（TransitionOrder 用
-// `now - fault_started_at`）、备件重复领用（T-37 领用必须绑工单，会扣两次）。
-// 若产品后续裁定改成"创建后 24h 窗"，只改 orderOccupiesDedupeSlot 与
-// store/order.go 的 LiveSince 谓词两处（约 20 行 + 2 条用例）。
+// PRD FR-401 原文：「同 FA + 同故障族 24 小时内未闭环 → 409」。只有**未闭环**
+// 的在途单才占判重位；已 closed 的单不再拦截新的报修/建单（返修同故障重新开单
+// 是真实场景，不应被旧单挡住）。OrderDedupeCooldown 仍保留给报修预检的
+// "24h 内在途单提示"窗口（store CreatedAfter），不再参与判重占位判定。
 const OrderDedupeCooldown = 24 * time.Hour
 
 // dedupeCandidateLimit 是判重候选集的取数上限。
@@ -156,35 +154,27 @@ func (e *EmergencyUnreplacedError) ErrorDetail() any {
 	return detail
 }
 
-// orderDedupeWindowStart 是"关闭冷却"窗口的唯一实现。
+// orderDedupeWindowStart 是判重/预检窗口的唯一起点实现（24h 滑动窗口）。
 //
-// 两处共用：T-26 的预检提示（report_uc.go 的 existingOpenOrdersFor）与 T-29 的
-// 门禁。时间基准是 `time.Now()`（进程本地）—— go-sql-driver 按 DSN 的 loc
-// 归一化写入与参数，**写读两侧一致，所以本地 / UTC 传参等价**（设计 §12.4）。
+// T-26 的预检提示（report_uc.go 的 existingOpenOrdersFor）使用它作为
+// CreatedAfter；时间基准是 time.Now()（进程本地）—— go-sql-driver 按 DSN 的
+// loc 归一化写入与参数，**写读两侧一致，所以本地 / UTC 传参等价**（设计 §12.4）。
 func orderDedupeWindowStart(now time.Time) time.Time {
 	return now.Add(-OrderDedupeCooldown)
 }
 
 // orderOccupiesDedupeSlot 判断一张既有单是否占据判重位。
 //
-// **口径隔离在这一个函数里**（设计 §3.2）：将来改口径只动它 + LiveSince 谓词。
-// 状态判定复用 report_uc.go 的 isOpenOrderStatus（一次定义），额外收 closed
-// 冷却（§四：建议单不占位由调用方叠加，见 isSuggestionOrder）。
-func orderOccupiesDedupeSlot(o *mechops.WorkOrder, now time.Time) bool {
+// **口径隔离在这一个函数里**：PRD FR-401「同 FA + 同故障族 24 小时内未闭环 →
+// 409」—— 只有未闭环状态占位。状态判定复用 report_uc.go 的 isOpenOrderStatus
+// （一次定义）；closed / cancelled / 未知状态一律不占位（2026-12-16 S-01）。
+// 建议单不占位由调用方叠加，见 isSuggestionOrder。
+func orderOccupiesDedupeSlot(o *mechops.WorkOrder, _ time.Time) bool {
 	if o == nil {
 		return false
 	}
-	if o.Status == mechops.OrderClosed {
-		// closed 的占位资格由 closed_at 决定。未写 closed_at 的 closed 行是
-		// 脏数据（唯一写入口在 TransitionOrder，它会填），按"不占位"处理：
-		// 宁可放行一张新单，也不要用一条错的时间去拦真人。
-		if o.ClosedAt == nil {
-			return false
-		}
-		return o.ClosedAt.After(orderDedupeWindowStart(now))
-	}
 	// pending / assigned / processing / escalated / resolved 永占位；
-	// cancelled 与未知状态不占位。
+	// closed（已闭环）、cancelled 与未知状态不占位。
 	return isOpenOrderStatus(o.Status)
 }
 

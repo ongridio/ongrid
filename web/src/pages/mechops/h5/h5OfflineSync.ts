@@ -73,6 +73,7 @@ export function reportToSyncItem(item: QueuedReport): H5SyncItem {
     resource_code: item.resource_code,
     fault_type: item.fault_type,
     description: item.description,
+    ...(item.photos && item.photos.length > 0 ? { photos: item.photos } : {}),
   };
 }
 
@@ -179,6 +180,7 @@ function legacyReportSender() {
       fault_type: item.fault_type as H5FaultType,
       description: item.description,
       client_op_id: item.client_op_id,
+      ...(item.photos && item.photos.length > 0 ? { photos: item.photos } : {}),
       ...(Number.isFinite(at.getTime()) ? { client_reported_at: at.toISOString() } : {}),
     });
   };

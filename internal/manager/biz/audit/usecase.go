@@ -123,6 +123,29 @@ func (u *Usecase) List(ctx context.Context, f ListFilters) ([]model.Log, int64, 
 	return u.repo.List(ctx, f)
 }
 
+// ChainVerification shares the model contract without importing the data layer
+// (biz only depends on the optional ChainVerifier seam).
+type ChainVerification = model.ChainVerification
+
+// ChainVerifier is implemented by the audit store when the hash chain is
+// available (PRD FR-903). It stays optional so existing fake repos in tests and
+// alternative backends keep compiling.
+type ChainVerifier interface {
+	VerifyChain(ctx context.Context) (*ChainVerification, error)
+}
+
+// VerifyChain recomputes the audit hash chain and reports tamper evidence.
+func (u *Usecase) VerifyChain(ctx context.Context) (*ChainVerification, error) {
+	if u == nil || u.repo == nil {
+		return nil, errs.ErrNotWiredYet
+	}
+	v, ok := u.repo.(ChainVerifier)
+	if !ok {
+		return nil, errs.ErrNotWiredYet
+	}
+	return v.VerifyChain(ctx)
+}
+
 // ListChanges is the RCA-facing convenience over List (HLD-013 Phase 2):
 // returns the mutating audit rows in [from, to], optionally narrowed to a
 // resource type and/or action, capped at limit. Backs the

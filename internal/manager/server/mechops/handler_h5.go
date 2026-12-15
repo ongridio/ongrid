@@ -518,9 +518,10 @@ type h5SyncItem struct {
 	Kind       string `json:"kind"`
 	ClientOpID string `json:"client_op_id"`
 	// ---- report ----
-	ResourceCode string `json:"resource_code"`
-	FaultType    string `json:"fault_type"`
-	Description  string `json:"description"`
+	ResourceCode string            `json:"resource_code"`
+	FaultType    string            `json:"fault_type"`
+	Description  string            `json:"description"`
+	Photos       []biz.ReportPhoto `json:"photos,omitempty"`
 	// ---- inspection_run ----
 	PlanID    uint64            `json:"plan_id"`
 	RunID     uint64            `json:"run_id"`
@@ -686,6 +687,7 @@ func (h *Handler) syncReport(
 		Description:      item.Description,
 		ClientOpID:       item.ClientOpID,
 		ClientReportedAt: item.QueuedAt,
+		Photos:           item.Photos,
 	})
 	if err != nil {
 		receipt.State, receipt.Code, receipt.Reason = syncFailure(err)
