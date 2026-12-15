@@ -9,27 +9,115 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
+// statusHousekeepingInterval 是「慢活」的最小间隔：ScanCollectOverruns 与
+// sweepQualityMeters 不必跟着高频拍跑。
+//
+// 为什么拆频率（B5-Q4）：offline 判据是 `now - 上次成功样本 >= OfflineTimeout`，
+// 而判据只在一拍扫描里被兑现 —— 所以**发现延迟 = 判据 + 最多一拍**。旧实现把
+// 扫描拍与「超期计数 / 指标清理」绑在同一个 30s ticker 上，实测断网 147.2s 才
+// 变 offline（判据 120s + 27s 等待），超「2 分钟」27 秒。把失效扫描拆成 1s 高频
+// 拍之后，最坏发现时间 = 120s + 1s = 121s。
+//
+// 但超期扫描（500 target × GetProfile）与质量计量清理不能跟着每秒跑：那会把
+// 一条原本 30s 一次的读放大 30 倍。所以它们按**经过时间**每 30s 跑一次。
+//
+// 用"经过时间"而不是"每 30 拍"：如果部署把 ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS
+// 显式钉成 30（.env 里就写过），"每 30 拍"会变成 900s —— 超期计数从 30s 一次
+// 退化成 15 分钟一次，那是把一个修复变成另一个回归。
+const statusHousekeepingInterval = 30 * time.Second
+
+// staleReapplyInterval 是同一资源两次 ApplyFailure 之间的最小间隔。
+//
+// 高频拍会反复扫到同一批 stale 资源（offline 之后 observed_at 停在上次成功样本，
+// 于是每一拍都还是 stale）。Every-tick 调 ApplyFailure 会让
+// consecutive_failures 按 1/s 长（旧节奏是 1/30s），并且每个离线资源每秒一条
+// UPDATE。用进程内的"上次已处理时刻"把它们按回 30s 一次：**首次判离线不受影响**
+// （那是这一拍该做的事），steady state 的写入量与改动前逐字相同。
+//
+// 进程内状态的理由与 qualityMeter 相同：它是节流不是事实，重启清零只会让下一次
+// 扫描多写一条，不影响正确性。
+const staleReapplyInterval = 30 * time.Second
+
 // RunStatusLoop is the timeout fallback scan: it only handles "the samples
 // stopped" case. Normal transitions are sample-driven (see IngestSamples).
+//
+// 两档节拍（B5-Q4）：
+//
+//	高频拍（StatusEvalSeconds，默认 1s）   → ScanStaleResources：offline 判据的
+//	                                        扫描粒度，决定"断网多久变 offline"
+//	每 30s（statusHousekeepingInterval）    → ScanCollectOverruns + sweepQualityMeters
 func (s *Service) RunStatusLoop(ctx context.Context) error {
 	interval := time.Duration(s.cfg.StatusEvalSeconds) * time.Second
+	if interval <= 0 {
+		// 兜底与 newService 的归一保持一致：StatusEvalSeconds 的默认量级是 1s，
+		// 但 0（手工构造的 Service）不能变成 time.NewTicker(0) 直接 panic。
+		interval = time.Second
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	lastHousekeeping := time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
-			if err := s.ScanStaleResources(ctx); err != nil {
+		case now := <-ticker.C:
+			if err := s.scanStaleThrottled(ctx, now); err != nil {
 				s.log.Warn("mechops: stale scan failed", "err", err)
 			}
-			if err := s.ScanCollectOverruns(ctx); err != nil {
-				s.log.Warn("mechops: overrun scan failed", "err", err)
+			if lastHousekeeping.IsZero() || now.Sub(lastHousekeeping) >= statusHousekeepingInterval {
+				lastHousekeeping = now
+				if err := s.ScanCollectOverruns(ctx); err != nil {
+					s.log.Warn("mechops: overrun scan failed", "err", err)
+				}
+				// T-17：毛刺过滤器的过期条目在状态循环里清，不放进样本热路径。
+				s.sweepQualityMeters(now)
 			}
-			// T-17：毛刺过滤器的过期条目在状态循环里清，不放进样本热路径。
-			s.sweepQualityMeters(time.Now())
 		}
 	}
+}
+
+// scanStaleThrottled 是 ScanStaleResources 的高频拍外壳：只对"上次处理已超过
+// staleReapplyInterval"的资源调 ApplyFailure（见该常量的注释）。
+func (s *Service) scanStaleThrottled(ctx context.Context, now time.Time) error {
+	cutoff := now.Add(-time.Duration(s.cfg.OfflineTimeoutSeconds) * time.Second)
+	rows, err := s.dep.Status.ListStaleCurrent(ctx, cutoff, 500)
+	if err != nil {
+		return err
+	}
+	due := make([]*mechops.StatusCurrent, 0, len(rows))
+	s.staleMu.Lock()
+	if s.staleLast == nil {
+		s.staleLast = map[uint64]time.Time{}
+	}
+	for _, sc := range rows {
+		if sc.Status == mechops.StatusMaintenance || sc.Status == mechops.StatusRetired {
+			continue
+		}
+		if last, ok := s.staleLast[sc.ResourceID]; ok && now.Sub(last) < staleReapplyInterval {
+			continue
+		}
+		s.staleLast[sc.ResourceID] = now
+		due = append(due, sc)
+	}
+	// 顺手清掉已经不 stale 的条目，避免 map 随历史设备无限长。
+	if len(s.staleLast) > len(rows) {
+		live := make(map[uint64]struct{}, len(rows))
+		for _, sc := range rows {
+			live[sc.ResourceID] = struct{}{}
+		}
+		for rid := range s.staleLast {
+			if _, ok := live[rid]; !ok {
+				delete(s.staleLast, rid)
+			}
+		}
+	}
+	s.staleMu.Unlock()
+	for _, sc := range due {
+		if err := s.ApplyFailure(ctx, sc.ResourceID, "sample_timeout"); err != nil {
+			s.log.Debug("mechops: stale apply failed", "resource", sc.ResourceID, "err", err)
+		}
+	}
+	return nil
 }
 
 // ScanStaleResources promotes silent resources to degraded/offline per the
@@ -52,8 +140,9 @@ func (s *Service) ScanStaleResources(ctx context.Context) error {
 }
 
 // collectOverrunTargetPage bounds one overrun scan. The collection fleet is
-// operator-curated and the scan runs every StatusEvalSeconds, so one page keeps
-// the tick cheap; a larger fleet simply rotates by ordering on id.
+// operator-curated and the scan runs every statusHousekeepingInterval (30s,
+// B5-Q4), so one page keeps the tick cheap; a larger fleet simply rotates by
+// ordering on id.
 const collectOverrunTargetPage = 500
 
 // ScanCollectOverruns counts collection targets whose last accepted round is

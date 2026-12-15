@@ -475,11 +475,10 @@ type QualitySnapshotRow struct {
 	Degraded     int
 	Offline      int
 	UnknownCount int
-
-	ReasonOffline       int
-	ReasonCollectFailed int
-	ReasonTimeout       int
-	ReasonAuthFailed    int
+	// 注意：这里曾经有四个 Reason* 计数（按 status_current.reason_code 分桶）。
+	// 那两个词表永不相交，计数恒为 0（B5-Q2）。失败原因现在由
+	// CollectQuality 从 collect_targets 按**资源**归约（产品裁定 v1.2 §11.1.5.1），
+	// 因此结构体里不再有它们 —— 免得有人又把它接回报表。
 }
 
 // StatusRepo owns the three status tables.

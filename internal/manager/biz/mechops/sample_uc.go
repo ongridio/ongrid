@@ -63,11 +63,8 @@ func (s *Service) IngestSamples(ctx context.Context, samples []SampleEvent) {
 			byResource[rid] = agg
 		}
 		short := metricShortName(sm.Name, sm.Labels["resource_type"])
-		if threshold, ok := metricThreshold(short); ok && sm.Value > threshold {
-			if s.quality.spike.drop(rid, short, sm.Value, threshold, now) {
-				s.quality.countSpike(rid, now)
-				continue
-			}
+		if s.spikeDropped(rid, short, sm.Value, now) {
+			continue
 		}
 		agg.observe(sm)
 	}
@@ -92,6 +89,33 @@ type sampleAggregate struct {
 	health       string
 	availability string
 	reasonCode   string
+}
+
+// spikeDropped 是样本热路径上的毛刺判定（FR-206 / PRD「量程 + 滑动中位数」）。
+//
+// ⚠️ **必须对每一个有阈值的读数都调用**，而不是只对超阈值的读数调用。
+// spikeFilter 的滑动中位数基线是在 drop() 里追加的 —— 窗口只在 drop() 内更新。
+// 只把超阈值读数送进去，正常读数永远攒不出基线（spikeMinMedianPoints=3），
+// 中位数那一支判据就永远不成立，只剩"量程"那一支还在工作：B5-Q1 在 47 上的
+// 表现就是这个 —— 23×6 之后 120×2 全入库（在量程内），spike_dropped=0，
+// 资源被一次单点跳变打成 degraded 约 2 分钟。
+//
+// drop() 内部本来就有 `value > threshold` 的判定，所以放开调用点**不改变
+// "哪些读数算毛刺"的口径**（不超阈值的读数仍不会被判毛刺，除非它落在物理
+// 量程之外 —— 那种读数本来就不可能是真的），只是让基线重新攒得起来。
+//
+// 返回 true 表示这条读数被判成毛刺：调用方跳过 observe()，但保留本轮的
+// 时钟偏差统计（那也是本条样本的信息）。
+func (s *Service) spikeDropped(resourceID uint64, short string, value float64, now time.Time) bool {
+	threshold, ok := metricThreshold(short)
+	if !ok || s.quality == nil {
+		return false
+	}
+	if !s.quality.spike.drop(resourceID, short, value, threshold, now) {
+		return false
+	}
+	s.quality.countSpike(resourceID, now)
+	return true
 }
 
 // observe folds one sample into the aggregate. Only the closed metric set of

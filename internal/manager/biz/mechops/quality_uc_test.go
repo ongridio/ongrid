@@ -286,6 +286,97 @@ func TestSpikeFilterExpiresStaleEntries(t *testing.T) {
 	}
 }
 
+// TestHotPathSpikeGateDropsGlitchAfterNormalReadings 是 **B5-Q1 的回归**
+// （47 实测：23×6 之后 120×2 全入库、spike_dropped=0）。
+//
+// 病灶不在 spikeFilter 里，在**接线**：IngestSamples 过去只在
+// `sm.Value > threshold` 时才调用 drop()，而滑动中位数窗口只在 drop() 内
+// 追加 —— 于是正常读数永远进不了窗口，中位数那一支判据永不成立，只剩量程
+// 那一支还在工作。
+//
+// 这里的指标选 temperature_c（阈值 30℃、量程 -40..125℃）：120℃ **在量程内**，
+// 所以只有"基线攒得起来"这条路径能拦住它 —— 用 cpu_usage_pct 会落入量程分支，
+// 测不出这个 bug（120% CPU 落在 0..100 之外，旧代码也会丢）。
+func TestHotPathSpikeGateDropsGlitchAfterNormalReadings(t *testing.T) {
+	s := newQualityService(t, nil, nil, nil, nil)
+	now := time.Now()
+
+	// ① 6 个正常读数（23℃）必须先被接受、并且进窗口当基线。
+	for i := 0; i < 6; i++ {
+		if s.spikeDropped(77, "temperature_c", 23, now.Add(time.Duration(i)*5*time.Second)) {
+			t.Fatalf("正常读数 23℃ 被当成毛刺丢掉（第 %d 次）", i+1)
+		}
+	}
+	// ② 120℃：> 50℃ 阈值?不,> 30℃ 阈值 且 > 中位数 23×3=69 → 判毛刺。
+	if !s.spikeDropped(77, "temperature_c", 120, now.Add(35*time.Second)) {
+		t.Fatal("23×6 之后的 120℃ 必须判毛刺（滑动中位数口径）—— 否则就是 B5-Q1 复发：" +
+			"正常读数没有进窗口，基线攒不出来")
+	}
+	// ③ 被丢的读数不进窗口：再来一次还是毛刺。
+	if !s.spikeDropped(77, "temperature_c", 120, now.Add(40*time.Second)) {
+		t.Fatal("毛刺读数不该成为新基线")
+	}
+	// ④ 毛刺计数要看得见（/collect/quality 的 spike_dropped）。
+	_, meters, _ := s.quality.snapshot()
+	if got := meters[77].spikes; got != 2 {
+		t.Fatalf("spike_dropped = %d, want 2", got)
+	}
+	// ⑤ 读数回到正常值 → 照常接受。
+	if s.spikeDropped(77, "temperature_c", 24, now.Add(45*time.Second)) {
+		t.Fatal("24℃ 是正常读数，不该被丢")
+	}
+}
+
+// TestHotPathSpikeGateKeepsRealJumps 保证"放开调用点"没有把真实跃升也丢掉：
+// 60→95 是 1.6 倍，小于 3 倍的毛刺线。
+func TestHotPathSpikeGateKeepsRealJumps(t *testing.T) {
+	s := newQualityService(t, nil, nil, nil, nil)
+	now := time.Now()
+	// cpu_usage_pct：阈值 85、量程 0..100。60 攒基线，95 是真实高负载。
+	for i := 0; i < 6; i++ {
+		if s.spikeDropped(88, "cpu_usage_pct", 60, now.Add(time.Duration(i)*5*time.Second)) {
+			t.Fatalf("平稳读数 60 被丢（第 %d 次）", i+1)
+		}
+	}
+	if s.spikeDropped(88, "cpu_usage_pct", 95, now.Add(35*time.Second)) {
+		t.Fatal("60→95 是真实负载跃升（1.6 倍 < 3 倍），不能丢")
+	}
+}
+
+// TestSpikeGateWithOnlyOverThresholdReadingsNeverDrops 把 B5-Q1 的**旧接线**
+// 固定成反例：只把超阈值读数送进 drop()，基线永远攒不出来 → 120℃ 全入库。
+//
+// 谁把热路径改回"只有超阈值才调用 drop"，上面那条回归就会红，而这条会绿 ——
+// 两条一起看才知道"为什么会红"。
+func TestSpikeGateWithOnlyOverThresholdReadingsNeverDrops(t *testing.T) {
+	f := newSpikeFilter()
+	now := time.Now()
+	// 模拟旧接线：23℃ 这些正常读数根本不会进 drop()，窗口一直是空的。
+	if f.drop(1, "temperature_c", 120, 30, now) {
+		t.Fatal("窗口为空时没有基线可比 → 旧接线不会丢（这正是 B5-Q1 的现象）")
+	}
+	if f.drop(1, "temperature_c", 120, 30, now.Add(5*time.Second)) {
+		t.Fatal("第二个 120 因为基线已越界（90→98 同理）也不会被丢")
+	}
+	// 同样的数据，只要正常读数进过窗口，就必须被丢（对照组）。
+	f2 := newSpikeFilter()
+	for i := 0; i < 3; i++ {
+		f2.drop(1, "temperature_c", 23, 30, now.Add(time.Duration(i)*5*time.Second))
+	}
+	if !f2.drop(1, "temperature_c", 120, 30, now.Add(20*time.Second)) {
+		t.Fatal("基线攒起来之后，同样的 120 必须被丢")
+	}
+}
+
+// 量程那一支对所有读数生效（含阈值以下的读数）：-50℃ 落在 -40..125 之外，
+// 物理上不可能，与阈值无关。放开调用点之后这条才被 hot path 走到。
+func TestHotPathSpikeGateRejectsOutOfRangeBelowThreshold(t *testing.T) {
+	s := newQualityService(t, nil, nil, nil, nil)
+	if !s.spikeDropped(99, "temperature_c", -50, time.Now()) {
+		t.Fatal("-50℃ 超出温度量程 -40..125，必须当毛刺丢弃（与是否超阈值无关）")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 时钟偏差
 // ---------------------------------------------------------------------------
@@ -382,22 +473,25 @@ func TestQualityReportNormalisesByTargetInterval(t *testing.T) {
 		{
 			SectionCode: "S1", ResourceType: "rsu",
 			Resources: 1, Degraded: 1,
-			ReasonTimeout: 1,
 		},
 		{
 			SectionCode: "S2", ResourceType: "camera",
 			Resources: 1,
-			// 四值全 0：这个桶当前没有失败。
+			// 这个桶当前没有失败。
 		},
 	}}
+	now0 := time.Now()
 	collect := &qualityCollectFake{
 		profiles: []*mechops.CollectProfile{
 			{ID: 1, IntervalSeconds: 5},
 			{ID: 2, IntervalSeconds: 60},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 1, ProfileID: 1, ResourceID: ptrUint64(101)},
-			{ID: 2, ProfileID: 2, ResourceID: ptrUint64(202)},
+			// B5-Q2：失败原因取自**已启用 target 的最近失败原因**（不再是
+			// status_current.reason_code —— 那个词表与四值永不相交）。
+			{ID: 1, ProfileID: 1, ResourceID: ptrUint64(101), Enabled: true,
+				LastFailureReason: FailureTimeout, LastCollectAt: &now0},
+			{ID: 2, ProfileID: 2, ResourceID: ptrUint64(202), Enabled: true},
 		},
 	}
 	resources := &qualityResourceFake{rows: []*mechops.Resource{
@@ -435,7 +529,7 @@ func TestQualityReportNormalisesByTargetInterval(t *testing.T) {
 		}
 	}
 
-	// 四值分布在桶里可见，且互不合并。
+	// 失败原因按资源计数、四值互不合并。
 	var rsu *QualityRow
 	for i := range report.Rows {
 		if report.Rows[i].ResourceType == "rsu" {
@@ -507,3 +601,177 @@ func TestSpecIntervalSeconds(t *testing.T) {
 }
 
 func ptrUint64(v uint64) *uint64 { return &v }
+
+// ---------------------------------------------------------------------------
+// B5-Q2：失败原因按资源归约（产品裁定 v1.2 §11.1.5.1）
+//
+// 口径原文：单位 = 资源，failure_counts[code] = 该桶里有多少个**资源**当前处于
+// 这类采集失败。目标→资源的归约只有一条规则：
+//
+//	① 取该资源所有 enabled=1 且未删除的 target 的 last_failure_reason（空值忽略）；
+//	② 多个非空时取 last_collect_at 最新的；并列或为空时按
+//	   auth_failed > timeout > offline > collect_failed；
+//	③ 参与集合 = 窗口内 actual_rounds > 0 且落在该 (section, type) 的资源；
+//	④ 自洽：Σ failure_counts ≤ 参与统计的资源数（一个资源只能进一个桶）。
+// ---------------------------------------------------------------------------
+
+func TestTargetFailureRankOrder(t *testing.T) {
+	// 并列时的优先级：auth_failed > timeout > offline > collect_failed。
+	order := []string{FailureAuthFailed, FailureTimeout, FailureOffline, FailureCollectFailed}
+	for i := 0; i < len(order)-1; i++ {
+		if targetFailureRank(order[i]) >= targetFailureRank(order[i+1]) {
+			t.Fatalf("优先级必须严格递减：%s(%d) 应优于 %s(%d)",
+				order[i], targetFailureRank(order[i]), order[i+1], targetFailureRank(order[i+1]))
+		}
+	}
+	for _, bad := range []string{"", "sample_timeout", "offline_timeout", "unknown_thing"} {
+		if got := targetFailureRank(bad); got != -1 {
+			t.Fatalf("targetFailureRank(%q) = %d, want -1（不在四值闭集里就不参与归约）", bad, got)
+		}
+	}
+}
+
+func TestBetterFailurePrefersNewestThenRank(t *testing.T) {
+	base := time.Now()
+	newer := failurePick{reason: FailureOffline, at: base.Add(time.Minute), rank: 2}
+	older := failurePick{reason: FailureAuthFailed, at: base, rank: 0}
+
+	// 时间新的赢，哪怕对方优先级更高。
+	if !betterFailure(newer, older) {
+		t.Fatal("last_collect_at 更新的候选必须赢（时间优先于优先级）")
+	}
+	if betterFailure(older, newer) {
+		t.Fatal("更旧的候选不能替换更新的")
+	}
+	// 时间相同 → 优先级高的赢（older 是 auth_failed@base，对手是 timeout@base）。
+	timeoutAtSameTime := failurePick{reason: FailureTimeout, at: base, rank: 1}
+	if !betterFailure(older, timeoutAtSameTime) {
+		t.Fatal("时间相同时 auth_failed 必须赢")
+	}
+	if betterFailure(timeoutAtSameTime, older) {
+		t.Fatal("优先级低的不能替换优先级高的")
+	}
+	// 两个都没有 last_collect_at（零值并列）→ 仍然按优先级。
+	noTimeLow := failurePick{reason: FailureCollectFailed, at: time.Time{}, rank: 3}
+	noTimeHigh := failurePick{reason: FailureTimeout, at: time.Time{}, rank: 1}
+	if !betterFailure(noTimeHigh, noTimeLow) {
+		t.Fatal("都为空的 last_collect_at 视为并列，仍按优先级取 timeout")
+	}
+	// 空候选一律替换（还没有任何候选时）。
+	if !betterFailure(noTimeLow, failurePick{}) {
+		t.Fatal("空候选必须被替换")
+	}
+}
+
+// TestQualityFailureCountsReducePerResource 走完整 CollectQuality：
+// 一个资源多个 target、禁用 target、无样本资源三种边界一次说清。
+func TestQualityFailureCountsReducePerResource(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-10 * time.Minute)
+	recent := now.Add(-1 * time.Minute)
+
+	status := &qualityStatusFake{rows: []QualitySnapshotRow{{SectionCode: "S1", ResourceType: "rsu", Resources: 4}}}
+	collect := &qualityCollectFake{
+		profiles: []*mechops.CollectProfile{{ID: 1, IntervalSeconds: 5}},
+		targets: []*mechops.CollectTarget{
+			// 资源 101：两个启用 target，last_collect_at 更新的那个是 offline
+			// → 取 offline（不是 auth_failed，哪怕 auth 优先级更高）。
+			{ID: 1, ProfileID: 1, ResourceID: ptrUint64(101), Enabled: true,
+				LastFailureReason: FailureAuthFailed, LastCollectAt: &old},
+			{ID: 2, ProfileID: 1, ResourceID: ptrUint64(101), Enabled: true,
+				LastFailureReason: FailureOffline, LastCollectAt: &recent},
+			// 资源 102：两个启用 target，last_collect_at 并列 → 优先级
+			// auth_failed > timeout，取 auth_failed。
+			{ID: 3, ProfileID: 1, ResourceID: ptrUint64(102), Enabled: true,
+				LastFailureReason: FailureTimeout, LastCollectAt: &recent},
+			{ID: 4, ProfileID: 1, ResourceID: ptrUint64(102), Enabled: true,
+				LastFailureReason: FailureAuthFailed, LastCollectAt: &recent},
+			// 资源 103：唯一的 target 已停用 → 不参与，哪怕它还挂着 timeout。
+			{ID: 5, ProfileID: 1, ResourceID: ptrUint64(103), Enabled: false,
+				LastFailureReason: FailureTimeout, LastCollectAt: &recent},
+			// 资源 104：启用但失败原因为空 → 正常资源，不进任何桶。
+			{ID: 6, ProfileID: 1, ResourceID: ptrUint64(104), Enabled: true, LastCollectAt: &recent},
+		},
+	}
+	resources := &qualityResourceFake{rows: []*mechops.Resource{
+		{ID: 101, SectionCode: "S1", ResourceType: "rsu"},
+		{ID: 102, SectionCode: "S1", ResourceType: "rsu"},
+		{ID: 103, SectionCode: "S1", ResourceType: "rsu"},
+		{ID: 104, SectionCode: "S1", ResourceType: "rsu"},
+	}}
+	s := newQualityService(t, status, collect, resources, &qualityAlertFake{})
+
+	// 101/102/104 窗口内有样本；103 只有 stale 的失败原因但没有 meter（0 轮）
+	// —— 这就是 §11.1.5.1 ③ 的"参与集合"。
+	s.quality.round(101, now)
+	s.quality.round(102, now)
+	s.quality.round(104, now)
+	// 一个 meter 存在但 rounds=0 的资源：计它为"无样本"，不进任何桶。
+	s.quality.countSpike(105, now)
+
+	report, err := s.CollectQuality(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("CollectQuality: %v", err)
+	}
+	if len(report.Rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(report.Rows))
+	}
+	row := report.Rows[0]
+	if row.FailureCounts[FailureOffline] != 1 {
+		t.Fatalf("offline = %d, want 1（资源 101：最新 last_collect_at 的那个）",
+			row.FailureCounts[FailureOffline])
+	}
+	if row.FailureCounts[FailureAuthFailed] != 1 {
+		t.Fatalf("auth_failed = %d, want 1（资源 102：时间并列时 auth 优先）",
+			row.FailureCounts[FailureAuthFailed])
+	}
+	if row.FailureCounts[FailureTimeout] != 0 {
+		t.Fatalf("timeout = %d, want 0（103 的 target 已停用，不该计入）",
+			row.FailureCounts[FailureTimeout])
+	}
+	if row.FailureCounts[FailureCollectFailed] != 0 {
+		t.Fatalf("collect_failed = %d, want 0", row.FailureCounts[FailureCollectFailed])
+	}
+	// ④ 自洽：Σ failure_counts ≤ 参与统计的资源数（101/102/104 = 3 个有样本）。
+	sum := 0
+	for _, code := range failureReasonOrder {
+		sum += row.FailureCounts[code]
+	}
+	if sum > 3 {
+		t.Fatalf("Σ failure_counts = %d > 参与统计的资源数 3（一个资源不能进两个桶）", sum)
+	}
+	// 一个资源两个 target 只能贡献一次（否则 101 会让 offline 变成 2）。
+	if row.FailureCounts[FailureOffline] > 1 {
+		t.Fatalf("多 target 的资源被重复计数：offline=%d", row.FailureCounts[FailureOffline])
+	}
+}
+
+// 没有 meter（窗口内 0 轮）的资源即使挂着失败原因也不进桶 —— 与"完整度只算
+// 收到过样本的资源"同一口径；否则 manager 重启后报表会立刻显示一批它还没见过
+// 数据的设备。
+func TestQualityFailureCountsSkipResourcesWithoutSamples(t *testing.T) {
+	now := time.Now()
+	status := &qualityStatusFake{rows: []QualitySnapshotRow{{SectionCode: "S1", ResourceType: "rsu", Resources: 1}}}
+	collect := &qualityCollectFake{
+		profiles: []*mechops.CollectProfile{{ID: 1, IntervalSeconds: 5}},
+		targets: []*mechops.CollectTarget{{
+			ID: 1, ProfileID: 1, ResourceID: ptrUint64(201), Enabled: true,
+			LastFailureReason: FailureTimeout, LastCollectAt: &now,
+		}},
+	}
+	resources := &qualityResourceFake{rows: []*mechops.Resource{{ID: 201, SectionCode: "S1", ResourceType: "rsu"}}}
+	s := newQualityService(t, status, collect, resources, &qualityAlertFake{})
+
+	report, err := s.CollectQuality(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("CollectQuality: %v", err)
+	}
+	for _, row := range report.Rows {
+		for _, code := range failureReasonOrder {
+			if row.FailureCounts[code] != 0 {
+				t.Fatalf("%s = %d, want 0（这个资源窗口内 0 轮样本，不该进失败桶）",
+					code, row.FailureCounts[code])
+			}
+		}
+	}
+}

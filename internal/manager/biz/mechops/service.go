@@ -370,6 +370,14 @@ type Service struct {
 	knMu       sync.Mutex
 	knOpenTill time.Time
 	knWarnAt   time.Time
+
+	// staleMu guards staleLast：每个资源上一次被 ScanStaleResources 处理（
+	// ApplyFailure）的时刻。它是 B5-Q4 高频拍的节流阀（见 workers.go 的
+	// staleReapplyInterval）：offline 之后资源每拍都还是 stale，不节流的话
+	// consecutive_failures 会按 1/s 增长、每个离线资源每秒一条 UPDATE。
+	// 进程内状态（节流不是事实，重启清零只会多写一条）。
+	staleMu   sync.Mutex
+	staleLast map[uint64]time.Time
 }
 
 // SetH5Ports wires the field (H5) identity chain after construction.
@@ -487,7 +495,12 @@ func newService(opts Options) *Service {
 		cfg.MinIntervalSeconds = 15
 	}
 	if cfg.StatusEvalSeconds <= 0 {
-		cfg.StatusEvalSeconds = 30
+		// B5-Q4：默认 1s。offline 判据是 `now - 上次成功样本 >= OfflineTimeout`
+		// （默认 120s），而判据只在一拍扫描里被兑现 —— 扫描粒度直接叠加在发现
+		// 延迟上。30s 的粒度让实测变成 147.2s（超「2 分钟」），1s 之后最坏 121s。
+		// 慢活（超期扫描 / 质量计量清理）不受影响：RunStatusLoop 按经过时间每
+		// 30s 跑一次（statusHousekeepingInterval），不跟着这一拍走。
+		cfg.StatusEvalSeconds = 1
 	}
 	if cfg.RuleEvalSeconds <= 0 {
 		cfg.RuleEvalSeconds = 10

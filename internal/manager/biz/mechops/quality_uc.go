@@ -250,7 +250,11 @@ func metricRange(metric string) (lo, hi float64, ok bool) {
 	return r[0], r[1], true
 }
 
-// drop 返回 true 表示本次超阈值读数应被视为毛刺丢弃。
+// drop 返回 true 表示本次读数应被视为毛刺丢弃（物理量程之外，或超阈值的
+// 相对跳变）。
+//
+// 调用点必须对**每个有阈值的读数**都调用它（见 sample_uc.go 的 spikeDropped），
+// 因为滑动中位数窗口只在 drop() 内追加 —— 只喂超阈值读数会让基线永远攒不出来。
 //
 // 判定顺序（改之前先读上面的类型注释）：
 //
@@ -473,8 +477,18 @@ type QualityRow struct {
 	Offline   int `json:"offline"`
 	Unknown   int `json:"unknown"`
 
-	// FailureCounts 是当前处于该失败原因的资源数（来自 status_current 快照），
-	// 四值互斥、不会相加超过 Resources。
+	// FailureCounts 是当前处于该失败原因的资源数，四值互斥、不会相加超过
+	// Resources。
+	//
+	// B5-Q2 口径（产品裁定 v1.2 §11.1.5.1）：**单位是资源**，
+	// 每个资源按「已启用 target 的最近失败原因」归约成**一个** code
+	// （归约规则见 targetFailureRank / betterFailure），再按 (section, type) 求和。
+	// 不再是 status_current.reason_code 的分桶 —— 那个词表是
+	// offline_timeout / sample_timeout / health_degraded / debounce_wait /
+	// event_*，与四值失败原因**永不相交**，这条 SQL 之前恒为 0。
+	//
+	// 参与统计的集合 = 窗口内 actual_rounds > 0 且落在该 (section, type) 的
+	// 资源（与完整度同一批，见 CollectQuality 的 meters 循环）。
 	FailureCounts map[string]int `json:"failure_counts"`
 
 	// 归一后的采集完整度：实际轮数 / 应有轮数。应有轮数按每个 target 的
@@ -499,8 +513,9 @@ type QualityReport struct {
 // CollectQuality builds the FR-206 report.
 //
 // 三段数据来源，刻意分开：
-//   - 资源与失败分布：status_current 快照（持久，重启不丢）
-//   - 完整度：collect_targets 的有效周期 × 计量窗口（持久结构 + 进程计数）
+//   - 资源与状态分布：status_current 快照（持久，重启不丢）
+//   - 完整度与失败原因：collect_targets 的有效周期 / 已启用 target 的最近失败
+//     原因（持久结构 + 进程计数）
 //   - 时钟偏差/毛刺：进程内计数（重启清零，Notes 里声明）
 func (s *Service) CollectQuality(ctx context.Context, sectionCode, resourceType string) (*QualityReport, error) {
 	windowStart, meters, dropped := s.quality.snapshot()
@@ -515,10 +530,10 @@ func (s *Service) CollectQuality(ctx context.Context, sectionCode, resourceType 
 		return nil, err
 	}
 
-	// resource → (section, type) 与 target 周期。target 数量是运维规模
-	// （千级），读路径一次全取可接受；不做缓存是为了让新加的设备立刻出现在
-	// 报表里。
-	resMeta, intervals, err := s.qualityResourceIndex(ctx, sectionCode, resourceType)
+	// resource → (section, type)、target 周期与每资源的失败原因归约。
+	// target 数量是运维规模（千级），读路径一次全取可接受；不做缓存是为了让
+	// 新加的设备立刻出现在报表里。
+	resMeta, intervals, failureReasons, err := s.qualityResourceIndex(ctx, sectionCode, resourceType)
 	if err != nil {
 		return nil, err
 	}
@@ -547,10 +562,6 @@ func (s *Service) CollectQuality(ctx context.Context, sectionCode, resourceType 
 		r.Degraded += sr.Degraded
 		r.Offline += sr.Offline
 		r.Unknown += sr.UnknownCount
-		r.FailureCounts[FailureOffline] += sr.ReasonOffline
-		r.FailureCounts[FailureCollectFailed] += sr.ReasonCollectFailed
-		r.FailureCounts[FailureTimeout] += sr.ReasonTimeout
-		r.FailureCounts[FailureAuthFailed] += sr.ReasonAuthFailed
 	}
 
 	// 归一：每个真的收到过样本的资源，其应有轮数 = 窗口 / 有效周期。
@@ -577,6 +588,13 @@ func (s *Service) CollectQuality(ctx context.Context, sectionCode, resourceType 
 		}
 		r.ClockSkew += meter.clockSkew
 		r.SpikeDropped += meter.spikes
+		// B5-Q2：失败原因按资源计一次（一个资源只能进一个桶，Σ ≤ 参与统计的
+		// 资源数）。`meter.rounds > 0` 是"该资源在窗口内真的有样本"——
+		// 没有样本的资源不进这个集合（否则重启后/停产设备的旧失败原因会一直挂在
+		// 报表上，且与"完整度只算有样本的资源"这条口径不一致）。
+		if reason, has := failureReasons[rid]; has && meter.rounds > 0 {
+			r.FailureCounts[reason] += 1
+		}
 	}
 
 	rows := make([]QualityRow, 0, len(byKey))
@@ -615,6 +633,7 @@ func (s *Service) CollectQuality(ctx context.Context, sectionCode, resourceType 
 	notes := []string{
 		"完整度、时钟偏差与毛刺计数是进程内滚动量，重启清零，不是历史统计。",
 		"应有轮数按每个 target 的有效采集周期累计（spec 覆盖优先于 profile）。",
+		"失败原因计数：每个资源取「已启用 target 中 last_collect_at 最新」的那个失败原因（并列按 auth_failed > timeout > offline > collect_failed），一个资源只进一个桶；参与统计的资源是窗口内有样本的那批（与完整度同源）。",
 	}
 	if dropped > 0 {
 		notes = append(notes, "计量条目已达上限，部分资源的轮次未计入。")
@@ -634,11 +653,77 @@ type resourceMeta struct {
 	resourceType string
 }
 
+// targetFailureRank 是「多个 target 的失败原因并列时取哪个」的优先级
+// （产品裁定 v1.2 §11.1.5.1）：auth_failed > timeout > offline > collect_failed。
+//
+// 为什么 auth 最高：凭证错误会让**所有**轮次失败、重试多少次都不会好，运维该去
+// 改密码而不是查链路 —— 与 ClassifyFailure 里"auth 先于 timeout"同一条理由。
+//
+// 返回 -1 表示该原因不在四值闭集里（脏数据）：不参与归约，绝不让它冒出一个
+// failure_counts 里不存在的键（那会打破"四值互斥"与 QA 的逐值自洽校验）。
+func targetFailureRank(reason string) int {
+	switch reason {
+	case FailureAuthFailed:
+		return 0
+	case FailureTimeout:
+		return 1
+	case FailureOffline:
+		return 2
+	case FailureCollectFailed:
+		return 3
+	}
+	return -1
+}
+
+// failurePick 是"该资源目前最该报的那个失败原因"的候选。
+type failurePick struct {
+	reason string
+	at     time.Time // target 的 last_collect_at；零值 = 没有采集过
+	rank   int
+}
+
+// betterFailure 报告 cand 是否应当替换 cur。
+//
+// 先比 last_collect_at（新的赢；零值视为最旧），时间相同（含都为零值）才比
+// 优先级。两条必须都有明确的确定答案，否则同一份数据在两次读里可能选出不同的
+// 原因 —— QA 的"逐值相等"自洽校验就会随机失败。
+func betterFailure(cand, cur failurePick) bool {
+	if cur.reason == "" {
+		return true
+	}
+	if cand.at.After(cur.at) {
+		return true
+	}
+	if cand.at.Before(cur.at) {
+		return false
+	}
+	return cand.rank < cur.rank
+}
+
+// reduceFailureReasons 把「每个资源一条候选」折成 resource→code。
+//
+// 单独抽出来是为了能直接单测：归约规则是产品裁定写死的一张表（先看最新时间、
+// 并列看优先级、disabled/空值不参与），藏在 SQL 或循环里就只能端到端猜。
+func reduceFailureReasons(picks map[uint64]failurePick) map[uint64]string {
+	out := make(map[uint64]string, len(picks))
+	for rid, p := range picks {
+		if p.reason == "" {
+			continue
+		}
+		out[rid] = p.reason
+	}
+	return out
+}
+
 // qualityResourceIndex builds resource→(section,type) and resource→interval.
 // 只取分析需要的列：翻页拿全表的 ListResources 太重，这里用 targets 反查。
-func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourceType string) (map[uint64]resourceMeta, map[uint64]int, error) {
+//
+// 同时产出 resource→失败原因（B5-Q2）：用的就是同一次 ListTargets 的遍历，
+// 不额外多打一次表。
+func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourceType string) (map[uint64]resourceMeta, map[uint64]int, map[uint64]string, error) {
 	meta := map[uint64]resourceMeta{}
 	intervals := map[uint64]int{}
+	picks := map[uint64]failurePick{}
 
 	// profile → interval
 	profileInterval := map[uint64]int{}
@@ -646,7 +731,7 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 	for {
 		profiles, total, err := s.dep.Collect.ListProfiles(ctx, pPage, "", "")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, p := range profiles {
 			profileInterval[p.ID] = p.IntervalSeconds
@@ -666,7 +751,7 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 	for {
 		targets, total, err := s.dep.Collect.ListTargets(ctx, tPage, nil, "", nil, "")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, t := range targets {
 			if t.ResourceID == nil || *t.ResourceID == 0 {
@@ -679,6 +764,24 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 			}
 			if interval > 0 {
 				intervals[rid] = interval
+			}
+			// B5-Q2：失败原因归约（产品裁定 v1.2 §11.1.5.1）。
+			// 只有**已启用**的 target 参与 —— 停用的 target 停在停用那一刻的原因，
+			// 把它算进"当前失败"会让一台已经停采的设备永远挂在失败列上。
+			// ListTargets 已经排除了软删行（delete_marker = 0）。
+			if !t.Enabled {
+				continue
+			}
+			rank := targetFailureRank(t.LastFailureReason)
+			if rank < 0 {
+				continue // 空值或不认识的取值：不参与归约
+			}
+			cand := failurePick{reason: t.LastFailureReason, rank: rank}
+			if t.LastCollectAt != nil {
+				cand.at = *t.LastCollectAt
+			}
+			if cur, has := picks[rid]; !has || betterFailure(cand, cur) {
+				picks[rid] = cand
 			}
 		}
 		if int64(tPage.Page*tPage.PageSize) >= total || len(targets) == 0 {
@@ -696,7 +799,7 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 		ids = append(ids, rid)
 	}
 	if len(ids) == 0 {
-		return meta, intervals, nil
+		return meta, intervals, reduceFailureReasons(picks), nil
 	}
 	const chunk = 500
 	for i := 0; i < len(ids); i += chunk {
@@ -708,7 +811,7 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 			Page: Page{Page: 1, PageSize: chunk}, IDs: ids[i:end],
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, r := range rows {
 			if sectionCode != "" && r.SectionCode != sectionCode {
@@ -720,7 +823,7 @@ func (s *Service) qualityResourceIndex(ctx context.Context, sectionCode, resourc
 			meta[r.ID] = resourceMeta{sectionCode: r.SectionCode, resourceType: r.ResourceType}
 		}
 	}
-	return meta, intervals, nil
+	return meta, intervals, reduceFailureReasons(picks), nil
 }
 
 // specIntervalSeconds reads interval_seconds out of a target spec override

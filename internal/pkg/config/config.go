@@ -262,8 +262,17 @@ type MechOpsConfig struct {
 	// CollectMinIntervalSeconds rejects templates polled faster than this.
 	// env: ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS; default 15.
 	CollectMinIntervalSeconds int
-	// StatusEvalIntervalSeconds is the timeout fallback scan period.
-	// env: ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS; default 30.
+	// StatusEvalIntervalSeconds is the timeout fallback scan period, i.e. the
+	// granularity at which "no sample for OfflineTimeoutSeconds" is turned into
+	// an offline transition (B5-Q4).
+	//
+	// env: ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS; default 1.
+	//
+	// 为什么是 1 而不是 30：发现延迟 = OfflineTimeout(120s) + 最多一拍。
+	// 30s 的粒度让 47 实测成 147.2s（超「2 分钟」27 秒）；1s 之后最坏 121s。
+	// 「慢活」（ScanCollectOverruns / sweepQualityMeters）不跟着这一拍走 ——
+	// 它们按经过时间每 30s 跑一次（biz/mechops/workers.go 的
+	// statusHousekeepingInterval），所以把本值调小不会放大超期扫描的读放。
 	StatusEvalIntervalSeconds int
 	// RuleEvalSeconds is the mechops-owned rule evaluator period (5..300).
 	// env: ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS; default 10.
@@ -749,7 +758,9 @@ func Load() (*Config, error) {
 	c.MechOps.Enabled = getEnvBool("ONGRID_MECHOPS_ENABLED", false)
 	c.MechOps.DefaultCollectIntervalSeconds = getEnvInt("ONGRID_MECHOPS_DEFAULT_COLLECT_INTERVAL_SECONDS", 60)
 	c.MechOps.CollectMinIntervalSeconds = getEnvInt("ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS", 15)
-	c.MechOps.StatusEvalIntervalSeconds = getEnvInt("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", 30)
+	// B5-Q4：30 → 1。见 MechOpsConfig.StatusEvalIntervalSeconds 的注释：
+	// offline 判据的扫描粒度直接叠加在发现延迟上（30s 粒度实测 147.2s）。
+	c.MechOps.StatusEvalIntervalSeconds = getEnvInt("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", 1)
 	c.MechOps.RuleEvalSeconds = clampInt(getEnvInt("ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS", 10), 5, 300)
 	// 状态机三个阈值的默认值按说明书 FR-205 / FR-201 对齐（PRD-001 T-A7）：
 	// 去抖 2 分钟、超时判定 2 分钟、离线判定不再叠加"连续失败 N 次"。

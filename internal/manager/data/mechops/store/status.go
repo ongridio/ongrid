@@ -383,6 +383,19 @@ func (r *Repo) ListStaleCurrent(ctx context.Context, olderThan time.Time, limit 
 // 用 SQL 的 CASE 汇总，而不是把行捞进 Go 里数：status_current 与资源表在
 // 六千公里路网下是万级行，一次 GROUP BY 比全量扫描 + map 计数省一个数量级
 // 的内存。报表是低频路径，但没必要为它留一条全表兜底。
+//
+// B5-Q2：这里**不再**产出四个 reason_* 计数。
+//
+// 原来那四列是 `SUM(CASE WHEN sc.reason_code = 'offline' ...)`，而
+// status_current.reason_code 的写入词表是 offline_timeout / sample_timeout /
+// health_degraded / debounce_wait / event_* —— 与四值失败原因**永不相交**，
+// 于是 /collect/quality 的 failure_counts 在 47 上恒为 0（实测 target 侧
+// timeout 8 / collect_failed 1 / auth_failed 1 / offline 1，报表全 0）。
+//
+// 现在失败原因按**资源**归约，口径在 biz（CollectQuality + failureReasonForResource）：
+// 单位是资源、取已启用 target 里 last_collect_at 最新的那个原因。放在 biz 而不是
+// 这里，是因为"一个资源多 target 时取哪个"是业务裁定（并列时的优先级表），
+// 而且要参与统计的资源集合本身就与完整度同源（窗口内有样本的那批）。
 func (r *Repo) QualitySnapshot(ctx context.Context, sectionCode, resourceType string) ([]biz.QualitySnapshotRow, error) {
 	q := r.ctx(ctx).Table("mechops_status_current sc").
 		Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0").
@@ -391,11 +404,7 @@ func (r *Repo) QualitySnapshot(ctx context.Context, sectionCode, resourceType st
 			COUNT(*) AS resources,
 			SUM(CASE WHEN sc.status = 'degraded' THEN 1 ELSE 0 END) AS degraded,
 			SUM(CASE WHEN sc.status = 'offline' THEN 1 ELSE 0 END) AS offline,
-			SUM(CASE WHEN sc.status = 'unknown' THEN 1 ELSE 0 END) AS unknown_count,
-			SUM(CASE WHEN sc.reason_code = 'offline' THEN 1 ELSE 0 END) AS reason_offline,
-			SUM(CASE WHEN sc.reason_code = 'collect_failed' THEN 1 ELSE 0 END) AS reason_collect_failed,
-			SUM(CASE WHEN sc.reason_code = 'timeout' THEN 1 ELSE 0 END) AS reason_timeout,
-			SUM(CASE WHEN sc.reason_code = 'auth_failed' THEN 1 ELSE 0 END) AS reason_auth_failed`)
+			SUM(CASE WHEN sc.status = 'unknown' THEN 1 ELSE 0 END) AS unknown_count`)
 	if sectionCode != "" {
 		q = q.Where("r.section_code = ?", sectionCode)
 	}
