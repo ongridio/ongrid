@@ -186,6 +186,23 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	}
 	// Interactive password sessions and single-use refresh credentials.
 	const selfSessions = "/v1/me/sessions"
+	// A rejected admin change must preserve the profile and the current session.
+	adminPath := fmt.Sprintf("/v1/users/%d", admin.UserID)
+	for _, change := range []struct {
+		method, path string
+		input        body
+	}{
+		{"PATCH", adminPath, body{"status": "disabled", "display_name": "rejected"}},
+		{"PATCH", adminPath + "/role", body{"role": "user"}},
+		{"DELETE", adminPath, nil},
+	} {
+		rejected, _ := call(change.method, change.path, admin.AccessToken, change.input, nil, 409)
+		require.Equal(t, "last_local_admin", rejected["code"])
+	}
+	stillAdmin, _ := call("GET", "/v1/me", admin.AccessToken, nil, nil, 200)
+	require.Equal(t, "admin", stillAdmin["role"])
+	require.Equal(t, "active", stillAdmin["status"])
+	require.NotEqual(t, "rejected", stillAdmin["display_name"])
 	const refreshPath = "/v1/auth/refresh"
 	pass, _ := call("POST", "/v1/auth/login", "", body{"email": cfg.Admin.Email, "password": cfg.Admin.Password}, nil, 200)
 	require.Equal(t, auditctx.ActionAuthLogin, event.Action)

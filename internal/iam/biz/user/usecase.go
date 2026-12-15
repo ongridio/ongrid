@@ -290,6 +290,9 @@ func (u *Usecase) Delete(ctx context.Context, id uint64) error {
 // administrator dependent on a single external sign-in method.
 var ErrAdminPasswordRequired = fmt.Errorf("%w: admin requires password sign-in", errs.ErrConflict)
 
+// ErrLastLocalAdmin preserves a recovery path if the identity provider is unavailable.
+var ErrLastLocalAdmin = fmt.Errorf("%w: at least one active password administrator is required", errs.ErrConflict)
+
 // SetRole updates a user's role. The legacy is_superuser column
 // is kept in sync (admin ⇔ superuser) so the
 // casbin short-circuit in authzmw / JWT claim stay correct.
@@ -300,31 +303,43 @@ func (u *Usecase) SetRole(ctx context.Context, id uint64, role string) error {
 	return u.repo.UpdateRole(ctx, id, role)
 }
 
-// UpdateProfile sets display_name + phone.
-func (u *Usecase) UpdateProfile(ctx context.Context, id uint64, displayName, phone string) error {
-	displayName = strings.TrimSpace(displayName)
-	phone = strings.TrimSpace(phone)
-	if len(displayName) > 128 {
-		return fmt.Errorf("%w: display_name too long (max 128)", errs.ErrInvalid)
-	}
-	if len(phone) > 32 {
-		return fmt.Errorf("%w: phone too long (max 32)", errs.ErrInvalid)
-	}
-	if phone != "" && !validatePhone(phone) {
-		return fmt.Errorf("%w: invalid phone format", errs.ErrInvalid)
-	}
-	return u.repo.UpdateProfile(ctx, id, displayName, phone)
+// AccountPatch distinguishes omitted fields from an explicit empty value.
+type AccountPatch struct {
+	DisplayName *string
+	Phone       *string
+	Status      *string
 }
 
-// SetStatus sets active/disabled — soft-delete equivalent. Disabling
-// the last admin is rejected to keep the system manageable.
-func (u *Usecase) SetStatus(ctx context.Context, id uint64, status string) error {
-	switch status {
-	case model.StatusActive, model.StatusDisabled:
-	default:
-		return fmt.Errorf("%w: unknown status %q", errs.ErrInvalid, status)
+func (u *Usecase) UpdateAccount(ctx context.Context, id uint64, patch AccountPatch) error {
+	if patch.DisplayName != nil {
+		name := strings.TrimSpace(*patch.DisplayName)
+		if len(name) > 128 {
+			return fmt.Errorf("%w: display_name too long (max 128)", errs.ErrInvalid)
+		}
+		patch.DisplayName = &name
 	}
-	return u.repo.UpdateStatus(ctx, id, status)
+	if patch.Phone != nil {
+		phone := strings.TrimSpace(*patch.Phone)
+		if len(phone) > 32 {
+			return fmt.Errorf("%w: phone too long (max 32)", errs.ErrInvalid)
+		}
+		if !validatePhone(phone) {
+			return fmt.Errorf("%w: invalid phone format", errs.ErrInvalid)
+		}
+		patch.Phone = &phone
+	}
+	if patch.Status != nil && *patch.Status != model.StatusActive && *patch.Status != model.StatusDisabled {
+		return fmt.Errorf("%w: unknown status %q", errs.ErrInvalid, *patch.Status)
+	}
+	return u.repo.UpdateAccount(ctx, id, patch)
+}
+
+func (u *Usecase) UpdateProfile(ctx context.Context, id uint64, displayName, phone string) error {
+	return u.UpdateAccount(ctx, id, AccountPatch{DisplayName: &displayName, Phone: &phone})
+}
+
+func (u *Usecase) SetStatus(ctx context.Context, id uint64, status string) error {
+	return u.UpdateAccount(ctx, id, AccountPatch{Status: &status})
 }
 
 // SetSuperuser was retired May 2026 — the privilege tier is now a
@@ -450,7 +465,7 @@ func (u *Usecase) EnsureSuperuser(ctx context.Context) error {
 			if at := strings.Index(user.Email, "@"); at > 0 {
 				derived = user.Email[:at]
 			}
-			if err := u.repo.UpdateProfile(ctx, user.ID, derived, user.Phone); err != nil {
+			if err := u.repo.UpdateAccount(ctx, user.ID, AccountPatch{DisplayName: &derived}); err != nil {
 				if u.log != nil {
 					u.log.Warn("backfill display_name failed",
 						slog.Uint64("user_id", user.ID),

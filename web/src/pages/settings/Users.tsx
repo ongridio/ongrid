@@ -137,6 +137,7 @@ export default function SettingsUsers() {
       setDelTarget(null);
       setToast({ kind: 'ok', text: tr(`已删除 ${u.email}`, `Deleted ${u.email}`) });
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'last_local_admin') setDelTarget(null);
       setToast({ kind: 'err', text: errMsg(e) });
     }
   };
@@ -877,6 +878,9 @@ const inputClass =
   "w-full";
 
 function errMsg(e: unknown): string {
+  if (e instanceof ApiError && e.code === 'last_local_admin') {
+    return trInline('请至少保留一位可用密码登录的管理员。', 'Keep at least one active administrator who can sign in with a password.');
+  }
   if (e instanceof ApiError) return e.message;
   if (e instanceof Error) return e.message;
   return trInline('操作失败', 'Operation failed');

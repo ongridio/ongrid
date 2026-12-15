@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/glebarez/sqlite"
+	biz "github.com/ongridio/ongrid/internal/iam/biz/user"
+	"github.com/ongridio/ongrid/internal/iam/data/iamtest"
 	"github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -101,4 +103,46 @@ func TestDeleteParticipatesInCallerTransaction(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Model(&model.OrgMembership{}).Where("user_id = ?", user.ID).Count(&count).Error)
 	require.EqualValues(t, 1, count)
+}
+
+func TestLastLocalAdmin(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql"} {
+		t.Run(dialect, func(t *testing.T) {
+			ctx := t.Context()
+			db := iamtest.Open(t, dialect)
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.OrgMembership{}, &model.ExternalIdentity{}, &model.SSOTransaction{}, &model.LoginSession{}))
+			users := []model.User{
+				{Email: "a@example.test", Role: model.RoleAdmin, PassHash: "set"},
+				{Email: "b@example.test", Role: model.RoleAdmin, PassHash: "set"},
+				{Email: "disabled@example.test", Role: model.RoleAdmin, Status: model.StatusDisabled, PassHash: "set"},
+				{Email: "passwordless@example.test", Role: model.RoleAdmin},
+				{Email: "required@example.test", Role: model.RoleAdmin, PassHash: "set"},
+			}
+			require.NoError(t, db.Create(&users).Error)
+			require.NoError(t, db.Create(&model.ExternalIdentity{UserID: users[4].ID, ProviderID: 1, SubjectKey: "required", Required: true}).Error)
+			// Two independent Managers see each other as the fallback admin.
+			start := make(chan struct{})
+			results := make(chan error, 2)
+			go func() {
+				<-start
+				results <- NewRepo(db).UpdateRole(ctx, users[0].ID, model.RoleViewer)
+			}()
+			go func() {
+				<-start
+				results <- NewRepo(db).Delete(ctx, users[1].ID)
+			}()
+			close(start)
+			first, second := <-results, <-results
+			if first != nil {
+				first, second = second, first
+			}
+			require.NoError(t, first)
+			require.ErrorIs(t, second, biz.ErrLastLocalAdmin)
+			var remaining []model.User
+			require.NoError(t, db.Where("id IN ? AND role = ?", []uint64{users[0].ID, users[1].ID}, model.RoleAdmin).Find(&remaining).Error)
+			require.Len(t, remaining, 1)
+			status := model.StatusDisabled
+			require.ErrorIs(t, NewRepo(db).UpdateAccount(ctx, remaining[0].ID, biz.AccountPatch{Status: &status}), biz.ErrLastLocalAdmin)
+		})
+	}
 }

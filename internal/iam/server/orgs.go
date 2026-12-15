@@ -486,29 +486,9 @@ func (h *Handler) updateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	u, err := h.svc.GetByID(r.Context(), id)
-	if err != nil {
+	if err := h.svc.User().UpdateAccount(r.Context(), id, user.AccountPatch(in)); err != nil {
 		writeErr(w, err)
 		return
-	}
-	if in.DisplayName != nil || in.Phone != nil {
-		dn, ph := u.DisplayName, u.Phone
-		if in.DisplayName != nil {
-			dn = *in.DisplayName
-		}
-		if in.Phone != nil {
-			ph = *in.Phone
-		}
-		if err := h.svc.User().UpdateProfile(r.Context(), id, dn, ph); err != nil {
-			writeErr(w, err)
-			return
-		}
-	}
-	if in.Status != nil {
-		if err := h.svc.User().SetStatus(r.Context(), id, *in.Status); err != nil {
-			writeErr(w, err)
-			return
-		}
 	}
 	final, err := h.svc.GetByID(r.Context(), id)
 	if err != nil {

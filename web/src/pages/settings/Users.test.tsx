@@ -81,6 +81,17 @@ describe('SettingsUsers', () => {
     expect(row).not.toHaveTextContent('admin');
   });
 
+  it('keeps the account visible when the server protects the last local admin', async () => {
+    server.use(http.patch('/api/v1/users/2', () =>
+      HttpResponse.json({ code: 'last_local_admin' }, { status: 409 })));
+    render(<SettingsUsers />);
+    await screen.findByText('Regular User');
+    fireEvent.click(screen.getAllByRole('button', { name: '更多操作' })[1]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '停用账号' }));
+    expect(await screen.findByText(/请至少保留一位/)).toBeInTheDocument();
+    expect(screen.getByText('Regular User')).toBeVisible();
+  });
+
   it('regression: clearing an existing phone number sends empty string to PATCH /api/v1/users/:id', async () => {
     let patchPayload: { display_name?: string; phone?: string } | null = null;
     server.use(

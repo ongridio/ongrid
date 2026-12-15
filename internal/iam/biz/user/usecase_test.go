@@ -83,22 +83,20 @@ func (r *fakeRepo) UpdateRole(_ context.Context, id uint64, role string) error {
 	return nil
 }
 
-func (r *fakeRepo) UpdateProfile(_ context.Context, id uint64, displayName, phone string) error {
+func (r *fakeRepo) UpdateAccount(_ context.Context, id uint64, patch AccountPatch) error {
 	u, ok := r.byID[id]
 	if !ok {
 		return errs.ErrNotFound
 	}
-	u.DisplayName = displayName
-	u.Phone = phone
-	return nil
-}
-
-func (r *fakeRepo) UpdateStatus(_ context.Context, id uint64, status string) error {
-	u, ok := r.byID[id]
-	if !ok {
-		return errs.ErrNotFound
+	if patch.DisplayName != nil {
+		u.DisplayName = *patch.DisplayName
 	}
-	u.Status = status
+	if patch.Phone != nil {
+		u.Phone = *patch.Phone
+	}
+	if patch.Status != nil {
+		u.Status = *patch.Status
+	}
 	return nil
 }
 

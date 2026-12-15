@@ -448,5 +448,9 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 }
 
 func writeErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, user.ErrLastLocalAdmin) {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "last_local_admin"})
+		return
+	}
 	http.Error(w, err.Error(), errs.HTTPStatus(err))
 }
