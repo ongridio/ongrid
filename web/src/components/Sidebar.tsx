@@ -280,13 +280,15 @@ export function Sidebar() {
           <Wrench size={16} />
         </Link>
         <div className="mt-auto flex flex-col items-center gap-2">
-          <Link
-            to="/settings/health"
-            aria-label={tr('设置', 'Settings')}
-            className="rounded-lg p-2 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
-          >
-            <Settings size={16} />
-          </Link>
+          {isAdmin && (
+            <Link
+              to="/settings/health"
+              aria-label={tr('设置', 'Settings')}
+              className="rounded-lg p-2 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <Settings size={16} />
+            </Link>
+          )}
           <DropdownMenu open={userMenuOpen} onOpenChange={setUserMenuOpen}>
             <DropdownMenuTrigger aria-label={tr('用户菜单', 'User menu')}
               aria-haspopup="menu"

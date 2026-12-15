@@ -2,7 +2,7 @@ import { AgentSidePanel } from '@/components/AgentSidePanel';
 import { AssistantRoute } from '@/lib/assistantPage';
 import { lazy, type ReactNode } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { safeLoginReturn } from '@/lib/loginReturn';
+import { loginDestination } from '@/lib/loginReturn';
 import { Layout } from '@/components/Layout';
 import { ChatLayout } from '@/components/ChatLayout';
 import { useAuth } from '@/store/auth';
@@ -94,8 +94,9 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
 function PublicOnly({ children }: { children: ReactNode }) {
   const token = useAuth((s) => s.token);
+  const role = useAuth((s) => s.role);
   const location = useLocation();
-  if (token) return <Navigate to={safeLoginReturn(location.state?.from)} replace />;
+  if (token) return <Navigate to={loginDestination(location.state?.from, role)} replace />;
   return <>{children}</>;
 }
 

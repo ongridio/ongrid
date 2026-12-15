@@ -1,6 +1,6 @@
 import { ApiError, request } from './client';
 import { tr } from '@/i18n/locale';
-import { safeLoginReturn } from '@/lib/loginReturn';
+import { loginDestination, safeLoginReturn } from '@/lib/loginReturn';
 import type { Session } from '@/store/auth';
 
 export type Identity = { id: number; name: string; linked?: boolean; required?: boolean };
@@ -106,7 +106,7 @@ export async function finishSSO(query: URLSearchParams) {
     return { link: { ...preview, state } };
   }
   const session = await request<Session>('POST', '/auth/sso/complete', body, { noAuth: true });
-  return { link: null, to: safeLoginReturn(flow.from), session };
+  return { link: null, to: loginDestination(flow.from, session.role), session };
 }
 
 export function ssoMessage(err: unknown, admin = false) {

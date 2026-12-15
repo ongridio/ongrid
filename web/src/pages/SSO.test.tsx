@@ -14,14 +14,16 @@ import { LoginSessions } from '@/components/LoginSessions';
 const key = 'ongrid.oidc.pending';
 const session = { access_token: 'fresh', refresh_token: 'refresh', role: 'viewer', email: 'user@example.test' };
 
-function callback(link: boolean, test = false) {
+function callback(link: boolean, test = false, from = '/dashboard') {
   window.history.replaceState(null, '', '/login/oidc?code=sample&state=test' + (test ? '&iss=https%3A%2F%2Fid.example' : ''));
-  sessionStorage.setItem(key, JSON.stringify({ state: 'test', from: '/dashboard', link, test }));
+  sessionStorage.setItem(key, JSON.stringify({ state: 'test', from, link, test }));
   render(
     <StrictMode>
       <MemoryRouter initialEntries={['/login/oidc']}>
         <Routes>
           <Route path="/login/oidc" element={<OIDCCallback />} />
+          <Route path="/" element={<p>Home</p>} />
+          <Route path="/settings/health" element={<p>Health</p>} />
           <Route path="/dashboard" element={<p>Dashboard</p>} />
           <Route path="/admin/sso" element={<AdminSSO />} />
           <Route path="/account/identities" element={<p>Identities</p>} />
@@ -59,6 +61,34 @@ describe('OIDC sign-in', () => {
     expect(window.location.search).toBe('');
     expect(sessionStorage.getItem(key)).toBeNull();
     expect(useAuth.getState()).toMatchObject({ role: 'viewer', token: 'fresh' });
+  });
+
+  it.each([['viewer', 'Home'], ['user', 'Home'], ['admin', 'Health']])(
+    'checks the signed-in %s role before returning from OIDC to settings', async (role, page) => {
+      server.use(http.post('/api/v1/auth/sso/complete', () => HttpResponse.json({ ...session, role })));
+      callback(false, false, '/settings/health');
+      expect(await screen.findByText(page)).toBeInTheDocument();
+    },
+  );
+
+  it('lands on home after password login with a stale admin destination', async () => {
+    server.use(
+      http.get('/api/v1/auth/sso/providers', () => HttpResponse.json({ items: [] })),
+      http.post('/api/v1/auth/login', () => HttpResponse.json(session)),
+    );
+    render(
+      <MemoryRouter initialEntries={[{ pathname: '/login', state: { from: '/admin/sso' } }]}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/" element={<p>Home</p>} />
+          <Route path="/admin/sso" element={<p>Admin</p>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: session.email } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'example-password' } });
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
+    expect(await screen.findByText('Home')).toBeInTheDocument();
   });
 
   it('explains the provider requirement after password verification', async () => {

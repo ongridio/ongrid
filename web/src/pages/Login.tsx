@@ -2,7 +2,7 @@ import { Button } from '@/components/ui/Button';
 import { Label, Input } from '@/components/ui';
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { safeLoginReturn } from '@/lib/loginReturn';
+import { loginDestination } from '@/lib/loginReturn';
 import { KeyRound, Loader2 } from 'lucide-react';
 import { loginOptions, ssoMessage, startSSO, type Identity } from '@/api/sso';
 import { login } from '@/api/auth';
@@ -47,13 +47,14 @@ export default function LoginPage() {
     setPending(true);
     try {
       const res = await login(email.trim(), password);
+      const role = res.user?.role ?? res.role ?? 'user';
       setSession({
         access_token: res.access_token,
         refresh_token: res.refresh_token,
-        role: res.user?.role ?? res.role ?? 'user',
+        role,
         email: res.user?.email ?? res.email ?? email.trim(),
       });
-      navigate(safeLoginReturn(location.state?.from), { replace: true });
+      navigate(loginDestination(location.state?.from, role), { replace: true });
     } catch (err) {
       if (err instanceof ApiError && err.code === 'oidc_required') {
         setError(tr('此账号仅允许单点登录，请使用管理员指定的入口。', 'Use the single sign-on provider required by your administrator.'));
