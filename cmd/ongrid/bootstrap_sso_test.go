@@ -524,10 +524,30 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Equal(t, membership.OrgID, grants[0].OrgID)
 	require.NoError(t, iam.userUC.Delete(t.Context(), multiUser.ID))
 	call("DELETE", fmt.Sprintf("/v1/orgs/%d", team.ID), admin.AccessToken, nil, nil, 204)
+	// Matching both a valid target and a deleted one must not preview a
+	// partial grant. Updates that omit policy inherit the deleted mapping.
+	testBody, testCookie = begin(testStart, admin.AccessToken, "deleted-org", "deleted-org@example.test", groups)
+	report, _ = call("POST", testFinish, admin.AccessToken, testBody, testCookie, 200)
+	require.Equal(t, "missing_organization", report["registration"])
+	require.Empty(t, report["org_ids"])
+	delete(saved, "policy")
+	badUpdate, _ := call("POST", manage, admin.AccessToken, saved, nil, 400)
+	require.Equal(t, "missing_organization", badUpdate["code"])
 	login("deleted-org", "deleted-org@example.test", groups, 403)
 	require.NoError(t, db.Model(&model.User{}).Where("email = ?", "deleted-org@example.test").Count(&count).Error)
 	require.Zero(t, count)
 	saved["policy"] = settings["policy"]
+	// An incomplete, disabled draft can be tested and repaired before enabling it.
+	saved["org_id"], saved["enabled"] = team.ID, false
+	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)
+	testBody, testCookie = begin(testStart, admin.AccessToken, "preview-default", addr, nil)
+	report, _ = call("POST", testFinish, admin.AccessToken, testBody, testCookie, 200)
+	require.Equal(t, "missing_organization", report["registration"])
+	saved["enabled"] = true
+	badUpdate, _ = call("POST", manage, admin.AccessToken, saved, nil, 400)
+	require.Equal(t, "missing_organization", badUpdate["code"])
+	saved["org_id"] = membership.OrgID
+	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)
 	in, cookie = begin(start, "", "pending", addr, nil)
 	saved["auto_register"] = false
 	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)

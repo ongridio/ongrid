@@ -29,6 +29,8 @@ func ssoError(w http.ResponseWriter, err error) {
 func ssoFailure(err error) (int, string) {
 	status, code := errs.HTTPStatus(err), "sso_error"
 	switch {
+	case errors.Is(err, sso.ErrMissingOrg):
+		status, code = http.StatusBadRequest, "missing_organization"
 	case errors.Is(err, sso.ErrPolicy):
 		status, code = http.StatusBadRequest, "invalid_policy"
 	case errors.Is(err, sso.ErrRegistration):
@@ -169,29 +171,7 @@ func (h *Handler) manageSSO(w http.ResponseWriter, r *http.Request) {
 	if !ssoInput(w, r, &in) {
 		return
 	}
-	if in.AutoRegister && in.Enabled {
-		orgs, err := h.svc.Orgs().List(r.Context())
-		if err != nil {
-			ssoError(w, err)
-			return
-		}
-		found := make(map[uint64]bool, len(orgs))
-		for _, org := range orgs {
-			found[org.ID] = true
-		}
-		if !found[in.OrgID] {
-			ssoError(w, errs.ErrInvalid)
-			return
-		}
-		if in.Policy != nil {
-			for _, mapping := range in.Policy.GroupMappings {
-				if !found[mapping.OrgID] {
-					ssoError(w, sso.ErrPolicy)
-					return
-				}
-			}
-		}
-	} else if !in.AutoRegister {
+	if !in.AutoRegister {
 		in.OrgID = 0
 	}
 	if err := h.svc.SSO().Save(r.Context(), &in.SSOProvider, in.Secret); err != nil {

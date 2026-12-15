@@ -142,6 +142,8 @@ message CompleteOidcTestResponse {
     bool from_userinfo = 5 [json_name = "from_userinfo"];
     uint32 group_count = 6 [json_name = "group_count"];
     repeated uint64 org_ids = 7 [json_name = "org_ids"];
+    // missing_organization means that a selected target was removed.
+    // eligible requires all selected organizations to exist at preview time.
     string registration = 8;
 }
 message OidcMember {

@@ -17,6 +17,7 @@ export function OIDCResult({ report, error, orgs, close }: {
     unverified: tr('邮箱未验证', 'Unverified email'),
     domain_denied: tr('邮箱域名不在允许范围内', 'Email domain is outside the allowed list'),
     group_denied: tr('未匹配到指定用户组', 'No matching group'),
+    missing_organization: tr('目标组织已删除，无法自动注册。请检查默认组织和用户组映射。', 'Registration is blocked because a target organization was removed. Check the default organization and group mappings.'),
     eligible: tr('符合自动注册条件', 'Meets the registration policy'),
   };
   if (!report && !error) return null;
@@ -37,7 +38,7 @@ export function OIDCResult({ report, error, orgs, close }: {
           <span>{tr('用户组', 'Groups')} {report.group_count}</span>
           <span>{report.from_userinfo ? 'ID Token + UserInfo' : 'ID Token'}</span>
         </div>
-        <p className="break-all border-t border-zinc-800 pt-3 text-sm">
+        <p className="border-t border-zinc-800 pt-3 text-sm [overflow-wrap:anywhere]">
           {reasons[report.registration]}
           {report.registration === 'eligible' && <> · {report.org_ids.map(id => orgs.find(o => o.id === id)?.name ?? '#' + id).join(' / ')} · viewer</>}
         </p>

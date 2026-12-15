@@ -29,6 +29,7 @@ type Repo interface {
 	Providers(context.Context, bool) ([]model.SSOProvider, error)
 	Provider(context.Context, uint64) (*model.SSOProvider, error)
 	Save(context.Context, *model.SSOProvider) error
+	RegistrationOrgsExist(context.Context, []uint64) (bool, error)
 	Start(context.Context, *model.SSOTransaction) error
 	Consume(context.Context, string, string, uint64) (*model.SSOTransaction, error)
 	Resolve(context.Context, *model.SSOTransaction, string, model.OIDCRegistration) (model.OIDCResolution, error)
@@ -130,6 +131,16 @@ func (u *Usecase) Save(ctx context.Context, p *model.SSOProvider, secret string)
 		return errs.ErrInvalid
 	}
 	if p.Enabled {
+		// Validate the effective policy, including mappings inherited on update.
+		if p.AutoRegister {
+			ok, err := u.repo.RegistrationOrgsExist(ctx, configuredOrgIDs(p))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrMissingOrg
+			}
+		}
 		if _, err := u.discover(ctx, p); err != nil {
 			return err
 		}
@@ -305,6 +316,16 @@ func (u *Usecase) Complete(ctx context.Context, state, verifier, code, issuer st
 	subjectKey := digest(idToken.Subject)
 	registration, report := evaluate(p, info, subjectKey)
 	if flow.Test {
+		if report.Registration == "eligible" {
+			ok, err := u.repo.RegistrationOrgsExist(ctx, registration.OrgIDs)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				report.Registration = "missing_organization"
+				report.OrgIDs = []uint64{}
+			}
+		}
 		return &Result{Test: &report}, nil
 	}
 	if flow.UserID != 0 {

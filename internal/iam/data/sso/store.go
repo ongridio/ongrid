@@ -179,6 +179,18 @@ func (s *Store) Unlink(ctx context.Context, userID, providerID uint64) error {
 	})
 }
 
+// RegistrationOrgsExist takes distinct target IDs. During provisioning the
+// shared locks keep every selected organization alive through commit.
+func (s *Store) RegistrationOrgsExist(ctx context.Context, ids []uint64) (bool, error) {
+	if len(ids) == 0 {
+		return false, nil
+	}
+	var found []uint64
+	err := dbx.WithContext(ctx, s.db).Model(&model.Org{}).
+		Clauses(clause.Locking{Strength: "SHARE"}).Where("id IN ?", ids).Pluck("id", &found).Error
+	return len(found) == len(ids), err
+}
+
 // Resolve serializes provisioning per provider, then rechecks its version.
 // The account, viewer membership and identity either commit together or roll back.
 func (s *Store) Resolve(ctx context.Context, tx *model.SSOTransaction, subjectKey string, registration model.OIDCRegistration) (model.OIDCResolution, error) {
@@ -229,11 +241,11 @@ func (s *Store) Resolve(ctx context.Context, tx *model.SSOTransaction, subjectKe
 			if !p.AutoRegister || candidate == nil || len(registration.OrgIDs) == 0 {
 				return errs.ErrForbidden
 			}
-			var orgs []model.Org
-			if err := db.Clauses(clause.Locking{Strength: "SHARE"}).Where("id IN ?", registration.OrgIDs).Find(&orgs).Error; err != nil {
+			ok, err := s.RegistrationOrgsExist(ctx, registration.OrgIDs)
+			if err != nil {
 				return err
 			}
-			if len(orgs) != len(registration.OrgIDs) {
+			if !ok {
 				return errs.ErrForbidden
 			}
 			var count int64
@@ -247,9 +259,9 @@ func (s *Store) Resolve(ctx context.Context, tx *model.SSOTransaction, subjectKe
 				return err
 			}
 			result.UserID = candidate.ID
-			grants := make([]model.OrgMembership, 0, len(orgs))
-			for _, org := range orgs {
-				grants = append(grants, model.OrgMembership{OrgID: org.ID, UserID: result.UserID, Role: model.MembershipRoleViewer})
+			grants := make([]model.OrgMembership, 0, len(registration.OrgIDs))
+			for _, orgID := range registration.OrgIDs {
+				grants = append(grants, model.OrgMembership{OrgID: orgID, UserID: result.UserID, Role: model.MembershipRoleViewer})
 			}
 			if err := db.Create(&grants).Error; err != nil {
 				return err

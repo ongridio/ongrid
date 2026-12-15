@@ -26,7 +26,7 @@ export type TestReport = {
   from_userinfo: boolean;
   group_count: number;
   org_ids: number[];
-  registration: 'disabled' | 'missing_email' | 'unverified' | 'domain_denied' | 'group_denied' | 'eligible';
+  registration: 'disabled' | 'missing_email' | 'unverified' | 'domain_denied' | 'group_denied' | 'missing_organization' | 'eligible';
 };
 export type Provider = {
   id: number;
@@ -111,6 +111,7 @@ export async function finishSSO(query: URLSearchParams) {
 
 export function ssoMessage(err: unknown, admin = false) {
   switch (err instanceof ApiError && err.code) {
+    case 'missing_organization': return tr('目标组织已删除，请检查默认组织和用户组映射。', 'A target organization was removed. Check the default organization and group mappings.');
     case 'wrong_origin': return tr('当前站点与回调地址不一致，请从配置的站点登录。', 'Open the site configured as the redirect URI to sign in.');
     case 'invalid_policy': return tr('请检查允许的域名、属性名称、授权范围和组织映射。', 'Check the allowed domains, claims, scopes and organization mappings.');
     case 'registration_denied': return tr('邮箱域名或用户组不在自动注册范围内，请联系管理员。', 'Your domain or group is outside the registration policy. Contact an administrator.');

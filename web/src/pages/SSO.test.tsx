@@ -117,7 +117,10 @@ describe('OIDC sign-in', () => {
     expect(sessionStorage.getItem(key)).toContain('expected');
   });
 
-  it('tests the provider once as the admin without switching the session or issuing a real login', async () => {
+  it.each([
+    ['group_denied', '未匹配到指定用户组'],
+    ['missing_organization', '目标组织已删除，无法自动注册。请检查默认组织和用户组映射。'],
+  ])('previews %s without switching the admin session or issuing a real login', async (registration, reason) => {
     useAuth.getState().setSession({ ...session, role: 'admin' });
     let tests = 0, logins = 0;
     server.use(
@@ -129,12 +132,13 @@ describe('OIDC sign-in', () => {
         expect(request.headers.get('authorization')).toBe('Bearer fresh');
         expect(await request.json()).toEqual({ state: 'test', code: 'sample', iss: 'https://id.example' });
         return HttpResponse.json({ provider: 'Team', identity: 'u***@example.test', verified: true,
-          group_count: 0, org_ids: [], registration: 'group_denied' });
+          group_count: 0, org_ids: [], registration });
       }),
     );
     callback(false, true);
     expect(await screen.findByText('Team · 身份验证成功')).toBeInTheDocument();
-    expect(screen.getByText('未匹配到指定用户组')).toBeInTheDocument();
+    expect(screen.getByText(reason)).toBeInTheDocument();
+    expect(screen.queryByText(/符合自动注册条件/)).not.toBeInTheDocument();
     expect([tests, logins]).toEqual([1, 0]);
     expect(sessionStorage.getItem(key)).toBeNull();
     expect(useAuth.getState()).toMatchObject({ role: 'admin', token: 'fresh' });

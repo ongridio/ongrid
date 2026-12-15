@@ -19,6 +19,7 @@ import (
 
 var (
 	ErrPolicy       = errors.New("invalid OIDC registration policy")
+	ErrMissingOrg   = errors.New("OIDC registration organization not found")
 	ErrRegistration = errors.New("registration not allowed by connection")
 	ErrExchange     = errors.New("OIDC code exchange failed")
 	ErrUserInfo     = errors.New("invalid UserInfo response")
@@ -100,6 +101,17 @@ func normalizePolicy(p *model.SSOProvider) error {
 	policy.ExtraScopes = extra
 	p.Policy = &policy
 	return nil
+}
+
+// configuredOrgIDs includes the default and all distinct mapping targets.
+func configuredOrgIDs(p *model.SSOProvider) []uint64 {
+	ids := []uint64{p.OrgID}
+	for _, mapping := range p.Policy.GroupMappings {
+		if !slices.Contains(ids, mapping.OrgID) {
+			ids = append(ids, mapping.OrgID)
+		}
+	}
+	return ids
 }
 
 type profile struct {
