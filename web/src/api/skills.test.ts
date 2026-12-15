@@ -6,7 +6,7 @@ import { server } from '@/test/msw-server';
 import { executeSkill } from './skills';
 
 describe('executeSkill', () => {
-  it('sends the selected Edge id for host-scoped skills', async () => {
+  it('sends the selected device ID for host-scoped skills', async () => {
     let requestBody: unknown;
     server.use(
       http.post('/api/v1/skills/host_probe_tcp/execute', async ({ request }) => {
@@ -18,12 +18,12 @@ describe('executeSkill', () => {
     await executeSkill('host_probe_tcp', 52, { target: '127.0.0.1:22' });
 
     expect(requestBody).toEqual({
-      edge_id: 52,
+      device_id: 52,
       params: { target: '127.0.0.1:22' },
     });
   });
 
-  it('omits the Edge id for manager-scoped skills', async () => {
+  it('omits the device ID for manager-scoped skills', async () => {
     let requestBody: unknown;
     server.use(
       http.post('/api/v1/skills/query_devices/execute', async ({ request }) => {
