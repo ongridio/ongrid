@@ -215,7 +215,7 @@ func bootstrapMechOps(
 		Metrics:    newMetricAdapter(telemetry.promQueryClient),
 		Notify:     newNotifyAdapter(notifyRouter, alerts, log),
 		EdgeConfig: edgeConfig,
-		Topology:   newTopologyAdapter(devices, log),
+		Topology:   newTopologyAdapter(devices, repo, log),
 		Edges:      newEdgeDeviceAdapter(devices),
 		// MetricWriter publishes the domain's own counters through the
 		// package-level vectors RegisterMetrics registered above.
@@ -621,16 +621,24 @@ type topologyLister interface {
 // the value is a bound, not a pagination loop.
 const topologyRelationPage = 200
 
+// topologyResourceResolver 把拓扑节点映射回 mechops 资源（node_id 绑定）。
+// root-cause 的拓扑邻居候选按 ResourceID 归并，Describe 不回填它会让
+// 拓扑邻居永远被跳过、degraded 恒含 topology_unavailable。
+type topologyResourceResolver interface {
+	ResourceIDByNode(ctx context.Context, nodeID uint64) (uint64, error)
+}
+
 type topologyAdapter struct {
 	uc  topologyLister
+	res topologyResourceResolver
 	log *slog.Logger
 }
 
-func newTopologyAdapter(devices *devicesModule, log *slog.Logger) *topologyAdapter {
+func newTopologyAdapter(devices *devicesModule, res topologyResourceResolver, log *slog.Logger) *topologyAdapter {
 	if devices == nil || devices.topologyUC == nil {
 		return nil
 	}
-	return &topologyAdapter{uc: devices.topologyUC, log: log.With(slog.String("comp", "mechops-topology"))}
+	return &topologyAdapter{uc: devices.topologyUC, res: res, log: log.With(slog.String("comp", "mechops-topology"))}
 }
 
 // Impact returns the blast radius of nodeID: root plus everything within
@@ -641,7 +649,7 @@ func (t *topologyAdapter) Impact(ctx context.Context, nodeID uint64, maxDepth in
 	if t == nil || t.uc == nil || nodeID == 0 {
 		return nil, nil
 	}
-	nodes, err := bizmechops.WalkImpact(ctx, &topologyGraph{uc: t.uc, log: t.log}, nodeID, maxDepth)
+	nodes, err := bizmechops.WalkImpact(ctx, &topologyGraph{uc: t.uc, res: t.res, log: t.log}, nodeID, maxDepth)
 	if err != nil {
 		return nil, fmt.Errorf("mechops: topology walk: %w", err)
 	}
@@ -652,6 +660,7 @@ func (t *topologyAdapter) Impact(ctx context.Context, nodeID uint64, maxDepth in
 // ImpactGraph seam.
 type topologyGraph struct {
 	uc  topologyLister
+	res topologyResourceResolver
 	log *slog.Logger
 }
 
@@ -689,6 +698,11 @@ func (g *topologyGraph) Describe(ctx context.Context, nodeID uint64) (*bizmechop
 		return nil, nil
 	}
 	projected := impactNode(node, 0)
+	if g.res != nil {
+		if rid, err := g.res.ResourceIDByNode(ctx, node.ID); err == nil {
+			projected.ResourceID = rid
+		}
+	}
 	return &projected, nil
 }
 
