@@ -114,7 +114,12 @@ export default function MeChopsPerformance() {
   const perm = useMechopsPermissions();
 
   const [tab, setTab] = useState<'matrix' | 'locks'>('matrix');
-  const [period, setPeriod] = useState('');
+  // 默认填当月（YYYY-MM）：后端 ParsePerfPeriod 要求 period 必填，空串会 400；
+  // 之前默认空 → 进页面第一屏就是「请求被拒绝」，而标签还写着"留空 = 当期"。
+  const [period, setPeriod] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  });
   const [scope, setScope] = useState('all');
 
   const [view, setView] = useState<PerformanceView | null>(null);
@@ -275,7 +280,7 @@ export default function MeChopsPerformance() {
 
         <div className="flex flex-wrap items-end gap-3">
           <div className="w-56">
-            <Label htmlFor="perf-period">{tr('周期（留空 = 当期）', 'Period (empty = current)')}</Label>
+            <Label htmlFor="perf-period">{tr('周期（默认当月，可填 2026-11 / 2026-W46 / 2026-11-10）', 'Period (defaults to this month; 2026-11 / 2026-W46 / 2026-11-10)')}</Label>
             <Input
               id="perf-period"
               value={period}

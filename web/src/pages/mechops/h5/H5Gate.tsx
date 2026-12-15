@@ -15,7 +15,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Outlet } from 'react-router-dom';
-import { H5ApiError, exchangeH5Session } from '@/api/h5';
+import { H5ApiError, exchangeH5Session, fetchH5Me } from '@/api/h5';
 import { tr } from '@/i18n/locale';
 import { FieldSessionProvider, H5Shell } from './H5Shell';
 
@@ -54,7 +54,21 @@ export default function H5Gate() {
   useEffect(() => {
     const url = new URL(window.location.href);
     const code = url.searchParams.get('code');
-    if (!code) return;
+    if (!code) {
+      // 已有会话（HttpOnly cookie）时恢复登录态：刷新 / 直接打开设备卡深链
+      // 时 URL 上不会再带 code，之前这里直接 return → 永远停在 idle，页面
+      // 显示“未配置企业微信接入”或登录按钮（2026-12-15 浏览器复测发现）。
+      // GET /h5/me 幂等；401（无 cookie/过期）时静默留在 idle，由用户重新进入。
+      fetchH5Me()
+        .then((me) => {
+          if (me) {
+            setWorkerNo(me.worker_no || me.user_name || '');
+            setPhase('ready');
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
     if (exchanged.current) return;
     exchanged.current = true;
 
