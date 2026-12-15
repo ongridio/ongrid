@@ -213,10 +213,26 @@ func (r *Repo) ListInDomain(ctx context.Context, q biz.AuditQuery) ([]*biz.Audit
 		Order("a.occurred_at desc").Limit(q.PageSize).Offset(q.Offset()).Scan(&rows).Error; err != nil {
 		return nil, 0, err
 	}
-	for _, row := range rows {
-		if domByKey != nil {
-			row.Dom = domByKey[row.ResourceID]
+	if allDomains {
+		// 超管路径没收窄行集合，但投影的 dom 列仍要按"设备对象"回填：
+		// audit_logs.resource_id 跨命名空间复用（备件/工单/库位 id 与设备 id
+		// 同号），只有 auditResourceActions 里的行才真的是设备行；其余行按
+		// action 白名单过滤后 dom 留空，避免把同号设备的中心错标到别的对象上
+		// （47 r22 复测：全空也错，错标也错 —— 正确做法是只给设备行填）。
+		_, m, derr := r.visibleAuditResourceKeys(ctx, nil)
+		if derr != nil {
+			return nil, 0, derr
 		}
+		domByKey = m
+	}
+	for _, row := range rows {
+		if domByKey == nil {
+			continue
+		}
+		if allDomains && !slices.Contains(auditResourceActions, row.Action) {
+			continue
+		}
+		row.Dom = domByKey[row.ResourceID]
 	}
 	return rows, total, nil
 }

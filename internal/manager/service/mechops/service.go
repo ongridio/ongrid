@@ -181,10 +181,14 @@ var AuditExportHeader = []string{
 }
 
 // AuditExportCSV renders the fixed /audit/export column list.
-func (s *Service) AuditExportCSV(ctx context.Context, sc biz.Scope, q biz.AuditQuery) ([][]string, error) {
-	rows, _, err := s.domain.AuditList(ctx, sc, q)
+//
+// 第二个返回值是匹配筛选条件的总行数（不受本页 200 条上限影响）：导出是
+// 分页的（page/page_size），调用方需要知道"这份 CSV 是不是全量"——否则
+// total=958 时默认导出静默只覆盖 200 行，取证会被误读成全部（DT-C2-09）。
+func (s *Service) AuditExportCSV(ctx context.Context, sc biz.Scope, q biz.AuditQuery) ([][]string, int64, error) {
+	rows, total, err := s.domain.AuditList(ctx, sc, q)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([][]string, 0, len(rows))
 	for _, r := range rows {
@@ -193,7 +197,7 @@ func (s *Service) AuditExportCSV(ctx context.Context, sc biz.Scope, q biz.AuditQ
 			r.Action, r.ResourceType, r.ResourceID, r.Status, r.Dom, r.Trace,
 		})
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // AvailabilityExportCSV renders the /availability/export column list.

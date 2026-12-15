@@ -1021,18 +1021,24 @@ func (h *Handler) exportAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q.Page.PageSize = 200
-	rows, err := h.svc.AuditExportCSV(r.Context(), sc, q)
+	rows, total, err := h.svc.AuditExportCSV(r.Context(), sc, q)
 	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
+	// 单页最多 200 行，必须显式告知是否截断，避免把"第一页"当成"全部"（DT-C2-09）。
+	truncated := total > int64(len(rows))
+	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
+	w.Header().Set("X-Exported-Rows", strconv.Itoa(len(rows)))
+	w.Header().Set("X-Truncated", strconv.FormatBool(truncated))
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="mechops-audit.csv"`)
 	_ = svc.CSV(w, svc.AuditExportHeader, rows)
 	// reason 必须进审计 payload：导出本身已经留痕，但"为什么要这批数据"是二次授权
 	// 唯一的产物，不记它等于这一步什么都没有留下。
 	auditSuccess(r, auditmodel.ActionMechopsAuditExport, "", "", map[string]any{
-		"rows": len(rows), "obj": r.URL.Query().Get("obj"), "actor_id": r.URL.Query().Get("actor_id"),
+		"rows": len(rows), "total": total, "truncated": truncated,
+		"obj": r.URL.Query().Get("obj"), "actor_id": r.URL.Query().Get("actor_id"),
 		"reason": reason,
 	})
 }
