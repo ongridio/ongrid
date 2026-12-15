@@ -394,8 +394,10 @@ func TestGovernanceGateOpensWithAnnotations(t *testing.T) {
 		t.Fatalf("reason = %q, want %q（没有数据时宁可卡住）", verdict.Reason, StageReasonNoFalsePositive)
 	}
 
-	// 接上端口后：10 条标注里 1 条误报 = 10% ≤ 20% → 放行
-	h.labels.fp["r"] = FPCounts{TrueCount: 9, FalseCount: 1}
+	// 接上端口后：10 条标注里 1 条误报 = 10% ≤ 20% → 放行。
+	// 标注按平台侧规则键（"mechops_" + template_code）聚合，stageStats 会把
+	// template_code 翻译成这个键再查端口（47 r21 复验 N1）。
+	h.labels.fp["mechops_r"] = FPCounts{TrueCount: 9, FalseCount: 1}
 	stats, err := h.svc.stageStats(context.Background(), "r", labelTestNow)
 	if err != nil {
 		t.Fatalf("stageStats: %v", err)

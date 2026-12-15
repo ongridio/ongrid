@@ -3,6 +3,7 @@ package mechops
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -371,27 +372,45 @@ func (s *Service) EvaluateRuleStage(ctx context.Context, ruleKey string, now tim
 // —— 与"没有标注数据就不许进 canary"同一条 fail-closed 原则。
 func (s *Service) stageStats(ctx context.Context, ruleKey string, now time.Time) (StageStats, error) {
 	var stats StageStats
+	// ruleKey 是模板的 template_code（RuleStages 的存取键），而统计端口查的是
+	// 平台侧告警与标注的规则键 —— 编译产物是 "mechops_" + template_code
+	// （rule_compile.go）：alert_incidents.rule / alert_rules.rule_key 都是这个
+	// 前缀形态。不翻译直接传 template_code，统计端口按一个永不存在的键去查：
+	// 中心覆盖永远数出 0（canary 被 needs_two_centers 误拦），误报率永远"无数据"
+	// （过了中心门槛也永远进不了 canary）—— 47 r21 复验的 N1。
+	alertKey := AlertRuleKeyForTemplate(ruleKey)
 	if s.dep.FalsePositive != nil {
-		rate, has, err := s.dep.FalsePositive.FalsePositiveRate(ctx, ruleKey)
+		rate, has, err := s.dep.FalsePositive.FalsePositiveRate(ctx, alertKey)
 		if err != nil {
 			return stats, err
 		}
 		stats.FalsePositiveRate, stats.FalsePositiveHasData = rate, has
 	}
 	if s.dep.NoiseBudget != nil {
-		days, err := s.dep.NoiseBudget.BudgetExceededDays(ctx, ruleKey)
+		days, err := s.dep.NoiseBudget.BudgetExceededDays(ctx, alertKey)
 		if err != nil {
 			return stats, err
 		}
 		stats.BudgetExceededDays = days
 	}
-	centres, known, err := s.ruleCentreCoverage(ctx, ruleKey, now.Add(-ShadowMinDuration), now)
+	centres, known, err := s.ruleCentreCoverage(ctx, alertKey, now.Add(-ShadowMinDuration), now)
 	if err != nil {
 		return stats, err
 	}
 	stats.CanarySites = centres
 	stats.CentresUnknown = !known
 	return stats, nil
+}
+
+// AlertRuleKeyForTemplate maps a rule template code onto the platform alert rule
+// key carried by alert_incidents.rule and alert_rules.rule_key:
+// "mechops_" + template_code (see rule_compile.go). Already-prefixed input is
+// returned unchanged so callers may pass either spelling.
+func AlertRuleKeyForTemplate(code string) string {
+	if code == "" || strings.HasPrefix(code, "mechops_") {
+		return code
+	}
+	return "mechops_" + code
 }
 
 // ruleCentreCoverage 数这条规则在多少个中心（dom）有影子数据。

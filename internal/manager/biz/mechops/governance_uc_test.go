@@ -285,8 +285,9 @@ func TestEvaluateRuleStagePersistsTransition(t *testing.T) {
 		// 中心覆盖取 2（门槛值）：这条用例要验的是"没有标注数据 → 拦住"，
 		// 而不是 2 中心门槛（后者由 TestNextStageBlocksCanaryWithoutTwoCentres 覆盖）。
 		alerts := newFakeGovernanceAlerts()
-		alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "R-5", Incidents: 1}}
-		alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "R-5", Incidents: 1}}
+		// 影子行按平台侧编译键（"mechops_" + template_code）落库，与 rule_compile.go 一致。
+		alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "mechops_R-5", Incidents: 1}}
+		alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "mechops_R-5", Incidents: 1}}
 		svc := New(Options{
 			RuleStages: repo, FalsePositive: &fakeFPPort{hasData: false},
 			Alerts: alerts, Sites: &fakeGovernanceSites{doms: []string{"dom:1", "dom:2"}},
@@ -312,8 +313,8 @@ func TestEvaluateRuleStagePersistsTransition(t *testing.T) {
 	t.Run("advances_to_canary_when_clean", func(t *testing.T) {
 		repo := newFakeStageRepo()
 		alerts := newFakeGovernanceAlerts()
-		alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "R-6", Incidents: 1}}
-		alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "R-6", Incidents: 1}}
+		alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "mechops_R-6", Incidents: 1}}
+		alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "mechops_R-6", Incidents: 1}}
 		svc := New(Options{
 			RuleStages: repo, FalsePositive: &fakeFPPort{rate: 0.05, hasData: true},
 			Alerts: alerts, Sites: &fakeGovernanceSites{doms: []string{"dom:1", "dom:2"}},
@@ -345,5 +346,81 @@ func TestEvaluateRuleStageNotWired(t *testing.T) {
 	svc := New(Options{})
 	if _, err := svc.EvaluateRuleStage(context.Background(), "R-1", stageNow); !errors.Is(err, errs.ErrNotWiredYet) {
 		t.Fatalf("未装配返回 %v, want errs.ErrNotWiredYet", err)
+	}
+}
+
+// recordingFPPort / recordingBudgetPort 记录 stageStats 实际传入的规则键。
+//
+// 47 r21 复验的 N1：stageStats 把模板的 template_code 原样传给统计端口，而
+// 平台侧告警/标注/噪声行都按编译键 "mechops_" + template_code 落库，于是中心
+// 覆盖永远数出 0（canary 恒被 needs_two_centers 拦住）、误报率永远无数据、
+// 噪声预算永远 0 天。这两条用例把"传出去的键必须是编译键"钉死。
+type recordingFPPort struct {
+	key     string
+	rate    float64
+	hasData bool
+}
+
+func (f *recordingFPPort) FalsePositiveRate(_ context.Context, ruleKey string) (float64, bool, error) {
+	f.key = ruleKey
+	return f.rate, f.hasData, nil
+}
+
+type recordingBudgetPort struct {
+	key  string
+	days int
+}
+
+func (f *recordingBudgetPort) BudgetExceededDays(_ context.Context, ruleKey string) (int, error) {
+	f.key = ruleKey
+	return f.days, nil
+}
+
+func TestAlertRuleKeyForTemplate(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"camera_offline", "mechops_camera_offline"},
+		{"mechops_camera_offline", "mechops_camera_offline"},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := AlertRuleKeyForTemplate(c.in); got != c.want {
+			t.Fatalf("AlertRuleKeyForTemplate(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestStageStatsQueriesCompiledAlertRuleKey 是 N1 的回归用例：
+// 模板键 camera_offline 必须翻译成 mechops_camera_offline 再查误报率、噪声预算
+// 与中心覆盖（NoiseRows 里的 RuleKey 也是编译键）。
+func TestStageStatsQueriesCompiledAlertRuleKey(t *testing.T) {
+	ctx := context.Background()
+	alerts := newFakeGovernanceAlerts()
+	alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "mechops_camera_offline", Incidents: 2}}
+	alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "mechops_camera_offline", Incidents: 1}}
+	fp := &recordingFPPort{rate: 0.05, hasData: true}
+	budget := &recordingBudgetPort{days: 3}
+	svc := New(Options{
+		RuleStages: newFakeStageRepo(), FalsePositive: fp, NoiseBudget: budget,
+		Alerts: alerts, Sites: &fakeGovernanceSites{doms: []string{"dom:1", "dom:2"}},
+	})
+
+	stats, err := svc.stageStats(ctx, "camera_offline", stageNow)
+	if err != nil {
+		t.Fatalf("stageStats: %v", err)
+	}
+	if fp.key != "mechops_camera_offline" {
+		t.Fatalf("误报率端口收到键 %q, want mechops_camera_offline", fp.key)
+	}
+	if budget.key != "mechops_camera_offline" {
+		t.Fatalf("噪声预算端口收到键 %q, want mechops_camera_offline", budget.key)
+	}
+	if !stats.FalsePositiveHasData || stats.FalsePositiveRate != 0.05 {
+		t.Fatalf("stats 误报率 = (%v, hasData=%v), want (0.05, true)", stats.FalsePositiveRate, stats.FalsePositiveHasData)
+	}
+	if stats.BudgetExceededDays != 3 {
+		t.Fatalf("BudgetExceededDays = %d, want 3", stats.BudgetExceededDays)
+	}
+	if stats.CanarySites != 2 || stats.CentresUnknown {
+		t.Fatalf("CanarySites = %d (unknown=%v), want 2 (known)", stats.CanarySites, stats.CentresUnknown)
 	}
 }

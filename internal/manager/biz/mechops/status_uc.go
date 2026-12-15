@@ -294,8 +294,14 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 			SampleJSON: marshalJSON(map[string]string{"reason": reason}), ObservedAt: now,
 		}
 	}
-	if _, err := s.dep.Status.ApplyManualStatus(ctx, next, prev.Generation, history); err != nil {
+	applied, err := s.dep.Status.ApplyManualStatus(ctx, next, prev.Generation, history)
+	if err != nil {
 		return nil, err
+	}
+	if !applied {
+		// CAS 没抢到：另一个写入方先推进了 generation，整笔事务（含流水）已
+		// 回滚。此时不能把构造的 next 当结果返回 —— 那会和库里真实状态不符。
+		return nil, conflict("status of resource %d changed concurrently; retry", resourceID)
 	}
 	// last_seen_at 是"最后一次成功采样的时刻"，手工确认不算采样：从未被采集过的
 	// 资源必须保持 NULL（零值曾让台账渲染成"1/1/0001"）。判据看资源行自己的
@@ -307,6 +313,13 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 		seenAt = timePtr(now)
 	}
 	_ = s.dep.Resources.UpdateStatusSnapshot(ctx, resourceID, status, next.Reachability, next.Health, next.Availability, seenAt)
+	// 响应体必须是落库后的那一行：自增 id、created_at、generation（expected+1）
+	// 都是写入时才产生的值，直接返回构造的 next 会给出 id=0 / generation=旧值
+	// （47 r21 复验 N3）。回读失败时至少把 generation 补正，避免对外撒谎。
+	if stored, gerr := s.dep.Status.GetCurrent(ctx, resourceID); gerr == nil && stored != nil {
+		return stored, nil
+	}
+	next.Generation = prev.Generation + 1
 	return next, nil
 }
 

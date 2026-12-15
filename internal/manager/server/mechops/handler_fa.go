@@ -1,7 +1,9 @@
 package mechops
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -120,17 +122,30 @@ func (h *Handler) updateFA(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	var in mechops.FunctionalAsset
-	if err := decode(r, &in); err != nil {
-		writeErr(w, r, err)
+	// 读一次原件再解两遍：普通字符串字段区分不了"没带"和"带了空串"，
+	// 而 collect_tier_override:"" 的语义是清掉覆盖（47 r21 复验 N2）。
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErr(w, r, errors.Join(errs.ErrInvalid, err))
 		return
 	}
+	var in mechops.FunctionalAsset
+	if err := json.Unmarshal(raw, &in); err != nil {
+		writeErr(w, r, errors.Join(errs.ErrInvalid, err))
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		writeErr(w, r, errors.Join(errs.ErrInvalid, err))
+		return
+	}
+	_, collectTierSet := fields["collect_tier_override"]
 	ctx := r.Context()
 	var before map[string]any
 	if cur, gerr := h.svc.Domain().GetFA(ctx, sc, id); gerr == nil && cur != nil {
 		before = faAuditView(cur.FunctionalAsset)
 	}
-	out, err := h.svc.Domain().UpdateFA(ctx, sc, id, &in)
+	out, err := h.svc.Domain().UpdateFAWithPresence(ctx, sc, id, &in, collectTierSet)
 	if err != nil {
 		writeErr(w, r, err)
 		return

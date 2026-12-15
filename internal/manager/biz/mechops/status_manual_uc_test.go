@@ -53,7 +53,23 @@ func (f *manualStatusFake) ApplyManualStatus(_ context.Context, next *mechops.St
 	f.next = next
 	f.expectedGen = expectedGeneration
 	f.history = history
-	return f.appliedValue, nil
+	if !f.appliedValue {
+		return false, nil
+	}
+	// 模拟落库：自增 id、created_at 与 generation=expected+1 都是写入时
+	// 才产生的值，随后的 GetCurrent 必须能读到这一行（47 r21 复验 N3）。
+	stored := *next
+	stored.Generation = expectedGeneration + 1
+	if f.cur == nil {
+		stored.ID = uint64(expectedGeneration) + 1
+		stored.CreatedAt = next.ObservedAt
+	} else {
+		stored.ID = f.cur.ID
+		stored.CreatedAt = f.cur.CreatedAt
+	}
+	f.cur = &stored
+	f.curErr = nil
+	return true, nil
 }
 
 // manualResourceFake 只实现 ManualStatus 用到的两个方法（其余走内嵌 nil 接口，
@@ -85,8 +101,9 @@ func newManualStatusService(status *manualStatusFake, res *manualResourceFake) *
 // TestManualStatusOnResourceWithoutSnapshotSucceeds 是 47 上必 500 的那条路径。
 func TestManualStatusOnResourceWithoutSnapshotSucceeds(t *testing.T) {
 	status := &manualStatusFake{
-		curErr: errs.ErrNotFound, // 从来没有过快照行 → GetCurrent 404
-		cur:    nil,
+		curErr:       errs.ErrNotFound, // 从来没有过快照行 → GetCurrent 404
+		cur:          nil,
+		appliedValue: true,
 	}
 	res := &manualResourceFake{res: &mechops.Resource{ID: 11, Dom: "dom-a"}}
 	svc := newManualStatusService(status, res)
@@ -131,6 +148,14 @@ func TestManualStatusOnResourceWithoutSnapshotSucceeds(t *testing.T) {
 	// 不算一次采样（SRS 验收 manual_status_test.go ① 的同一口径）。
 	if res.seenAt != nil {
 		t.Fatalf("resources.last_seen_at = %v, want nil（从未采集过的资源没有成功样本）", *res.seenAt)
+	}
+
+	// ④ 响应体必须是落库行：id 非 0、generation 已推进（47 r21 复验 N3）。
+	if out.ID == 0 {
+		t.Fatal("响应 id = 0：手工置状态返回的是写前结构，不是落库行（N3）")
+	}
+	if out.Generation != 1 {
+		t.Fatalf("响应 generation = %d, want 1（写入后 expected+1）", out.Generation)
 	}
 }
 
@@ -219,5 +244,53 @@ func TestManualStatusRejectsBlankReason(t *testing.T) {
 	}
 	if status.applyCalls != 0 {
 		t.Fatalf("校验失败后不该触达存储层，applyCalls = %d", status.applyCalls)
+	}
+}
+
+// TestManualStatusReturnsPersistedRowOnUpdatePath：UPDATE 路径上响应体也必须
+// 是回读后的落库行（generation 前进、id/created_at 来自库里那一行）。
+func TestManualStatusReturnsPersistedRowOnUpdatePath(t *testing.T) {
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	status := &manualStatusFake{
+		cur: &mechops.StatusCurrent{
+			ID: 9, ResourceID: 2, Status: mechops.StatusOffline,
+			ObservedAt: old, LastChangeAt: old, Generation: 4,
+			CreatedAt: old,
+		},
+		appliedValue: true,
+	}
+	res := &manualResourceFake{res: &mechops.Resource{ID: 2, Dom: "dom-a"}}
+	svc := newManualStatusService(status, res)
+
+	out, err := svc.ManualStatus(context.Background(), Scope{IsSuperuser: true}, 2, mechops.StatusOnline, "复测确认")
+	if err != nil {
+		t.Fatalf("ManualStatus: %v", err)
+	}
+	if out.ID != 9 || out.Generation != 5 {
+		t.Fatalf("响应 = (id=%d, generation=%d), want (9, 5)（写后落库行）", out.ID, out.Generation)
+	}
+	if out.Status != mechops.StatusOnline {
+		t.Fatalf("响应 status = %q, want online", out.Status)
+	}
+}
+
+// TestManualStatusLostCASReturnsConflict：CAS 落空（另一个写入方先改了这一行）
+// 时不能假装成功返回写前结构，必须 409，由调用方重试。
+func TestManualStatusLostCASReturnsConflict(t *testing.T) {
+	status := &manualStatusFake{
+		cur: &mechops.StatusCurrent{
+			ID: 9, ResourceID: 2, Status: mechops.StatusOffline,
+			ObservedAt: time.Now(), Generation: 7,
+		},
+		appliedValue: false,
+	}
+	res := &manualResourceFake{res: &mechops.Resource{ID: 2, Dom: "dom-a"}}
+	svc := newManualStatusService(status, res)
+
+	if _, err := svc.ManualStatus(context.Background(), Scope{IsSuperuser: true}, 2, mechops.StatusOnline, "并发重试"); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("CAS 落空返回 %v, want errs.ErrConflict", err)
+	}
+	if res.snapCalls != 0 {
+		t.Fatalf("CAS 落空后不该再更新资源台账快照，snapCalls = %d", res.snapCalls)
 	}
 }

@@ -231,7 +231,21 @@ func (s *Service) checkFAParent(ctx context.Context, sc Scope, in *mechops.Funct
 }
 
 // UpdateFA patches the modeling form.
+//
+// 这个入口无法区分"请求没带 collect_tier_override"与"请求显式带了空串"：
+// 两者解出来都是 ""。PATCH /fa/{id} 能区分（JSON 键存在与否），走
+// UpdateFAWithPresence；这里的语义保持"非空才改"。
 func (s *Service) UpdateFA(ctx context.Context, sc Scope, id uint64, patch *mechops.FunctionalAsset) (*mechops.FunctionalAsset, error) {
+	return s.UpdateFAWithPresence(ctx, sc, id, patch, false)
+}
+
+// UpdateFAWithPresence is UpdateFA for callers that can distinguish an omitted
+// JSON field from an explicitly present empty one (PATCH /fa/{id}).
+//
+// collectTierOverrideSet=true 表示请求体里出现了 collect_tier_override 键：
+// 此时即使值是 "" 也要写下去 —— 归一化把它变成 ""，即清掉覆盖、回落全局
+// 分档规则（47 r21 复验 N2：此前用 `!= ""` 判断，导致 "" 清不掉覆盖）。
+func (s *Service) UpdateFAWithPresence(ctx context.Context, sc Scope, id uint64, patch *mechops.FunctionalAsset, collectTierOverrideSet bool) (*mechops.FunctionalAsset, error) {
 	if err := s.requireFA(); err != nil {
 		return nil, err
 	}
@@ -283,9 +297,9 @@ func (s *Service) UpdateFA(ctx context.Context, sc Scope, id uint64, patch *mech
 	}
 	// 三档遥测的人工覆盖（T-15）：非法值不报错，一律归一成空串（回落全局规则）。
 	// 空串同样是合法输入 —— 它表示"清掉覆盖"，所以不能用 `!= ""` 判断是否要处理
-	// （那会让覆盖永远清不掉）。判断依据是"这次 PATCH 是否表达了这个字段"，
-	// 由调用方决定：PATCH 结构体里该字段非空就写，空就保留。
-	if patch.CollectTierOverride != "" {
+	// （那会让覆盖永远清不掉）。判断依据是"这次 PATCH 是否表达了这个字段"：
+	// 带键到达（collectTierOverrideSet）或值非空都算表达。
+	if collectTierOverrideSet || patch.CollectTierOverride != "" {
 		cur.CollectTierOverride = NormalizeCollectTier(patch.CollectTierOverride)
 	}
 	if patch.StateModeOverride != "" {

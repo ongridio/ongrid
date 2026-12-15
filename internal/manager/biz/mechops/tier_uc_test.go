@@ -400,6 +400,63 @@ func TestFATierOverrideRejectsGarbageAtWriteTime(t *testing.T) {
 	}
 }
 
+// TestFACollectTierOverrideClearedByExplicitEmptyString 钉住 47 r21 复验 N2：
+// PATCH 里显式带 "collect_tier_override": "" 必须清掉覆盖；请求省略该键时
+// （UpdateFA 传空串）则保留现值。
+func TestFACollectTierOverrideClearedByExplicitEmptyString(t *testing.T) {
+	ctx := context.Background()
+	fa := newFakeFaRepo()
+	parent := &mechops.FunctionalAsset{
+		FaCode: "FA-CLR", FaType: "video_point", Pattern: mechops.FaPatternSegment, FaLevel: 1,
+		SiteID: 1, SiteCode: "SITE-1", SectionCode: "SEC-1", Dom: "dom-a",
+		CriticalityWeight: 3, RedundancyMode: mechops.FaRedundancyNone, MinRequired: 1,
+		State: mechops.FaStateUnknown, Enabled: true,
+	}
+	if err := fa.CreateFA(ctx, parent); err != nil {
+		t.Fatalf("create fa: %v", err)
+	}
+	svc := New(Options{FA: fa})
+
+	// 先设 T0 覆盖。
+	if _, err := svc.UpdateFAWithPresence(ctx, superScope(), parent.ID,
+		&mechops.FunctionalAsset{CollectTierOverride: TierT0}, true); err != nil {
+		t.Fatalf("set override: %v", err)
+	}
+	got, err := fa.GetFA(ctx, parent.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.CollectTierOverride != TierT0 {
+		t.Fatalf("collect_tier_override = %q, want %q", got.CollectTierOverride, TierT0)
+	}
+
+	// 省略该字段（普通 UpdateFA 传空串）→ 保持 T0。
+	if _, err := svc.UpdateFA(ctx, superScope(), parent.ID,
+		&mechops.FunctionalAsset{MinRequired: 1}); err != nil {
+		t.Fatalf("patch other field: %v", err)
+	}
+	got, err = fa.GetFA(ctx, parent.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.CollectTierOverride != TierT0 {
+		t.Fatalf("省略字段却改了覆盖：%q, want %q", got.CollectTierOverride, TierT0)
+	}
+
+	// 显式空串 → 清掉覆盖。
+	if _, err := svc.UpdateFAWithPresence(ctx, superScope(), parent.ID,
+		&mechops.FunctionalAsset{CollectTierOverride: ""}, true); err != nil {
+		t.Fatalf("clear override: %v", err)
+	}
+	got, err = fa.GetFA(ctx, parent.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.CollectTierOverride != "" {
+		t.Fatalf("显式空串没清掉覆盖：%q（N2）", got.CollectTierOverride)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // T2 深采会话（T2SessionStore）
 //

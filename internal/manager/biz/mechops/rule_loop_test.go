@@ -343,7 +343,7 @@ func TestRuleCentreCoverageIsUnknownWithoutPorts(t *testing.T) {
 func TestEvaluateRuleStageCanaryBlockedWithoutTwoCentres(t *testing.T) {
 	ctx := context.Background()
 	alerts := newFakeGovernanceAlerts()
-	alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "camera_offline", Incidents: 3}}
+	alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "mechops_camera_offline", Incidents: 3}}
 	repo := newFakeStageRepo()
 	repo.states["camera_offline"] = &RuleStageState{
 		RuleKey: "camera_offline", Stage: StageShadow, EnteredAt: stageNow.Add(-20 * 24 * time.Hour),
@@ -365,7 +365,7 @@ func TestEvaluateRuleStageCanaryBlockedWithoutTwoCentres(t *testing.T) {
 	}
 
 	// 同一个规则铺到第二个中心之后放行。
-	alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "camera_offline", Incidents: 2}}
+	alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "mechops_camera_offline", Incidents: 2}}
 	svc2 := newGovernanceLoopService(alerts, repo, "dom:1", "dom:2")
 	out, err = svc2.EvaluateRuleStage(ctx, "camera_offline", stageNow)
 	if err != nil {

@@ -159,15 +159,31 @@ func (r *Repo) visibleAuditResourceKeys(ctx context.Context, domains []string) (
 const auditSelect = "a.id, a.occurred_at, a.user_email, a.action, a.resource_type, a.resource_id, a.status, a.request_id AS trace"
 
 func (r *Repo) ListInDomain(ctx context.Context, q biz.AuditQuery) ([]*biz.AuditRow, int64, error) {
-	keys, domByKey, err := r.visibleAuditResourceKeys(ctx, q.Domains)
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(keys) == 0 {
-		return []*biz.AuditRow{}, 0, nil
+	// allDomains（q.Domains 为空）= 调用方不限中心（超管；audit:list 在 T-51 矩阵里
+	// 也只有 A 持有）。这条路径**不按"设备键"收窄**：audit_logs.resource_id 是
+	// 跨命名空间复用的列，用设备 id/编码做 IN 会把 FA / 规则模板 / 契约 / 知识 /
+	// 采集配置 / 导出自身等对象的留痕全部漏掉 —— 47 复验实测 mechops 审计 527 行
+	// 只列得出 338 行，189 行（35.9%）永不出现（DT-C2-01）。
+	// 非超管（q.Domains 非空）仍按可见设备键过滤：那些对象的行没有中心列可判，
+	// 不能为了补齐就跨中心放出去。
+	var keys []string
+	var domByKey map[string]string
+	allDomains := len(q.Domains) == 0
+	if !allDomains {
+		var err error
+		keys, domByKey, err = r.visibleAuditResourceKeys(ctx, q.Domains)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(keys) == 0 {
+			return []*biz.AuditRow{}, 0, nil
+		}
 	}
 	db := r.ctx(ctx).Table("audit_logs a").
-		Where("a.resource_type = ? AND a.resource_id IN ?", auditResourceType, keys)
+		Where("a.resource_type = ?", auditResourceType)
+	if !allDomains {
+		db = db.Where("a.resource_id IN ?", keys)
+	}
 	if q.ActorID != nil {
 		db = db.Where("a.user_id = ?", *q.ActorID)
 	}
@@ -198,7 +214,9 @@ func (r *Repo) ListInDomain(ctx context.Context, q biz.AuditQuery) ([]*biz.Audit
 		return nil, 0, err
 	}
 	for _, row := range rows {
-		row.Dom = domByKey[row.ResourceID]
+		if domByKey != nil {
+			row.Dom = domByKey[row.ResourceID]
+		}
 	}
 	return rows, total, nil
 }
