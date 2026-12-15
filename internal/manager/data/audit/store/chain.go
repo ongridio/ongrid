@@ -128,12 +128,12 @@ func (r *Repo) VerifyChain(ctx context.Context) (*model.ChainVerification, error
 	if head.PrunedLastID == 0 {
 		prev = ""
 	}
-	expected := head.PrunedLastID + 1
 	last := head.PrunedLastID
+	after := head.PrunedLastID
 	const batch = 1000
 	for {
 		var rows []model.Log
-		if err := db.Where("id >= ?", expected).Order("id ASC").Limit(batch).Find(&rows).Error; err != nil {
+		if err := db.Where("id > ?", after).Order("id ASC").Limit(batch).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		if len(rows) == 0 {
@@ -141,12 +141,9 @@ func (r *Repo) VerifyChain(ctx context.Context) (*model.ChainVerification, error
 		}
 		for i := range rows {
 			r := &rows[i]
-			if r.ID != expected {
-				out.Valid = false
-				out.BrokenID = expected
-				out.Reason = "missing_row"
-				return out, nil
-			}
+			// 审计行 id 不保证连续（InnoDB auto-increment 在事务回滚/冲突时会跳号），
+			// 因此不按连续 id 判缺行：删行/改行都会让下一条的 prev_hash 对不上后一条的
+			// 实际前序（或末行/链头不一致），由下面的哈希比较与 head 比对统一发现。
 			out.Checked++
 			if strings.TrimSpace(r.Hash) == "" || r.PrevHash != prev {
 				out.Valid = false
@@ -162,7 +159,7 @@ func (r *Repo) VerifyChain(ctx context.Context) (*model.ChainVerification, error
 			}
 			prev = r.Hash
 			last = r.ID
-			expected = r.ID + 1
+			after = r.ID
 		}
 		if len(rows) < batch {
 			break

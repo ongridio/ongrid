@@ -88,12 +88,13 @@ func TestAuditDeleteOlderThanKeepsChainVerifiable(t *testing.T) {
 	if !v.Valid || v.Checked != 3 || v.PrunedLastID != 2 {
 		t.Fatalf("after prune verify = %+v, want valid checked=3 pruned=2", v)
 	}
-	// 删掉前缀之后的第一行（id=3）→ 断链必须被发现
+	// 删掉前缀之后的第一行（id=3）→ 断链必须被发现：第 4 行的 prev_hash 指向
+	// 已删除的 3，与当前链头（2）对不上。
 	if err := r.db.Where("id = ?", 3).Delete(&model.Log{}).Error; err != nil {
 		t.Fatalf("delete middle: %v", err)
 	}
 	v, _ = r.VerifyChain(ctx)
-	if v.Valid || v.BrokenID != 3 {
-		t.Fatalf("gap verify = %+v, want invalid broken_id=3", v)
+	if v.Valid || v.Reason != "prev_hash_mismatch" || v.BrokenID != 4 {
+		t.Fatalf("gap verify = %+v, want invalid prev_hash_mismatch at id 4", v)
 	}
 }
