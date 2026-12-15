@@ -921,6 +921,7 @@ test-web-ci-apm: ## Run the serial APM frontend CI tests (requires npm ci in web
 .PHONY: test-web-ci-platform
 test-web-ci-platform: ## Run the serial platform frontend CI tests (requires npm ci in web)
 	cd web && npm test -- --run --no-file-parallelism \
+		src/pages/AlertRules.test.tsx \
 		src/pages/Kubernetes.test.tsx src/pages/Edges.test.tsx \
 		src/pages/Dashboard.test.tsx src/pages/settings/Upgrade.test.tsx \
 		src/pages/settings/LLM.test.tsx src/pages/settings/CommunicationProviders.test.tsx \
