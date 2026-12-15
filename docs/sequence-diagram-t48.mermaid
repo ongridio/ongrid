@@ -1,0 +1,110 @@
+%% T-48 AI 评测台、证据卡与一键回退 —— 三条关键时序
+%% ① 录入金标集 ② 出证据卡（跑批 + 指纹幂等） ③ 上线硬门禁 + 一键回退（≤30s）
+
+sequenceDiagram
+    autonumber
+    participant Adm as Admin(A) / curl
+    participant H as handler_ai_eval_gate.go
+    participant S as Service(ai_eval_gate_uc.go)
+    participant RC as Service.RootCauses (T-31 复用)
+    participant L as LabelRepo (T-21)
+    participant R as AIEvalRepo (store/ai_eval_gate.go)
+    participant DB as mechops_anomaly_models / _results
+
+    rect rgb(240,250,240)
+    Note over Adm,DB: ① 录入金标集（200 条根因案例 = 唯一写 eval 的路径之一）
+    Adm->>H: POST /ai-eval/golden-cases {facet:"rootcause_cases", items[200]}
+    H->>H: decode + 条数 <= GoldenImportMaxBatch(200)
+    H->>S: ImportGoldenCases(ctx, sc, in)
+    S->>S: 逐条校验 incident_id>0 / resource_id>0 / scoring_version 认得
+    S->>R: ListAnomalyResults(model='rootcause', subject_type='eval', limit=1000)
+    R-->>S: 已有金标（解析 case_id 集合）
+    S->>S: 去重 ⇒ skipped；subject_id = 既有最大 seq + 1 顺排
+    S->>R: InsertAnomalyResults(rows)  // ON CONFLICT DO NOTHING
+    R->>DB: INSERT ... ON CONFLICT DO NOTHING
+    R-->>S: written
+    S-->>H: {written, skipped, duplicates, next_seq}
+    H->>H: auditSuccess(mechops_ai_eval_golden_import)
+    H-->>Adm: 201
+    Note over DB: 金标行的 score=NULL / verdict=unverified / verdict_reason=no_samples<br/>T-47 的 goldenBlockedReason 立刻从 no_golden_set 变成 ""（可算）
+    end
+
+    rect rgb(240,245,255)
+    Note over Adm,DB: ② 出证据卡（跑批 + 卡面 + 指纹幂等）
+    Adm->>H: POST /ai-eval/models/{code}/evidence-cards<br/>{owner?, review_due_at, canary_sites?, rollback_recipe?}
+    H->>S: IssueEvidenceCard(ctx, sc, code, in)
+    S->>R: GetAnomalyModel(code)   // 不存在 → 404，不是 500
+    S->>S: 卡面校验：owner 非空 / review_due_at 在未来 /<br/>len(canary_sites) <= CanaryMaxSites(2) / rollback_recipe 非空
+    S->>R: CountEvalCases('rootcause') + CountUnattributedEvalCases('eval')
+    S->>L: CountAlertLabels(from, to)
+    L-->>S: 500 面实测条数
+    S->>S: GoldenScale[] ⇒ pass / fail / unverified + verdict_reason
+    S->>S: golden_digest = sha256(排序后的金标三元组)
+    S->>R: ListAnomalyResults(本模型, 'eval', limit=1000) → goldenCasesOf()
+    loop 最多 EvidenceCardMaxSamples(200) 条
+        S->>RC: RootCauses(ctx, Scope{IsSuperuser:true}, incident_id, 5, default)
+        RC-->>S: RootCauseView（候选 5 个，含 ResourceID）
+        S->>S: hit = 候选含 expect_resource_id；记 hit_rank / retrieval_mode
+    end
+    S->>S: cases>samples ⇒ truncated=true ⇒ 主指标强制 unverified
+    S->>S: 主指标 bp = hits*1000/cases ⇒ verdictAtLeast(target)
+    S->>S: fingerprint = sha256(model_code|model_version|params_hash|<br/>golden_digest|readings|card_face)
+    S->>R: ListAnomalyResults(本模型, 'eval_case')  // 找同指纹的既有卡
+    alt 已有同指纹
+        R-->>S: 一张既有卡
+        S-->>H: {card_id, idempotent:true, written:0, fingerprint}
+        H-->>Adm: 200（不写第二行 —— "指标可复现"的机读化）
+    else 没有
+        S->>S: subject_id = 既有最大 run_no + 1
+        S->>R: InsertAnomalyResults([eval_case 行])
+        R->>DB: INSERT ... ON CONFLICT DO NOTHING
+        R-->>S: written=1（或 0：并发撞号 → 回读后指纹相等则幂等，不等则 409）
+        S-->>H: {card_id, idempotent:false, written}
+        H->>H: auditSuccess(mechops_ai_eval_evidence_card)
+        H-->>Adm: 201
+    end
+    end
+
+    rect rgb(255,245,230)
+    Note over Adm,DB: ③-a 上线 promote：硬门禁在 biz，409 不是 403
+    Adm->>H: POST /ai-eval/models/{code}/stage {action:"promote", reason}
+    H->>S: MoveModelStage(ctx, sc, code, in)
+    S->>R: GetAnomalyModel(code)
+    R-->>S: model（stage=shadow, stage_entered_at, params_hash）
+    S->>R: CountAnomalyResultDays(model.ID, 'merge_day'|'rootcause_quality_day')
+    S->>R: ListAnomalyResults(本模型, 'eval_case', limit=20) → 解析 payload
+    S->>S: current 卡 ⇒ StageGateStats{Present,Fresh,Unexpired,AllPass,GoldenComplete}
+    S->>S: v := aiModelStageVerdict(model.Stage, model.StageEnteredAt, stats, now)
+    alt v.Next == ""
+        S-->>H: EvidenceCardRequiredError{BlockReason, Detail, NextStep}
+        H->>H: auditFailure(mechops_ai_eval_stage)
+        H-->>Adm: 409 mechops.evidence_card_required details{block_reason, next_step}
+        Note over DB: stage 一个字都没改 —— 这是门禁，不是提示
+    else v.Next != ""
+        S->>R: SetAnomalyModelStage(code, v.Next, enabled=true, reason, now)
+        R->>DB: UPDATE stage, stage_entered_at, updated_at WHERE model_code=?
+        S->>R: GetAnomalyModel(code)   // read-after-write 回读
+        R-->>S: readback{stage, enabled}
+        S-->>H: ModelStageTransition{from,to,enabled,degraded,took_ms,readback}
+        H->>H: auditSuccess(mechops_ai_eval_stage, {stage_from, stage_to, reason})
+        H-->>Adm: 200
+    end
+    end
+
+    rect rgb(235,245,255)
+    Note over Adm,DB: ③-b 一键回退 rollback：不查证据卡（回退不需要许可）
+    Adm->>H: POST /ai-eval/models/{code}/stage {action:"rollback", reason}
+    H->>S: MoveModelStage(...)
+    S->>R: GetAnomalyModel(code)   // 每次请求现读，无缓存
+    S->>S: 起点 ∈ {canary,active,shadow}；retired → 409 stage_terminal（不计入成功率分母）
+    S->>R: SetAnomalyModelStage(code, "shadow", enabled=false, reason, now)
+    R->>DB: 一条 UPDATE：stage='shadow', enabled=false, stage_entered_at=now
+    S->>R: GetAnomalyModel(code)   // read-after-write 回读
+    R-->>S: readback{stage:"shadow", enabled:false}
+    S->>S: took_ms = 实测墙钟；degraded = !(stage==active && enabled) = true
+    S-->>H: {from,to,enabled:false,degraded:true,took_ms,effective_at,readback}
+    H->>H: auditSuccess(mechops_ai_eval_stage, {action:"rollback", reason})
+    H-->>Adm: 200
+    Note over Adm,DB: 下一个请求立刻看到（无缓存、无 TTL）：<br/>GET /ai-eval/merge/shadow → model.stage=shadow, enabled=false, degraded=true<br/>GET /ai-eval/models → gate.can_promote=false（卡被新 stage_entered_at 作废）
+    Note over DB: worker 下一拍不写：MergeShadowOnce 开头 if !model.Enabled → Skipped=model_disabled<br/>（1h 一拍 ⇒ "≤30s" 的证明面是 UPDATE + 读路径，不含 worker 停；<br/>worker 只写 *_day 观测行，不产生任何对外生效的 AI 行为）
+    end
