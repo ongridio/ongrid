@@ -519,6 +519,7 @@ func (h *Handler) Register(r chi.Router) {
 	// 挂同一个键：能改保留期的人才需要看它现在删干净了没有。
 	h.r(r, "GET", "/retention/status", "mechops:settings:write", h.getRetentionStatus)
 	h.r(r, "GET", "/retention/archive", "mechops:settings:write", h.listRetentionArchive)
+	h.r(r, "POST", "/retention/run", "mechops:settings:write", h.runRetention)
 
 	// H. screen & views
 	h.r(r, "GET", "/views/templates", "mechops:views:list", h.listViews)

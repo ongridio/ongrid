@@ -157,6 +157,29 @@ func (h *Handler) listRetentionArchive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// runRetention 是 POST /retention/run：手动触发一次保留期清理（FR-905）。
+//
+// 6h 定时清理之外给运维/验收一个可观测的触发点：清理幂等、分批（≤5000/批、
+// ≥200ms 间隔），返回本次各表删除行数；过期行先归档再删除（归档失败不删）。
+// 挂 settings:write（与 /retention/status、/retention/archive 同键）。
+func (h *Handler) runRetention(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.Domain().CleanupOnce(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pruned_status_history":   res.PrunedHistory,
+		"pruned_fa_state_history": res.PrunedFAStateHistory,
+		"pruned_alert_labels":     res.PrunedAlertLabels,
+		"pruned_scopes":           res.PrunedScopes,
+		"batches":                 res.Batches,
+		"per_batch":               res.PerBatch,
+		"elapsed_ms":              res.Elapsed.Milliseconds(),
+		"skipped":                 res.Skipped,
+	})
+}
+
 // patchKeys lists the keys a patch touches, for the failure audit row.
 func patchKeys(p biz.OpsSettingsPatch) []string {
 	keys := make([]string, 0, 5)
