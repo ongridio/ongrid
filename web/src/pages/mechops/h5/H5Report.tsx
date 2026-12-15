@@ -18,8 +18,16 @@ import {
 } from '@/api/h5';
 import type { H5FaultType, H5OrderBrief, H5ReportInput } from '@/api/h5';
 import { tr } from '@/i18n/locale';
-import { enqueueReport, flushReports, loadQueue, newClientOpId } from '@/lib/offlineQueue';
-import type { QueuedReport } from '@/lib/offlineQueue';
+import {
+  enqueueReport,
+  isQueueEncryptionDegraded,
+  loadQueue,
+  loadSyncConflicts,
+  newClientOpId,
+  removeSyncConflict,
+} from '@/lib/offlineQueue';
+import type { QueuedReport, SyncConflict } from '@/lib/offlineQueue';
+import { flushReportQueue } from './h5OfflineSync';
 
 /**
  * offlineReportPayload 把队列里的一条离线报修变成 POST /h5/reports 的请求体。
@@ -69,21 +77,37 @@ export default function H5Report() {
   // 第二张单。
   const opIdRef = useRef<string>(newClientOpId());
   const [pendingCount, setPendingCount] = useState(0);
+  const [flushRejected, setFlushRejected] = useState(0);
+  const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
+  const [encryptionDegraded, setEncryptionDegraded] = useState(false);
 
   // 补传：进页面先试一次，之后每次恢复联网再试。失败不弹错——现场看的是
   // "还有几条在队列里"，不是错误码。
+  // DT-C2-06：优先走 /h5/sync 批量端点（results[] 能区分冲突/拒绝），批量
+  // 端点不可用时 h5OfflineSync 内部自动降级为逐条补传（保留原时间戳与幂等键）。
   useEffect(() => {
     let alive = true;
+    const refreshConflicts = () =>
+      loadSyncConflicts()
+        .then((list) => {
+          if (alive) setConflicts(list);
+        })
+        .catch(() => undefined);
     const flush = () => {
-      void flushReports(
-        // FR-804：补传按原时间戳（见 offlineReportPayload）。
-        (item) => submitH5Report(offlineReportPayload(item)).then(() => undefined),
-        (err) => err instanceof H5ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429,
-      ).then((out) => {
-        if (alive) setPendingCount(out.remaining);
+      void flushReportQueue().then((out) => {
+        if (!alive) return;
+        setPendingCount(out.remaining);
+        setEncryptionDegraded(isQueueEncryptionDegraded());
+        if (out.rejected > 0) setFlushRejected((prev) => prev + out.rejected);
+        void refreshConflicts();
       });
     };
-    setPendingCount(loadQueue().length);
+    void loadQueue()
+      .then((q) => {
+        if (alive) setPendingCount(q.length);
+      })
+      .catch(() => undefined);
+    void refreshConflicts();
     flush();
     window.addEventListener('online', flush);
     return () => {
@@ -91,6 +115,11 @@ export default function H5Report() {
       window.removeEventListener('online', flush);
     };
   }, []);
+
+  const confirmConflict = async (key: string) => {
+    await removeSyncConflict(key);
+    setConflicts(await loadSyncConflicts());
+  };
 
   useEffect(() => {
     let alive = true;
@@ -136,14 +165,14 @@ export default function H5Report() {
     } catch (err: unknown) {
       // 网络层失败（status 0）= 现场没信号：先落队列，别让人在隧道里干等。
       if (err instanceof H5ApiError && err.status === 0) {
-        const res = enqueueReport({
+        const res = await enqueueReport({
           client_op_id: opIdRef.current,
           resource_code: code,
           fault_type: (faultType || 'other') as H5FaultType,
           description: description.trim(),
         });
         if (res.accepted) {
-          setPendingCount(loadQueue().length);
+          setPendingCount((await loadQueue()).length);
           setPhase('queued');
           return;
         }
@@ -220,6 +249,49 @@ export default function H5Report() {
         <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
         {tr('返回设备卡', 'Back to device')}
       </Link>
+
+      {encryptionDegraded ? (
+        <p className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200" role="status" data-testid="h5-queue-degraded">
+          {tr('当前浏览器不支持本地加密（crypto.subtle 不可用），离线队列将以未加密方式暂存，请升级或减少离线暂存。',
+            'This browser does not support local encryption (crypto.subtle unavailable); the offline queue will be stored unencrypted.')}
+        </p>
+      ) : null}
+
+      {conflicts.length > 0 ? (
+        <div className="space-y-2 rounded border border-red-500/40 bg-red-500/10 p-3" role="alert" data-testid="h5-sync-conflicts">
+          <p className="text-xs font-medium text-red-100">
+            {tr(`有 ${conflicts.length} 条离线补传已被他人更新，请确认`, `${conflicts.length} offline item(s) were updated by someone else — please confirm`)}
+          </p>
+          <ul className="space-y-2">
+            {conflicts.map((c) => (
+              <li key={c.key} className="space-y-1 rounded border border-red-400/30 bg-zinc-900/40 p-2">
+                <p className="font-mono text-[11px] text-red-100">
+                  {c.kind === 'report' ? tr('报修', 'Report') : tr('巡检', 'Inspection')} · {c.label || c.client_op_id}
+                </p>
+                {c.reason ? <p className="break-all text-[11px] text-red-200/80">{c.reason}</p> : null}
+                <button
+                  type="button"
+                  className="rounded border border-red-400/50 px-2 py-1 text-[11px] text-red-100"
+                  onClick={() => void confirmConflict(c.key)}
+                >
+                  {tr('已被他人更新，我已知晓（移除）', 'Acknowledged — remove')}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-red-200/70">
+            {tr('这些条目已停止自动重试；确认后可重新发起，或联系调度核对最新状态。', 'These items are no longer auto-retried. Re-submit after confirming, or check the latest state with the dispatcher.')}
+          </p>
+        </div>
+      ) : null}
+
+      {flushRejected > 0 ? (
+        <div className="space-y-1 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2" role="status" data-testid="h5-report-rejected">
+          <p className="text-xs text-amber-100">
+            {tr(`有 ${flushRejected} 条离线报修被服务端拒绝（无权限或格式不再支持），已从本机队列移除`, `${flushRejected} queued report(s) were rejected by the server and removed from this device`)}
+          </p>
+        </div>
+      ) : null}
 
       <div className="space-y-1">
         <h2 className="text-base font-medium">{tr('报修', 'Report a fault')}</h2>

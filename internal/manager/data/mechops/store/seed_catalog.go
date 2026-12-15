@@ -168,16 +168,32 @@ func seedMetricDefs(db *gorm.DB) error {
 	return upsertCatalog(db, &rows, []clause.Column{{Name: "resource_type"}, {Name: "metric_name"}})
 }
 
+// NotifyChannelsAll is the symbolic channel selector seeded into every level:
+// "*" means "every enabled platform notification channel, resolved at runtime".
+// We deliberately do NOT seed concrete channel IDs (they differ per deployment
+// and would point at rows that do not exist on a fresh install). The runtime
+// resolves "*" (and also an empty array) against the enabled
+// notification_channels rows; see biz/mechops/alert_uc.go ResolveLevelNotifyChannels.
+const NotifyChannelsAll = `["*"]`
+
 func seedAlertLevels(db *gorm.DB) error {
 	levels := []mechops.AlertLevel{
 		{LevelCode: "P1", NameZh: "致命", NameEn: "Critical", MappedSeverity: "critical", Priority: 1, ColorToken: "red", DefaultSLAMinutes: 15,
-			NotifyChannelsJSON: "[]", EscalationPolicyJSON: `{"after_minutes":15,"to_level":"P1"}`, Enabled: true},
+			NotifyChannelsJSON: NotifyChannelsAll, EscalationPolicyJSON: `{"after_minutes":15,"to_level":"P1"}`, Enabled: true},
 		{LevelCode: "P2", NameZh: "严重", NameEn: "Major", MappedSeverity: "critical", Priority: 2, ColorToken: "amber", DefaultSLAMinutes: 30,
-			NotifyChannelsJSON: "[]", EscalationPolicyJSON: `{"after_minutes":30,"to_level":"P1"}`, Enabled: true},
+			NotifyChannelsJSON: NotifyChannelsAll, EscalationPolicyJSON: `{"after_minutes":30,"to_level":"P1"}`, Enabled: true},
 		{LevelCode: "P3", NameZh: "一般", NameEn: "Minor", MappedSeverity: "warning", Priority: 3, ColorToken: "sky", DefaultSLAMinutes: 120,
-			NotifyChannelsJSON: "[]", EscalationPolicyJSON: `{"after_minutes":120,"to_level":"P2"}`, Enabled: true},
+			NotifyChannelsJSON: NotifyChannelsAll, EscalationPolicyJSON: `{"after_minutes":120,"to_level":"P2"}`, Enabled: true},
 		{LevelCode: "P4", NameZh: "提示", NameEn: "Info", MappedSeverity: "info", Priority: 4, ColorToken: "emerald", DefaultSLAMinutes: 480,
-			NotifyChannelsJSON: "[]", EscalationPolicyJSON: `{}`, Enabled: true},
+			NotifyChannelsJSON: NotifyChannelsAll, EscalationPolicyJSON: `{}`, Enabled: true},
 	}
-	return upsertCatalog(db, &levels, []clause.Column{{Name: "level_code"}})
+	if err := upsertCatalog(db, &levels, []clause.Column{{Name: "level_code"}}); err != nil {
+		return err
+	}
+	// Existing deployments kept [] from the old seed (upsertCatalog is
+	// DoNothing). Backfill the wildcard selector for those empty rows only —
+	// an operator-customized list (if ever written) is left untouched.
+	return db.Model(&mechops.AlertLevel{}).
+		Where("notify_channels_json = ? OR notify_channels_json = ?", "[]", "").
+		Update("notify_channels_json", NotifyChannelsAll).Error
 }

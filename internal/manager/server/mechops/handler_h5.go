@@ -23,6 +23,7 @@ package mechops
 // ---------------------------------------------------------------------------
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -40,14 +41,29 @@ import (
 
 func (h *Handler) h5Session(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Code string `json:"code"`
+		Code     string `json:"code"`
+		DeviceID string `json:"device_id"`
 	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, r, err)
 		return
 	}
-	out, err := h.svc.Domain().CreateH5Session(r.Context(), strings.TrimSpace(in.Code))
+	// 终端绑定（DT-C-07）：优先请求头，其次请求体；两者都空 = 不绑定（旧客户端）。
+	deviceID := strings.TrimSpace(r.Header.Get(biz.H5DeviceHeader))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(in.DeviceID)
+	}
+	out, err := h.svc.Domain().CreateH5SessionWithDevice(r.Context(), strings.TrimSpace(in.Code), deviceID)
 	if err != nil {
+		// DT-C2-05：未映射企微身份用专用 code（不是笼统 mechops.forbidden）。
+		// 在 handler 层分流而不是改 writeErr：只影响 H5 登录这一条，不动 PC 契约。
+		if errors.Is(err, biz.ErrH5IdentityUnmapped) {
+			writeJSON(w, http.StatusForbidden, errorBody{
+				Error: err.Error(),
+				Code:  "h5_identity_unmapped",
+			})
+			return
+		}
 		writeErr(w, r, err)
 		return
 	}
@@ -64,9 +80,10 @@ func (h *Handler) h5Session(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user_name":  out.Identity.UserName,
-		"worker_no":  biz.FieldUserLabel(out.Identity),
-		"expires_in": biz.H5SessionTTL,
+		"user_name":    out.Identity.UserName,
+		"worker_no":    biz.FieldUserLabel(out.Identity),
+		"expires_in":   biz.H5SessionTTL,
+		"device_bound": out.Identity != nil && out.Identity.DeviceID != "",
 	})
 }
 
@@ -81,7 +98,63 @@ func (h *Handler) h5Device(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	// DT-C2-07：设备卡在 Resource 字段之上追加 fa / recent_orders / knowledge /
+	// next_actions 四段；Resource 字段仍平铺在顶层（旧客户端零破坏）。
+	writeJSON(w, http.StatusOK, h.svc.Domain().BuildH5DeviceCard(r.Context(), sc, res))
+}
+
+// h5SecurityEvent  POST /v1/mechops/h5/security-events
+//
+// 前端侧截屏/切后台/复制拦截等"可疑外泄动作"的留痕端点（DT-C-07 / FR-805）。
+//
+// ⚠️ 纯浏览器无法真正阻止系统截屏/拍照/转发 —— 这里只做**可追溯**：把前端
+// 捕获到的 PrintScreen 按键、页面进入后台等事件按会话落一条审计，配合水印里的
+// 工号+时间+终端号形成追责链。路由挂载由主理人统一加（见交付说明）：
+//
+//	h.r(r, "POST", "/h5/security-events", "mechops:h5:use", h.h5SecurityEvent)
+//
+// 未挂载时前端的上报是 best-effort（失败忽略），不影响现场业务。
+func (h *Handler) h5SecurityEvent(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		Event    string `json:"event"`
+		Detail   string `json:"detail"`
+		DeviceID string `json:"device_id"`
+		At       string `json:"at"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	event := strings.TrimSpace(in.Event)
+	if event == "" {
+		writeErr(w, r, invalidErr("event is required"))
+		return
+	}
+	if len(event) > 64 {
+		writeErr(w, r, invalidErr("event is too long (max 64)"))
+		return
+	}
+	detail := strings.TrimSpace(in.Detail)
+	if len(detail) > 255 {
+		detail = string([]rune(detail)[:255])
+	}
+	deviceID := strings.TrimSpace(in.DeviceID)
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.Header.Get(biz.H5DeviceHeader))
+	}
+	auditSuccess(r, "mechops_h5_security_event", strconv.FormatUint(sc.UserID, 10), "",
+		map[string]any{
+			"channel": "h5", "event": event, "detail": detail,
+			"device_id": deviceID, "client_at": strings.TrimSpace(in.At),
+		})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "event": event, "device_id": deviceID,
+	})
 }
 
 // h5Report 是现场报修（T-26）。

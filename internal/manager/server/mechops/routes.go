@@ -124,6 +124,7 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "PATCH", "/fa/{id}", "mechops:fa:write", h.updateFA)
 	h.r(r, "DELETE", "/fa/{id}", "mechops:fa:write", h.deleteFA)
 	h.r(r, "GET", "/fa/{id}/members", "mechops:fa:list", h.listFAMembers)
+	h.r(r, "GET", "/fa/{id}/state-history", "mechops:fa:list", h.listFAStateHistory)
 	h.r(r, "POST", "/fa/{id}/members", "mechops:fa:write", h.addFAMember)
 	h.r(r, "DELETE", "/fa/{id}/members/{resourceId}", "mechops:fa:write", h.removeFAMember)
 	h.r(r, "POST", "/fa/{id}/confirm", "mechops:fa:write", h.confirmFA)
@@ -247,6 +248,7 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/collect/targets", "mechops:collect:list", h.listTargets)
 	h.r(r, "POST", "/collect/targets", "mechops:collect:write", h.createTarget)
 	h.r(r, "DELETE", "/collect/targets/{id}", "mechops:collect:write", h.deleteTarget)
+	h.r(r, "PATCH", "/collect/targets/{id}", "mechops:collect:write", h.patchTarget)
 	h.r(r, "POST", "/collect/targets/{id}/test", "mechops:collect:test", h.testTarget)
 	h.r(r, "POST", "/collect/dispatch", "mechops:collect:dispatch", h.dispatch)
 	// T-15 三档遥测：预览只读；应用复用 dispatch 的 generation 语义。
@@ -394,6 +396,7 @@ func (h *Handler) Register(r chi.Router) {
 	// T-30 单均成本。**必须排在 `/orders/{id}` 之前**：`cost-summary` 是静态段，
 	// 排在通配段之后会被 `{id}` 吃掉（与 `/alerts/quality-board` 同一规矩）。
 	h.r(r, "GET", "/orders/cost-summary", "mechops:orders:list", h.orderCostSummary)
+	h.r(r, "GET", "/orders/review-rate", "mechops:orders:list", h.orderReviewRate)
 	h.r(r, "GET", "/orders/{id}", "mechops:orders:list", h.getOrder)
 	// T-30 成本补录（工时 / 备件金额 / 外委金额）。复用 orders:write ——
 	// F（现场技师）有这个键，现场能填工时与备件金额是必须的，否则成本永远
@@ -712,6 +715,7 @@ func (h *Handler) RegisterH5(r chi.Router) {
 	// 路由键缺一不可；`routes_h5_spec62_test.go` 有一条"viewer 用 sync 提交
 	// report → 该条 forbidden"的用例把这个不变量钉住。
 	h.r(r, "POST", "/h5/sync", "mechops:h5:use", h.h5Sync)
+	h.r(r, "POST", "/h5/security-events", "mechops:h5:use", h.h5SecurityEvent)
 }
 
 // routeKeyLog records every guard key registered through h.r.

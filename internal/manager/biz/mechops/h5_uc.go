@@ -2,8 +2,10 @@ package mechops
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -11,6 +13,42 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
+
+// ErrH5IdentityUnmapped 表示"企微身份有效，但这个人没有平台账号 / 没有目录映射"
+// （DT-C2-05）。它同时 wrap errs.ErrForbidden（HTTP 仍是 403），但 HTTP 层据此
+// 给出专用 code `h5_identity_unmapped`，而不是笼统的 mechops.forbidden ——
+// 现场/运维要能一眼分清"权限不够"与"账号还没开通"。
+var ErrH5IdentityUnmapped = errors.New("h5_identity_unmapped")
+
+// H5DeviceHeader 是现场端随请求带来的终端/安装实例标识（DT-C-07 终端绑定）。
+//
+// 前端在首次加载时生成一个随机 UUID 持久化在本地，登录与后续每个 H5 请求都
+// 带这个请求头；会话签发时把它写进 JWT 的 device_id claim，auth 中间件在
+// 后续请求里比对请求头与 claim —— 换一台终端拿同一枚 cookie 会 403
+// h5_device_mismatch。没有该 claim 的旧令牌（灰度/脚本）保持原行为。
+const H5DeviceHeader = "X-H5-Device-Id"
+
+// H5DeviceIDMaxLen 是终端标识的长度上限（UUID/指纹都远小于它）。
+const H5DeviceIDMaxLen = 128
+
+// NormalizeH5DeviceID 校验并归一请求里的终端标识。
+// 空串 = 未提供（允许旧客户端/无头脚本）；非空必须是 ≤128 的可打印 ASCII
+// （不含空格与控制字符），避免把任意文本塞进 JWT claim 与日志。
+func NormalizeH5DeviceID(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > H5DeviceIDMaxLen {
+		return "", invalid("device_id is too long (max %d)", H5DeviceIDMaxLen)
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x21 || v[i] > 0x7e {
+			return "", invalid("device_id contains invalid characters")
+		}
+	}
+	return v, nil
+}
 
 // ---------------------------------------------------------------------------
 // 现场端（H5）身份与设备绑定（FR-106 / T-24）
@@ -31,6 +69,9 @@ type H5Identity struct {
 	// WeComUserID 是企微侧的 userid 原文，只用于审计与排查，不参与可见性判定
 	// （可见性一律用 FieldUserID 的十进制串，见 field_scope.go）。
 	WeComUserID string
+	// DeviceID 是签发会话时绑定的终端标识（DT-C-07）。非空时写进 JWT 的
+	// device_id claim，后续请求必须携带同一请求头（见 H5DeviceHeader）。
+	DeviceID string
 }
 
 // H5IdentityPort exchanges a WeCom OAuth code for a platform identity.
@@ -238,12 +279,31 @@ type H5Session struct {
 
 // CreateH5Session exchanges a WeCom OAuth code for a field session.
 func (s *Service) CreateH5Session(ctx context.Context, code string) (*H5Session, error) {
+	return s.CreateH5SessionWithDevice(ctx, code, "")
+}
+
+// CreateH5SessionWithDevice 在换会话的同时绑定终端标识（DT-C-07）。
+// deviceID 为空 = 不绑定（兼容无头脚本/旧客户端）；非空会写进会话令牌的
+// device_id claim，由 auth 中间件逐请求核对。
+func (s *Service) CreateH5SessionWithDevice(ctx context.Context, code, deviceID string) (*H5Session, error) {
 	if s.dep.H5Identity == nil || s.dep.H5Issuer == nil {
 		return nil, fmt.Errorf("%w: h5 identity or session issuer is not wired", errs.ErrNotWiredYet)
+	}
+	dev, derr := NormalizeH5DeviceID(deviceID)
+	if derr != nil {
+		return nil, derr
 	}
 	id, err := s.dep.H5Identity.ExchangeCode(ctx, code)
 	if err != nil {
 		return nil, err
+	}
+	if id == nil {
+		return nil, fmt.Errorf("%w: h5 identity is empty", errs.ErrUnauthorized)
+	}
+	if dev != "" {
+		cp := *id
+		cp.DeviceID = dev
+		id = &cp
 	}
 	token, err := s.dep.H5Issuer.IssueH5Token(ctx, id, H5SessionTTL)
 	if err != nil {
@@ -384,6 +444,206 @@ func (s *Service) h5OpenOrderCount(ctx context.Context, sc Scope) (int, error) {
 		n = 0
 	}
 	return n, nil
+}
+
+// ---------------------------------------------------------------------------
+// GET /h5/resources/{code} 设备卡（DT-C2-07 / FR-801）
+// ---------------------------------------------------------------------------
+
+// H5DeviceFA 是设备卡上的「所属功能体」摘要。
+type H5DeviceFA struct {
+	ID                uint64 `json:"id"`
+	FaCode            string `json:"fa_code"`
+	FaType            string `json:"fa_type"`
+	TemplateCode      string `json:"template_code,omitempty"`
+	State             string `json:"state"`
+	CriticalityWeight int    `json:"criticality_weight"`
+	Dom               string `json:"dom,omitempty"`
+	SectionCode       string `json:"section_code,omitempty"`
+	SiteCode          string `json:"site_code,omitempty"`
+}
+
+// H5DeviceOrderBrief 是设备卡「最近 3 单」的一行摘要。
+type H5DeviceOrderBrief struct {
+	ID         uint64     `json:"id"`
+	OrderNo    string     `json:"order_no"`
+	Title      string     `json:"title"`
+	Status     string     `json:"status"`
+	LevelCode  string     `json:"level_code,omitempty"`
+	FaultStart *time.Time `json:"fault_started_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// H5DeviceKnowledgeBrief 是设备卡「相关知识」的一行（只含已发布条目）。
+type H5DeviceKnowledgeBrief struct {
+	EntryCode    string `json:"entry_code"`
+	Title        string `json:"title"`
+	FaultCode    string `json:"fault_code,omitempty"`
+	ResourceType string `json:"resource_type,omitempty"`
+	Version      int    `json:"version"`
+}
+
+// H5DeviceCard 是设备卡响应：Resource 字段保持原样平铺（旧客户端零破坏），
+// 追加四段验收要求的内容 —— fa / recent_orders / knowledge / next_actions。
+// 三个数组恒为非 nil（无命中给 []，不返回 null）。
+type H5DeviceCard struct {
+	*mechops.Resource
+	FA           *H5DeviceFA              `json:"fa"`
+	RecentOrders []H5DeviceOrderBrief     `json:"recent_orders"`
+	Knowledge    []H5DeviceKnowledgeBrief `json:"knowledge"`
+	NextActions  []string                 `json:"next_actions"`
+}
+
+// BuildH5DeviceCard 组装设备卡的四段扩展内容（FR-801 / DT-C2-07）。
+//
+// 失败降级：FA / 工单 / 知识任一数据源未装配或查询失败都只让对应段为空数组
+// （fa 为 null），不让整张设备卡 500 —— 现场扫码的第一诉求是"看到这台设备"。
+func (s *Service) BuildH5DeviceCard(ctx context.Context, sc Scope, res *mechops.Resource) *H5DeviceCard {
+	card := &H5DeviceCard{
+		Resource:     res,
+		RecentOrders: []H5DeviceOrderBrief{},
+		Knowledge:    []H5DeviceKnowledgeBrief{},
+		NextActions:  []string{},
+	}
+	if res == nil {
+		return card
+	}
+	if fa := s.primaryFAForFieldReport(ctx, res); fa != nil {
+		card.FA = &H5DeviceFA{
+			ID: fa.ID, FaCode: fa.FaCode, FaType: fa.FaType, TemplateCode: fa.TemplateCode,
+			State: fa.State, CriticalityWeight: fa.CriticalityWeight,
+			Dom: fa.Dom, SectionCode: fa.SectionCode, SiteCode: fa.SiteCode,
+		}
+	}
+
+	// 最近 3 张相关工单（主设备 = 这台设备），按创建时间倒序。
+	faultCodes := map[string]bool{}
+	if s.dep.Orders != nil {
+		rows, _, err := s.dep.Orders.ListOrders(ctx, ListOrdersQuery{
+			Page:               Page{Page: 1, PageSize: 20},
+			PrimaryResourceIDs: []uint64{res.ID},
+		})
+		if err == nil {
+			sort.SliceStable(rows, func(i, j int) bool {
+				if !rows[i].CreatedAt.Equal(rows[j].CreatedAt) {
+					return rows[i].CreatedAt.After(rows[j].CreatedAt)
+				}
+				return rows[i].ID > rows[j].ID
+			})
+			for _, o := range rows {
+				if o == nil {
+					continue
+				}
+				if len(card.RecentOrders) >= 3 {
+					break
+				}
+				card.RecentOrders = append(card.RecentOrders, H5DeviceOrderBrief{
+					ID: o.ID, OrderNo: o.OrderNo, Title: o.Title, Status: o.Status,
+					LevelCode: o.LevelCode, FaultStart: o.FaultStartedAt, CreatedAt: o.CreatedAt,
+				})
+				for _, fc := range orderFaultCodes(o) {
+					faultCodes[fc] = true
+				}
+			}
+		}
+	}
+
+	// 相关知识：只取已发布条目，按「故障码命中优先 → 设备类型匹配（含通用条目）」，
+	// 无命中返回空数组。
+	if s.dep.KnowledgeRepo != nil {
+		rows, _, err := s.dep.KnowledgeRepo.ListEntries(ctx, KnowledgeQuery{
+			Page:         Page{Page: 1, PageSize: 20},
+			Status:       mechops.KnowledgeStatusPublished,
+			ResourceType: res.ResourceType,
+		})
+		if err == nil {
+			matched := make([]*mechops.KnowledgeEntry, 0, len(rows))
+			for _, e := range rows {
+				if e == nil || e.Status != mechops.KnowledgeStatusPublished {
+					continue
+				}
+				if e.ResourceType != "" && res.ResourceType != "" && e.ResourceType != res.ResourceType {
+					continue
+				}
+				matched = append(matched, e)
+			}
+			sort.SliceStable(matched, func(i, j int) bool {
+				hi := faultCodes[matched[i].FaultCode]
+				hj := faultCodes[matched[j].FaultCode]
+				if hi != hj {
+					return hi
+				}
+				return matched[i].ID > matched[j].ID
+			})
+			for _, e := range matched {
+				if len(card.Knowledge) >= 5 {
+					break
+				}
+				card.Knowledge = append(card.Knowledge, H5DeviceKnowledgeBrief{
+					EntryCode: e.EntryCode, Title: e.Title, FaultCode: e.FaultCode,
+					ResourceType: e.ResourceType, Version: e.Version,
+				})
+			}
+		}
+	}
+
+	card.NextActions = h5DeviceNextActions(res, card.RecentOrders)
+	return card
+}
+
+// orderFaultCodes 从工单 props_json 里取故障码相关字段（fault_code / fault_type）。
+// 解析失败不是错误：只是这条工单不参与知识排序加成。
+func orderFaultCodes(o *mechops.WorkOrder) []string {
+	if o == nil || strings.TrimSpace(o.PropsJSON) == "" {
+		return nil
+	}
+	var props map[string]any
+	if err := json.Unmarshal([]byte(o.PropsJSON), &props); err != nil {
+		return nil
+	}
+	out := make([]string, 0, 2)
+	for _, key := range []string{"fault_code", "fault_type"} {
+		if v, ok := props[key].(string); ok && strings.TrimSpace(v) != "" {
+			out = append(out, strings.TrimSpace(v))
+		}
+	}
+	return out
+}
+
+// h5DeviceNextActions 根据设备状态 / 生命周期 / 在途单给出可执行的下一步文案。
+func h5DeviceNextActions(res *mechops.Resource, recent []H5DeviceOrderBrief) []string {
+	actions := make([]string, 0, 3)
+	if res == nil {
+		return actions
+	}
+	var open *H5DeviceOrderBrief
+	for i := range recent {
+		if isOpenOrderStatus(recent[i].Status) {
+			open = &recent[i]
+			break
+		}
+	}
+	switch res.LifecycleState {
+	case mechops.LifecycleRetired:
+		actions = append(actions, "设备已退役：无需现场处置；如仍在用请联系管理员核对台账状态")
+		return actions
+	case mechops.LifecycleMaintenance:
+		actions = append(actions, "设备处于检修中：完成现场检修后按清单逐项复核并填写结果")
+	}
+	if open != nil {
+		actions = append(actions, fmt.Sprintf("已有在途工单 %s（%s）：先跟进该单，避免重复报修", open.OrderNo, open.Status))
+	}
+	abnormal := res.Status == "offline" || res.Status == "fault" || res.Reachability == "unreachable"
+	if abnormal {
+		actions = append(actions, "检查设备供电与网络链路；确认无法恢复后点击「报修」")
+	}
+	if len(actions) == 0 {
+		actions = append(actions, "设备状态正常：按计划执行巡检；发现异常请点击「报修」")
+	}
+	if open != nil && open.Status == mechops.OrderAssigned {
+		actions = append(actions, "该工单已派给你：到场处置后填写处置结果")
+	}
+	return actions
 }
 
 // PartIDByCode 把备件业务编码换成 id，供 `POST /h5/spare/issue` 的请求体整形用。

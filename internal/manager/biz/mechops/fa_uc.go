@@ -101,6 +101,42 @@ func (s *Service) GetFA(ctx context.Context, sc Scope, id uint64) (*FADetail, er
 	return &FADetail{FunctionalAsset: fa, Members: members}, nil
 }
 
+// ListFAStateHistory returns the state-transition timeline of one functional
+// asset, newest first (D-08: FR-105 「状态流水可追溯」 needs an HTTP read path).
+//
+// Same authorization as GET /fa/{id} (requireDomain on the FA's dom). limit is
+// clamped to 1..200 (default 50) so a caller cannot pull an unbounded slice of
+// the append-only history.
+func (s *Service) ListFAStateHistory(ctx context.Context, sc Scope, faID uint64, limit int) ([]*mechops.FaStateHistory, error) {
+	if err := s.requireFA(); err != nil {
+		return nil, err
+	}
+	if s.dep.FAStateHistory == nil {
+		return nil, fmt.Errorf("%w: functional asset state history is not wired", errs.ErrNotWiredYet)
+	}
+	fa, err := s.dep.FA.GetFA(ctx, faID)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, fa.Dom); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.dep.FAStateHistory.ListFAStateHistory(ctx, faID, limit)
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = []*mechops.FaStateHistory{}
+	}
+	return rows, nil
+}
+
 // CreateFA creates a functional asset in the modeling state (unconfirmed,
 // state unknown). Members are added afterwards — a FA is created before its
 // member list is complete, so the 1~50 rule is enforced on add / confirm, not

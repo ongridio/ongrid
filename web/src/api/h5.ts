@@ -14,6 +14,33 @@
 
 const BASE = '/api/v1';
 
+/**
+ * H5 终端标识请求头（DT-C-07 终端绑定）。
+ *
+ * 每个浏览器安装实例生成一次并持久化在本地；登录时服务端把它写进会话 token
+ * 的 device_id claim，后续每个 H5 请求由 auth 中间件核对同一个请求头 ——
+ * 换一台终端重放 cookie 会被 403 h5_device_mismatch 拒绝。
+ */
+export const H5_DEVICE_HEADER = 'X-H5-Device-Id';
+const DEVICE_ID_KEY = 'ongrid.h5.deviceId';
+
+/** getH5DeviceId 读取或生成当前安装实例的终端标识（UUID）。 */
+export function getH5DeviceId(): string {
+  try {
+    const saved = localStorage.getItem(DEVICE_ID_KEY);
+    if (saved) return saved;
+    const fresh =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `h5dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(DEVICE_ID_KEY, fresh);
+    return fresh;
+  } catch {
+    // 隐私模式/配额满：退化为进程内随机值（本次会话仍可绑定，刷新后重新绑定）。
+    return 'h5dev-session';
+  }
+}
+
 export class H5ApiError extends Error {
   status: number;
   code?: string;
@@ -35,7 +62,10 @@ export class H5ApiError extends Error {
 }
 
 async function h5Fetch<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    [H5_DEVICE_HEADER]: getH5DeviceId(),
+  };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   let res: Response;
@@ -214,7 +244,37 @@ export function syncH5Queue(items: H5SyncItem[]): Promise<H5SyncResponse> {
   return h5Fetch<H5SyncResponse>('POST', '/mechops/h5/sync', { items });
 }
 
-/** 设备卡字段（后端返回 model/mechops.Resource 的 JSON 视图，这里只取 H5 要用的）。 */
+export type H5DeviceFA = {
+  id: number;
+  fa_code: string;
+  fa_type: string;
+  template_code?: string;
+  state: string;
+  criticality_weight: number;
+  dom?: string;
+  section_code?: string;
+  site_code?: string;
+};
+
+export type H5DeviceOrderBrief = {
+  id: number;
+  order_no: string;
+  title: string;
+  status: string;
+  level_code?: string;
+  fault_started_at?: string;
+  created_at?: string;
+};
+
+export type H5DeviceKnowledgeBrief = {
+  entry_code: string;
+  title: string;
+  fault_code?: string;
+  resource_type?: string;
+  version?: number;
+};
+
+/** 设备卡字段（后端返回 model/mechops.Resource 的 JSON 视图 + 四段扩展）。 */
 export type H5Device = {
   id: number;
   resource_code: string;
@@ -235,6 +295,14 @@ export type H5Device = {
   owner_team: string;
   last_seen_at?: string;
   last_scanned_at?: string;
+  /** 所属功能体（无归属时服务端给 null）。 */
+  fa?: H5DeviceFA | null;
+  /** 最近 3 张相关工单摘要。 */
+  recent_orders?: H5DeviceOrderBrief[];
+  /** 相关已发布知识条目（无命中为空数组）。 */
+  knowledge?: H5DeviceKnowledgeBrief[];
+  /** 根据设备状态/在途单给出的下一步建议。 */
+  next_actions?: string[];
 };
 
 /**
@@ -543,4 +611,20 @@ export function h5ErrorDetails(err: unknown): Record<string, unknown> | undefine
 export function h5ShortageLines(err: unknown): H5ShortageLine[] {
   const lines = h5ErrorDetails(err)?.lines;
   return Array.isArray(lines) ? (lines as H5ShortageLine[]) : [];
+}
+
+/**
+ * POST /h5/security-events —— 疑似截屏/切后台/复制拦截等前端事件上报
+ * （DT-C-07 截屏可追溯，best-effort：路由未挂载/失败时调用方忽略即可）。
+ */
+export function reportH5SecurityEvent(
+  event: string,
+  detail = '',
+): Promise<{ ok: boolean; event: string; device_id: string }> {
+  return h5Fetch<{ ok: boolean; event: string; device_id: string }>('POST', '/mechops/h5/security-events', {
+    event,
+    detail,
+    device_id: getH5DeviceId(),
+    at: new Date().toISOString(),
+  });
 }

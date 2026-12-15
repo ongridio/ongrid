@@ -123,6 +123,7 @@ const (
 	ActionMechopsProfileUpdate           = auditctx.ActionMechopsProfileUpdate
 	ActionMechopsProfileDelete           = auditctx.ActionMechopsProfileDelete
 	ActionMechopsTargetCreate            = auditctx.ActionMechopsTargetCreate
+	ActionMechopsTargetUpdate            = auditctx.ActionMechopsTargetUpdate
 	ActionMechopsTargetDelete            = auditctx.ActionMechopsTargetDelete
 	ActionMechopsRuleTemplateCreate      = auditctx.ActionMechopsRuleTemplateCreate
 	ActionMechopsRuleTemplateUpdate      = auditctx.ActionMechopsRuleTemplateUpdate

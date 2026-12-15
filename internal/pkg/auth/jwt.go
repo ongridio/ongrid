@@ -26,6 +26,9 @@ type Claims struct {
 	Email       string `json:"email,omitempty"`
 	Role        string `json:"role"`
 	IsSuperuser bool   `json:"is_superuser,omitempty"`
+	// DeviceID 是 H5 会话签发时绑定的终端标识（DT-C-07）。只有 H5 登录会写它；
+	// PC 令牌为空。中间件在 H5 组里比对请求头与它，换终端重放 cookie 会被拒。
+	DeviceID string `json:"device_id,omitempty"`
 	jwt.RegisteredClaims
 }
 

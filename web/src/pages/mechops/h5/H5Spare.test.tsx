@@ -137,8 +137,8 @@ describe('H5Spare', () => {
 
     expect(await screen.findByText(/领件不能离线保存/)).toBeInTheDocument();
     // 两条队列都必须还是空的：领件扣库存，离线扣 = 账永远对不上。
-    expect(loadQueue()).toHaveLength(0);
-    expect(loadInspectionQueue()).toHaveLength(0);
+    expect(await loadQueue()).toHaveLength(0);
+    expect(await loadInspectionQueue()).toHaveLength(0);
   });
 
   it('已取消的单在列表里就不可点，并说明理由', async () => {

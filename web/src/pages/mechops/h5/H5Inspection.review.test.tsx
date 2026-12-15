@@ -37,6 +37,7 @@ import H5Inspection from './H5Inspection';
 const TASKS = '/api/v1/mechops/h5/inspection/tasks';
 const RUNS = '/api/v1/mechops/h5/inspection/runs';
 const RESULTS = '/api/v1/mechops/h5/inspection/runs/:id/results';
+const SYNC = '/api/v1/mechops/h5/sync';
 
 const plan = {
   id: 3,
@@ -152,35 +153,37 @@ describe('H5Inspection 复验', () => {
     expect(screen.getByText(/已提交 0 项/)).toBeInTheDocument();
   });
 
-  it('补传撞上已结束的单（409）：红条出现，且队列条目确实被移除', async () => {
+  it('补传冲突（单据已结束）：逐条进入人工确认列表，且队列条目确实被移除', async () => {
     // 两条**不同计划**的待补传批次：同一计划会被 D3 的去重合成一条，那样就验不出累加。
-    enqueueInspection({
+    await enqueueInspection({
       client_op_id: 'op-a', plan_id: 3, started_at: '2026-12-13T01:00:00Z',
       results: [{ code: 'cam_online', state: 'ok' }],
     });
-    enqueueInspection({
+    await enqueueInspection({
       client_op_id: 'op-b', plan_id: 4, started_at: '2026-12-13T01:00:00Z',
       results: [{ code: 'cam_online', state: 'ok' }],
     });
-    expect(loadInspectionQueue()).toHaveLength(2);
+    expect(await loadInspectionQueue()).toHaveLength(2);
 
     server.use(
       http.get(TASKS, () => HttpResponse.json(tasksBody())),
-      // 真实触发是"这张单已经结束"→ 后端 conflict(...) → **409** mechops.conflict
-      // （不是 400：400 是形态错，走的是另一条路）。reaper 把过期的 running run
-      // 推成 aborted、或别人先交完，都会走到这里。
-      http.post(RUNS, () => HttpResponse.json(
-        { error: 'inspection run IR-3-1 is aborted, not running', code: 'mechops.conflict' },
-        { status: 409 },
-      )),
+      http.post(SYNC, () => HttpResponse.json({
+        results: [
+          { client_op_id: 'op-a', kind: 'inspection_run', state: 'conflict', code: 'mechops.conflict', reason: 'inspection run IR-3-1 is aborted, not running' },
+          { client_op_id: 'op-b', kind: 'inspection_run', state: 'conflict', code: 'mechops.conflict', reason: 'inspection run IR-4-1 is completed, not running' },
+        ],
+        synced: 0, duplicated: 0, failed: 2,
+      })),
     );
 
     renderPage();
-    const notice = await screen.findByTestId('h5-flush-rejected');
-    expect(notice).toHaveTextContent('有 2 批巡检结果因单据已结束无法提交，请重新发起');
-    // "条目被移除"与"红条出现"必须同时为真：只移除不提示 = 静默丢数据；
+    const notice = await screen.findByTestId('h5-sync-conflicts');
+    expect(notice).toHaveTextContent('有 2 批巡检结果已被他人更新，请确认');
+    expect(notice).toHaveTextContent('aborted, not running');
+    expect(notice).toHaveTextContent('completed, not running');
+    // "条目被移除"与"提示出现"必须同时为真：只移除不提示 = 静默丢数据；
     // 只提示不移除 = 队列永远不归零（每条都堵住后面所有条目）。
-    expect(loadInspectionQueue()).toHaveLength(0);
+    expect(await loadInspectionQueue()).toHaveLength(0);
     // 队列空了，所以不能再显示"本机还有 N 批待补传"（那句话会让人以为还会自动交）。
     expect(screen.queryByText(/本机还有 \d+ 批巡检结果待补传/)).not.toBeInTheDocument();
   });
@@ -197,7 +200,7 @@ describe('H5Inspection 复验', () => {
     await user.click(within(screen.getByTestId('h5-item-cam_online')).getByRole('button', { name: '正常' }));
     await user.click(screen.getByRole('button', { name: '提交已录的项' }));
     expect(await screen.findByText(/已离线保存/)).toBeInTheDocument();
-    expect(loadInspectionQueue()).toHaveLength(1);
+    expect(await loadInspectionQueue()).toHaveLength(1);
 
     // 回列表再"开始"会拿到**新的** client_op_id（openPlan 里重生成），所以只靠
     // "同 op 覆盖"挡不住——必须靠按 plan_id 去重，否则联网后同一份计划建出两条 run。
@@ -208,7 +211,7 @@ describe('H5Inspection 复验', () => {
 
     // 数据侧：只留最新这一批（换成上一批就说明去重没生效）。
     expect(await screen.findByText(/上一批还没交的结果已被本次替换/)).toBeInTheDocument();
-    const queue = loadInspectionQueue();
+    const queue = await loadInspectionQueue();
     expect(queue).toHaveLength(1);
     expect(queue[0].results).toEqual([{ code: 'fan_vibration', state: 'ok', detail: undefined }]);
   });

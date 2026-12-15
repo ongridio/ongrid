@@ -146,11 +146,15 @@ func (s *Service) escalateIncident(ctx context.Context, inc *IncidentRow, levelC
 		return nil, invalid("incident %d is already at level %s", inc.ID, current)
 	}
 	sev := mechops.SeverityForLevel(levelCode)
-	labels := map[string]string{
-		"resource_id":      uitoa(incidentResourceID(inc)),
-		"mechops_priority": levelCode,
-		"mechops_level":    levelCode,
+	// P2-13: merge into the existing labels instead of overwriting the column.
+	// The old code rebuilt a 3-key map and dropped mechops_template (and any
+	// future label), breaking downstream consumers that read the template key.
+	labels := LabelsFromJSON(inc.LabelsJSON)
+	if strings.TrimSpace(labels["resource_id"]) == "" {
+		labels["resource_id"] = uitoa(incidentResourceID(inc))
 	}
+	labels["mechops_priority"] = levelCode
+	labels["mechops_level"] = levelCode
 	if err := s.dep.Alerts.UpdateIncidentLevel(ctx, inc.ID, levelCode, sev, marshalJSON(labels)); err != nil {
 		return nil, err
 	}

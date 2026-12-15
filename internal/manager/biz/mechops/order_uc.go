@@ -33,6 +33,60 @@ func (s *Service) ListOrders(ctx context.Context, sc Scope, p Page, f OrderListF
 	return s.dep.Orders.ListOrders(ctx, OrderListQuery(sc, p, f))
 }
 
+// OrderReviewRateView is the GET /orders/review-rate payload (P2-7 / FR-405).
+//
+// ReviewRate is the fraction of orders in the caller's domain (matching the
+// same optional filters as GET /orders) that have been reviewed — 0..1, null
+// when there are no orders. OverdueUnreviewed is the count of closed orders
+// whose 24h review window elapsed without a review.
+type OrderReviewRateView struct {
+	AsOf                  time.Time `json:"as_of"`
+	TotalOrders           int       `json:"total_orders"`
+	ReviewedOrders        int       `json:"reviewed_orders"`
+	OverdueUnreviewed     int       `json:"overdue_unreviewed_orders"`
+	PendingReview         int       `json:"pending_review_orders"`
+	NotClosed             int       `json:"not_closed_orders"`
+	ReviewRate            *float64  `json:"review_rate"`
+	ReviewRatePct         *float64  `json:"review_rate_pct"`
+	OverdueUnreviewedRate *float64  `json:"overdue_unreviewed_rate"`
+}
+
+// OrderReviewRate returns review coverage for the caller's domain (P2-7).
+// It reuses OrderListQuery so the domain pushdown and F's assignee restriction
+// are exactly those of GET /orders, and validates the filter set the same way.
+func (s *Service) OrderReviewRate(ctx context.Context, sc Scope, f OrderListFilter) (*OrderReviewRateView, error) {
+	if f.Status != "" && !mechops.IsValidOrderStatus(f.Status) {
+		return nil, invalid("invalid status")
+	}
+	if f.LevelCode != "" && !mechops.IsValidLevelCode(f.LevelCode) {
+		return nil, invalid("invalid level_code")
+	}
+	if f.ReviewState != "" && !IsReviewState(f.ReviewState) {
+		return nil, invalid("invalid review_state (want one of %v)", AllReviewStates())
+	}
+	now := time.Now()
+	q := OrderListQuery(sc, Page{Page: 1, PageSize: 1}, f)
+	counts, err := s.dep.Orders.OrderReviewRate(ctx, q, now)
+	if err != nil {
+		return nil, err
+	}
+	out := &OrderReviewRateView{
+		AsOf:        now.UTC(),
+		TotalOrders: counts.Total, ReviewedOrders: counts.Reviewed,
+		OverdueUnreviewed: counts.OverdueUnreviewed, PendingReview: counts.PendingReview,
+		NotClosed: counts.NotClosed,
+	}
+	if counts.Total > 0 {
+		rate := float64(counts.Reviewed) / float64(counts.Total)
+		pct := round2(rate * 100)
+		overdueRate := float64(counts.OverdueUnreviewed) / float64(counts.Total)
+		out.ReviewRate = &rate
+		out.ReviewRatePct = &pct
+		out.OverdueUnreviewedRate = &overdueRate
+	}
+	return out, nil
+}
+
 // OrderDetail bundles the order with its event chain plus the two derived
 // views of T-30 (cost / SLA).
 //
@@ -563,6 +617,10 @@ type ReviewInput struct {
 	Timeline       []string `json:"timeline"`
 	Improvements   []string `json:"improvements"`
 	SLAMet         bool     `json:"sla_met"`
+	// Rework answers "是否返修" (yes|no) — mandatory per PRD FR-405 (P2-6).
+	// Stored in review_json.rework; independent of alert_labels.rework (which
+	// only exists for alert-sourced orders).
+	Rework string `json:"rework"`
 	// PartsUsed 备件使用情况。**缺省（nil）不报错**，由 SubmitReview 补
 	// `unknown` 并让 review_incomplete 为 true —— 前端还没这个字段，硬校验
 	// 等于把现有复盘入口打成 400（设计 §4.4）。
@@ -617,6 +675,11 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 		// escalated：升级中，先回 processing（既有边）。
 		return nil, conflict("review can only be submitted on processing, resolved or closed orders (got %s)", o.Status)
 	}
+	// P2-6 / FR-405: 复盘必填「根因、是否返修、是否需备件」。The write entry
+	// rejects a missing root_cause_class / rework / parts answer with 400.
+	if err := ValidateReviewRequired(in.RootCauseClass, in.Rework, in.PartsUsed); err != nil {
+		return nil, err
+	}
 	if err := ValidatePartsUsed(in.PartsUsed); err != nil {
 		return nil, err
 	}
@@ -625,11 +688,9 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 	}
 
 	now := time.Now()
-	// 备件：缺键补 unknown。**不是拒绝**（见上）。
-	parts := PartsUsed{Status: PartsStatusUnknown}
-	if in.PartsUsed != nil {
-		parts = *in.PartsUsed
-	}
+	rootCauseClass := strings.TrimSpace(in.RootCauseClass)
+	rework, _ := NormalizeReviewRework(in.Rework)
+	parts := *in.PartsUsed
 	// 知识候选：status / submitted_by / submitted_at 由**服务端**写死。
 	// 忽略请求里的值有两个理由：①`pending_review` 是本期唯一值，让客户端
 	// 传等于开一个"传 published 就绕过审核"的口子；②投稿人必须是当前调用者，
@@ -660,7 +721,8 @@ func (s *Service) SubmitReview(ctx context.Context, sc Scope, id uint64, in Revi
 		o.ReviewedAt = &now
 	}
 	o.ReviewJSON = marshalJSON(map[string]any{
-		"root_cause_class": in.RootCauseClass,
+		"root_cause_class": rootCauseClass,
+		"rework":           rework,
 		"timeline":         in.Timeline,
 		"improvements":     in.Improvements,
 		"sla_met":          in.SLAMet,

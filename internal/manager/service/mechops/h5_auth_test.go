@@ -15,6 +15,7 @@ import (
 	"time"
 
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/auth"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -135,6 +136,9 @@ func TestWeComErrorClassification(t *testing.T) {
 		if !errors.Is(err, errs.ErrForbidden) {
 			t.Fatalf("err = %v, want errs.ErrForbidden（h5_identity_unmapped）", err)
 		}
+		if !errors.Is(err, bizmechops.ErrH5IdentityUnmapped) {
+			t.Fatalf("err = %v, want 同时命中 ErrH5IdentityUnmapped（HTTP 层据此给专用 code）", err)
+		}
 	})
 
 	t.Run("nil_resolver_never_guesses", func(t *testing.T) {
@@ -224,6 +228,8 @@ func TestDirectoryResolverUnmappedStaysForbidden(t *testing.T) {
 
 	if _, err := o.ExchangeCode(context.Background(), "code-1"); !errors.Is(err, errs.ErrForbidden) {
 		t.Fatalf("err = %v, want errs.ErrForbidden（h5_identity_unmapped）", err)
+	} else if !errors.Is(err, bizmechops.ErrH5IdentityUnmapped) {
+		t.Fatalf("err = %v, want 同时命中 ErrH5IdentityUnmapped", err)
 	}
 }
 
@@ -235,12 +241,16 @@ func TestDirectoryResolverNilIsFailClosed(t *testing.T) {
 	o, _ := newTestOAuth(t, wecomServer("zhangsan"), nil)
 	if _, err := o.ExchangeCode(context.Background(), "code-1"); !errors.Is(err, errs.ErrForbidden) {
 		t.Fatalf("err = %v, want errs.ErrForbidden", err)
+	} else if !errors.Is(err, bizmechops.ErrH5IdentityUnmapped) {
+		t.Fatalf("err = %v, want 同时命中 ErrH5IdentityUnmapped（无目录映射）", err)
 	}
 	// WithResolver 传 nil 也是同一个状态（可用来"拆掉映射"）。
 	o.WithResolver(DirectoryResolver(&fakeDirectory{}))
 	o.WithResolver(nil)
 	if _, err := o.ExchangeCode(context.Background(), "code-1"); !errors.Is(err, errs.ErrForbidden) {
 		t.Fatalf("err = %v, want errs.ErrForbidden（WithResolver(nil) 后必须回到 fail-closed）", err)
+	} else if !errors.Is(err, bizmechops.ErrH5IdentityUnmapped) {
+		t.Fatalf("err = %v, want 同时命中 ErrH5IdentityUnmapped", err)
 	}
 }
 
@@ -275,5 +285,28 @@ func TestStaticMapResolverStillWorks(t *testing.T) {
 	}
 	if _, ok, err := r(context.Background(), "  "); ok || err != nil {
 		t.Fatalf("空 userid 必须不映射（ok=%v err=%v）", ok, err)
+	}
+}
+
+// TestSignerIssuerCarriesDeviceID：DT-C-07 终端绑定 —— 会话签发器把 DeviceID
+// 写进 JWT claim，a​uth 中间件才能在后续请求里比对请求头。
+func TestSignerIssuerCarriesDeviceID(t *testing.T) {
+	signer := auth.NewSigner("test-secret-0123456789", time.Hour, 24*time.Hour)
+	issuer := NewSignerIssuer(signer)
+	tok, err := issuer.IssueH5Token(context.Background(), &bizmechops.H5Identity{
+		UserID: 7, UserName: "张三", DeviceID: "device-001",
+	}, 3600)
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	claims, err := signer.Verify(tok)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if claims.DeviceID != "device-001" {
+		t.Fatalf("claims.DeviceID = %q, want device-001", claims.DeviceID)
+	}
+	if claims.Role != bizmechops.RoleField {
+		t.Fatalf("role = %q, want %q", claims.Role, bizmechops.RoleField)
 	}
 }

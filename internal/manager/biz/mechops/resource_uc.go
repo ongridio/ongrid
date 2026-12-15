@@ -2,10 +2,13 @@ package mechops
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // ResourceDetail is the GET /resources/{id} payload: the ledger row plus the
@@ -90,13 +93,24 @@ func (s *Service) expandSiteSubtree(ctx context.Context, q *ResourceQuery) (empt
 // site_code carries a unique index, so at most one non-deleted row can match
 // even when the caller can see several domains.
 func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode string) ([]uint64, bool, error) {
+	ids, _, found, err := s.siteSubtree(ctx, domains, siteCode)
+	return ids, found, err
+}
+
+// siteSubtree resolves one site code to its subtree's ids AND codes. The codes
+// are what the symptom projection (mechops_alert_scope.site_code) can filter
+// on, so the big-screen KPI keeps the same subtree semantics as the ledger/FA
+// list (D-10).
+func (s *Service) siteSubtree(ctx context.Context, domains []string, siteCode string) (ids []uint64, codes []string, found bool, err error) {
 	sites, err := s.dep.Sites.SiteParentIndex(ctx, domains)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	var rootID uint64
+	codeByID := make(map[uint64]string, len(sites))
 	children := make(map[uint64][]uint64, len(sites))
 	for _, site := range sites {
+		codeByID[site.ID] = site.SiteCode
 		if site.SiteCode == siteCode && rootID == 0 {
 			rootID = site.ID
 		}
@@ -105,15 +119,19 @@ func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode
 		}
 	}
 	if rootID == 0 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
-	ids := make([]uint64, 0, 16)
+	ids = make([]uint64, 0, 16)
+	codes = make([]string, 0, 16)
 	seen := map[uint64]bool{rootID: true}
 	queue := []uint64{rootID}
 	for len(queue) > 0 {
 		id := queue[0]
 		queue = queue[1:]
 		ids = append(ids, id)
+		if code := codeByID[id]; code != "" {
+			codes = append(codes, code)
+		}
 		for _, child := range children[id] {
 			if seen[child] {
 				continue
@@ -122,7 +140,7 @@ func (s *Service) siteSubtreeIDs(ctx context.Context, domains []string, siteCode
 			queue = append(queue, child)
 		}
 	}
-	return ids, true, nil
+	return ids, codes, true, nil
 }
 
 // GetResource loads one ledger row with a domain check and (T51-10) a row-level
@@ -253,6 +271,11 @@ func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Reso
 	in.Health = mechops.HealthUnknown
 	in.Availability = mechops.AvailabilityUnknown
 	if err := s.dep.Resources.CreateResource(ctx, in); err != nil {
+		if isDuplicate(err) {
+			// D-05: 唯一键冲突翻译成结构化 409，带回既有对象的 id/code，
+			// 绝不把驱动原文（表名/索引名/SQL）透给调用方。
+			return nil, s.resourceCodeConflict(ctx, in.ResourceCode, err)
+		}
 		return nil, err
 	}
 	// A row created straight into retired (bulk import of decommissioned
@@ -492,9 +515,87 @@ func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery
 	return out, nil
 }
 
+// CodeConflictError is the structured 409 for a duplicate business code on
+// create (resource_code / site_code). It carries the existing object's id and
+// code in details so the UI can jump straight to it (PRD §3.11), and it never
+// echoes driver/SQL text.
+type CodeConflictError struct {
+	// Kind is "resource" or "site".
+	Kind       string
+	Code       string
+	ExistingID uint64
+}
+
+func (e *CodeConflictError) Error() string {
+	noun := "resource_code"
+	if e.Kind == "site" {
+		noun = "site_code"
+	}
+	if e.ExistingID != 0 {
+		return fmt.Sprintf("%s %q already exists (id=%d)", noun, e.Code, e.ExistingID)
+	}
+	return fmt.Sprintf("%s %q already exists", noun, e.Code)
+}
+
+func (e *CodeConflictError) Is(target error) bool { return target == errs.ErrConflict }
+
+// ErrorDetail implements detailedError so the HTTP 409 body has `details`.
+func (e *CodeConflictError) ErrorDetail() any {
+	if e.Kind == "site" {
+		d := map[string]any{"site_code": e.Code}
+		if e.ExistingID != 0 {
+			d["site_id"] = e.ExistingID
+			d["id"] = e.ExistingID
+		}
+		return d
+	}
+	d := map[string]any{"resource_code": e.Code}
+	if e.ExistingID != 0 {
+		d["resource_id"] = e.ExistingID
+		d["id"] = e.ExistingID
+	}
+	return d
+}
+
+// resourceCodeConflict builds the 409 for a duplicate resource_code, looking up
+// the existing row so details can name it. The lookup is best-effort: a failure
+// must still yield a clean conflict, never the raw store error.
+func (s *Service) resourceCodeConflict(ctx context.Context, code string, cause error) error {
+	e := &CodeConflictError{Kind: "resource", Code: code}
+	if s.dep.Resources != nil {
+		if existing, err := s.dep.Resources.GetResourceByCode(ctx, code); err == nil && existing != nil {
+			e.ExistingID = existing.ID
+			if existing.ResourceCode != "" {
+				e.Code = existing.ResourceCode
+			}
+		}
+	}
+	s.log.Warn("mechops: duplicate resource_code on create", "resource_code", code, "err", cause)
+	return e
+}
+
+// siteCodeConflict is the site counterpart of resourceCodeConflict.
+func (s *Service) siteCodeConflict(ctx context.Context, code string, cause error) error {
+	e := &CodeConflictError{Kind: "site", Code: code}
+	if s.dep.Sites != nil {
+		if existing, err := s.dep.Sites.GetSiteByCode(ctx, code); err == nil && existing != nil {
+			e.ExistingID = existing.ID
+			if existing.SiteCode != "" {
+				e.Code = existing.SiteCode
+			}
+		}
+	}
+	s.log.Warn("mechops: duplicate site_code on create", "site_code", code, "err", cause)
+	return e
+}
+
 func isDuplicate(err error) bool {
 	if err == nil {
 		return false
+	}
+	var codeConflict *CodeConflictError
+	if errors.As(err, &codeConflict) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "unique constraint")

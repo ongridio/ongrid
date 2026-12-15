@@ -330,6 +330,15 @@ func (s *Service) AssignOrder(ctx context.Context, sc Scope, orderID, targetUser
 			OrderSection: o.SectionCode, OrderDom: o.Dom,
 		}
 	}
+	// P2-8 / FR-403: the candidate list hard-filters on_duty=false; the write
+	// path must enforce the same rule instead of accepting an off-duty tech
+	// (a cached candidate list or a hand-built request must not bypass it).
+	// 400 (mechops.invalid_argument) with a clear message: the caller can fix
+	// the request by choosing an on-duty technician.
+	if !tech.OnDuty {
+		return nil, invalid("technician %d (%s) is off duty (on_duty=false); choose an on-duty technician or set on_duty=true first",
+			tech.UserID, tech.Name)
+	}
 
 	from := o.Status
 	mode := "dispatched"

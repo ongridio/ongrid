@@ -148,6 +148,16 @@ func (r *Repo) GetSite(ctx context.Context, id uint64) (*mechops.Site, error) {
 	return &out, nil
 }
 
+// GetSiteByCode looks one live site up by its business code (D-05).
+func (r *Repo) GetSiteByCode(ctx context.Context, code string) (*mechops.Site, error) {
+	var out mechops.Site
+	err := r.ctx(ctx).Where("site_code = ? AND delete_marker = 0", code).First(&out).Error
+	if err != nil {
+		return nil, notFoundOr(err, "site code "+code)
+	}
+	return &out, nil
+}
+
 func (r *Repo) ListSites(ctx context.Context, p biz.Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error) {
 	q := r.ctx(ctx).Model(&mechops.Site{}).Where("delete_marker = 0")
 	if len(domains) > 0 {

@@ -136,8 +136,8 @@ func TestFaultCodeOfRule(t *testing.T) {
 // 而**这条**测试守的是另一半 —— 有人改动 FaultCodeOfRule 的归一规则（比如"顺手
 // 也 TrimPrefix 掉 symptom"或"允许空 code"）时，13 条模板会集体解析失败。
 func TestFaultCodeOfRule_CoversAllSeedTemplates(t *testing.T) {
-	if len(faultFamilyByTemplate) != 14 {
-		t.Fatalf("封闭模板映射有 %d 条，want 14（新增模板必须同时登记族，见 fault_family.go）",
+	if len(faultFamilyByTemplate) != 15 {
+		t.Fatalf("封闭模板映射有 %d 条，want 15（新增模板必须同时登记族，见 fault_family.go）",
 			len(faultFamilyByTemplate))
 	}
 	for code := range faultFamilyByTemplate {

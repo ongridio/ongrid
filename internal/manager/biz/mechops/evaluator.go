@@ -446,11 +446,19 @@ func (s *Service) notifyIncident(ctx context.Context, row *IncidentRow, resource
 	if res != nil {
 		name = res.Name
 	}
+	levelCode := currentLevel(row)
+	// P2-3 / FR-301: the alert level's notify_channels_json defines which
+	// platform channels this level reaches. Seeded as ["*"] (all enabled);
+	// resolved at runtime so no channel ID is hard-coded. A nil result leaves
+	// the existing resolver (severity/scope/rule pinning) in charge, so an
+	// empty/unknown layout never drops the notification.
+	channelIDs := s.resolveLevelNotifyChannelIDs(ctx, levelCode)
 	result, err := s.dep.Notify.Notify(ctx, NotifyRequest{
 		IncidentID: row.ID, RuleKey: row.Rule, RuleName: row.RuleName,
-		Severity: row.Severity, LevelCode: currentLevel(row), ResourceID: resourceID,
+		Severity: row.Severity, LevelCode: levelCode, ResourceID: resourceID,
 		ResourceName: name, Summary: row.Summary, Body: row.Summary,
-		Labels: map[string]string{"rule": row.Rule, "resource_id": uitoa(resourceID)},
+		ChannelIDs: channelIDs,
+		Labels:     map[string]string{"rule": row.Rule, "resource_id": uitoa(resourceID)},
 	})
 	if err != nil {
 		s.log.Warn("mechops: notify failed", "incident", row.ID, "err", err)

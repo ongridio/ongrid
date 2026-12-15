@@ -105,6 +105,10 @@ func (s *Service) CreateSite(ctx context.Context, sc Scope, in *mechops.Site) (*
 	in.PropsJSON = jsonOrEmpty(in.PropsJSON)
 	in.Enabled = true // D-8: bool zero value == "omitted"; create enables.
 	if err := s.dep.Sites.CreateSite(ctx, in); err != nil {
+		if isDuplicate(err) {
+			// D-05: 同 resource_code —— 结构化 409 带既有 site_id/site_code。
+			return nil, s.siteCodeConflict(ctx, in.SiteCode, err)
+		}
 		return nil, err
 	}
 	return in, nil

@@ -39,6 +39,9 @@ type FAStateDebounce struct {
 type FAStatePending struct {
 	// State 是当前生效（已落库 / 已写流水）的状态。
 	State string
+	// Reason 是当前生效状态对应的 state_reason（N-01）：抖动抑制窗口内候选
+	// 状态还没提交时，对外展示的原因必须解释**已生效的** State，而不是候选。
+	Reason string
 	// PendingState / Since / Samples 描述那个还没确认的候选。
 	PendingState   string
 	PendingSince   time.Time
@@ -133,6 +136,19 @@ func EvaluateFAState(in FAStateEvalInput) FAStateDecision {
 	faInput, unknown := faStateInputFrom(in, timeout)
 
 	res := DeriveFAState(faInput)
+	// N-01: the reason persisted on the FA must describe the state that is
+	// actually in force. While a candidate is being debounced, `res.Reason`
+	// belongs to the *candidate* (e.g. down/all_normal is contradictory), so
+	// keep the last committed reason instead. Fall back to the entity's stored
+	// reason, then to the candidate only when no committed reason is known at
+	// all (legacy in-memory pending constructed without Reason).
+	committedReason := in.Prev.Reason
+	if committedReason == "" && in.Fa != nil && in.Fa.State == in.Prev.State {
+		committedReason = in.Fa.StateReason
+	}
+	if committedReason == "" {
+		committedReason = res.Reason
+	}
 	out := FAStateDecision{
 		Score:          res.Score,
 		FromState:      in.Prev.State,
@@ -146,20 +162,21 @@ func EvaluateFAState(in FAStateEvalInput) FAStateDecision {
 	if in.Prev.State == "" {
 		out.State = res.State
 		out.Changed = true
-		out.Next = FAStatePending{State: res.State}
+		out.Next = FAStatePending{State: res.State, Reason: res.Reason}
 		return out
 	}
 
-	// 状态没变：清掉候选，不写流水。
+	// 状态没变：清掉候选，不写流水；原因保持上一次已生效的值（N-01）。
 	if res.State == in.Prev.State {
 		out.State = in.Prev.State
+		out.Reason = committedReason
 		out.Changed = false
-		out.Next = FAStatePending{State: in.Prev.State}
+		out.Next = FAStatePending{State: in.Prev.State, Reason: committedReason}
 		return out
 	}
 
 	// 候选累积：同一个候选才累加，换候选就重新计数。
-	next := FAStatePending{State: in.Prev.State, PendingState: res.State, PendingSince: in.Now, PendingSamples: 1}
+	next := FAStatePending{State: in.Prev.State, Reason: committedReason, PendingState: res.State, PendingSince: in.Now, PendingSamples: 1}
 	if in.Prev.PendingState == res.State {
 		next.PendingSince = in.Prev.PendingSince
 		next.PendingSamples = in.Prev.PendingSamples + 1
@@ -170,13 +187,15 @@ func EvaluateFAState(in FAStateEvalInput) FAStateDecision {
 	longEnough := !next.PendingSince.IsZero() && in.Now.Sub(next.PendingSince) >= debounce.Window
 	if next.PendingSamples >= debounce.Samples || longEnough {
 		out.State = res.State
+		out.Reason = res.Reason
 		out.Changed = true
-		out.Next = FAStatePending{State: res.State}
+		out.Next = FAStatePending{State: res.State, Reason: res.Reason}
 		return out
 	}
 
-	// 抑制窗口内：保持原状态，不写流水，但**把候选带回下一次**。
+	// 抑制窗口内：保持原状态与原原因（N-01），不写流水，但**把候选带回下一次**。
 	out.State = in.Prev.State
+	out.Reason = committedReason
 	out.Changed = false
 	out.Next = next
 	return out

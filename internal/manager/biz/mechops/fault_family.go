@@ -86,7 +86,7 @@ func IsFaultFamily(v string) bool {
 }
 
 // faultFamilyByTemplate 是**封闭**的 template_code → fault_family 映射，
-// 覆盖 store/seed_rules.go 的全部 13 条内置模板。
+// 覆盖 store/seed_rules.go 的全部内置模板。
 //
 // 新增规则模板必须同时在这里登记一行：store 包的 seed_rules_test.go 会遍历
 // seedRules 断言"每个种子模板都有自己的族"，漏登记会打红那条测试，而不是
@@ -119,8 +119,9 @@ var faultFamilyByTemplate = map[string]string{
 	"tunnel_fire_alarm":     FaultFamilyAlarmInput,
 	"datacenter_water_leak": FaultFamilyAlarmInput,
 
-	// 采集链路（1 条）
-	"collect_health": FaultFamilyCollectHealth,
+	// 采集链路（2 条）
+	"collect_health":         FaultFamilyCollectHealth,
+	"collect_pool_saturated": FaultFamilyCollectHealth,
 
 	// 备件供应链（1 条，FR-506）。登记为 other 是**刻意的**：它不是设备故障，
 	// 六个族里没有"备件风险"这一类，硬塞进 unreachable / service_down 会让

@@ -117,6 +117,22 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 		return nil, err
 	}
 	computedAt, _ := s.dep.Status.SummaryComputedAt(ctx)
+	return buildStatusOverview(rows, computedAt), nil
+}
+
+// overviewForSites is Overview scoped to an explicit site subtree (D-10).
+func (s *Service) overviewForSites(ctx context.Context, sc Scope, sectionCode string, siteIDs []uint64) (*StatusOverview, error) {
+	domains, _ := domFilter(sc)
+	rows, err := s.dep.Status.ListSummaryForSites(ctx, domains, sectionCode, siteIDs)
+	if err != nil {
+		return nil, err
+	}
+	computedAt, _ := s.dep.Status.SummaryComputedAt(ctx)
+	return buildStatusOverview(rows, computedAt), nil
+}
+
+// buildStatusOverview turns summary rows into the KPI payload.
+func buildStatusOverview(rows []*mechops.StatusSummary, computedAt time.Time) *StatusOverview {
 	out := &StatusOverview{KPI: map[string]float64{}, ByType: []TypeCount{}, ByStatus: []StatusCount{}, ComputedAt: computedAt}
 	byType := map[string]*TypeCount{}
 	byStatus := map[string]int{}
@@ -167,7 +183,7 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 	for st, c := range byStatus {
 		out.ByStatus = append(out.ByStatus, StatusCount{Status: st, Count: c})
 	}
-	return out, nil
+	return out
 }
 
 // dataTrustKPI 是 /views/screen 与 /status/overview 的 KPI「数据可信度」：

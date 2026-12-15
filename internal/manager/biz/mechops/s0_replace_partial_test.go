@@ -165,10 +165,14 @@ func TestReplaceInheritanceRetryIsIdempotent(t *testing.T) {
 			t.Errorf("重试后 %s 仍缺新设备成员：%v", fa.FaCode, err)
 		}
 	}
-	// 幂等：FA-A 不能出现两条成员行
+	// 幂等 + D-06：FA-A 不能出现两条成员行；换机完成后旧设备退出成员表，
+	// 只剩新设备这一条（重试跳过已存在的新成员，旧成员只删一次）。
 	count, _ := fx.repo.fakeFaRepo.CountMembers(ctx, fx.fas[0].ID)
-	if count != 2 { // 旧 + 新
-		t.Errorf("FA-A 成员数 = %d, want 2（重试必须跳过已存在成员，不能重复插入）", count)
+	if count != 1 { // 仅新
+		t.Errorf("FA-A 成员数 = %d, want 1（重试幂等且旧设备已退出成员表，D-06）", count)
+	}
+	if _, err := fx.repo.fakeFaRepo.GetMember(ctx, fx.fas[0].ID, fx.old.ID); err == nil {
+		t.Error("FA-A 仍保留已退役的旧设备成员行（D-06 未生效）")
 	}
 	if !fx.h.resources.retired[fx.old.ID] {
 		t.Error("重试成功后旧设备应被 retired")

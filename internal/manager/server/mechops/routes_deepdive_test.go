@@ -161,7 +161,7 @@ func newDeepDiveServer(t *testing.T, role string) *ddServer {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "onvif", Protocol: "onvif", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: ptrOf(801), EdgeID: ddEdgeID, TargetKey: "cam-801", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: ptrOf(801), EdgeID: ddEdgeID, TargetKey: "cam-801", SpecOverrideJSON: "{}"},
 		},
 	}
 	edge := &ddEdgeConfig{}

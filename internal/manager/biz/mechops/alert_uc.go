@@ -3,6 +3,7 @@ package mechops
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +17,127 @@ func (s *Service) ListAlertLevels(ctx context.Context) ([]*mechops.AlertLevel, i
 	if err != nil {
 		return nil, 0, err
 	}
-	return levels, int64(len(levels)), nil
+	// P2-3: never present an unconfigured level as an empty channel array —
+	// empty means "all enabled platform channels" at runtime, so the catalog
+	// read model reports that policy explicitly (copy on write; never mutates
+	// the repo's rows).
+	out := make([]*mechops.AlertLevel, 0, len(levels))
+	for _, l := range levels {
+		if l == nil {
+			continue
+		}
+		cp := *l
+		if raw := strings.TrimSpace(cp.NotifyChannelsJSON); raw == "" || raw == "[]" {
+			cp.NotifyChannelsJSON = `["` + NotifyChannelsAllSelector + `"]`
+		}
+		out = append(out, &cp)
+	}
+	return out, int64(len(out)), nil
+}
+
+// NotifyChannelsAllSelector is the symbolic selector in
+// mechops_alert_levels.notify_channels_json meaning "all enabled platform
+// notification channels, resolved at runtime" (P2-3 / FR-301).
+const NotifyChannelsAllSelector = "*"
+
+// ParseLevelNotifyChannels parses a level's notify_channels_json.
+//
+// It returns all=true when the level selects every enabled platform channel —
+// which is also the fallback for an empty array, malformed JSON, or an array
+// with no usable IDs. This is deliberate (P2-3): an unconfigured level must
+// never silently drop notifications. Concrete IDs are returned as ids when at
+// least one valid ID is present and no "*" selector is given.
+func ParseLevelNotifyChannels(raw string) (all bool, ids []uint64) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true, nil
+	}
+	var elems []any
+	if err := json.Unmarshal([]byte(raw), &elems); err != nil {
+		return true, nil
+	}
+	for _, e := range elems {
+		switch v := e.(type) {
+		case string:
+			s := strings.TrimSpace(v)
+			if s == NotifyChannelsAllSelector || strings.EqualFold(s, "all") || strings.EqualFold(s, "enabled") {
+				return true, nil
+			}
+			if id, err := strconv.ParseUint(s, 10, 64); err == nil && id > 0 {
+				ids = append(ids, id)
+			}
+		case float64:
+			if v > 0 {
+				ids = append(ids, uint64(v))
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return true, nil
+	}
+	return false, ids
+}
+
+// resolveLevelNotifyChannelIDs resolves the runtime channel pin for one level.
+//
+// Explicit IDs on the level are intersected with the enabled platform channels
+// (a pinned but disabled/deleted channel must not mute the alert: when nothing
+// survives, we fall back to all enabled channels). A level configured with
+// ["*"] or [] resolves to every enabled platform channel. It returns nil when
+// no channel can be resolved here, leaving the caller's existing resolver
+// (DBChannelResolver severity/scope/rule pinning) to decide — never an empty
+// pin that would drop the notification.
+func (s *Service) resolveLevelNotifyChannelIDs(ctx context.Context, levelCode string) []uint64 {
+	explicitIDs := []uint64(nil)
+	if s.dep.Types != nil && levelCode != "" {
+		levels, err := s.dep.Types.ListAlertLevels(ctx)
+		if err == nil {
+			for _, l := range levels {
+				if l != nil && l.LevelCode == levelCode {
+					all, ids := ParseLevelNotifyChannels(l.NotifyChannelsJSON)
+					if !all && len(ids) > 0 {
+						explicitIDs = ids
+					}
+					break
+				}
+			}
+		}
+	}
+	enabled := []uint64(nil)
+	if s.dep.NotifyProbe != nil {
+		if chans, err := s.dep.NotifyProbe.ListEnabledNotifyChannels(ctx); err == nil {
+			for _, ch := range chans {
+				if ch.Enabled && ch.ID > 0 {
+					enabled = append(enabled, ch.ID)
+				}
+			}
+		}
+	}
+	if explicitIDs != nil {
+		if len(enabled) == 0 {
+			// No channel inventory available to intersect with: keep the
+			// explicit pin and let the resolver handle it.
+			return explicitIDs
+		}
+		enabledSet := make(map[uint64]struct{}, len(enabled))
+		for _, id := range enabled {
+			enabledSet[id] = struct{}{}
+		}
+		matched := make([]uint64, 0, len(explicitIDs))
+		for _, id := range explicitIDs {
+			if _, ok := enabledSet[id]; ok {
+				matched = append(matched, id)
+			}
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+		// Every pinned channel is disabled/deleted: fall back to all enabled.
+	}
+	if len(enabled) > 0 {
+		return enabled
+	}
+	return nil
 }
 
 // RuleTemplate loads one template by id.
@@ -323,6 +444,26 @@ func (s *Service) DeleteRuleTemplate(ctx context.Context, id uint64) error {
 	return s.dep.Alerts.DeleteRuleTemplate(ctx, id)
 }
 
+// IncidentLevelCode derives the P1..P4 ops level of an incident (P2-9 /
+// FR-301). The canonical source is labels_json.mechops_level (written by the
+// evaluator, escalation and symptom aggregation); when absent it is mapped from
+// the stored severity via LevelForSeverity. Never returns an empty string for a
+// valid mechops incident: an unknown/blank severity maps to P4 (info), matching
+// LevelForSeverity.
+func IncidentLevelCode(labelsJSON, severity string) string {
+	if strings.TrimSpace(labelsJSON) != "" {
+		var labels map[string]string
+		if err := json.Unmarshal([]byte(labelsJSON), &labels); err == nil {
+			for _, key := range []string{"mechops_level", "mechops_priority"} {
+				if lv := labels[key]; mechops.IsValidLevelCode(lv) {
+					return lv
+				}
+			}
+		}
+	}
+	return mechops.LevelForSeverity(severity)
+}
+
 // ListAlerts returns the incident page with fail-closed domain filtering.
 func (s *Service) ListAlerts(ctx context.Context, sc Scope, q IncidentQuery) ([]*IncidentRow, int64, error) {
 	q.Page.Normalize()
@@ -587,13 +728,7 @@ func currentLevel(inc *IncidentRow) string {
 	if inc == nil {
 		return mechops.LevelP3
 	}
-	var labels map[string]string
-	if err := json.Unmarshal([]byte(inc.LabelsJSON), &labels); err == nil {
-		if lv := labels["mechops_level"]; mechops.IsValidLevelCode(lv) {
-			return lv
-		}
-	}
-	return mechops.LevelForSeverity(inc.Severity)
+	return IncidentLevelCode(inc.LabelsJSON, inc.Severity)
 }
 
 func jsonOrEmptyArray(raw string) string {

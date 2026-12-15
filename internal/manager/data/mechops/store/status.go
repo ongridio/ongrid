@@ -260,6 +260,33 @@ func (r *Repo) ListSummary(ctx context.Context, domains []string, sectionCode st
 	return filtered, nil
 }
 
+// ListSummaryForSites aggregates the KPI buckets for an explicit site subtree
+// (D-10). The rollup table has no site column, so this reads resources ⨝
+// status_current with the same count semantics as ReplaceSummary (one row per
+// resource that has a status snapshot). Callers resolve site_code → siteIDs
+// with the same subtree rule the ledger/FA list uses.
+func (r *Repo) ListSummaryForSites(ctx context.Context, domains []string, sectionCode string, siteIDs []uint64) ([]*mechops.StatusSummary, error) {
+	if len(siteIDs) == 0 {
+		return []*mechops.StatusSummary{}, nil
+	}
+	q := r.ctx(ctx).Table("mechops_status_current sc").
+		Select(`r.section_code AS section_code, r.resource_type AS resource_type,
+			r.subtype AS subtype, sc.status AS status, COUNT(*) AS resource_count`).
+		Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0").
+		Where("r.site_id IN ?", siteIDs)
+	if sectionCode != "" {
+		q = q.Where("r.section_code = ?", sectionCode)
+	}
+	if len(domains) > 0 {
+		q = q.Where("r.dom IN ?", domains)
+	}
+	var out []*mechops.StatusSummary
+	if err := q.Group("r.section_code, r.resource_type, r.subtype, sc.status").Scan(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *Repo) SummaryComputedAt(ctx context.Context) (time.Time, error) {
 	var row struct{ TS *time.Time }
 	if err := r.ctx(ctx).Model(&mechops.StatusSummary{}).

@@ -212,6 +212,52 @@ func ReviewLateMinutes(o *mechops.WorkOrder) int {
 }
 
 // ---------------------------------------------------------------------------
+// 二·五、是否返修（FR-405 复盘必填三问之一；P2-6）
+// ---------------------------------------------------------------------------
+
+// rework 的两态闭集（与 alert_labels.rework 同词表：yes | no）。
+const (
+	ReviewReworkYes = "yes"
+	ReviewReworkNo  = "no"
+)
+
+// AllReviewReworkValues 返回闭集副本。
+func AllReviewReworkValues() []string { return []string{ReviewReworkYes, ReviewReworkNo} }
+
+// NormalizeReviewRework 归一化并校验 rework（大小写/空白容忍）。空串返回
+// ok=false：复盘写入路径要求必填（FR-405「必填根因、是否返修、是否需备件」）。
+func NormalizeReviewRework(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ReviewReworkYes:
+		return ReviewReworkYes, true
+	case ReviewReworkNo:
+		return ReviewReworkNo, true
+	default:
+		return "", false
+	}
+}
+
+// ValidateReviewRequired answers the FR-405 required-field contract at the
+// review write entry: root cause, rework answer and parts answer are all
+// mandatory. It is kept as a pure function so both SubmitReview and its tests
+// read the same rules.
+func ValidateReviewRequired(rootCauseClass, rework string, parts *PartsUsed) error {
+	if strings.TrimSpace(rootCauseClass) == "" {
+		return invalid("root_cause_class is required")
+	}
+	if _, ok := NormalizeReviewRework(rework); !ok {
+		return invalid("rework is required and must be one of %v (got %q)", AllReviewReworkValues(), rework)
+	}
+	if parts == nil {
+		return invalid("parts_used is required: answer whether spare parts were needed (status %q or %q)", PartsStatusNone, PartsStatusUsed)
+	}
+	if parts.Status == PartsStatusUnknown || strings.TrimSpace(parts.Status) == "" {
+		return invalid("parts_used.status must be %q or %q (got %q): 是否需备件 is required", PartsStatusNone, PartsStatusUsed, parts.Status)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
 // 三、备件：review_json.parts_used（本期只记录不拒绝）
 // ---------------------------------------------------------------------------
 

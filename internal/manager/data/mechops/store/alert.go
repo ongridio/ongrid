@@ -264,7 +264,8 @@ func (r *Repo) UpsertIncidents(ctx context.Context, batch []*biz.IncidentUpsert)
 func toIncidentRow(i *alertmodel.Incident) *biz.IncidentRow {
 	row := &biz.IncidentRow{
 		ID: i.ID, RuleID: i.RuleID, Title: i.Title, Rule: i.Rule, RuleName: i.RuleName,
-		Severity: i.Severity, Status: i.Status, Summary: i.Summary, Description: i.Description,
+		Severity: i.Severity, LevelCode: biz.IncidentLevelCode(i.LabelsJSON, i.Severity),
+		Status: i.Status, Summary: i.Summary, Description: i.Description,
 		DedupeKey: i.DedupeKey, LabelsJSON: i.LabelsJSON, AnnotationsJSON: i.AnnotationsJSON,
 		RunbookURL: i.RunbookURL, EventCount: i.EventCount, FirstFiredAt: i.FirstFiredAt,
 		LastFiredAt: i.LastFiredAt, LastNotifiedAt: i.LastNotifiedAt, SilencedUntil: i.SilencedUntil,

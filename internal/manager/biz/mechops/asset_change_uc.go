@@ -58,6 +58,12 @@ func (s *Service) SetResourceLifecycle(ctx context.Context, sc Scope, id uint64,
 	if !mechops.IsValidLifecycleState(next) {
 		return nil, invalid("lifecycle_state must be one of %v", mechops.AllLifecycleStates())
 	}
+	// D-09 / PRD §3.11: retiring is an irreversible dangerous operation
+	// (retired is a terminal state — retired -> in_service is refused), so it
+	// must carry a non-empty reason. Whitespace-only is empty.
+	if next == mechops.LifecycleRetired && strings.TrimSpace(in.Reason) == "" {
+		return nil, invalid("reason is required when retiring resource %s", cur.ResourceCode)
+	}
 	from := mechops.NormalizeLifecycleState(cur.LifecycleState)
 	if !mechops.LifecycleTransitionAllowed(from, next) {
 		return nil, conflict("lifecycle transition %s -> %s is not allowed for %s", from, next, cur.ResourceCode)
@@ -238,6 +244,10 @@ func (s *Service) inheritFAMembership(ctx context.Context, old, next *mechops.Re
 	}
 	inherited := make([]string, 0, len(faIDs))
 	skipped := make([]string, 0, len(faIDs))
+	// FAs that hold (or now hold) the replacement — the old member is released
+	// from exactly this set in the second pass (D-06 / PRD §4.6 step 3: 旧设备
+	// 退出功能体，新设备加入).
+	shared := make([]*mechops.FunctionalAsset, 0, len(faIDs))
 	for _, faID := range faIDs {
 		fa, err := s.dep.FA.GetFA(ctx, faID)
 		if err != nil {
@@ -247,6 +257,7 @@ func (s *Service) inheritFAMembership(ctx context.Context, old, next *mechops.Re
 		if _, err := s.dep.FA.GetMember(ctx, fa.ID, next.ID); err == nil {
 			// Already a member: keep the operator's own role assignment.
 			skipped = append(skipped, fa.FaCode+"(already a member)")
+			shared = append(shared, fa)
 			continue
 		}
 		src, err := s.dep.FA.GetMember(ctx, fa.ID, old.ID)
@@ -263,12 +274,46 @@ func (s *Service) inheritFAMembership(ctx context.Context, old, next *mechops.Re
 			return "", nil, err
 		}
 		inherited = append(inherited, fa.FaCode)
+		shared = append(shared, fa)
 	}
-	summary := ""
+
+	// Second pass: add-then-remove keeps the FA continuously staffed even if a
+	// later AddMember fails (a failure returns before touching the old row), and
+	// re-running the change is idempotent (already a member + old already gone).
+	released := make([]string, 0, len(shared))
+	for _, fa := range shared {
+		if _, err := s.dep.FA.GetMember(ctx, fa.ID, old.ID); err != nil {
+			continue // old row already released on an earlier attempt
+		}
+		count, err := s.dep.FA.CountMembers(ctx, fa.ID)
+		if err != nil {
+			return "", nil, err
+		}
+		floor := int64(fa.MinRequired)
+		if floor < mechops.FaMemberMin {
+			floor = mechops.FaMemberMin
+		}
+		if count-1 < floor {
+			// Respect the same floor RemoveFAMember enforces: swapping a device
+			// must not leave the asset below min_required / one member.
+			skipped = append(skipped, fmt.Sprintf("%s(old member kept: removing it would leave %d below the minimum %d)",
+				fa.FaCode, count-1, floor))
+			continue
+		}
+		if err := s.dep.FA.DeleteMember(ctx, fa.ID, old.ID); err != nil {
+			return "", nil, err
+		}
+		released = append(released, fa.FaCode)
+	}
+
+	parts := make([]string, 0, 2)
 	if len(inherited) > 0 {
-		summary = "inherited memberships: " + strings.Join(inherited, ", ")
+		parts = append(parts, "inherited memberships: "+strings.Join(inherited, ", "))
 	}
-	return summary, skipped, nil
+	if len(released) > 0 {
+		parts = append(parts, "released old memberships: "+strings.Join(released, ", "))
+	}
+	return strings.Join(parts, "; "), skipped, nil
 }
 
 // joinReason folds the operator's reason, the inheritance summary and any

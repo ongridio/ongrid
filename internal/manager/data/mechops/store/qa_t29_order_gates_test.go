@@ -555,6 +555,7 @@ func TestQAGateOrderAndBlockers(t *testing.T) {
 	// 「关闭后 24h 内复盘」在代码里的唯一入口 —— 门禁摘了，这条路径必须通。
 	if _, err := q.svc.SubmitReview(context.Background(), qaScope(), o.ID, biz.ReviewInput{
 		RootCauseClass: "power_module", Timeline: []string{"t0 发现", "t1 更换"}, SLAMet: true,
+		Rework: biz.ReviewReworkNo, PartsUsed: &biz.PartsUsed{Status: biz.PartsStatusNone},
 	}); err != nil {
 		t.Fatalf("关单后 SubmitReview: %v（门禁摘了却提交不了复盘，等于把 FR-405 关死）", err)
 	}

@@ -130,6 +130,26 @@ func IsValidCompatibility(v string) bool {
 	return false
 }
 
+// CompatibilityPartialAlias 是 PRD-001 FR-506 对中间档的用词（"partial"）。
+//
+// 存储与读侧继续使用历史值 adapted（已有数据、alternatives 分组与
+// 领用侧规则都认它），输入层把 partial 归一到 adapted —— 即"同一个
+// 语义有两个拼写，写入口只保留一个规范值"。见 CanonicalCompatibility
+// 与 biz.normalizeCompatibility；IsValidCompatibility 仍只认规范闭集。
+const CompatibilityPartialAlias = "partial"
+
+// CanonicalCompatibility 把外部输入（含 PRD 的 partial 别名）归一成存储闭集。
+// 第二个返回值 false = 不在闭集里（调用方据此 400）。
+func CanonicalCompatibility(v string) (string, bool) {
+	switch v {
+	case CompatibilityFull, CompatibilityAdapted, CompatibilityEmergency:
+		return v, true
+	case CompatibilityPartialAlias:
+		return CompatibilityAdapted, true
+	}
+	return "", false
+}
+
 // CompatibilityRank 把级别映射成排序位（full=0 / adapted=1 / emergency=2）。
 //
 // 未知值返回 3 而不是 0：把不认识的值排到最前面等于"最可疑的替代最先推荐"，

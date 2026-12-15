@@ -86,8 +86,29 @@ type ScreenFAPayload struct {
 	ComputedAt string       `json:"computed_at"`
 }
 
-// ScreenFAs assembles the FA layer for the big screen.
+// ScreenFAQuery is the drill-down filter of GET /views/screen/fas.
+type ScreenFAQuery struct {
+	SectionCode string
+	SiteCode    string
+	// Level / State are validated against the closed sets (D-10): an invalid
+	// value is a 400 mechops.invalid_argument, never silently ignored.
+	Level int
+	State string
+}
+
+// ScreenFAs assembles the FA layer for the big screen (no level/state filter).
 func (s *Service) ScreenFAs(ctx context.Context, sc Scope, sectionCode, siteCode string) (*ScreenFAPayload, error) {
+	return s.ScreenFAsWithQuery(ctx, sc, ScreenFAQuery{SectionCode: sectionCode, SiteCode: siteCode})
+}
+
+// ScreenFAsWithQuery is ScreenFAs with validated level/state filters.
+func (s *Service) ScreenFAsWithQuery(ctx context.Context, sc Scope, q ScreenFAQuery) (*ScreenFAPayload, error) {
+	if q.State != "" && !mechops.IsValidFaState(q.State) {
+		return nil, invalid("state must be one of %v", mechops.AllFaStates())
+	}
+	if q.Level != 0 && (q.Level < mechops.FaLevelMin || q.Level > mechops.FaLevelMax) {
+		return nil, invalid("level must be within %d..%d", mechops.FaLevelMin, mechops.FaLevelMax)
+	}
 	out := &ScreenFAPayload{
 		Items: []ScreenFA{}, Sites: []ScreenFASite{},
 		ComputedAt: time.Now().UTC().Format("2006-01-02T15:04:05Z07:00"),
@@ -98,17 +119,32 @@ func (s *Service) ScreenFAs(ctx context.Context, sc Scope, sectionCode, siteCode
 	}
 	// 与 Screen 同一套越权处理：不在自己路段范围内的 section 直接忽略，
 	// 而不是返回 403——大屏是总览，多输一个筛选条件不该把整块打黑。
-	if sectionCode != "" && !sc.AllDomains() && !containsString(sc.Domains, sectionCode) && !domAllowed(sc, "dom:"+sectionCode) {
-		sectionCode = ""
+	if q.SectionCode != "" && !sc.AllDomains() && !containsString(sc.Domains, q.SectionCode) && !domAllowed(sc, "dom:"+q.SectionCode) {
+		q.SectionCode = ""
 	}
 
 	domains, _ := domFilter(sc)
-	fas, total, err := s.dep.FA.ListFAs(ctx, FaQuery{
+	faQuery := FaQuery{
 		Page:        Page{Page: 1, PageSize: screenFAsLimit},
 		Domains:     domains,
-		SectionCode: sectionCode,
-		SiteCode:    siteCode,
-	})
+		SectionCode: q.SectionCode,
+		SiteCode:    q.SiteCode,
+		Level:       q.Level,
+		State:       q.State,
+	}
+	if q.SiteCode != "" {
+		// D-10: same subtree rule as the ledger / KPI wall. Unknown or foreign
+		// site → empty payload, never "no filter".
+		ids, found, serr := s.siteSubtreeIDs(ctx, domains, q.SiteCode)
+		if serr != nil {
+			return nil, serr
+		}
+		if !found {
+			return out, nil
+		}
+		faQuery.SiteIDs, faQuery.SiteCode = ids, ""
+	}
+	fas, total, err := s.dep.FA.ListFAs(ctx, faQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +232,7 @@ func (s *Service) ScreenFAs(ctx context.Context, sc Scope, sectionCode, siteCode
 
 	// 站点类型是三类示意的分流依据：隧道 → 纵断面，收费站/车道 → 车道图，
 	// 其余 → 站区图。查一次站点表，不猜。
-	if sites, _, serr := s.dep.Sites.ListScreenSites(ctx, domains, sectionCode, screenSiteLimit); serr == nil {
+	if sites, _, serr := s.dep.Sites.ListScreenSites(ctx, domains, q.SectionCode, screenSiteLimit); serr == nil {
 		for _, st := range sites {
 			if !siteSeen[st.SiteCode] {
 				continue

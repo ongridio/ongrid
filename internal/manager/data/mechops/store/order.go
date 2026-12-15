@@ -224,6 +224,73 @@ func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mecho
 	return out, total, nil
 }
 
+// OrderReviewRate counts review coverage over the same scope/filters as
+// ListOrders. The four buckets are disjoint and mirror the exact predicates of
+// the review_state filter above (ReviewStateOf):
+//
+//	reviewed            : reviewed_at IS NOT NULL
+//	overdue_unreviewed  : reviewed_at IS NULL AND review_due_at IS NOT NULL AND due < now
+//	pending_review      : reviewed_at IS NULL AND review_due_at IS NOT NULL AND due >= now
+//	not_closed          : reviewed_at IS NULL AND review_due_at IS NULL
+func (r *Repo) OrderReviewRate(ctx context.Context, in biz.ListOrdersQuery, now time.Time) (biz.OrderReviewRateCounts, error) {
+	var out biz.OrderReviewRateCounts
+	base := func() *gorm.DB {
+		q := r.ctx(ctx).Model(&mechops.WorkOrder{}).Where("delete_marker = 0")
+		q = applyOrderScope(q, in)
+		if in.Status != "" {
+			q = q.Where("status = ?", in.Status)
+		}
+		if in.LevelCode != "" {
+			q = q.Where("level_code = ?", in.LevelCode)
+		}
+		if in.SectionCode != "" {
+			q = q.Where("section_code = ?", in.SectionCode)
+		}
+		if len(in.PrimaryResourceIDs) > 0 {
+			q = q.Where("primary_resource_id IN ?", in.PrimaryResourceIDs)
+		}
+		if in.CreatedAfter != nil {
+			q = q.Where("created_at > ?", *in.CreatedAfter)
+		}
+		if in.FaID > 0 {
+			q = q.Where("fa_id = ?", in.FaID)
+		}
+		if in.FaultFamily != "" {
+			q = q.Where("fault_family = ?", in.FaultFamily)
+		}
+		if in.IncidentID > 0 {
+			q = q.Where("incident_id = ?", in.IncidentID)
+		}
+		if in.LiveSince != nil {
+			q = q.Where("status <> ?", mechops.OrderCancelled).
+				Where("(status <> ? OR closed_at > ?)", mechops.OrderClosed, *in.LiveSince)
+		}
+		return q
+	}
+	count := func(q *gorm.DB) (int, error) {
+		var n int64
+		err := q.Count(&n).Error
+		return int(n), err
+	}
+	var err error
+	if out.Total, err = count(base()); err != nil {
+		return out, err
+	}
+	if out.Reviewed, err = count(base().Where("reviewed_at IS NOT NULL")); err != nil {
+		return out, err
+	}
+	if out.OverdueUnreviewed, err = count(base().Where("reviewed_at IS NULL AND review_due_at IS NOT NULL AND review_due_at < ?", now)); err != nil {
+		return out, err
+	}
+	if out.PendingReview, err = count(base().Where("reviewed_at IS NULL AND review_due_at IS NOT NULL AND review_due_at >= ?", now)); err != nil {
+		return out, err
+	}
+	if out.NotClosed, err = count(base().Where("reviewed_at IS NULL AND review_due_at IS NULL")); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
 // UpdateOrder writes the order row and appends its transition event in one
 // transaction so the event chain can never diverge from the status column.
 //

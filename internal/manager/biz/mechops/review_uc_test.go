@@ -76,7 +76,7 @@ func decodeReview(t *testing.T, raw string) map[string]any {
 
 func TestSubmitReviewOnClosedOrderSucceeds(t *testing.T) {
 	h := newReviewHarness(t, mechops.OrderClosed)
-	out, err := h.submit(t, ReviewInput{RootCauseClass: "光纤收发器光衰"})
+	out, err := h.submit(t, ReviewInput{RootCauseClass: "光纤收发器光衰", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone}})
 	if err != nil {
 		t.Fatalf("关单后复盘被拒绝了：%v —— 不放开 closed，「关闭后 24h 未复盘」在代码上不可实现", err)
 	}
@@ -119,7 +119,7 @@ func TestSubmitReviewOnClosedOrderSucceeds(t *testing.T) {
 func TestSubmitReviewOnProcessingAndResolvedStillWorks(t *testing.T) {
 	for _, status := range []string{mechops.OrderProcessing, mechops.OrderResolved} {
 		h := newReviewHarness(t, status)
-		if _, err := h.submit(t, ReviewInput{RootCauseClass: "x"}); err != nil {
+		if _, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone}}); err != nil {
 			t.Fatalf("status=%s 上复盘失败：%v（既有能力，不能被 T-33 收窄）", status, err)
 		}
 	}
@@ -141,7 +141,7 @@ func TestSubmitReviewRejectedStates(t *testing.T) {
 	}
 	for _, c := range cases {
 		h := newReviewHarness(t, c.status)
-		_, err := h.submit(t, ReviewInput{RootCauseClass: "x"})
+		_, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone}})
 		if err == nil {
 			t.Errorf("status=%s 的复盘被接受了（%s）", c.status, c.why)
 			continue
@@ -170,7 +170,7 @@ func TestSubmitReviewRejectedStates(t *testing.T) {
 
 func TestSubmitReviewReviewedAtIsWriteOnce(t *testing.T) {
 	h := newReviewHarness(t, mechops.OrderClosed)
-	first, err := h.submit(t, ReviewInput{RootCauseClass: "第一次"})
+	first, err := h.submit(t, ReviewInput{RootCauseClass: "第一次", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone}})
 	if err != nil {
 		t.Fatalf("首次提交：%v", err)
 	}
@@ -183,7 +183,7 @@ func TestSubmitReviewReviewedAtIsWriteOnce(t *testing.T) {
 	// 同一秒内的两次提交在 JSON 里长得完全一样 —— 那样下面的断言会假通过，
 	// 而"两个 reviewed_at 语义不同"这件事就没被证明。
 	time.Sleep(1100 * time.Millisecond)
-	second, err := h.submit(t, ReviewInput{RootCauseClass: "第二次（改了一版）"})
+	second, err := h.submit(t, ReviewInput{RootCauseClass: "第二次（改了一版）", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone}})
 	if err != nil {
 		t.Fatalf("第二次提交：%v", err)
 	}
@@ -220,7 +220,7 @@ func TestSubmitReviewMTTRUsesResolvedAt(t *testing.T) {
 	order.FaultStartedAt = &started
 	order.ResolvedAt = &resolved
 
-	out, err := h.submit(t, ReviewInput{RootCauseClass: "x"})
+	out, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone}})
 	if err != nil {
 		t.Fatalf("SubmitReview: %v", err)
 	}
@@ -239,51 +239,63 @@ func TestSubmitReviewMTTRUsesResolvedAt(t *testing.T) {
 // ⑤ parts_used / knowledge_candidates 的校验分层
 // ---------------------------------------------------------------------------
 
-func TestSubmitReviewPartsUsedSoftValidation(t *testing.T) {
-	// 缺键：**不报错**，补 unknown。硬校验会把现有复盘入口（前端只发 4 个字段）
-	// 打成 400 —— T-21/T-29 踩过的"只加门禁没有写入通道 = 停机开关"。
+func TestSubmitReviewRequiredFields(t *testing.T) {
+	// P2-6 / FR-405: 复盘必填「根因、是否返修、是否需备件」。
+	// 空 root_cause_class → 400。
+	for _, rc := range []string{"", "   "} {
+		h := newReviewHarness(t, mechops.OrderClosed)
+		_, err := h.submit(t, ReviewInput{
+			RootCauseClass: rc, Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusNone},
+		})
+		if !errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("root_cause_class=%q err = %v, want 400", rc, err)
+		}
+		if h.orders.orders[1].ReviewedAt != nil {
+			t.Fatal("校验失败却写了 reviewed_at")
+		}
+	}
+	// 缺 rework / 非法 rework → 400。
 	h := newReviewHarness(t, mechops.OrderClosed)
-	out, err := h.submit(t, ReviewInput{RootCauseClass: "x"})
-	if err != nil {
-		t.Fatalf("缺 parts_used 被拒绝了：%v", err)
+	if _, err := h.submit(t, ReviewInput{RootCauseClass: "x", PartsUsed: &PartsUsed{Status: PartsStatusNone}}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("缺 rework err = %v, want 400", err)
 	}
-	review := decodeReview(t, out.ReviewJSON)
-	parts, ok := review["parts_used"].(map[string]any)
-	if !ok {
-		t.Fatalf("parts_used 没被补成对象：%v", review["parts_used"])
+	if _, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: "maybe", PartsUsed: &PartsUsed{Status: PartsStatusNone}}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("非法 rework err = %v, want 400", err)
 	}
-	if parts["status"] != PartsStatusUnknown {
-		t.Fatalf("parts_used.status = %v, want unknown（缺键与「没换件」必须可区分）", parts["status"])
+	// 缺 parts_used / 未答（unknown）→ 400。
+	if _, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: ReviewReworkNo}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("缺 parts_used err = %v, want 400", err)
 	}
-	// 补了 unknown 之后仍判不完整 —— 这是 R-2 的口径（本期无人填 = 全员不完整）。
-	if !ReviewIncomplete(review) {
-		t.Fatal("parts_used=unknown 时 review_incomplete 必须为 true（unknown 就是「没有这份信息」）")
+	if _, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusUnknown}}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("parts_used=unknown err = %v, want 400（是否需备件必须给出 none/used）", err)
 	}
-
 	// used 却说不出换了什么 → 400。
-	h2 := newReviewHarness(t, mechops.OrderClosed)
-	_, err = h2.submit(t, ReviewInput{
-		RootCauseClass: "x",
-		PartsUsed:      &PartsUsed{Status: PartsStatusUsed},
-	})
-	if !errors.Is(err, errs.ErrInvalid) {
+	if _, err := h.submit(t, ReviewInput{RootCauseClass: "x", Rework: ReviewReworkNo, PartsUsed: &PartsUsed{Status: PartsStatusUsed}}); !errors.Is(err, errs.ErrInvalid) {
 		t.Fatalf("used 但 items 空 err = %v, want 400", err)
 	}
-	if h2.orders.orders[1].ReviewedAt != nil {
+	if h.orders.orders[1].ReviewedAt != nil {
 		t.Fatal("校验失败却写了 reviewed_at")
 	}
 
-	// 正常填：none → 完整。
+	// 三个必填齐全 → 200，rework 落进 review_json；none 判完整。
 	h3 := newReviewHarness(t, mechops.OrderClosed)
 	out3, err := h3.submit(t, ReviewInput{
-		RootCauseClass: "x",
-		PartsUsed:      &PartsUsed{Status: PartsStatusNone},
+		RootCauseClass: " 电源模块故障 ",
+		Rework:         " YES ",
+		PartsUsed:      &PartsUsed{Status: PartsStatusUsed, Items: []PartItem{{Name: "电源模块", Qty: 1}}},
 	})
 	if err != nil {
-		t.Fatalf("parts_used=none 被拒绝：%v", err)
+		t.Fatalf("三问齐全仍被拒绝：%v", err)
 	}
-	if ReviewIncomplete(decodeReview(t, out3.ReviewJSON)) {
-		t.Fatal("parts_used=none 时不该判不完整")
+	review := decodeReview(t, out3.ReviewJSON)
+	if review["rework"] != ReviewReworkYes {
+		t.Fatalf("review_json.rework = %v, want %q（归一化后落库）", review["rework"], ReviewReworkYes)
+	}
+	if review["root_cause_class"] != "电源模块故障" {
+		t.Fatalf("root_cause_class = %v（应 trim 后落库）", review["root_cause_class"])
+	}
+	if ReviewIncomplete(review) {
+		t.Fatal("三问齐全时不该判不完整")
 	}
 }
 
@@ -291,6 +303,7 @@ func TestSubmitReviewKnowledgeCandidates(t *testing.T) {
 	h := newReviewHarness(t, mechops.OrderClosed)
 	out, err := h.submit(t, ReviewInput{
 		RootCauseClass: "x",
+		Rework:         ReviewReworkNo,
 		PartsUsed:      &PartsUsed{Status: PartsStatusNone},
 		KnowledgeCandidates: []ReviewKnowledgeCandidate{{
 			Title: "隧道 PLC 失联优先查光纤收发器",
@@ -355,6 +368,7 @@ func TestSubmitReviewReportOrderIncomplete(t *testing.T) {
 	// ① 只填根因分类 + 备件答案 → 必须**完整**。
 	out, err := h.submit(t, ReviewInput{
 		RootCauseClass: "栏杆机限位开关磨损",
+		Rework:         ReviewReworkNo,
 		PartsUsed:      &PartsUsed{Status: PartsStatusUsed, Items: []PartItem{{Name: "限位开关", Qty: 1}}},
 	})
 	if err != nil {
@@ -367,21 +381,17 @@ func TestSubmitReviewReportOrderIncomplete(t *testing.T) {
 			"会让它的复盘永久显示不完整（设计 §4.6.2）")
 	}
 
-	// ② 同一张单不填备件 → 只有"缺备件"这一个理由让它不完整。
+	// ② 同一张单不填备件 → 写入路径直接 400（FR-405 必填「是否需备件」）。
 	h2 := newReviewHarness(t, mechops.OrderClosed)
 	h2.orders.orders[1].IncidentID = nil
-	out2, err := h2.submit(t, ReviewInput{RootCauseClass: "只写了叙述"})
-	if err != nil {
-		t.Fatalf("SubmitReview: %v", err)
+	if _, err := h2.submit(t, ReviewInput{RootCauseClass: "只写了叙述", Rework: ReviewReworkNo}); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("缺 parts_used err = %v, want 400（必填「是否需备件」）", err)
 	}
-	review2 := decodeReview(t, out2.ReviewJSON)
-	if !ReviewIncomplete(review2) {
-		t.Fatal("缺 parts_used 时必须不完整（这是唯一允许置 true 的原因）")
-	}
-	// 把备件答案补上（模拟第二次提交）→ 立刻变完整，证明"不完整"的**唯一**
-	// 来源就是备件，而不是返修/根因。
+	// 补上备件答案 → 200 且完整；ReviewIncomplete 本身仍只看备件/候选（老 JSON
+	// 兼容），不因缺返修/根因误判无 incident 的报修单。
 	out3, err := h2.submit(t, ReviewInput{
 		RootCauseClass: "只写了叙述",
+		Rework:         ReviewReworkNo,
 		PartsUsed:      &PartsUsed{Status: PartsStatusNone},
 	})
 	if err != nil {

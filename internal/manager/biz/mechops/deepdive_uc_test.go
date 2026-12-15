@@ -70,7 +70,7 @@ func deepDiveFixture(t *testing.T) (*Service, *tierFakeCollect, *tierFakeEdgeCon
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-1", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-1", SpecOverrideJSON: "{}"},
 		},
 	}
 	edgeCfg := &tierFakeEdgeConfig{}
@@ -197,7 +197,7 @@ func deepDiveResolveFixture(t *testing.T) (svc *Service, camID, faID uint64) {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-9", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-9", SpecOverrideJSON: "{}"},
 		},
 	}
 	return newTierService(collect, &tierFakeEdgeConfig{}, res, faRepo), cam.ID, fa.ID

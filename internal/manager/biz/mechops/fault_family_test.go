@@ -101,8 +101,8 @@ func TestFaultFamilyClosedSet(t *testing.T) {
 	// 映射表条数 = 14：漏登记一条会被 store 侧的 seed_rules_test.go 打红，
 	// 这里给出同一个数字的第二处锚点。14 = 13 条设备类 + FR-506 的
 	// spare_discontinued（DT-C-06，显式登记为 other）。
-	if n := len(faultFamilyByTemplate); n != 14 {
-		t.Errorf("映射表 = %d 条，want 14（与 seedRules 一一对应）", n)
+	if n := len(faultFamilyByTemplate); n != 15 {
+		t.Errorf("映射表 = %d 条，want 15（与 seedRules 一一对应）", n)
 	}
 	// AllFaultFamilies 返回副本：调用方改它不能污染包状态。
 	all[0] = "mutated"

@@ -70,6 +70,12 @@ var seedRules = []seedRule{
 	{"datacenter_temp_high", "机房温度超限", "Data center temperature high", "datacenter_env", "P3",
 		"mechops_datacenter_env_temperature_c", `mechops_datacenter_env_temperature_c{resource_type="datacenter_env"} > 30`, 0,
 		`{"summary":"机房温度超过 30℃"}`},
+	// FR-204 / P2-1：采集池饱和 → P3。Edge mechops 插件在信号量被占满时上报
+	// mechops_collect_pool_saturated=1（不把设备标成 failed，因此不会产生设备
+	// 离线样本）。这条模板把它映射成 P3 告警，与 collect_health 同一治理线。
+	{"collect_pool_saturated", "采集池饱和", "Collection pool saturated", "server", "P3",
+		"mechops_collect_pool_saturated", `mechops_collect_pool_saturated >= 1`, 0,
+		`{"summary":"采集线程池全部占用，本轮采集顺延（设备未离线）","runbook_ref":"docs/install/mechops-runbook.md#collect"}`},
 	// FR-506「停产预警走规则模板」（验收缺陷 DT-C-06）。
 	//
 	// 这条模板存在的理由**不是**"再多一条告警"，而是把一个动作从临时接口搬
@@ -128,17 +134,17 @@ func seedViewTemplates(db *gorm.DB) error {
 		{
 			TemplateCode: "screen_default", NameZh: "默认大屏", NameEn: "Default Screen",
 			Scope: mechops.ViewScopeScreen, ResourceType: "",
-			LayoutJSON:       `{"sections":["map","health","alerts","top_sections","kpi","orders"]}`,
-			PanelDefsJSON:    `[{"key":"kpi","type":"stat","title":"可用率"},{"key":"health","type":"stat","title":"九类资源健康"},{"key":"alerts","type":"timeseries","title":"实时告警"},{"key":"orders","type":"stat","title":"处置进度"}]`,
-			FilterSchemaJSON: `{"section_code":{"type":"string"},"resource_type":{"type":"string"}}`,
+			LayoutJSON:             `{"sections":["map","health","alerts","top_sections","kpi","orders"]}`,
+			PanelDefsJSON:          `[{"key":"kpi","type":"stat","title":"可用率"},{"key":"health","type":"stat","title":"九类资源健康"},{"key":"alerts","type":"timeseries","title":"实时告警"},{"key":"orders","type":"stat","title":"处置进度"}]`,
+			FilterSchemaJSON:       `{"section_code":{"type":"string"},"resource_type":{"type":"string"}}`,
 			RefreshIntervalSeconds: 15, IconKey: "monitor", Enabled: true, Version: 1,
 		},
 		{
 			TemplateCode: "overview_default", NameZh: "默认总览", NameEn: "Default Overview",
 			Scope: mechops.ViewScopeOverview, ResourceType: "",
-			LayoutJSON:       `{"sections":["kpi","trends","by_type"]}`,
-			PanelDefsJSON:    `[{"key":"kpi","type":"stat"},{"key":"trends","type":"timeseries"}]`,
-			FilterSchemaJSON: `{"section_code":{"type":"string"}}`,
+			LayoutJSON:             `{"sections":["kpi","trends","by_type"]}`,
+			PanelDefsJSON:          `[{"key":"kpi","type":"stat"},{"key":"trends","type":"timeseries"}]`,
+			FilterSchemaJSON:       `{"section_code":{"type":"string"}}`,
 			RefreshIntervalSeconds: 30, IconKey: "layout-dashboard", Enabled: true, Version: 1,
 		},
 	}

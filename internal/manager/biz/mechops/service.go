@@ -40,8 +40,8 @@ type Config struct {
 	FeatureFlags           []string
 	// SymptomWrite gates T-18 正式版的 Pass A（建/更新症状行 + 绑定证据）。
 	//
-	// env: ONGRID_MECHOPS_SYMPTOM_WRITE；默认 **false**（发布顺序第 3 步：
-	// 新代码先完全惰性上线，第 4 步才打开开关）。
+	// env: ONGRID_MECHOPS_SYMPTOM_WRITE；默认 **true**（FR-303 验收要求症状
+	// 默认落库；显式设 false 可回滚/灰度）。
 	//
 	// ⚠️ **开关只 gate Pass A，不 gate Pass B/C**（设计 §12-9）。停掉 B/C 之后
 	// 残留的 open 症状永远不收敛 —— 那会让"回滚"这件事本身制造一批挂死的行。
@@ -334,6 +334,9 @@ type Service struct {
 	// quality is the FR-206 rolling meter (T-17): per-resource rounds, clock
 	// skew and dropped spikes. Process-local; the report states that.
 	quality *qualityMeter
+	// collectHealth is the per-target rolling success/timeout meter feeding
+	// GET /collect/health (FR-204 P2-2). Process-local, window-bounded.
+	collectHealth *collectHealthMeter
 
 	// spareMu guards lastSparePeriod (T-55). The monthly consumption worker is
 	// single-instance via the advisory lock, but the field is read from the
@@ -537,7 +540,7 @@ func newService(opts Options) *Service {
 	if opsTTL <= 0 {
 		opsTTL = DefaultOpsSettingsTTL
 	}
-	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, opsTTL: opsTTL, eval: newEvaluatorState(), quality: newQualityMeter()}
+	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, opsTTL: opsTTL, eval: newEvaluatorState(), quality: newQualityMeter(), collectHealth: newCollectHealthMeter()}
 	// T-20：没有外部注入时把噪声预算接到自身实现上。T-19 的「连续 7 天超
 	// 预算自动降级」依赖这个端口，不接的话那条规则永远不会触发。
 	if s.dep.NoiseBudget == nil && s.dep.Alerts != nil {

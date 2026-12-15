@@ -421,13 +421,25 @@ func (h *Handler) diagnosisTopology(w http.ResponseWriter, r *http.Request) {
 //	                  排除）也只在"无拓扑过滤"时发生，那个差值是 1 台锚点。
 func (h *Handler) diagnosisImpact(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
-	resourceID, err := svc.UintPtr(r.URL.Query().Get("resource_id"))
+	q := r.URL.Query()
+	resourceID, err := svc.UintPtr(q.Get("resource_id"))
 	if err != nil {
 		writeErr(w, r, err)
 		return
 	}
+	faID, err := optionalUint(q.Get("fa_id"), "fa_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	// P2-10 / FR-402: an anchor is mandatory. A bare /diagnosis/impact used to
+	// return the whole ledger as the "impact surface"; now it is a 400.
+	if resourceID == nil && faID == 0 && strings.TrimSpace(q.Get("section_code")) == "" && strings.TrimSpace(q.Get("stake_number")) == "" {
+		writeErr(w, r, invalidErr("one of resource_id, fa_id, section_code or stake_number is required"))
+		return
+	}
 	out, err := h.svc.Domain().DiagnosisImpact(r.Context(), sc,
-		r.URL.Query().Get("section_code"), r.URL.Query().Get("stake_number"), resourceID)
+		q.Get("section_code"), q.Get("stake_number"), resourceID, faID)
 	if err != nil {
 		writeErr(w, r, err)
 		return
@@ -525,6 +537,38 @@ func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeItems(w, items, total)
+}
+
+// orderReviewRate is GET /v1/mechops/orders/review-rate (P2-7 / FR-405).
+//
+// It reuses the same filters and domain/field scope as GET /orders and returns
+// total / reviewed / overdue-unreviewed counts plus the review rate.
+func (h *Handler) orderReviewRate(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	q := r.URL.Query()
+	faID, err := optionalUint(q.Get("fa_id"), "fa_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	incidentID, err := optionalUint(q.Get("incident_id"), "incident_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().OrderReviewRate(r.Context(), sc, biz.OrderListFilter{
+		Status:      q.Get("status"),
+		LevelCode:   q.Get("level_code"),
+		SectionCode: q.Get("section_code"),
+		FaID:        faID,
+		FaultFamily: strings.TrimSpace(q.Get("fault_family")),
+		IncidentID:  incidentID,
+	})
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // optionalUint 解析可选的整型查询参数。

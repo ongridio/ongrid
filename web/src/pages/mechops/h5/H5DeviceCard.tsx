@@ -5,6 +5,7 @@
 // 再判一遍只会制造"两边不一致时信谁"的问题。
 
 import { useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, RefreshCw, WifiOff } from 'lucide-react';
 import { H5ApiError, fetchH5Device, isDeviceUnbound } from '@/api/h5';
@@ -40,6 +41,26 @@ function fmtTime(iso?: string): string {
   if (Number.isNaN(d.getTime())) return iso;
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const ORDER_STATUS_LABELS: Record<string, [string, string]> = {
+  pending: ['待派', 'Pending'],
+  assigned: ['已派', 'Assigned'],
+  processing: ['处理中', 'Processing'],
+  escalated: ['已升级', 'Escalated'],
+  resolved: ['已修复', 'Resolved'],
+  closed: ['已关闭', 'Closed'],
+  cancelled: ['已取消', 'Cancelled'],
+};
+
+/** Section 是设备卡扩展区块的统一壳（标题 + 内容，保持原有深色卡片样式）。 */
+function Section({ title, testId, children }: { title: string; testId: string; children: ReactNode }) {
+  return (
+    <section className="space-y-2 rounded border border-zinc-800 bg-zinc-900/40 p-3" data-testid={testId}>
+      <h3 className="text-xs font-medium text-zinc-400">{title}</h3>
+      {children}
+    </section>
+  );
 }
 
 type Load =
@@ -187,6 +208,78 @@ export default function H5DeviceCard() {
             <Field label={tr('最近在线', 'Last seen')} value={fmtTime(state.device.last_seen_at)} />
             <Field label={tr('最近扫码', 'Last scanned')} value={fmtTime(state.device.last_scanned_at)} />
           </section>
+
+          {/* DT-C2-07 / FR-801：所属 FA / 下一步建议 / 最近 3 单 / 知识。
+              空态必须明确写出来（不能留白让现场以为没加载完）。 */}
+          <Section title={tr('所属功能体（FA）', 'Functional asset (FA)')} testId="h5-device-fa">
+            {state.device.fa ? (
+              <div className="space-y-1">
+                <p className="font-mono text-sm text-zinc-100">{state.device.fa.fa_code}</p>
+                <p className="text-xs text-zinc-400">
+                  {[state.device.fa.fa_type, state.device.fa.state].filter(Boolean).join(' · ')}
+                </p>
+                {state.device.fa.section_code ? (
+                  <p className="text-[11px] text-zinc-500">
+                    {tr('路段', 'Section')}: {state.device.fa.section_code}
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-xs text-zinc-500">{tr('未归属任何功能体', 'Not part of a functional asset')}</p>
+            )}
+          </Section>
+
+          <Section title={tr('下一步建议', 'Next steps')} testId="h5-device-next-actions">
+            {(state.device.next_actions ?? []).length > 0 ? (
+              <ul className="space-y-1 text-xs leading-relaxed text-zinc-200">
+                {(state.device.next_actions ?? []).map((a, i) => (
+                  <li key={i}>· {a}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-zinc-500">{tr('暂无建议，按常规流程处置。', 'No specific advice; follow the standard procedure.')}</p>
+            )}
+          </Section>
+
+          <Section title={tr('最近 3 单', 'Recent orders')} testId="h5-device-orders">
+            {(state.device.recent_orders ?? []).length > 0 ? (
+              <ul className="space-y-2">
+                {(state.device.recent_orders ?? []).slice(0, 3).map((o) => {
+                  const st = ORDER_STATUS_LABELS[o.status] ?? [o.status, o.status];
+                  return (
+                    <li key={o.id} className="space-y-0.5 border-b border-zinc-800 pb-2 last:border-b-0 last:pb-0">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="truncate font-mono text-xs text-zinc-200">{o.order_no}</span>
+                        <span className="shrink-0 text-[11px] text-zinc-400">{tr(st[0], st[1])}</span>
+                      </div>
+                      <p className="truncate text-xs text-zinc-300">{o.title}</p>
+                      {o.created_at ? <p className="text-[11px] text-zinc-500">{fmtTime(o.created_at)}</p> : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="text-xs text-zinc-500">{tr('暂无相关工单', 'No related orders')}</p>
+            )}
+          </Section>
+
+          <Section title={tr('相关知识', 'Related knowledge')} testId="h5-device-knowledge">
+            {(state.device.knowledge ?? []).length > 0 ? (
+              <ul className="space-y-1.5">
+                {(state.device.knowledge ?? []).map((k) => (
+                  <li key={k.entry_code} className="space-y-0.5">
+                    <p className="text-xs text-zinc-200">{k.title}</p>
+                    <p className="font-mono text-[11px] text-zinc-500">
+                      {k.entry_code}
+                      {k.fault_code ? ` · ${k.fault_code}` : ''}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-zinc-500">{tr('暂无相关知识条目', 'No related knowledge entries')}</p>
+            )}
+          </Section>
 
           {/* 报修入口（T-26）。离线时不放行：报修是一次写操作，缓存得了卡片
               缓存不了"提交"，给一个点了必然失败的按钮比不给更糟。 */}

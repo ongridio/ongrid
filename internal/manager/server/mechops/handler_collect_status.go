@@ -136,6 +136,38 @@ func (h *Handler) deleteTarget(w http.ResponseWriter, r *http.Request) {
 	writeOK(w)
 }
 
+// patchTarget is PATCH /collect/targets/{id} (P2-4 / FR-202): disable or
+// re-enable a target without deleting the row. A disabled target keeps its
+// history and generation; the resource's edge_id/collect_target_id pointers
+// are reconciled by the use case.
+func (h *Handler) patchTarget(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	if in.Enabled == nil {
+		writeErr(w, r, joinInvalid("enabled is required"))
+		return
+	}
+	out, err := h.svc.Domain().SetCollectTargetEnabled(r.Context(), sc, id, *in.Enabled)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	auditSuccess(r, auditmodel.ActionMechopsTargetUpdate, strconv.FormatUint(id, 10), out.TargetKey,
+		map[string]any{"enabled": *in.Enabled})
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (h *Handler) testTarget(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -458,7 +490,8 @@ func (h *Handler) updateView(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) screen(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
-	out, err := h.svc.Domain().Screen(r.Context(), sc, r.URL.Query().Get("section_code"))
+	q := r.URL.Query()
+	out, err := h.svc.Domain().ScreenWithSite(r.Context(), sc, q.Get("section_code"), q.Get("site_code"))
 	if err != nil {
 		writeErr(w, r, err)
 		return

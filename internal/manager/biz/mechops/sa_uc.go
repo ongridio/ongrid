@@ -97,6 +97,19 @@ type FAAvailability struct {
 	// ShouldKnowSeconds 是上面的分母，给出来是为了让人能手工复算（它就是
 	// CountedSec 的别名，两者恒等；加这个名字是因为前端不该理解 "counted"）。
 	ShouldKnowSeconds float64 `json:"should_know_seconds"`
+
+	// ---- FR-703「可信度 <95% 不参与排名」（D-11）----
+	//
+	// RankingEligible 表示这条功能体可用率是否可以进入排名/榜单：
+	// data_trust_pct >= 95 才可排名；缺值（整窗检修/空窗，null）不可排名。
+	// RankingExcludedReason 给出被剔除的原因（可排名时为空并 omitempty）：
+	//
+	//	data_trust_below_threshold  可信度有值但 < 95
+	//	data_trust_unavailable      可信度不可计算（CountedSec == 0）
+	//
+	// 判定是纯函数 RankingEligibility，排名过滤/排序是 RankFAAvailability。
+	RankingEligible       bool   `json:"ranking_eligible"`
+	RankingExcludedReason string `json:"ranking_excluded_reason,omitempty"`
 }
 
 // FaSaQuery is the input of Service.FAAvailability.
@@ -129,6 +142,59 @@ type FaSaReport struct {
 	ShouldKnowSeconds float64  `json:"should_know_seconds"`
 	// ImpactMinutes 是 Σ items（等效不可用分钟可加）。
 	ImpactMinutes float64 `json:"impact_minutes"`
+	// Ranking 是符合 FR-703 门槛（data_trust_pct >= 95）的条目按可用率降序、
+	// fa_id 升序的排名列表；可信度不足的条目不出现（它们仍在 Items 里，
+	// 各自带 ranking_eligible=false 与原因）。
+	Ranking []FAAvailability `json:"ranking"`
+}
+
+// RankingMinDataTrustPct is FR-703's 「可信度 <95% 不参与排名」 threshold.
+const RankingMinDataTrustPct = 95.0
+
+// RankingExcludedReason values for FAAvailability.RankingExcludedReason.
+const (
+	RankingExcludedLowTrust  = "data_trust_below_threshold"
+	RankingExcludedNoTrust   = "data_trust_unavailable"
+)
+
+// RankingEligibility decides whether an entity with the given data trust may
+// participate in a ranking (FR-703 / D-11). nil = no countable time → not
+// eligible (缺数据不等于可信).
+func RankingEligibility(dataTrustPct *float64) (eligible bool, reason string) {
+	if dataTrustPct == nil {
+		return false, RankingExcludedNoTrust
+	}
+	if *dataTrustPct < RankingMinDataTrustPct {
+		return false, RankingExcludedLowTrust
+	}
+	return true, ""
+}
+
+// RankFAAvailability filters out ineligible FAs (data_trust_pct < 95 or
+// unavailable trust) and orders the rest by availability_pct descending, then
+// fa_id ascending for a deterministic tie-break.
+func RankFAAvailability(items []FAAvailability) []FAAvailability {
+	out := make([]FAAvailability, 0, len(items))
+	for _, it := range items {
+		if !it.RankingEligible {
+			continue
+		}
+		out = append(out, it)
+	}
+	pctOf := func(v FAAvailability) float64 {
+		if v.AvailabilityPct == nil {
+			return -1
+		}
+		return *v.AvailabilityPct
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ai, aj := pctOf(out[i]), pctOf(out[j])
+		if ai != aj {
+			return ai > aj
+		}
+		return out[i].FAID < out[j].FAID
+	})
+	return out
 }
 
 // ComputeFAAvailability replays the state timeline of one FA over [from, to].
@@ -210,6 +276,7 @@ func ComputeFAAvailability(fa *mechops.FunctionalAsset, history []*mechops.FaSta
 	// PRD-001 §2.6.2：两个纯函数填五个新字段。走纯函数（而不是在这里再算一遍）
 	// 是为了让"可信度/影响分钟"有唯一公式、可单测、可被前端与报表复算。
 	out.DataTrustPct, _, out.ShouldKnowSeconds = ComputeDataTrust(out.StateSeconds)
+	out.RankingEligible, out.RankingExcludedReason = RankingEligibility(out.DataTrustPct)
 	out.ImpactMinutes, out.DownMinutes, out.DegradedMinutes = ComputeImpactMinutes(out.StateSeconds)
 	out.ImpactMinutes = roundSa(out.ImpactMinutes)
 	out.DownMinutes = roundSa(out.DownMinutes)
@@ -377,6 +444,7 @@ func (s *Service) FAAvailability(ctx context.Context, sc Scope, q FaSaQuery) (Fa
 		}
 	}
 	rep.Total = len(rep.Items)
+	rep.Ranking = RankFAAvailability(rep.Items)
 	rep.ShouldKnowSeconds = roundSa(shouldTotal)
 	rep.ImpactMinutes = roundSa(impactTotal)
 	if shouldTotal > 0 {

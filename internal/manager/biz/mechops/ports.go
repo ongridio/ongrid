@@ -104,6 +104,9 @@ type SiteRepo interface {
 	UpdateSite(ctx context.Context, s *mechops.Site) error
 	DeleteSite(ctx context.Context, id uint64) error
 	GetSite(ctx context.Context, id uint64) (*mechops.Site, error)
+	// GetSiteByCode 按业务编码找点位（D-05：创建撞 uk_sites_code 时回带既有
+	// 对象的 id/site_code，而不是把 MySQL 1062 原文甩给前端）。
+	GetSiteByCode(ctx context.Context, code string) (*mechops.Site, error)
 	ListSites(ctx context.Context, p Page, siteType, sectionCode string, parentID *uint64, domains []string) ([]*mechops.Site, int64, error)
 	AllSites(ctx context.Context, domains []string) ([]*mechops.Site, error)
 	// SiteParentIndex is the light projection of AllSites: id, parent_id and
@@ -267,6 +270,10 @@ type FaRepo interface {
 	GetFA(ctx context.Context, id uint64) (*mechops.FunctionalAsset, error)
 	GetFAByCode(ctx context.Context, code string) (*mechops.FunctionalAsset, error)
 	ListFAs(ctx context.Context, q FaQuery) ([]*mechops.FunctionalAsset, int64, error)
+	// CountFAStates returns state → count for the FAs matching q (D-10 big
+	// screen "不可用 FA 数" KPI; same domain/section/site-subtree filters as
+	// ListFAs, ignoring pagination).
+	CountFAStates(ctx context.Context, q FaQuery) (map[string]int64, error)
 	CountChildFAs(ctx context.Context, id uint64) (int64, error)
 
 	AddMember(ctx context.Context, m *mechops.FaMember) error
@@ -420,12 +427,18 @@ type CollectRepo interface {
 	ListProfiles(ctx context.Context, p Page, resourceType, protocol string) ([]*mechops.CollectProfile, int64, error)
 	CreateTarget(ctx context.Context, t *mechops.CollectTarget) error
 	DeleteTarget(ctx context.Context, id uint64) error
+	// UpdateTargetEnabled toggles the enabled flag without deleting the row
+	// (P2-4: 停用保留历史与 generation).
+	UpdateTargetEnabled(ctx context.Context, id uint64, enabled bool) error
 	GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget, error)
 	// fieldUserID 非空时只返回"我名下工单的设备 ∪ 我扫过的设备"上的采集目标
 	// （F 的行级隔离：F 在 T-51 拿到了 collect:list，见 FieldScopedResourceIDsSubquery）。
 	// 空串 = 不加谓词 —— 非 F 的 SQL 与改动前逐字节相同。
 	ListTargets(ctx context.Context, p Page, edgeID *uint64, state string, profileID *uint64, fieldUserID string) ([]*mechops.CollectTarget, int64, error)
 	TargetsByEdge(ctx context.Context, edgeID uint64) ([]*mechops.CollectTarget, error)
+	// TargetsByResource returns every live target of one resource across edges
+	// (P2-4 pointer reconciliation).
+	TargetsByResource(ctx context.Context, resourceID uint64) ([]*mechops.CollectTarget, error)
 	MarkDispatched(ctx context.Context, edgeID uint64, generation int64) error
 	// UpdateTargetTier writes the derived tier + interval into the target's
 	// spec_override_json (T-15). It is a narrow column update: a tier pass must
@@ -489,6 +502,10 @@ type StatusRepo interface {
 	ListHistory(ctx context.Context, p Page, resourceID uint64, from, to *time.Time, fieldUserID string) ([]*mechops.StatusHistory, int64, error)
 	ReplaceSummary(ctx context.Context, rows []*mechops.StatusSummary) error
 	ListSummary(ctx context.Context, domains []string, sectionCode string) ([]*mechops.StatusSummary, error)
+	// ListSummaryForSites is the big-screen KPI aggregation when a site_code
+	// filter is active (D-10). The rollup table is keyed by section only, so a
+	// site subtree has to be counted from resources ⨝ status_current directly.
+	ListSummaryForSites(ctx context.Context, domains []string, sectionCode string, siteIDs []uint64) ([]*mechops.StatusSummary, error)
 	SummaryComputedAt(ctx context.Context) (time.Time, error)
 	// PruneHistory deletes at most `limit` rows older than `before` and
 	// returns how many it removed. Implementations MUST honour the cap — the
@@ -859,6 +876,11 @@ type SymptomQuery struct {
 	// SiteCode 走投影表 mechops_alert_scope.site_code（症状自身没有站点列）。
 	// "" = 不限。
 	SiteCode string
+	// SiteCodes is the expanded subtree form of SiteCode (D-10: the big-screen
+	// KPI counts open symptoms with the same site-subtree semantics as FA/KPI).
+	SiteCodes []string
+	// SectionCode restricts to alert scope section_code (D-10 screen filter).
+	SectionCode string
 	// Status 是两态投影，不是 status 列的字面量：
 	//
 	//	"open"     → status <> 'resolved'（**含 ack / silenced**）
@@ -1236,12 +1258,16 @@ type IncidentWrite struct {
 // IncidentRow is the read/write projection of alert_incidents that the
 // mechops domain cares about.
 type IncidentRow struct {
-	ID              uint64     `json:"id"`
-	RuleID          *uint64    `json:"rule_id,omitempty"`
-	Title           string     `json:"title"`
-	Rule            string     `json:"rule"`
-	RuleName        string     `json:"rule_name"`
-	Severity        string     `json:"severity"`
+	ID       uint64  `json:"id"`
+	RuleID   *uint64 `json:"rule_id,omitempty"`
+	Title    string  `json:"title"`
+	Rule     string  `json:"rule"`
+	RuleName string  `json:"rule_name"`
+	Severity string  `json:"severity"`
+	// LevelCode is the P1..P4 ops level derived from labels_json.mechops_level
+	// (fallback: severity → LevelForSeverity). Added for P2-9 / FR-301 so the
+	// alert list/detail can render the level badge without re-reading scope.
+	LevelCode       string     `json:"level_code"`
 	Status          string     `json:"status"`
 	Summary         string     `json:"summary"`
 	Description     string     `json:"description"`
@@ -1485,6 +1511,15 @@ type KnowledgeCandidate struct {
 }
 
 // OrderRepo owns mechops_work_orders / mechops_work_order_events.
+// OrderReviewRateCounts is the raw count set returned by OrderRepo.OrderReviewRate.
+type OrderReviewRateCounts struct {
+	Total             int
+	Reviewed          int
+	OverdueUnreviewed int
+	PendingReview     int
+	NotClosed         int
+}
+
 type OrderRepo interface {
 	CreateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
 	GetOrder(ctx context.Context, id uint64) (*mechops.WorkOrder, error)
@@ -1502,6 +1537,10 @@ type OrderRepo interface {
 	// ListOrders 用结构化查询而不是六个位置参数：F 的 assignee 谓词是**可选**的，
 	// 位置参数里塞一个"0 表示不过滤"的 uint64 比名字更难读（也更容易传错位）。
 	ListOrders(ctx context.Context, q ListOrdersQuery) ([]*mechops.WorkOrder, int64, error)
+	// OrderReviewRate aggregates review coverage for the same scope/filter set
+	// as ListOrders (P2-7 / FR-405). Counts are disjoint: Reviewed +
+	// OverdueUnreviewed + PendingReview + NotClosed == Total.
+	OrderReviewRate(ctx context.Context, q ListOrdersQuery, now time.Time) (OrderReviewRateCounts, error)
 	UpdateOrder(ctx context.Context, o *mechops.WorkOrder, ev *mechops.WorkOrderEvent) error
 	ListOrderEvents(ctx context.Context, orderID uint64) ([]*mechops.WorkOrderEvent, error)
 
@@ -1881,7 +1920,7 @@ func SparePartQueryFor(sc Scope, f SparePartFilter) SparePartQuery {
 // 意味着"不填就不收窄"，否则 47 上 camera + camera_offline 不带 subtype 会得到
 // 空集（带 subtype=dome 才有 1 条），现场读到的结论是"这台设备没有可换件"。
 //
-// 这里曾经是**刻意选的窄语义**（空串 = 只匹配 subtype='' 的"通用绑定"），
+// 这里曾经是**刻意选的窄语义**（空串 = 只匹配 subtype=” 的"通用绑定"），
 // 理由是宽匹配会把只有球机才用的件推荐给枪机工单。改宽的理由：那要求调用方
 // **总是**带 subtype，而工单详情的设备子类型是可缺省的；缺省时回空集是最坏的
 // 一种"我不知道"（它看起来像"查过了，没有"）。宽匹配的每一行都带着自己的

@@ -3,6 +3,7 @@ package mechops
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
@@ -187,13 +188,53 @@ func layoutSections(layoutJSON string) []string {
 // Screen aggregates the big-screen payload in one round-trip. A section_code
 // pointing outside the caller's domains is ignored (never leaks counts).
 func (s *Service) Screen(ctx context.Context, sc Scope, sectionCode string) (*ScreenPayload, error) {
+	return s.ScreenWithSite(ctx, sc, sectionCode, "")
+}
+
+// ScreenWithSite is Screen with the optional site_code filter (D-10). The site
+// code is resolved to its whole subtree (same rule as the ledger / FA list) so
+// the KPI wall and GET /views/screen/fas answer for the same set of assets. An
+// unknown or foreign site resolves to "nothing" — never to "no filter".
+func (s *Service) ScreenWithSite(ctx context.Context, sc Scope, sectionCode, siteCode string) (*ScreenPayload, error) {
 	if sectionCode != "" && !sc.AllDomains() && !containsString(sc.Domains, sectionCode) && !domAllowed(sc, "dom:"+sectionCode) {
 		sectionCode = ""
 	}
-	overview, err := s.Overview(ctx, sc, sectionCode)
+	domains, _ := domFilter(sc)
+	var siteIDs []uint64
+	var siteCodes []string
+	siteResolved := true
+	if siteCode != "" {
+		ids, codes, found, err := s.siteSubtree(ctx, domains, siteCode)
+		if err != nil {
+			return nil, err
+		}
+		siteResolved = found
+		if found {
+			siteIDs, siteCodes = ids, codes
+		}
+	}
+	var overview *StatusOverview
+	var err error
+	if siteCode != "" {
+		if !siteResolved {
+			overview = buildStatusOverview(nil, time.Time{})
+		} else {
+			overview, err = s.overviewForSites(ctx, sc, sectionCode, siteIDs)
+		}
+	} else {
+		overview, err = s.Overview(ctx, sc, sectionCode)
+	}
 	if err != nil {
 		return nil, err
 	}
+	// D-10 / PRD §3.10 P1: the screen KPI wall carries the two missing cards —
+	// 不可用 FA 数 and 在办症状数 — scoped by the same section/site filters.
+	if overview.KPI == nil {
+		overview.KPI = map[string]float64{}
+	}
+	overview.KPI["unavailable_fa_count"] = float64(s.countUnavailableFAs(ctx, sc, sectionCode, siteCode, siteIDs, siteResolved))
+	overview.KPI["open_symptom_count"] = float64(s.countOpenSymptomsForScreen(ctx, sc, sectionCode, siteCode, siteCodes, siteResolved))
+
 	model_, _ := s.dep.Views.GetViewByCode(ctx, "screen_default")
 	out := &ScreenPayload{
 		KPI: overview.KPI, Segments: overview.ByType,
@@ -203,6 +244,15 @@ func (s *Service) Screen(ctx context.Context, sc Scope, sectionCode string) (*Sc
 	if model_ != nil {
 		out.Sections = layoutSections(model_.LayoutJSON)
 		out.TemplateVersion = model_.Version
+	}
+	if !siteResolved {
+		// Unknown / foreign site: the drill-down is empty; do not fall back to
+		// section-wide alerts/orders/topology (that would look like a filter
+		// that silently did nothing).
+		out.Alerts = []*IncidentRow{}
+		out.Orders = []*mechops.WorkOrder{}
+		out.Topology = []ScreenSite{}
+		return out, nil
 	}
 	alerts, _, err := s.ListAlerts(ctx, sc, IncidentQuery{Page: Page{Page: 1, PageSize: 20}, Status: "open", SectionCode: sectionCode})
 	if err == nil {
@@ -215,7 +265,6 @@ func (s *Service) Screen(ctx context.Context, sc Scope, sectionCode string) (*Sc
 	// 路网态势 is part of the same single round-trip (HLD 8.2: 左区随 KPI 同轮询).
 	// A topology failure must not blank the KPI wall, so it degrades to an
 	// empty schematic and is logged.
-	domains, _ := domFilter(sc)
 	sites, total, terr := s.dep.Sites.ListScreenSites(ctx, domains, sectionCode, screenSiteLimit)
 	if terr != nil {
 		s.log.Warn("mechops: screen topology query failed", "err", terr)
@@ -231,6 +280,52 @@ func (s *Service) Screen(ctx context.Context, sc Scope, sectionCode string) (*Sc
 		out.Orders = []*mechops.WorkOrder{}
 	}
 	return out, nil
+}
+
+// countUnavailableFAs counts FAs whose effective state is down/unknown.
+// "不可用" follows the same rule as SA: down and unknown (缺数据不等于正常)
+// are unavailable; normal/degraded are serving, maintenance is excluded
+// (检修不背锅). Returns 0 when the FA repo is not wired.
+func (s *Service) countUnavailableFAs(ctx context.Context, sc Scope, sectionCode, siteCode string, siteIDs []uint64, siteResolved bool) int64 {
+	if s.dep.FA == nil || (siteCode != "" && !siteResolved) {
+		return 0
+	}
+	domains, _ := domFilter(sc)
+	q := FaQuery{Domains: domains, SectionCode: sectionCode}
+	if siteCode != "" {
+		q.SiteIDs = siteIDs
+	}
+	states, err := s.dep.FA.CountFAStates(ctx, q)
+	if err != nil {
+		s.log.Warn("mechops: screen fa state count failed", "err", err)
+		return 0
+	}
+	return states[mechops.FaStateDown] + states[mechops.FaStateUnknown] + states[""]
+}
+
+// countOpenSymptomsForScreen counts symptoms that are not yet resolved
+// (open + acknowledged + silenced = "在办"), scoped like the KPI. Returns 0 when
+// the symptom repo is not wired or the site code matched no visible site.
+func (s *Service) countOpenSymptomsForScreen(ctx context.Context, sc Scope, sectionCode, siteCode string, siteCodes []string, siteResolved bool) int64 {
+	if s.dep.Symptoms == nil || (siteCode != "" && !siteResolved) {
+		return 0
+	}
+	domains, _ := domFilter(sc)
+	q := SymptomQuery{
+		Status:      SymptomStatusOpen,
+		SectionCode: sectionCode,
+		Domains:     domains,
+		Page:        Page{Page: 1, PageSize: 1},
+	}
+	if siteCode != "" {
+		q.SiteCodes = siteCodes
+	}
+	_, total, err := s.dep.Symptoms.ListSymptoms(ctx, q)
+	if err != nil {
+		s.log.Warn("mechops: screen open symptom count failed", "err", err)
+		return 0
+	}
+	return total
 }
 
 // OverviewPayload is GET /views/overview.

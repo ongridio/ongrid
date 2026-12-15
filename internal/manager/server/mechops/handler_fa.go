@@ -199,6 +199,35 @@ func (h *Handler) listFAMembers(w http.ResponseWriter, r *http.Request) {
 	writeItems(w, items, int64(len(items)))
 }
 
+// listFAStateHistory  GET /fa/{id}/state-history?limit=50
+//
+// D-08: read side of mechops_fa_state_history. Newest first; limit defaults to
+// 50 and is clamped to 200. Same permission key (mechops:fa:list) and domain
+// check as GET /fa/{id}.
+func (h *Handler) listFAStateHistory(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	limit, err := intParam(r.URL.Query().Get("limit"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	items, err := h.svc.Domain().ListFAStateHistory(r.Context(), sc, id, limit)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeItems(w, items, int64(len(items)))
+}
+
 func (h *Handler) addFAMember(w http.ResponseWriter, r *http.Request) {
 	sc, err := h.svc.Scope(r.Context())
 	if err != nil {

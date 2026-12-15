@@ -290,7 +290,7 @@ func TestQAPRD001FR405CloseNeedsNoReview(t *testing.T) {
 
 	// 关单后仍能提交复盘（SubmitReview 对 closed 放开），提交后状态 = done。
 	rec = s.do(t, s.pc, http.MethodPost, "/v1/mechops/orders/11/review",
-		`{"root_cause_class":"power","timeline":["t0 掉线"],"improvements":["加电源监测"],"sla_met":true}`)
+		`{"root_cause_class":"power","timeline":["t0 掉线"],"improvements":["加电源监测"],"sla_met":true,"rework":"no","parts_used":{"status":"none"}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("关单后补复盘 = %d，want 200（body=%.240s）", rec.Code, rec.Body.String())
 	}

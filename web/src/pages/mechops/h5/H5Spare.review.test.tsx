@@ -140,8 +140,8 @@ describe('H5Spare 复验', () => {
     // 退路是件号：说得清"是哪一件"，而不是一个空标题或别人的名字。
     expect(within(after).getByText('SP-0007')).toBeInTheDocument();
     // 领件的失败路径一条也不许进队（扣减必须在线完成）。
-    expect(loadQueue()).toHaveLength(0);
-    expect(loadInspectionQueue()).toHaveLength(0);
+    expect(await loadQueue()).toHaveLength(0);
+    expect(await loadInspectionQueue()).toHaveLength(0);
   });
 
   it('online/offline 监听在卸载时按同一引用移除（D9）：进出多次不会越积越多', () => {

@@ -212,8 +212,8 @@ func TestApplyEdgeTiersBumpsGenerationWithoutNewRows(t *testing.T) {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-1", SpecOverrideJSON: "{}"},
-			{ID: 12, ProfileID: 1, ResourceID: &env.ID, EdgeID: 7, TargetKey: "th-1", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-1", SpecOverrideJSON: "{}"},
+			{ID: 12, Enabled: true, ProfileID: 1, ResourceID: &env.ID, EdgeID: 7, TargetKey: "th-1", SpecOverrideJSON: "{}"},
 		},
 	}
 	edgeCfg := &tierFakeEdgeConfig{}
@@ -250,8 +250,8 @@ func TestDispatchSpecCarriesTierInterval(t *testing.T) {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-1", SpecOverrideJSON: "{}"},
-			{ID: 12, ProfileID: 1, ResourceID: &env.ID, EdgeID: 7, TargetKey: "th-1", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-1", SpecOverrideJSON: "{}"},
+			{ID: 12, Enabled: true, ProfileID: 1, ResourceID: &env.ID, EdgeID: 7, TargetKey: "th-1", SpecOverrideJSON: "{}"},
 		},
 	}
 	edgeCfg := &tierFakeEdgeConfig{}
@@ -325,7 +325,7 @@ func TestFATierOverrideWinsAndCanBeCleared(t *testing.T) {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-ov", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &cam.ID, EdgeID: 7, TargetKey: "cam-ov", SpecOverrideJSON: "{}"},
 		},
 	}
 	svc := newTierService(collect, &tierFakeEdgeConfig{}, res, fa)
@@ -551,8 +551,8 @@ func TestT2SessionOnlyBumpsListedFAs(t *testing.T) {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &thA.ID, EdgeID: 7, TargetKey: "th-a", SpecOverrideJSON: "{}"},
-			{ID: 12, ProfileID: 1, ResourceID: &thB.ID, EdgeID: 7, TargetKey: "th-b", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &thA.ID, EdgeID: 7, TargetKey: "th-a", SpecOverrideJSON: "{}"},
+			{ID: 12, Enabled: true, ProfileID: 1, ResourceID: &thB.ID, EdgeID: 7, TargetKey: "th-b", SpecOverrideJSON: "{}"},
 		},
 	}
 	svc := newTierService(collect, &tierFakeEdgeConfig{}, res, fa)
@@ -603,7 +603,7 @@ func TestT2SessionExpiryStopsBumping(t *testing.T) {
 			1: {ID: 1, ProfileCode: "P1", AdapterKey: "snmp", Protocol: "snmp", IntervalSeconds: 60, SpecJSON: "{}"},
 		},
 		targets: []*mechops.CollectTarget{
-			{ID: 11, ProfileID: 1, ResourceID: &th.ID, EdgeID: 7, TargetKey: "th-e", SpecOverrideJSON: "{}"},
+			{ID: 11, Enabled: true, ProfileID: 1, ResourceID: &th.ID, EdgeID: 7, TargetKey: "th-e", SpecOverrideJSON: "{}"},
 		},
 	}
 	svc := newTierService(collect, &tierFakeEdgeConfig{}, res, fa)

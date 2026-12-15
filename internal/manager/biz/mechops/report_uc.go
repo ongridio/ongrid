@@ -98,12 +98,13 @@ type FieldReportResult struct {
 	// 列表给前端展示），与 T-29 的硬 409 判重是两件事：
 	//
 	//   - T-29 的判重键是 (fa_id, fault_family)，只看"同一功能体的同一故障族"；
-	//   - 这里的现场报修单**有意不带 fa_id**（见文件头：现场报修的定位就是
-	//     "采集没报出来的故障"，给它补 FA 归属会造出第二个真相源，而把提示
-	//     升级成门禁会堵住唯一的上报通道）。
+	//   - 现场报修单在设备归属功能体时会把主 FA 写进 fa_id（DT-C2-03），但它
+	//     的 fault_family 仍可能为空，所以提示仍按「设备 + 其所在 FA 的全部
+	//     成员设备」分组 —— 比精确 (fa, family) 更宽，但不会漏掉同组提示，
+	//     也不会把软提示升级成门禁。
 	//
-	// 所以两条口径的窗口函数必须共用（orderDedupeWindowStart），过滤键则各自
-	// 成立：共用是为了不出现"预检说没有、提交说 409"的错位。
+	// 窗口函数与硬判重共用（orderDedupeWindowStart），避免"预检说没有、提交
+	// 说 409"的错位。
 	ExistingOrders []*mechops.WorkOrder `json:"existing_orders"`
 	// Replayed 表示这次提交命中了 client_op_id 幂等（返回的是既有单）。
 	//
@@ -180,17 +181,31 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		return nil, invalid("invalid level_code")
 	}
 
+	// FA 归属（DT-C2-03 / FR-802「自动带 FA」）：设备属于某个活跃功能体时，
+	// 把主 FA 写进工单 fa_id；无 FA / FA 已停用 / FA 跨中心时保持 NULL（不猜）。
+	// 域校验避免把 A 中心设备的单挂到 B 中心的功能体上。
+	var faID *uint64
+	if fa := s.primaryFAForFieldReport(ctx, res); fa != nil {
+		id := fa.ID
+		faID = &id
+	}
+
 	// "补传按原时间戳"的落点（PRD-001 §2.4.5）：合法窗口内用上报时刻，否则 now。
 	// 三个边界见 FieldReportInput.ClientReportedAt 的注释；越界**不报错**（现场
 	// 的手机时钟不可信，为了它把一条真实报修打成 400 是更坏的选择）。
-	now := time.Now().UTC()
+	//
+	// 时区（DT-C2-04）：DB 存的是本地时间（读取侧按 DSN loc 序列化成 +08:00），
+	// 所以创建响应里的 fault_started_at 也用本地时区 —— 与同一张单再读的写法
+	// 一致。此前用 time.Now().UTC() 导致创建响应是 `…Z`、再读是 `+08:00`，
+	// 前端按字符串截断会差 8 小时。窗口比较用时刻（Instant）不受时区影响。
+	now := time.Now()
 	faultStartedAt := now
 	reportedAt := ""
 	if at := in.ClientReportedAt; at != nil && !at.IsZero() {
-		utc := at.UTC()
-		if !utc.Before(now.Add(-7*24*time.Hour)) && !utc.After(now.Add(60*time.Second)) {
-			faultStartedAt = utc
-			reportedAt = utc.Format(time.RFC3339)
+		local := at.In(time.Local)
+		if !local.Before(now.Add(-7*24*time.Hour)) && !local.After(now.Add(60*time.Second)) {
+			faultStartedAt = local
+			reportedAt = local.Format(time.RFC3339)
 		}
 	}
 
@@ -200,6 +215,7 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		Title:             title,
 		PrimaryResourceID: res.ID,
 		ResourceIDsJSON:   marshalJSON([]uint64{res.ID}),
+		FaID:              faID,
 		LevelCode:         level,
 		Status:            mechops.OrderPending,
 		AssigneeID:        &sc.UserID,
@@ -227,10 +243,9 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 	if opID != "" {
 		order.ClientOpID = &opID
 	}
-	// SLA 冻结（T-30）。现场报修**不写** props.fault_started_source（fault_started_at
-	// 用的是 time.Now().UTC()，与告警单的 first_fired_at 差一个时区偏移，
-	// ISSUE-17），所以这里是 no-op、sla_* 留 NULL → 读侧 unknown/source_missing。
-	// 保留这个调用是为了四条建单路径形状一致：少一条，下一个人就得去猜。
+	// SLA 冻结（T-30）。现场报修不写 props.fault_started_source（fault_started_at
+	// 仍不宣称来自告警），所以这里是 no-op、sla_* 留 NULL → 读侧
+	// unknown/source_missing。保留这个调用是为了四条建单路径形状一致。
 	s.stampSLAOnCreate(ctx, order)
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
@@ -381,6 +396,39 @@ func (s *Service) PreviewFieldReport(ctx context.Context, sc Scope, resourceCode
 		return nil, err
 	}
 	return &FieldReportPreview{ResourceCode: res.ResourceCode, DeviceName: res.Name, ExistingOrders: open}, nil
+}
+
+// primaryFAForFieldReport 解析现场报修设备的主功能体（DT-C2-03）。
+//
+// 口径：
+//   - 无 FA 端口 / 无成员关系 / 查不到 → nil（工单 fa_id 保持 NULL，不猜 0）
+//   - 跳过停用 FA 与跨中心 FA（fa.Dom 非空且与设备 Dom 不同）—— 报修单的
+//     dom 来自设备，域不一致的 FA 挂上去等于造出跨中心引用
+//   - 多归属取 CriticalityWeight 最高者；同权重取 id 最小（与 primaryFAOf
+//     的确定性一致）
+func (s *Service) primaryFAForFieldReport(ctx context.Context, res *mechops.Resource) *mechops.FunctionalAsset {
+	if s.dep.FA == nil || res == nil {
+		return nil
+	}
+	ids, err := s.dep.FA.FAsOfResource(ctx, res.ID)
+	if err != nil || len(ids) == 0 {
+		return nil
+	}
+	var best *mechops.FunctionalAsset
+	for _, id := range ids {
+		fa, gerr := s.dep.FA.GetFA(ctx, id)
+		if gerr != nil || fa == nil || !fa.Enabled {
+			continue
+		}
+		if fa.Dom != "" && res.Dom != "" && fa.Dom != res.Dom {
+			continue
+		}
+		if best == nil || fa.CriticalityWeight > best.CriticalityWeight ||
+			(fa.CriticalityWeight == best.CriticalityWeight && fa.ID < best.ID) {
+			best = fa
+		}
+	}
+	return best
 }
 
 func faultTypeLabel(k string) string {

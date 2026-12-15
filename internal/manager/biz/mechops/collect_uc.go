@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
@@ -216,7 +217,10 @@ func (s *Service) CreateCollectTarget(ctx context.Context, sc Scope, in *mechops
 	return in, nil
 }
 
-// DeleteCollectTarget unbinds one target and clears the resource pointer.
+// DeleteCollectTarget unbinds one target and reconciles the resource pointer
+// with the remaining live targets (P2-4). Previously the delete always cleared
+// collect_target_id but left edge_id behind (and ignored other targets of the
+// same resource on another edge), so the ledger and the target table disagreed.
 func (s *Service) DeleteCollectTarget(ctx context.Context, sc Scope, id uint64) error {
 	t, err := s.dep.Collect.GetTarget(ctx, id)
 	if err != nil {
@@ -227,11 +231,83 @@ func (s *Service) DeleteCollectTarget(ctx context.Context, sc Scope, id uint64) 
 			if err := requireDomain(sc, res.Dom); err != nil {
 				return err
 			}
-			res.CollectTargetID = nil
-			_ = s.dep.Resources.UpdateResource(ctx, res)
 		}
 	}
-	return s.dep.Collect.DeleteTarget(ctx, id)
+	if err := s.dep.Collect.DeleteTarget(ctx, id); err != nil {
+		return err
+	}
+	if t.ResourceID != nil {
+		if err := s.reconcileResourceTargetPointer(ctx, *t.ResourceID); err != nil {
+			s.log.Warn("mechops: target deleted but resource pointer reconcile failed",
+				"resource", *t.ResourceID, "err", err)
+		}
+	}
+	return nil
+}
+
+// SetCollectTargetEnabled toggles a target without deleting the row (P2-4 /
+// FR-202「停用后保留历史」). A disabled target keeps its generation and
+// collection history, is skipped by Dispatch/ApplyEdgeTiers, and no longer
+// backs the resource's collect_target_id / edge_id pointer.
+func (s *Service) SetCollectTargetEnabled(ctx context.Context, sc Scope, id uint64, enabled bool) (*mechops.CollectTarget, error) {
+	t, err := s.dep.Collect.GetTarget(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if t.ResourceID != nil {
+		if res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID); err == nil {
+			if err := requireDomain(sc, res.Dom); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := s.dep.Collect.UpdateTargetEnabled(ctx, id, enabled); err != nil {
+		return nil, err
+	}
+	if t.ResourceID != nil {
+		if err := s.reconcileResourceTargetPointer(ctx, *t.ResourceID); err != nil {
+			s.log.Warn("mechops: target enable toggled but resource pointer reconcile failed",
+				"resource", *t.ResourceID, "err", err)
+		}
+	}
+	return s.dep.Collect.GetTarget(ctx, id)
+}
+
+// reconcileResourceTargetPointer keeps mechops_resources.edge_id /
+// collect_target_id consistent with the remaining enabled targets. No live
+// target -> both pointers are cleared; several -> the lowest-id target wins
+// (deterministic across calls and dialects).
+func (s *Service) reconcileResourceTargetPointer(ctx context.Context, resourceID uint64) error {
+	if resourceID == 0 || s.dep.Resources == nil || s.dep.Collect == nil {
+		return nil
+	}
+	res, err := s.dep.Resources.GetResource(ctx, resourceID)
+	if err != nil || res == nil {
+		return nil // resource gone: nothing to reconcile
+	}
+	targets, err := s.dep.Collect.TargetsByResource(ctx, resourceID)
+	if err != nil {
+		return err
+	}
+	var chosen *mechops.CollectTarget
+	for _, t := range targets {
+		if t == nil || !t.Enabled {
+			continue
+		}
+		if chosen == nil || t.ID < chosen.ID {
+			chosen = t
+		}
+	}
+	if chosen != nil {
+		id := chosen.ID
+		edge := chosen.EdgeID
+		res.CollectTargetID = &id
+		res.EdgeID = &edge
+	} else {
+		res.CollectTargetID = nil
+		res.EdgeID = nil
+	}
+	return s.dep.Resources.UpdateResource(ctx, res)
 }
 
 // DispatchResult reports one generation push.
@@ -271,9 +347,17 @@ func (s *Service) Dispatch(ctx context.Context, edgeID uint64, generation int64)
 			return nil, conflict("edge %d is not host-bound; a collection spec can only run on a host agent", edgeID)
 		}
 	}
-	targets, err := s.dep.Collect.TargetsByEdge(ctx, edgeID)
+	allTargets, err := s.dep.Collect.TargetsByEdge(ctx, edgeID)
 	if err != nil {
 		return nil, err
+	}
+	// P2-4: a disabled target stays in the table (history/generation kept) but
+	// is not pushed to the Edge. Dispatch only ships enabled targets.
+	targets := make([]*mechops.CollectTarget, 0, len(allTargets))
+	for _, t := range allTargets {
+		if t != nil && t.Enabled {
+			targets = append(targets, t)
+		}
 	}
 	if len(targets) == 0 {
 		return nil, invalid("edge %d has no collection targets", edgeID)
@@ -478,6 +562,9 @@ func (s *Service) IngestTargetHealth(ctx context.Context, edgeID uint64, health 
 	// 牵动存储实现；Edge 也只负责上报它看到的错误文本。
 	for i := range health {
 		health[i].FailureReason = FailureReasonForHealth(health[i].State, health[i].LastError)
+		if s.collectHealth != nil {
+			s.collectHealth.observe(edgeID, health[i])
+		}
 	}
 	return s.dep.Collect.ApplyTargetHealth(ctx, edgeID, health)
 }
@@ -509,6 +596,20 @@ type CollectHealthItem struct {
 	// edge that is up but yields nothing (wrong credentials, empty register
 	// map) visible instead of only "running".
 	Accepted0Streak int `json:"accepted_0_streak"`
+	// LastFailureReason is the normalized four-value code of LastError
+	// (offline / collect_failed / timeout / auth_failed).
+	LastFailureReason string `json:"last_failure_reason"`
+	// P2-2 / FR-204: success rate and timeout ratio over the rolling health
+	// window (CollectHealthWindow). The denominator is the target-health
+	// observations reported by the Edge heartbeat in that window; a heartbeat
+	// with state=running & no error counts as success, a failed round with
+	// FailureReason=timeout counts as timeout. `observed_rounds` is the
+	// denominator, and both rates are null when it is 0 (no data is not 0%).
+	// The window is process-local and resets on restart, like /collect/quality.
+	HealthWindowSeconds int      `json:"health_window_seconds"`
+	ObservedRounds      int      `json:"observed_rounds"`
+	SuccessRatePct      *float64 `json:"success_rate_pct"`
+	TimeoutRatePct      *float64 `json:"timeout_rate_pct"`
 }
 
 // CollectHealth returns per-edge target health plus the collection lag.
@@ -526,7 +627,22 @@ func (s *Service) CollectHealth(ctx context.Context, edgeID *uint64) ([]*Collect
 	now := time.Now()
 	out := make([]*CollectHealthItem, 0, len(targets))
 	for _, t := range targets {
-		item := &CollectHealthItem{TargetID: t.ID, TargetKey: t.TargetKey, EdgeID: t.EdgeID, State: t.State, LastError: t.LastError, LastCollectAt: t.LastCollectAt}
+		item := &CollectHealthItem{
+			TargetID: t.ID, TargetKey: t.TargetKey, EdgeID: t.EdgeID, State: t.State,
+			LastError: t.LastError, LastCollectAt: t.LastCollectAt,
+			LastFailureReason:   t.LastFailureReason,
+			HealthWindowSeconds: int(CollectHealthWindow / time.Second),
+		}
+		if s.collectHealth != nil {
+			total, success, timeout := s.collectHealth.rates(t.EdgeID, t.TargetKey, now)
+			item.ObservedRounds = total
+			if total > 0 {
+				successPct := round2(float64(success) * 100 / float64(total))
+				timeoutPct := round2(float64(timeout) * 100 / float64(total))
+				item.SuccessRatePct = &successPct
+				item.TimeoutRatePct = &timeoutPct
+			}
+		}
 		if t.LastCollectAt != nil {
 			lag := int(now.Sub(*t.LastCollectAt).Seconds())
 			if lag > 0 {
@@ -780,4 +896,97 @@ func jsonPositiveInt(v any) int {
 		}
 	}
 	return 0
+}
+
+// ---------------------------------------------------------------------------
+// FR-204 / P2-2: per-target rolling success & timeout rates
+// ---------------------------------------------------------------------------
+
+// CollectHealthWindow is the rolling window for /collect/health rates.
+const CollectHealthWindow = time.Hour
+
+// collectHealthObs is one target-health observation (one Edge heartbeat row).
+type collectHealthObs struct {
+	at      time.Time
+	ok      bool
+	timeout bool
+}
+
+// collectHealthMeter keeps a bounded, process-local window of target health
+// observations. Keyed by (edge_id, target_key) so an edge id can never collide
+// with another edge's target key. Memory is bounded by maxHealthObservations
+// per target; old observations are pruned on every write and on read.
+type collectHealthMeter struct {
+	mu       sync.Mutex
+	window   time.Duration
+	byTarget map[string][]collectHealthObs
+	now      func() time.Time
+}
+
+const maxHealthObservations = 256
+
+func newCollectHealthMeter() *collectHealthMeter {
+	return &collectHealthMeter{
+		window:   CollectHealthWindow,
+		byTarget: map[string][]collectHealthObs{},
+		now:      time.Now,
+	}
+}
+
+func healthMeterKey(edgeID uint64, targetKey string) string {
+	return uitoa(edgeID) + "/" + targetKey
+}
+
+func (m *collectHealthMeter) observe(edgeID uint64, h TargetHealth) {
+	if m == nil {
+		return
+	}
+	state := strings.ToLower(strings.TrimSpace(h.State))
+	if state == "" || state == "stopped" {
+		// Not a collection round observation (never started / configured but
+		// stopped): counting it as a failure would understate the success rate.
+		return
+	}
+	obs := collectHealthObs{at: m.now()}
+	obs.ok = h.FailureReason == "" && (state == "running" || state == "ok" || state == "healthy" || state == "up" || state == "collecting")
+	obs.timeout = h.FailureReason == FailureTimeout
+	key := healthMeterKey(edgeID, h.ID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := append(m.byTarget[key], obs)
+	cutoff := obs.at.Add(-m.window)
+	// drop observations outside the window and cap the slice length
+	trim := 0
+	for trim < len(list) && (list[trim].at.Before(cutoff) || len(list)-trim > maxHealthObservations) {
+		trim++
+	}
+	if trim > 0 {
+		list = append([]collectHealthObs(nil), list[trim:]...)
+	}
+	m.byTarget[key] = list
+}
+
+func (m *collectHealthMeter) rates(edgeID uint64, targetKey string, now time.Time) (total, success, timeout int) {
+	if m == nil {
+		return 0, 0, 0
+	}
+	key := healthMeterKey(edgeID, targetKey)
+	cutoff := now.Add(-m.window)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.byTarget[key]
+	total = len(list)
+	for _, o := range list {
+		if o.at.Before(cutoff) {
+			total--
+			continue
+		}
+		if o.ok {
+			success++
+		}
+		if o.timeout {
+			timeout++
+		}
+	}
+	return total, success, timeout
 }

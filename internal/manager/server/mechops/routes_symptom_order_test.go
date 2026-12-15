@@ -78,7 +78,7 @@ func TestSymptomOrderHappyPathAndLabelGate(t *testing.T) {
 	// 所以它同样受那条**分级**门禁约束（这是一条真实约束，不是用例的麻烦）。
 	// 处置措施随关单请求一起带（见下面的 close 请求体）。
 	reviewRec := s.do(t, http.MethodPost, fmt.Sprintf("/v1/mechops/orders/%d/review", order.ID),
-		`{"root_cause_class":"hardware","timeline":["08:00 告警"],"improvements":["备件前置"],"sla_met":true}`)
+		`{"root_cause_class":"hardware","timeline":["08:00 告警"],"improvements":["备件前置"],"sla_met":true,"rework":"no","parts_used":{"status":"none"}}`)
 	if reviewRec.Code != http.StatusOK {
 		t.Fatalf("复盘 status = %d, want 200（body=%s）", reviewRec.Code, reviewRec.Body.String())
 	}

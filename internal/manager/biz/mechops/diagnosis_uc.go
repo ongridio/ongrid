@@ -139,8 +139,22 @@ type ImpactIncidentBrief struct {
 const ImpactActiveIncidentLimit = 50
 
 // DiagnosisImpact aggregates the impact surface by section / stake, starting
-// from one resource or one section.
-func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, stakeNumber string, resourceID *uint64) (*ImpactView, error) {
+// from one resource, one functional asset, or one section.
+//
+// P2-10 / FR-402: at least one anchor (resource_id / fa_id / section_code /
+// stake_number) is required; a bare call must not return the whole ledger.
+// faID is optional/variadic so existing callers keep compiling.
+func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, stakeNumber string, resourceID *uint64, faID ...uint64) (*ImpactView, error) {
+	var wantFA uint64
+	if len(faID) > 0 {
+		wantFA = faID[0]
+	}
+	if resourceID == nil && wantFA == 0 && strings.TrimSpace(sectionCode) == "" && strings.TrimSpace(stakeNumber) == "" {
+		return nil, invalid("one of resource_id, fa_id, section_code or stake_number is required")
+	}
+	if wantFA > 0 {
+		return s.diagnosisImpactByFA(ctx, sc, sectionCode, stakeNumber, wantFA)
+	}
 	q := ResourceQuery{Page: Page{Page: 1, PageSize: 200}, SectionCode: sectionCode}
 	q.Domains, _ = domFilter(sc)
 	anchorNodeID := uint64(0)
@@ -239,6 +253,123 @@ func (s *Service) DiagnosisImpact(ctx context.Context, sc Scope, sectionCode, st
 	// 改动"，而是把它混进一次没人审过的行为变更里）。
 	s.enrichImpact(ctx, sc, out, impactTotals{sourceTotal: sourceTotal, fetched: len(rows), capped: capped})
 	return out, nil
+}
+
+// diagnosisImpactByFA resolves a functional asset into its member resources
+// (P2-10): an fa_id anchor expands to every member device inside the caller's
+// domain. The FA itself must be visible (requireDomain on its dom).
+func (s *Service) diagnosisImpactByFA(ctx context.Context, sc Scope, sectionCode, stakeNumber string, faID uint64) (*ImpactView, error) {
+	if s.dep.FA == nil || s.dep.Resources == nil {
+		return nil, fmt.Errorf("%w: functional assets or resources are not wired", errs.ErrNotWiredYet)
+	}
+	fa, err := s.dep.FA.GetFA(ctx, faID)
+	if err != nil {
+		return nil, err
+	}
+	if fa == nil {
+		return nil, notFound("functional asset")
+	}
+	if err := requireDomain(sc, fa.Dom); err != nil {
+		return nil, err
+	}
+	members, err := s.dep.FA.ListMembers(ctx, faID)
+	if err != nil {
+		return nil, err
+	}
+	memberIDs := make(map[uint64]struct{}, len(members))
+	ids := make([]uint64, 0, len(members))
+	for _, m := range members {
+		if m == nil || m.ResourceID == 0 {
+			continue
+		}
+		if _, dup := memberIDs[m.ResourceID]; dup {
+			continue
+		}
+		memberIDs[m.ResourceID] = struct{}{}
+		ids = append(ids, m.ResourceID)
+	}
+	out := &ImpactView{AffectedResources: []*mechops.Resource{}, AffectedSites: []string{}, Summary: map[string]int{}}
+	seenSite := map[string]struct{}{}
+	var total int64
+	truncated := false
+	if len(ids) > 0 {
+		q := ResourceQuery{Page: Page{Page: 1, PageSize: 200}, IDs: ids}
+		if sectionCode != "" {
+			q.SectionCode = sectionCode
+		}
+		q.Domains, _ = domFilter(sc)
+		rows, srcTotal, lerr := s.dep.Resources.ListResources(ctx, q)
+		if lerr != nil {
+			return nil, lerr
+		}
+		total = srcTotal
+		if total > int64(len(ids)) {
+			// The member id list is the authoritative universe for this branch.
+			total = int64(len(ids))
+		}
+		added := 0
+		for _, r := range rows {
+			if r == nil {
+				continue
+			}
+			if _, ok := memberIDs[r.ID]; !ok {
+				continue
+			}
+			if sectionCode != "" && r.SectionCode != sectionCode {
+				continue
+			}
+			if stakeNumber != "" && r.StakeNumber != "" && r.StakeNumber != stakeNumber {
+				continue
+			}
+			if !domAllowed(sc, r.Dom) {
+				continue
+			}
+			out.AffectedResources = append(out.AffectedResources, r)
+			seenSite[r.SiteCode] = struct{}{}
+			out.Summary[r.ResourceType]++
+			added++
+			if added >= 200 {
+				truncated = true
+				break
+			}
+		}
+		if int64(added) < total {
+			truncated = true
+		}
+		for site := range seenSite {
+			out.AffectedSites = append(out.AffectedSites, site)
+		}
+	}
+	// With the fa_id anchor the returned set is already scoped to the FA, so
+	// the post-filter total is known unless truncated.
+	if truncated {
+		out.Total = nil
+		out.Truncated = true
+	} else {
+		totalInt := len(out.AffectedResources)
+		out.Total = &totalInt
+		out.Truncated = false
+	}
+	out.AffectedFAIDs = []uint64{faID}
+	out.ActiveIncidents = []ImpactIncidentBrief{}
+	s.enrichImpact(ctx, sc, out, impactTotals{
+		sourceTotal: int64(len(out.AffectedResources)), fetched: len(out.AffectedResources),
+		topologyFiltered: true, capped: truncated,
+	})
+	if !containsUint64(out.AffectedFAIDs, faID) {
+		out.AffectedFAIDs = append(out.AffectedFAIDs, faID)
+		sortUint64s(out.AffectedFAIDs)
+	}
+	return out, nil
+}
+
+func containsUint64(list []uint64, v uint64) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 // impactTotals 是 enrichImpact 判断"总数可不可知"的输入。
@@ -347,7 +478,9 @@ type InvestigationView struct {
 }
 
 // Investigation merges the alert investigator output. When the investigator
-// is unavailable the three keys are still returned (empty) with status=failed.
+// is unavailable the three keys are still returned (empty) with status=no_report
+// (P2-11: "no AI report exists" must not be confused with a system failure —
+// a real store error still reports status=failed).
 func (s *Service) Investigation(ctx context.Context, sc Scope, incidentID uint64) (*InvestigationView, error) {
 	if _, err := s.alertWithDomain(ctx, sc, incidentID); err != nil {
 		return nil, err
@@ -412,9 +545,10 @@ func (s *Service) Investigation(ctx context.Context, sc Scope, incidentID uint64
 		out.CodeFindings = append(out.CodeFindings, finding)
 	}
 	// Three keys always exist; status carries the reason when nothing filled
-	// them (no report and no timeline → failed).
+	// them. No report and no timeline is "no AI investigation yet" (no_report),
+	// not a system failure; Status=failed is reserved for a real read error.
 	if len(out.CodeFindings) == 0 && out.RootCauseHypothesis == "" && len(out.FieldEvidence) == 0 && out.Status == "ok" {
-		out.Status = "failed"
+		out.Status = "no_report"
 	}
 	return out, nil
 }
@@ -513,12 +647,12 @@ type RecomputeStat struct {
 // `MissingEvidenceRows` 是**行级**计数（一条样本里只要有候选缺出处就 +1）——
 // 验收原文写的就是"无出处结论 = 0"，而"结论"是一行诊断不是一个候选。
 type EvidenceStat struct {
-	Candidates                 int    `json:"candidates"`
-	MissingEvidenceRows        int    `json:"missing_evidence_rows"`
-	ModeBasisInconsistent      int    `json:"mode_basis_inconsistent"`
-	RollbackWithHistoryEvidence int   `json:"rollback_with_history_evidence"`
-	Verdict                    string `json:"verdict"`
-	VerdictReason              string `json:"verdict_reason"`
+	Candidates                  int    `json:"candidates"`
+	MissingEvidenceRows         int    `json:"missing_evidence_rows"`
+	ModeBasisInconsistent       int    `json:"mode_basis_inconsistent"`
+	RollbackWithHistoryEvidence int    `json:"rollback_with_history_evidence"`
+	Verdict                     string `json:"verdict"`
+	VerdictReason               string `json:"verdict_reason"`
 }
 
 // GoldenSet 是金标集一段（T-48 的种子资产；本期恒为"没有"）。

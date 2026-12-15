@@ -695,8 +695,14 @@ func normalizeCompatibility(raw string) (string, error) {
 			"它决定现场能不能直接用：完全兼容可自助确认，需改造要班组长点头，仅应急必须登记换回日期",
 			strings.Join(mechops.AllCompatibilities(), " / "))
 	}
-	if !mechops.IsValidCompatibility(v) {
-		return "", invalid("compatibility %q 不在闭集里（%s）", raw, strings.Join(mechops.AllCompatibilities(), " / "))
+	// PRD-001 FR-506 的用词是 partial（中间档）；历史接口/数据用的是 adapted。
+	// 写入口接受两个拼写并统一存成 adapted —— 读侧与既有数据不需要任何迁移，
+	// 输出的 compatibility 永远是规范值（adapted），避免同一语义两种口径。
+	canonical, ok := mechops.CanonicalCompatibility(v)
+	if !ok {
+		return "", invalid("compatibility %q 不在闭集里（%s；同义别名 %q 会归一为 %s）",
+			raw, strings.Join(mechops.AllCompatibilities(), " / "),
+			mechops.CompatibilityPartialAlias, mechops.CompatibilityAdapted)
 	}
-	return v, nil
+	return canonical, nil
 }

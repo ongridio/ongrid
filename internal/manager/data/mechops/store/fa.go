@@ -122,7 +122,9 @@ func (r *Repo) GetFAByCode(ctx context.Context, code string) (*mechops.Functiona
 	return &out, nil
 }
 
-func (r *Repo) ListFAs(ctx context.Context, q biz.FaQuery) ([]*mechops.FunctionalAsset, int64, error) {
+// faQueryFilter applies the whitelisted FaQuery filters shared by ListFAs and
+// CountFAStates so the KPI count and the list can never drift apart.
+func (r *Repo) faQueryFilter(ctx context.Context, q biz.FaQuery) *gorm.DB {
 	db := r.ctx(ctx).Model(&mechops.FunctionalAsset{}).Where("delete_marker = 0")
 	if len(q.Domains) > 0 {
 		db = db.Where("dom IN ?", q.Domains)
@@ -158,6 +160,11 @@ func (r *Repo) ListFAs(ctx context.Context, q biz.FaQuery) ([]*mechops.Functiona
 		like := "%" + kw + "%"
 		db = db.Where("fa_code LIKE ? OR fa_type LIKE ? OR template_code LIKE ?", like, like, like)
 	}
+	return db
+}
+
+func (r *Repo) ListFAs(ctx context.Context, q biz.FaQuery) ([]*mechops.FunctionalAsset, int64, error) {
+	db := r.faQueryFilter(ctx, q)
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -168,6 +175,25 @@ func (r *Repo) ListFAs(ctx context.Context, q biz.FaQuery) ([]*mechops.Functiona
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+// CountFAStates returns state → count for the FAs matching q (D-10).
+func (r *Repo) CountFAStates(ctx context.Context, q biz.FaQuery) (map[string]int64, error) {
+	var rows []struct {
+		State string `gorm:"column:state"`
+		N     int64  `gorm:"column:n"`
+	}
+	err := r.faQueryFilter(ctx, q).
+		Select("COALESCE(state, '') AS state, COUNT(*) AS n").
+		Group("COALESCE(state, '')").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		out[row.State] = row.N
+	}
+	return out, nil
 }
 
 func (r *Repo) CountChildFAs(ctx context.Context, id uint64) (int64, error) {

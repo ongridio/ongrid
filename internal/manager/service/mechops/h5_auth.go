@@ -140,7 +140,8 @@ func (w *WeComOAuth) ExchangeCode(ctx context.Context, code string) (*bizmechops
 		return nil, fmt.Errorf("%w: wecom returned no userid", errs.ErrUnauthorized)
 	}
 	if w.resolve == nil {
-		return nil, fmt.Errorf("%w: no directory mapping for %s", errs.ErrForbidden, wecomID)
+		return nil, fmt.Errorf("%w: %w: no directory mapping for %s",
+			errs.ErrForbidden, bizmechops.ErrH5IdentityUnmapped, wecomID)
 	}
 	id, ok, err := w.resolve(ctx, wecomID)
 	if err != nil {
@@ -149,7 +150,8 @@ func (w *WeComOAuth) ExchangeCode(ctx context.Context, code string) (*bizmechops
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("%w: wecom user %s has no platform account", errs.ErrForbidden, wecomID)
+		return nil, fmt.Errorf("%w: %w: wecom user %s has no platform account",
+			errs.ErrForbidden, bizmechops.ErrH5IdentityUnmapped, wecomID)
 	}
 	cp := id
 	// WeComUserID 留原文（不归一化）：它只用于审计与排查，不是匹配键。
@@ -285,9 +287,10 @@ func (s *SignerIssuer) IssueH5Token(_ context.Context, id *bizmechops.H5Identity
 	// Role 恒为 mechops_field：H5 会话不允许带 PC 角色进来，否则一个现场账号
 	// 可以拿这枚 token 去调 PC 端点。
 	return s.signer.SignWithTTL(auth.Claims{
-		UserID: id.UserID,
-		Email:  id.UserName,
-		Role:   bizmechops.RoleField,
+		UserID:   id.UserID,
+		Email:    id.UserName,
+		Role:     bizmechops.RoleField,
+		DeviceID: id.DeviceID,
 	}, time.Duration(ttlSeconds)*time.Second)
 }
 

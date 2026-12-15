@@ -35,11 +35,15 @@ import {
 import { tr } from '@/i18n/locale';
 import {
   enqueueInspection,
-  flushInspections,
+  isQueueEncryptionDegraded,
   loadInspectionQueue,
+  loadSyncConflicts,
   newClientOpId,
+  removeSyncConflict,
 } from '@/lib/offlineQueue';
+import type { SyncConflict } from '@/lib/offlineQueue';
 import { describeAge } from './h5DeviceCache';
+import { flushInspectionQueue } from './h5OfflineSync';
 import { loadH5Tasks, mergeTaskBundle, saveH5Tasks } from './h5TasksCache';
 
 /**
@@ -104,6 +108,8 @@ export default function H5Inspection() {
   // D2：flushInspections 的 rejected 是"这条永远发不出去、已被移除"。只取 remaining
   // 的话，条目没了、计数归 0，现场会以为交上了 —— 而实际上那句结果被丢掉了。
   const [flushRejected, setFlushRejected] = useState(0);
+  const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
+  const [encryptionDegraded, setEncryptionDegraded] = useState(false);
   /** replaceNotice 是"上一批被这一批顶掉"的一次性说明（D3）。 */
   const [replaceNotice, setReplaceNotice] = useState('');
 
@@ -147,34 +153,40 @@ export default function H5Inspection() {
     void load();
   }, [load]);
 
+  const confirmConflict = async (key: string) => {
+    await removeSyncConflict(key);
+    setConflicts(await loadSyncConflicts());
+  };
+
   // 补传：进页面先试一次，恢复联网再试。失败不弹错 —— 现场看的是"还有几条没交"。
+  // DT-C2-06：优先走 /h5/sync 批量端点（逐条回执能区分冲突/拒绝），批量端点
+  // 不可用时 h5OfflineSync 自动降级为逐条补传。
   useEffect(() => {
     let alive = true;
+    const refreshConflicts = () =>
+      loadSyncConflicts()
+        .then((list) => {
+          if (alive) setConflicts(list);
+        })
+        .catch(() => undefined);
     const flush = () => {
-      void flushInspections(
-        async (item) => {
-          if (item.run_id) {
-            await mergeH5InspectionResults(item.run_id, { results: item.results as H5CheckResult[] });
-            return;
-          }
-          await createH5InspectionRun({
-            plan_id: item.plan_id,
-            client_op_id: item.client_op_id,
-            started_at: item.started_at,
-            results: item.results as H5CheckResult[],
-          });
-        },
-        (err) => err instanceof H5ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429,
-      ).then((out) => {
+      void flushInspectionQueue().then((out) => {
         if (!alive) return;
         setQueuedCount(out.remaining);
+        setEncryptionDegraded(isQueueEncryptionDegraded());
         if (out.rejected > 0) {
           // 累加而不是覆盖：这一轮被拒 2 条、下一轮再被拒 1 条，现场要知道一共 3 条。
           setFlushRejected((prev) => prev + out.rejected);
         }
+        void refreshConflicts();
       });
     };
-    setQueuedCount(loadInspectionQueue().length);
+    void loadInspectionQueue()
+      .then((q) => {
+        if (alive) setQueuedCount(q.length);
+      })
+      .catch(() => undefined);
+    void refreshConflicts();
     flush();
     window.addEventListener('online', flush);
     return () => {
@@ -277,7 +289,7 @@ export default function H5Inspection() {
       // 服务端明确拒绝（400 形态错、409 终态/并发），补传同样会被拒，
       // 排进队列只会让"还有几条没交"永远不归零。
       if (err instanceof H5ApiError && err.status === 0) {
-        const res = enqueueInspection({
+        const res = await enqueueInspection({
           client_op_id: opIdRef.current,
           plan_id: plan.id,
           run_id: run?.id,
@@ -291,7 +303,7 @@ export default function H5Inspection() {
             'The previous unsent batch for this plan was replaced by this one (one plan creates only one run)'));
         }
         if (res.accepted) {
-          setQueuedCount(loadInspectionQueue().length);
+          setQueuedCount((await loadInspectionQueue()).length);
           setError('');
           setResult({ run_id: run?.id ?? 0, state: 'queued', applied_codes: results.map((x) => x.code), skipped_codes: [] });
           setPhase('done');
@@ -566,13 +578,48 @@ export default function H5Inspection() {
         </button>
       </div>
 
+      {encryptionDegraded ? (
+        <p className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200" role="status" data-testid="h5-queue-degraded">
+          {tr('当前浏览器不支持本地加密（crypto.subtle 不可用），离线队列将以未加密方式暂存，请升级或减少离线暂存。',
+            'This browser does not support local encryption (crypto.subtle unavailable); the offline queue will be stored unencrypted.')}
+        </p>
+      ) : null}
+
+      {conflicts.length > 0 ? (
+        // DT-C2-06：服务端回执 state=conflict（已被他人更新）—— 停止自动重试，
+        // 逐条列出原因并由现场点确认移除，而不是只给一个数量。
+        <div className="space-y-2 rounded border border-red-500/40 bg-red-500/10 p-3" role="alert" data-testid="h5-sync-conflicts">
+          <p className="text-xs font-medium text-red-100">
+            {tr(`有 ${conflicts.length} 批巡检结果已被他人更新，请确认`, `${conflicts.length} inspection batch(es) were updated by someone else — please confirm`)}
+          </p>
+          <ul className="space-y-2">
+            {conflicts.map((c) => (
+              <li key={c.key} className="space-y-1 rounded border border-red-400/30 bg-zinc-900/40 p-2">
+                <p className="font-mono text-[11px] text-red-100">{c.label || c.client_op_id}</p>
+                {c.reason ? <p className="break-all text-[11px] text-red-200/80">{c.reason}</p> : null}
+                <button
+                  type="button"
+                  className="rounded border border-red-400/50 px-2 py-1 text-[11px] text-red-100"
+                  onClick={() => void confirmConflict(c.key)}
+                >
+                  {tr('已被他人更新，我已知晓（移除）', 'Acknowledged — remove')}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-red-200/70">
+            {tr('这些结果已停止自动重试；确认后可重新发起巡检，或联系调度核对最新状态。', 'These batches are no longer auto-retried. Re-submit after confirming, or check the latest state with the dispatcher.')}
+          </p>
+        </div>
+      ) : null}
+
       {flushRejected > 0 ? (
         // D2：常驻（不是 toast、也不是一次性）—— 这几批结果**已经不在队列里了**，
         // 现场只有重新发起才能补上，所以这条必须一直看得见。
         <div className="space-y-1 rounded border border-red-500/40 bg-red-500/10 px-3 py-2" role="alert" data-testid="h5-flush-rejected">
           <p className="text-xs font-medium text-red-100">
-            {tr(`有 ${flushRejected} 批巡检结果因单据已结束无法提交，请重新发起`,
-              `${flushRejected} batch(es) could not be submitted because the run had already ended — please start them again`)}
+            {tr(`有 ${flushRejected} 批巡检结果被服务端拒绝（无权限或不再支持），已从本机队列移除`,
+              `${flushRejected} batch(es) were rejected by the server and removed from this device queue`)}
           </p>
           <p className="text-[11px] text-red-200/70">
             {tr('这些结果已从本机队列移除，不会自动补传。', 'They were removed from this device queue and will not be retried.')}

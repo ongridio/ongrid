@@ -20,7 +20,7 @@ import H5Gate from './H5Gate';
 import { FieldSessionProvider, H5Shell } from './H5Shell';
 import H5Report, { offlineReportPayload } from './H5Report';
 import { H5_DEVICE_CACHE_TTL_MS, saveH5Device } from './h5DeviceCache';
-import { enqueueReport } from '@/lib/offlineQueue';
+import { enqueueReport, loadQueue, loadSyncConflicts } from '@/lib/offlineQueue';
 
 const SESSION_URL = '/api/v1/mechops/h5/session';
 const DEVICE_URL = '/api/v1/mechops/h5/devices/:code';
@@ -168,6 +168,40 @@ describe('H5DeviceCard', () => {
     expect(screen.getByTestId('h5-device-code')).toHaveTextContent('HF-RSU-001');
     expect(screen.getByText('K12+300')).toBeInTheDocument();
     expect(screen.getByText(/华为 · RSU-6200/)).toBeInTheDocument();
+  });
+
+  it('渲染所属 FA / 最近 3 单 / 相关知识 / 下一步建议（DT-C2-07）', async () => {
+    server.use(http.get(DEVICE_URL, () => HttpResponse.json({
+      ...device,
+      fa: { id: 11, fa_code: 'FA-RSU-1', fa_type: 'rsu_link', state: 'degraded', criticality_weight: 4, section_code: 'G3' },
+      recent_orders: [
+        { id: 3, order_no: 'MO-3', title: '最新一单', status: 'processing', created_at: '2026-12-15T08:00:00+08:00' },
+        { id: 2, order_no: 'MO-2', title: '第二单', status: 'closed', created_at: '2026-12-14T08:00:00+08:00' },
+        { id: 1, order_no: 'MO-1', title: '第三单', status: 'resolved', created_at: '2026-12-13T08:00:00+08:00' },
+      ],
+      knowledge: [
+        { entry_code: 'KB-1', title: 'RSU 链路排查', fault_code: 'rsu_link' },
+      ],
+      next_actions: ['已有在途工单 MO-3（processing）：先跟进该单，避免重复报修'],
+    })));
+    renderCard();
+
+    const fa = await screen.findByTestId('h5-device-fa');
+    expect(fa).toHaveTextContent('FA-RSU-1');
+    expect(screen.getByTestId('h5-device-orders')).toHaveTextContent('MO-3');
+    expect(screen.getByTestId('h5-device-orders')).toHaveTextContent('MO-2');
+    expect(screen.getByTestId('h5-device-orders')).toHaveTextContent('MO-1');
+    expect(screen.getByTestId('h5-device-knowledge')).toHaveTextContent('RSU 链路排查');
+    expect(screen.getByTestId('h5-device-next-actions')).toHaveTextContent('先跟进该单');
+  });
+
+  it('四段内容为空时给出明确空态而不是留白', async () => {
+    server.use(http.get(DEVICE_URL, () => HttpResponse.json({ ...device, fa: null, recent_orders: [], knowledge: [], next_actions: [] })));
+    renderCard();
+    expect(await screen.findByTestId('h5-device-fa')).toHaveTextContent(/未归属/);
+    expect(screen.getByTestId('h5-device-orders')).toHaveTextContent(/暂无相关工单/);
+    expect(screen.getByTestId('h5-device-knowledge')).toHaveTextContent(/暂无相关知识条目/);
+    expect(screen.getByTestId('h5-device-next-actions')).toHaveTextContent(/暂无建议/);
   });
 
   it('device_unbound 引导找调度，且不给"重试"（重试也不会变）', async () => {
@@ -368,7 +402,7 @@ describe('H5Report offline queue', () => {
     await userEvent.click(screen.getByRole('button', { name: /提交报修|Submit/ }));
 
     expect(await screen.findByText(/已离线保存/)).toBeInTheDocument();
-    const queued = JSON.parse(localStorage.getItem('ongrid.h5.reportQueue') ?? '[]');
+    const queued = await loadQueue();
     expect(queued).toHaveLength(1);
     expect(queued[0].resource_code).toBe('HF-RSU-001');
     expect(queued[0].fault_type).toBe('camera');
@@ -379,11 +413,12 @@ describe('H5Report offline queue', () => {
   // FR-804「补传按原时间戳」：补传时必须把**入队那一刻**交给服务端，否则一张
   // 6 小时前在隧道里报的单会被记成"刚报的"，而 fault_started_at 是 MTTR /
   // downtime_minutes 的分子起点 —— MTTR 会被系统性低估。
-  it('sends the original queued_at as client_reported_at when flushing', async () => {
+  // DT-C2-06：批量端点优先 —— 前端补传走 POST /h5/sync 并把 queued_at 作为
+  // 该条的时间戳交给服务端（服务端映射到 client_reported_at / fault_started_at）。
+  it('flushes through /h5/sync with the original queued_at (batch path)', async () => {
     localStorage.removeItem('ongrid.h5.reportQueue');
-    // 5 小时前入队（在 24h TTL 内），时间戳固定由这个常量算出来，不依赖真实时钟。
     const queuedAt = Date.now() - 5 * 3600 * 1000;
-    enqueueReport(
+    await enqueueReport(
       {
         client_op_id: 'op-offline-0001',
         resource_code: 'HF-RSU-001',
@@ -393,10 +428,62 @@ describe('H5Report offline queue', () => {
       queuedAt,
     );
 
+    let syncedBody: { items?: Array<Record<string, unknown>> } | null = null;
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
+      ),
+      http.post('/api/v1/mechops/h5/sync', async ({ request }) => {
+        syncedBody = (await request.json()) as { items?: Array<Record<string, unknown>> };
+        return HttpResponse.json({
+          results: [{ client_op_id: 'op-offline-0001', kind: 'report', state: 'created', order_id: 9 }],
+          synced: 1,
+          duplicated: 0,
+          failed: 0,
+        });
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5/devices/HF-RSU-001/report']}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code/report" element={<H5Report />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    // 进页面就会补传一次（useEffect 首跑），不需要点任何按钮。
+    await waitFor(() => expect(syncedBody).not.toBeNull());
+    const sent = syncedBody!.items![0];
+    expect(sent.kind).toBe('report');
+    expect(sent.queued_at).toBe(new Date(queuedAt).toISOString());
+    expect(sent.client_op_id).toBe('op-offline-0001');
+    expect(sent.fault_type).toBe('power');
+    // 补传成功 → 该条从队列移除（不然下次进页面又补一遍）。
+    await waitFor(async () => expect(await loadQueue()).toHaveLength(0));
+  });
+
+  it('falls back to per-item POST /h5/reports when /h5/sync is unavailable', async () => {
+    localStorage.removeItem('ongrid.h5.reportQueue');
+    const queuedAt = Date.now() - 3 * 3600 * 1000;
+    await enqueueReport(
+      {
+        client_op_id: 'op-offline-fallback',
+        resource_code: 'HF-RSU-001',
+        fault_type: 'power',
+        description: '旧服务端没有批量端点时的降级',
+      },
+      queuedAt,
+    );
+
     let posted: Record<string, unknown> | null = null;
     server.use(
       http.get(PREVIEW_URL, () =>
         HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
+      ),
+      http.post('/api/v1/mechops/h5/sync', () =>
+        HttpResponse.json({ error: 'not found', code: 'mechops.not_found' }, { status: 404 })
       ),
       http.post(REPORT_URL, async ({ request }) => {
         posted = (await request.json()) as Record<string, unknown>;
@@ -422,14 +509,54 @@ describe('H5Report offline queue', () => {
       </MemoryRouter>
     );
 
-    // 进页面就会补传一次（useEffect 首跑），不需要点任何按钮。
     await waitFor(() => expect(posted).not.toBeNull());
     expect(posted!.client_reported_at).toBe(new Date(queuedAt).toISOString());
-    // 幂等键与队列里那一条一致：补传重放不会变成第二张单。
-    expect(posted!.client_op_id).toBe('op-offline-0001');
-    expect(posted!.fault_type).toBe('power');
-    // 补传成功 → 该条从队列移除（不然下次进页面又补一遍）。
-    await waitFor(() => expect(JSON.parse(localStorage.getItem('ongrid.h5.reportQueue') ?? '[]')).toHaveLength(0));
+    expect(posted!.client_op_id).toBe('op-offline-fallback');
+    await waitFor(async () => expect(await loadQueue()).toHaveLength(0));
+  });
+
+  it('surfaces conflict receipts for manual confirmation instead of silently dropping', async () => {
+    localStorage.removeItem('ongrid.h5.reportQueue');
+    localStorage.removeItem('ongrid.h5.syncConflicts');
+    await enqueueReport({
+      client_op_id: 'op-conflict-1',
+      resource_code: 'HF-RSU-001',
+      fault_type: 'power',
+      description: '冲突样例',
+    });
+    server.use(
+      http.get(PREVIEW_URL, () =>
+        HttpResponse.json({ resource_code: 'HF-RSU-001', device_name: '合福 K12 上行 RSU', existing_orders: [] })
+      ),
+      http.post('/api/v1/mechops/h5/sync', () =>
+        HttpResponse.json({
+          results: [{
+            client_op_id: 'op-conflict-1', kind: 'report', state: 'conflict',
+            code: 'mechops.conflict', reason: 'resource is no longer visible',
+          }],
+          synced: 0, duplicated: 0, failed: 1,
+        })
+      ),
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/mechops/h5/devices/HF-RSU-001/report']}>
+        <Routes>
+          <Route path="/mechops/h5/devices/:code/report" element={<H5Report />} />
+          <Route path="/mechops/h5/devices/:code" element={<div>device-page</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    const panel = await screen.findByTestId('h5-sync-conflicts');
+    expect(panel).toHaveTextContent(/已被他人更新，请确认/);
+    expect(panel).toHaveTextContent('resource is no longer visible');
+    // 自动队列已移除该条，避免每次进页面无限冲突。
+    expect(await loadQueue()).toHaveLength(0);
+    expect(await loadSyncConflicts()).toHaveLength(1);
+    await userEvent.click(screen.getByRole('button', { name: /我已知晓/ }));
+    await waitFor(async () => expect(await loadSyncConflicts()).toHaveLength(0));
+    expect(screen.queryByTestId('h5-sync-conflicts')).toBeNull();
   });
 
   it('drops client_reported_at instead of throwing when queued_at is unusable', async () => {
@@ -584,6 +711,52 @@ describe('H5Shell watermark with time', () => {
 
     // 分钟位跟上来了：水印不是"打开那一刻"的死文本。
     expect(screen.getByTestId('h5-watermark')).toHaveTextContent('W-1001 09:06');
+  });
+
+  it('includes the terminal identifier in the watermark (DT-C-07)', () => {
+    vi.useFakeTimers({ now: new Date('2026-12-20T09:05:00'), toFake: ['Date'] });
+    localStorage.clear();
+    render(
+      <FieldSessionProvider workerNo="W-1001">
+        <H5Shell>
+          <div>body</div>
+        </H5Shell>
+      </FieldSessionProvider>,
+    );
+    const wm = screen.getByTestId('h5-watermark');
+    expect(wm).toHaveTextContent('W-1001 09:05');
+    // 追加了终端短标识（8 位）
+    expect(wm.textContent ?? '').toMatch(/W-1001 09:05 [A-Za-z0-9-]{8}/);
+  });
+
+  it('shows a privacy mask when the page goes to background and records PrintScreen', async () => {
+    let reported: Record<string, unknown> | null = null;
+    server.use(
+      http.post('/api/v1/mechops/h5/security-events', async ({ request }) => {
+        reported = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({ ok: true, event: String(reported.event), device_id: String(reported.device_id ?? '') });
+      }),
+    );
+    render(
+      <FieldSessionProvider workerNo="W-1001">
+        <H5Shell>
+          <div>body</div>
+        </H5Shell>
+      </FieldSessionProvider>,
+    );
+    const original = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(await screen.findByTestId('h5-privacy-mask')).toBeInTheDocument();
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(screen.queryByTestId('h5-privacy-mask')).toBeNull();
+    if (original) Object.defineProperty(document, 'visibilityState', original);
+
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'PrintScreen', code: 'PrintScreen', bubbles: true })); });
+    expect(await screen.findByTestId('h5-security-notice')).toHaveTextContent(/截屏行为/);
+    expect(reported).not.toBeNull();
+    expect(reported!.event).toBe('screenshot_key');
   });
 
   it('renders no watermark without a worker number (existing behaviour kept)', () => {

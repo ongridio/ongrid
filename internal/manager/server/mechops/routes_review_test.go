@@ -240,7 +240,7 @@ func TestGetOrderExposesReviewSegment(t *testing.T) {
 
 func TestReviewOrderOnClosedOrder(t *testing.T) {
 	s := newReviewRouteServer(t, "admin")
-	body := `{"root_cause_class":"光纤收发器光衰","parts_used":{"status":"used","items":[{"name":"电源模块","qty":1}]},` +
+	body := `{"root_cause_class":"光纤收发器光衰","rework":"no","parts_used":{"status":"used","items":[{"name":"电源模块","qty":1}]},` +
 		`"knowledge_candidates":[{"title":"隧道 PLC 失联优先查光纤收发器"}]}`
 	rec := s.do(t, http.MethodPost, "/v1/mechops/orders/501/review", body)
 	if rec.Code != http.StatusOK {
@@ -300,7 +300,7 @@ func TestReviewOrderOnCancelledOrder409(t *testing.T) {
 func TestReviewOrderRejectsBadPartsUsed(t *testing.T) {
 	s := newReviewRouteServer(t, "admin")
 	rec := s.do(t, http.MethodPost, "/v1/mechops/orders/501/review",
-		`{"parts_used":{"status":"maybe"}}`)
+		`{"root_cause_class":"x","rework":"no","parts_used":{"status":"maybe"}}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400（body=%s）", rec.Code, rec.Body.String())
 	}
@@ -315,7 +315,7 @@ func TestReviewEndpointsReuseOrderPermissions(t *testing.T) {
 	if rec := s.do(t, http.MethodGet, "/v1/mechops/orders?review_state=overdue", ""); rec.Code != http.StatusOK {
 		t.Fatalf("F 查逾期单 status = %d, want 200（orders:list）", rec.Code)
 	}
-	if rec := s.do(t, http.MethodPost, "/v1/mechops/orders/501/review", `{"root_cause_class":"x"}`); rec.Code != http.StatusOK {
+	if rec := s.do(t, http.MethodPost, "/v1/mechops/orders/501/review", `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"}}`); rec.Code != http.StatusOK {
 		t.Fatalf("F 提交复盘 status = %d, want 200（orders:write）", rec.Code)
 	}
 }

@@ -22,6 +22,7 @@ import { saveH5Tasks } from './h5TasksCache';
 const TASKS = '/api/v1/mechops/h5/inspection/tasks';
 const RUNS = '/api/v1/mechops/h5/inspection/runs';
 const RESULTS = '/api/v1/mechops/h5/inspection/runs/:id/results';
+const SYNC = '/api/v1/mechops/h5/sync';
 
 const plan = {
   id: 3,
@@ -183,28 +184,29 @@ describe('H5Inspection', () => {
     await user.click(screen.getByRole('button', { name: '提交已录的项' }));
 
     expect(await screen.findByText(/已离线保存，联网后自动提交/)).toBeInTheDocument();
-    const queued = loadInspectionQueue();
+    const queued = await loadInspectionQueue();
     expect(queued).toHaveLength(1);
     expect(queued[0].results).toEqual([{ code: 'cam_online', state: 'ok', detail: undefined }]);
 
     // 同一批再入队一次（同一个 client_op_id）→ 覆盖，不是叠两条。
     const opId = queued[0].client_op_id;
-    enqueueInspection({ ...queued[0], queued_at: undefined });
-    expect(loadInspectionQueue()).toHaveLength(1);
+    await enqueueInspection({ ...queued[0], queued_at: undefined });
+    expect(await loadInspectionQueue()).toHaveLength(1);
 
-    // 恢复网络：挂上成功的桩，重新挂载页面（模拟重新打开）→ 补传一次，队列清空。
+    // 恢复网络：挂上成功的批量补传桩，重新挂载页面（模拟重新打开）→ 走 /h5/sync，
+    // 队列清空且补传用队列里那个 client_op_id（服务端据它幂等）。
     server.use(
-      http.post(RUNS, async ({ request }) => {
-        const body = (await request.json()) as { client_op_id?: string };
-        sent.push(body.client_op_id ?? '');
+      http.post(SYNC, async ({ request }) => {
+        const body = (await request.json()) as { items?: Array<{ client_op_id?: string }> };
+        sent.push(body.items?.[0]?.client_op_id ?? '');
         return HttpResponse.json({
-          id: 11, run_code: 'IR-3-2', plan_id: 3, state: 'completed', dry_run: true,
-          started_at: '2026-12-13T01:00:00Z', results: [],
+          results: [{ client_op_id: opId, kind: 'inspection_run', state: 'created', run_id: 11 }],
+          synced: 1, duplicated: 0, failed: 0,
         });
       }),
     );
     renderPage();
-    await waitFor(() => expect(loadInspectionQueue()).toHaveLength(0));
+    await waitFor(async () => expect(await loadInspectionQueue()).toHaveLength(0));
     // 补传用的是**队列里那个键**（服务端据它幂等），不是新生成的一个。
     expect(sent).toEqual([opId]);
   });
@@ -240,9 +242,9 @@ describe('H5Inspection', () => {
     expect(newClientOpId()).not.toBe('');
   });
 
-  it('补传被服务端拒绝（单据已结束）：留一条常驻提示，而不是把计数归零', async () => {
-    // 队列里有一批要新建 run 的结果；补传时服务端说这张单已经结束（400）。
-    enqueueInspection({
+  it('补传冲突（单据已被他人更新）：进入人工确认列表，确认后清除', async () => {
+    const user = userEvent.setup();
+    await enqueueInspection({
       client_op_id: 'op-1',
       plan_id: 3,
       started_at: '2026-12-13T01:00:00Z',
@@ -250,29 +252,37 @@ describe('H5Inspection', () => {
     });
     server.use(
       http.get(TASKS, () => HttpResponse.json(tasksBody())),
-      // 400 = 确定性拒绝：flushInspections 会把它从队列里删掉（留着只会堵住后面所有条目）。
-      http.post(RUNS, () => HttpResponse.json({ error: 'run already ended', code: 'mechops.conflict' }, { status: 400 })),
+      http.post(SYNC, () => HttpResponse.json({
+        results: [{
+          client_op_id: 'op-1', kind: 'inspection_run', state: 'conflict',
+          code: 'mechops.conflict', reason: 'inspection run IR-3-1 is aborted, not running',
+        }],
+        synced: 0, duplicated: 0, failed: 1,
+      })),
     );
 
     renderPage();
-    const notice = await screen.findByTestId('h5-flush-rejected');
-    expect(notice).toHaveTextContent('有 1 批巡检结果因单据已结束无法提交，请重新发起');
-    // 队列确实空了 —— 正因为空了，这条提示才必须常驻，否则现场以为交上了。
-    expect(loadInspectionQueue()).toHaveLength(0);
+    const panel = await screen.findByTestId('h5-sync-conflicts');
+    expect(panel).toHaveTextContent('有 1 批巡检结果已被他人更新，请确认');
+    expect(panel).toHaveTextContent('aborted, not running');
+    // 冲突条目已从自动队列移出（否则每次进页面都无限重试），进入人工确认列表。
+    expect(await loadInspectionQueue()).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: /我已知晓/ }));
+    await waitFor(() => expect(screen.queryByTestId('h5-sync-conflicts')).toBeNull());
   });
 
-  it('同一计划离线提交两次：只留最新一批，并告诉用户上一批被替换', () => {
+  it('同一计划离线提交两次：只留最新一批，并告诉用户上一批被替换', async () => {
     // 单元级：两条"新建"批（run_id 都为空）落同一个 plan_id 会合成一条，
     // 否则联网后各自 POST 一次 → 同一份计划出现两条 run。
-    enqueueInspection({ client_op_id: 'op-a', plan_id: 3, started_at: '2026-12-13T01:00:00Z', results: [{ code: 'a', state: 'ok' }] });
-    const res = enqueueInspection({ client_op_id: 'op-b', plan_id: 3, started_at: '2026-12-13T01:05:00Z', results: [{ code: 'b', state: 'ok' }] });
+    await enqueueInspection({ client_op_id: 'op-a', plan_id: 3, started_at: '2026-12-13T01:00:00Z', results: [{ code: 'a', state: 'ok' }] });
+    const res = await enqueueInspection({ client_op_id: 'op-b', plan_id: 3, started_at: '2026-12-13T01:05:00Z', results: [{ code: 'b', state: 'ok' }] });
     expect(res.replaced).toBe(true);
-    const queue = loadInspectionQueue();
+    const queue = await loadInspectionQueue();
     expect(queue).toHaveLength(1);
     expect(queue[0].client_op_id).toBe('op-b');
     // 不同计划互不影响。
-    enqueueInspection({ client_op_id: 'op-c', plan_id: 4, started_at: '2026-12-13T01:06:00Z', results: [{ code: 'c', state: 'ok' }] });
-    expect(loadInspectionQueue()).toHaveLength(2);
+    await enqueueInspection({ client_op_id: 'op-c', plan_id: 4, started_at: '2026-12-13T01:06:00Z', results: [{ code: 'c', state: 'ok' }] });
+    expect(await loadInspectionQueue()).toHaveLength(2);
   });
 
   it('runs[].results 为 null 时页面不崩（D10）', async () => {
@@ -333,9 +343,10 @@ describe('H5Inspection', () => {
   it('离线替换提示只出现一次：再打开一份计划就清掉（R2）', async () => {
     const user = userEvent.setup();
     // 队列里先有一条同计划的新建批 → 下一次入队会把它顶掉。
-    enqueueInspection({ client_op_id: 'op-old', plan_id: 3, started_at: '2026-12-13T00:00:00Z', results: [{ code: 'cam_online', state: 'ok' }] });
+    await enqueueInspection({ client_op_id: 'op-old', plan_id: 3, started_at: '2026-12-13T00:00:00Z', results: [{ code: 'cam_online', state: 'ok' }] });
     server.use(
       http.get(TASKS, () => HttpResponse.json(tasksBody())),
+      http.post(SYNC, () => HttpResponse.error()),
       http.post(RUNS, () => HttpResponse.error()),
     );
 

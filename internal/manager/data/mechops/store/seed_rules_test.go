@@ -18,8 +18,8 @@ func TestEverySeedRuleHasAFaultFamily(t *testing.T) {
 	t.Parallel()
 	// 14 条：13 条设备类（T-18 按它们编写了族映射）+ FR-506 的
 	// spare_discontinued（DT-C-06，登记为 other，理由见 fault_family.go）。
-	if len(seedRules) != 14 {
-		t.Fatalf("种子模板 = %d 条，want 14", len(seedRules))
+	if len(seedRules) != 15 {
+		t.Fatalf("种子模板 = %d 条，want 15", len(seedRules))
 	}
 	for _, r := range seedRules {
 		family := biz.FaultFamilyOfTemplate(r.code)

@@ -110,9 +110,29 @@ export default function MeChOpsOrders() {
 
   async function submitReview() {
     if (!selected) return;
+    const rootCause = window.prompt(tr('根因分类（必填）', 'Root cause class (required)'));
+    if (rootCause === null || rootCause.trim() === '') {
+      setError(new Error(tr('复盘必须填写根因分类', 'Root cause class is required')));
+      return;
+    }
+    const rework = window.confirm(tr('是否需要返修？', 'Does this need rework?')) ? 'yes' : 'no';
+    const usedParts = window.confirm(tr('本次是否使用了备件？', 'Were spare parts used?'));
+    let partsUsed: { status: string; items?: Array<{ name: string; qty: number }> } = { status: 'none' };
+    if (usedParts) {
+      const name = (window.prompt(tr('备件名称', 'Spare part name')) ?? '').trim();
+      const qtyRaw = window.prompt(tr('数量', 'Quantity')) ?? '1';
+      const qty = Math.max(1, Number.parseInt(qtyRaw, 10) || 1);
+      if (name === '') {
+        setError(new Error(tr('选择了使用备件时必须填写备件名称', 'Spare part name is required when parts were used')));
+        return;
+      }
+      partsUsed = { status: 'used', items: [{ name, qty }] };
+    }
     try {
       await reviewOrder(selected.order.id, {
-        root_cause_class: window.prompt(tr('根因分类', 'Root cause class')) ?? 'unknown',
+        root_cause_class: rootCause.trim(),
+        rework,
+        parts_used: partsUsed,
         timeline: [],
         improvements: [],
         sla_met: window.confirm(tr('是否达成 SLA？', 'Was the SLA met?')),

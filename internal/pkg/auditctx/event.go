@@ -158,6 +158,7 @@ const (
 	ActionMechopsProfileUpdate           = "mechops_collect_profile_update"
 	ActionMechopsProfileDelete           = "mechops_collect_profile_delete"
 	ActionMechopsTargetCreate            = "mechops_collect_target_create"
+	ActionMechopsTargetUpdate            = "mechops_collect_target_update"
 	ActionMechopsTargetDelete            = "mechops_collect_target_delete"
 	ActionMechopsRuleTemplateCreate      = "mechops_rule_template_create"
 	ActionMechopsRuleTemplateUpdate      = "mechops_rule_template_update"

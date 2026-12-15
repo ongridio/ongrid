@@ -347,7 +347,7 @@ func (s *Service) ApplyEdgeTiers(ctx context.Context, edgeID uint64, generation 
 		return nil, err
 	}
 	for _, t := range targets {
-		if t.ResourceID == nil {
+		if !t.Enabled || t.ResourceID == nil {
 			continue
 		}
 		res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID)

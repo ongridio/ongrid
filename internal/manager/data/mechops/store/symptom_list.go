@@ -96,6 +96,14 @@ func (r *Repo) ListSymptoms(ctx context.Context, q biz.SymptomQuery) ([]biz.Symp
 		if q.SiteCode != "" {
 			db = db.Where("sc.site_code = ?", q.SiteCode)
 		}
+		// D-10: subtree form of site_code + section filter for the big-screen
+		// open-symptom KPI. Empty slices/strings add no predicate.
+		if len(q.SiteCodes) > 0 {
+			db = db.Where("sc.site_code IN ?", q.SiteCodes)
+		}
+		if q.SectionCode != "" {
+			db = db.Where("sc.section_code = ?", q.SectionCode)
+		}
 		switch q.Status {
 		case biz.SymptomStatusResolved:
 			db = db.Where("i.status = ?", biz.SymptomStatusResolved)

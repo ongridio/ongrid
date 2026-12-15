@@ -70,6 +70,28 @@ func (r *Repo) DeleteTarget(ctx context.Context, id uint64) error {
 	return r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).Delete(&mechops.CollectTarget{}).Error
 }
 
+// UpdateTargetEnabled toggles enabled without touching generation / history.
+// Disabling also parks state at "stopped" (the Edge will not collect it); the
+// last_collect_at / last_error / generation columns are preserved.
+func (r *Repo) UpdateTargetEnabled(ctx context.Context, id uint64, enabled bool) error {
+	updates := map[string]any{"enabled": enabled}
+	if !enabled {
+		updates["state"] = "stopped"
+	}
+	return r.ctx(ctx).Model(&mechops.CollectTarget{}).
+		Where("id = ? AND delete_marker = 0", id).Updates(updates).Error
+}
+
+// TargetsByResource returns every live target bound to one resource.
+func (r *Repo) TargetsByResource(ctx context.Context, resourceID uint64) ([]*mechops.CollectTarget, error) {
+	var out []*mechops.CollectTarget
+	if err := r.ctx(ctx).Where("resource_id = ? AND delete_marker = 0", resourceID).
+		Order("id asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *Repo) GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget, error) {
 	var out mechops.CollectTarget
 	if err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error; err != nil {
@@ -115,10 +137,11 @@ func (r *Repo) TargetsByEdge(ctx context.Context, edgeID uint64) ([]*mechops.Col
 	return out, nil
 }
 
-// MarkDispatched stamps the generation on every target of one edge.
+// MarkDispatched stamps the generation on every enabled target of one edge.
+// Disabled targets keep their generation (P2-4: 停用保留 generation).
 func (r *Repo) MarkDispatched(ctx context.Context, edgeID uint64, generation int64) error {
 	return r.ctx(ctx).Model(&mechops.CollectTarget{}).
-		Where("edge_id = ? AND delete_marker = 0", edgeID).
+		Where("edge_id = ? AND delete_marker = 0 AND enabled = ?", edgeID, true).
 		Updates(map[string]any{"generation": generation, "applied_at": gorm.Expr("CURRENT_TIMESTAMP")}).Error
 }
 

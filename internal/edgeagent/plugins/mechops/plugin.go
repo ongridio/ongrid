@@ -2,12 +2,14 @@ package mechops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
 	"runtime/debug"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,6 +25,11 @@ const Name = "mechops"
 const (
 	defaultPushTimeout = 15 * time.Second
 	maxConcurrent      = 20 // per-edge collection pool (SRS 3.10.1 采集预算)
+	// MetricCollectPoolSaturated is emitted (value 1) on a round that had to
+	// wait because all maxConcurrent collection slots were busy. Manager maps
+	// it to a P3 rule (collect_pool_saturated) and it must never be turned into
+	// a device-offline sample: the device did not fail, the pool is busy.
+	MetricCollectPoolSaturated = "mechops_collect_pool_saturated"
 )
 
 // Pusher is the tunnel call surface (matches tunnel.Client).
@@ -35,13 +42,13 @@ type EdgeIDProvider func() uint64
 
 // Plugin implements plugins.Plugin for the mechops adapters.
 type Plugin struct {
-	pusher  Pusher
-	edgeID  EdgeIDProvider
+	pusher   Pusher
+	edgeID   EdgeIDProvider
 	registry *Registry
-	log     *slog.Logger
+	log      *slog.Logger
 
-	buf      *edgeBuffer
-	flushMu  sync.Mutex
+	buf        *edgeBuffer
+	flushMu    sync.Mutex
 	bufMetrics *bufferMetrics
 
 	mu          sync.Mutex
@@ -51,6 +58,12 @@ type Plugin struct {
 	stoppedCh   chan struct{}
 	health      plugins.PluginHealth
 	targets     map[string]plugins.TargetHealth
+
+	// Pool saturation observability (FR-204 / P2-1). poolSaturatedTotal counts
+	// every round that had to wait for a pool slot; poolSaturated is mirrored
+	// on the edge Prometheus registry when SetMetricsRegisterer is called.
+	poolSaturatedTotal atomic.Uint64
+	poolSaturated      prometheus.Counter
 }
 
 // New builds the plugin with the built-in adapter registry.
@@ -63,8 +76,8 @@ func New(pusher Pusher, edgeID EdgeIDProvider, log *slog.Logger) *Plugin {
 	}
 	return &Plugin{
 		pusher: pusher, edgeID: edgeID, registry: DefaultRegistry(),
-		buf: newEdgeBuffer(),
-		log: log.With(slog.String("plugin", Name)),
+		buf:     newEdgeBuffer(),
+		log:     log.With(slog.String("plugin", Name)),
 		targets: map[string]plugins.TargetHealth{},
 		health: plugins.PluginHealth{
 			Name: Name, State: plugins.StateStopped, UpdatedAt: time.Now(),
@@ -83,13 +96,38 @@ func (p *Plugin) SetMetricsRegisterer(reg prometheus.Registerer) error {
 	if err != nil {
 		return err
 	}
+	counter := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "mechops_collect_pool_saturated_total",
+		Help: "Collection rounds that had to wait because all collection pool slots were busy.",
+	})
+	if rerr := reg.Register(counter); rerr != nil {
+		var already prometheus.AlreadyRegisteredError
+		if ok := errors.As(rerr, &already); ok {
+			if existing, ok := already.ExistingCollector.(prometheus.Counter); ok {
+				counter = existing
+			}
+		}
+	}
 	p.mu.Lock()
 	p.bufMetrics = m
+	p.poolSaturated = counter
 	p.mu.Unlock()
 	return nil
 }
 
+// PoolSaturatedTotal reports how many collection rounds had to wait for a
+// pool slot. Exported for tests and heartbeat diagnostics.
+func (p *Plugin) PoolSaturatedTotal() uint64 { return p.poolSaturatedTotal.Load() }
 
+func (p *Plugin) recordPoolSaturation() {
+	p.poolSaturatedTotal.Add(1)
+	p.mu.Lock()
+	c := p.poolSaturated
+	p.mu.Unlock()
+	if c != nil {
+		c.Inc()
+	}
+}
 
 // Registry exposes the adapter registry (diagnostics / tests).
 func (p *Plugin) Registry() *Registry { return p.registry }
@@ -234,17 +272,32 @@ func (p *Plugin) collectOnce(ctx context.Context, sem chan struct{}, t Target) {
 		p.markTarget(t, "failed", 0, fmt.Errorf("no adapter for %s", t.Protocol))
 		return
 	}
+	// Pool acquisition: try non-blocking first so saturation is observable.
+	// When full we block (the round is deferred, never failed) and record a
+	// saturation signal. The target is NOT marked failed here — pool
+	// saturation must surface as a P3 signal, never as device offline.
+	saturated := false
 	select {
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
-	case <-ctx.Done():
-		return
+	default:
+		saturated = true
+		p.recordPoolSaturation()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return
+		}
 	}
 	// Jitter is applied by callers via Interval; the adapter itself runs with
 	// a hard timeout so a hung device cannot stall the pool.
 	rctx, cancel := context.WithTimeout(ctx, timeoutOf(t))
 	defer cancel()
 	samples, err := adapter.Collect(rctx, t)
+	if saturated {
+		samples = append(samples, Sample{Metric: MetricCollectPoolSaturated, Value: 1, Ts: time.Now()})
+	}
 	// D-1: every round carries the collection-health flag so a round that
 	// yields nothing is still visible per resource. overdue=1 means "no
 	// accepted round for longer than 2× the interval"; the manager's
@@ -468,15 +521,15 @@ func parseSpec(spec map[string]any) ([]Target, error) {
 			return nil, fmt.Errorf("mechops: targets[%d] must be an object", i)
 		}
 		t := Target{
-			ID:           str(m, "id"),
-			ResourceID:   uintOf(m["resource_id"]),
-			ResourceType: str(m, "resource_type"),
-			SiteCode:     str(m, "site_code"),
-			SectionCode:  str(m, "section_code"),
-			ProfileID:    uintOf(m["profile_id"]),
-			Protocol:     str(m, "protocol"),
-			AdapterKey:   str(m, "adapter_key"),
-			Endpoint:     str(m, "endpoint"),
+			ID:            str(m, "id"),
+			ResourceID:    uintOf(m["resource_id"]),
+			ResourceType:  str(m, "resource_type"),
+			SiteCode:      str(m, "site_code"),
+			SectionCode:   str(m, "section_code"),
+			ProfileID:     uintOf(m["profile_id"]),
+			Protocol:      str(m, "protocol"),
+			AdapterKey:    str(m, "adapter_key"),
+			Endpoint:      str(m, "endpoint"),
 			CredentialRef: str(m, "credential_ref"),
 		}
 		if t.ID == "" || t.Protocol == "" {

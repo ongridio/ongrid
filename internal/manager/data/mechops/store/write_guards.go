@@ -58,8 +58,11 @@ func (r *Repo) createHonoringEnabled(ctx context.Context, row any, enabled bool)
 //
 // Matches the sqlite ("UNIQUE constraint failed"), MySQL ("Duplicate entry ...
 // for key", error 1062) and Postgres ("duplicate key value violates unique
-// constraint") wordings. The original driver text is preserved in the wrapped
-// message so biz-level heuristics (isDuplicate) keep working.
+// constraint") wordings. The wrapped message deliberately does NOT echo the
+// driver text: MySQL's 1062 message contains table and index names
+// ("for key 'mechops_resources.uk_res_code'"), and biz-level heuristics only
+// need the word "duplicate" to recognise it — leaking schema names to HTTP
+// clients is a defect (D-05), not diagnostic value (it stays in server logs).
 func uniqueViolation(err error) error {
 	if err == nil {
 		return nil
@@ -76,5 +79,5 @@ func uniqueViolation(err error) error {
 	if !isDup {
 		return err
 	}
-	return fmt.Errorf("%w: %s", errs.ErrConflict, err.Error())
+	return fmt.Errorf("%w: duplicate key", errs.ErrConflict)
 }
