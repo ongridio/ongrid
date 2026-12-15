@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ type testOIDCCode struct {
 
 // Use real discovery, token exchange, S256 and RSA verification. Each test
 // chooses the signed claims before handing the browser code to the Manager.
-func newTestOIDC(t *testing.T) (string, *sync.Map) {
+func newTestOIDC(t *testing.T) (string, *sync.Map, *atomic.Int32) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -54,7 +55,15 @@ func newTestOIDC(t *testing.T) (string, *sync.Map) {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys", "userinfo_endpoint": issuer + "/userinfo", "id_token_signing_alg_values_supported": []string{"RS256"}})
 	})
+	// A non-negative value simulates an outage and counts attempted requests.
+	var failedUserInfo atomic.Int32
+	failedUserInfo.Store(-1)
 	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		if failedUserInfo.Load() >= 0 {
+			failedUserInfo.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer test" {
 			w.WriteHeader(401)
 			return
@@ -86,7 +95,7 @@ func newTestOIDC(t *testing.T) (string, *sync.Map) {
 		}
 		respond(w, map[string]any{"access_token": "test", "token_type": "Bearer", "id_token": raw})
 	})
-	return issuer, codes
+	return issuer, codes, &failedUserInfo
 }
 
 func TestSSOLifecycle(t *testing.T) {
@@ -217,7 +226,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Equal(t, auditctx.ActionAuthLogout, event.Action)
 	call("GET", selfSessions, oldAccess, nil, nil, 401)
 	call("POST", refreshPath, "", body{"refresh_token": rotated["refresh_token"]}, nil, 401)
-	issuer, codes := newTestOIDC(t)
+	issuer, codes, failedUserInfo := newTestOIDC(t)
 	const manage = "/v1/iam/sso/providers"
 	const start = "/v1/auth/sso/1/start"
 	const finish = "/v1/auth/sso/complete"
@@ -491,7 +500,20 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.NoError(t, db.Where("email = ?", mapped["email"]).First(&mappedUser).Error)
 	require.Equal(t, "Mapped viewer", mappedUser.DisplayName)
 	mappedPath := fmt.Sprintf("/v1/users/%d/sessions", mappedUser.ID)
+	// A verified returning subject needs no profile fetch. Unknown subjects
+	// and the administrator's registration preview still require UserInfo.
+	failedUserInfo.Store(0)
 	otherMapped := login("mapped", "", nil, 200)
+	require.Equal(t, mapped["email"], otherMapped["email"])
+	require.Equal(t, mapped["role"], otherMapped["role"])
+	login("mapped", "", body{"nonce": "invalid"}, 400)
+	require.Zero(t, failedUserInfo.Load())
+	unavailable := login("unknown", "", nil, 502)
+	require.Equal(t, "userinfo_failed", unavailable["code"])
+	testBody, testCookie = begin(testStart, admin.AccessToken, "mapped", "", nil)
+	call("POST", testFinish, admin.AccessToken, testBody, testCookie, 502)
+	require.EqualValues(t, 2, failedUserInfo.Load())
+	failedUserInfo.Store(-1)
 	call("DELETE", mappedPath, admin.AccessToken, nil, nil, 204)
 	call("GET", selfSessions, mapped["access_token"].(string), nil, nil, 401)
 	call("GET", selfSessions, otherMapped["access_token"].(string), nil, nil, 401)

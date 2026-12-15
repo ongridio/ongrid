@@ -32,7 +32,8 @@ type Repo interface {
 	RegistrationOrgsExist(context.Context, []uint64) (bool, error)
 	Start(context.Context, *model.SSOTransaction) error
 	Consume(context.Context, string, string, uint64) (*model.SSOTransaction, error)
-	Resolve(context.Context, *model.SSOTransaction, string, model.OIDCRegistration) (model.OIDCResolution, error)
+	// For sign-in, nil registration only resolves existing identities.
+	Resolve(context.Context, *model.SSOTransaction, string, *model.OIDCRegistration) (model.OIDCResolution, error)
 	AuthorizeSession(context.Context, uint64, uint64) error
 	Members(context.Context, uint64) ([]model.OIDCMember, error)
 	SetRequired(context.Context, uint64, uint64, bool) error
@@ -309,11 +310,23 @@ func (u *Usecase) Complete(ctx context.Context, state, verifier, code, issuer st
 	if idToken.AccessTokenHash != "" && idToken.VerifyAccessToken(token.AccessToken) != nil {
 		return nil, errs.ErrUnauthorized
 	}
-	info, err := resolveProfile(ctx, provider, token, idToken.Subject, fields, policyFor(p))
+	subjectKey := digest(idToken.Subject)
+	policy := policyFor(p)
+	if flow.UserID == 0 && policy.UserInfo {
+		// Only new accounts need registration claims. Finish the lookup before
+		// any UserInfo I/O, then recheck the provider and binding on creation.
+		existing, err := u.repo.Resolve(ctx, tx, subjectKey, nil)
+		if err == nil {
+			return loginResult(p, existing), nil
+		}
+		if !errors.Is(err, errs.ErrNotFound) {
+			return nil, err
+		}
+	}
+	info, err := resolveProfile(ctx, provider, token, idToken.Subject, fields, policy)
 	if err != nil {
 		return nil, err
 	}
-	subjectKey := digest(idToken.Subject)
 	registration, report := evaluate(p, info, subjectKey)
 	if flow.Test {
 		if report.Registration == "eligible" {
@@ -340,7 +353,7 @@ func (u *Usecase) Complete(ctx context.Context, state, verifier, code, issuer st
 		}
 		return &Result{Provider: p.Name, Identity: report.Identity}, nil
 	}
-	resolved, err := u.repo.Resolve(ctx, tx, subjectKey, registration)
+	resolved, err := u.repo.Resolve(ctx, tx, subjectKey, &registration)
 	if err != nil {
 		if errors.Is(err, errs.ErrForbidden) && (report.Registration == "domain_denied" || report.Registration == "group_denied") {
 			return nil, ErrRegistration
@@ -354,7 +367,11 @@ func (u *Usecase) Complete(ctx context.Context, state, verifier, code, issuer st
 			}
 		}
 	}
-	return &Result{UserID: resolved.UserID, BindingID: resolved.BindingID, ProviderID: p.ID, Provider: p.Name}, nil
+	return loginResult(p, resolved), nil
+}
+
+func loginResult(p *model.SSOProvider, resolved model.OIDCResolution) *Result {
+	return &Result{UserID: resolved.UserID, BindingID: resolved.BindingID, ProviderID: p.ID, Provider: p.Name}
 }
 
 func (u *Usecase) ConfirmLink(ctx context.Context, state, verifier string, flow Flow) error {
@@ -368,6 +385,6 @@ func (u *Usecase) ConfirmLink(ctx context.Context, state, verifier string, flow 
 	if tx.SubjectKey == "" {
 		return errs.ErrUnauthorized
 	}
-	_, err = u.repo.Resolve(ctx, tx, tx.SubjectKey, model.OIDCRegistration{})
+	_, err = u.repo.Resolve(ctx, tx, tx.SubjectKey, nil)
 	return err
 }

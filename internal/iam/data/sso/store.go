@@ -193,7 +193,7 @@ func (s *Store) RegistrationOrgsExist(ctx context.Context, ids []uint64) (bool, 
 
 // Resolve serializes provisioning per provider, then rechecks its version.
 // The account, viewer membership and identity either commit together or roll back.
-func (s *Store) Resolve(ctx context.Context, tx *model.SSOTransaction, subjectKey string, registration model.OIDCRegistration) (model.OIDCResolution, error) {
+func (s *Store) Resolve(ctx context.Context, tx *model.SSOTransaction, subjectKey string, registration *model.OIDCRegistration) (model.OIDCResolution, error) {
 	var result model.OIDCResolution
 	err := s.lockedWrite(ctx, func(ctx context.Context) error {
 		db := dbx.WithContext(ctx, s.db)
@@ -237,8 +237,14 @@ func (s *Store) Resolve(ctx context.Context, tx *model.SSOTransaction, subjectKe
 			}
 			result.UserID = owner.ID
 		} else {
+			if !p.AutoRegister {
+				return errs.ErrForbidden
+			}
+			if registration == nil {
+				return errs.ErrNotFound
+			}
 			candidate := registration.Account
-			if !p.AutoRegister || candidate == nil || len(registration.OrgIDs) == 0 {
+			if candidate == nil || len(registration.OrgIDs) == 0 {
 				return errs.ErrForbidden
 			}
 			ok, err := s.RegistrationOrgsExist(ctx, registration.OrgIDs)
