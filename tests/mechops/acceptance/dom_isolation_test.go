@@ -168,7 +168,9 @@ func TestSRS81_34_CrossDomainExports(t *testing.T) {
 	})
 
 	t.Run("audit/export", func(t *testing.T) {
-		got := h.do(http.MethodGet, "/v1/mechops/audit/export", nil, sectionA)
+		// `confirm_reason` 是 FR-903「导出需二次授权」的确认理由（DT-C-08）：
+		// 缺它 → 400，所以这条导出用例必须像一个真要取证的人那样写明理由。
+		got := h.do(http.MethodGet, "/v1/mechops/audit/export?confirm_reason=VP-4+跨域验收取证", nil, sectionA)
 		if got.Status != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body %.200s)", got.Status, got.Body)
 		}

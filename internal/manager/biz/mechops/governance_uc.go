@@ -48,6 +48,14 @@ const (
 	MaxFalsePositiveRate = 0.20
 	// CanaryMaxSites 是灰度阶段允许出真实告警的中心数上限。
 	CanaryMaxSites = 2
+	// CanaryMinSites 是**进入**灰度前必须在影子期覆盖到的中心数下限。
+	//
+	// PRD §5.2 的 canary 定义是「在 2 个中心启用，其余中心仍影子」—— 灰度阶段
+	// 真实的告警面就是这 2 个中心。要把它跑起来，这条规则在这 2 个中心上必须
+	// 先有影子数据（否则"在 2 个中心灰度"等于"在 2 个从没跑过的地方放真实
+	// 告警"）。上限与下限同值不是巧合：灰度就是 2 个中心，所以进了灰度就必须
+	// 有 2 个中心可用。
+	CanaryMinSites = 2
 	// OverBudgetDemoteDays 是"连续超噪声预算多少天回到影子"。
 	OverBudgetDemoteDays = 7
 )
@@ -65,6 +73,13 @@ const (
 	StageReasonFalseWhileCanary = "false_positive_rate_too_high_in_canary"
 	StageReasonNoiseBudget      = "noise_budget_exceeded"
 	StageReasonStay             = "stay"
+	// StageReasonNeedsTwoCentres 是"进 canary 前要求 ≥2 个中心覆盖"这道门槛的
+	// 拒绝原因（PRD §5.2「canary 在 2 个中心启用」）。
+	//
+	// 为什么单独一个原因码而不是复用 no_false_positive_data：两者要改的动作
+	// 完全不同 —— 前者是"把规则铺到第二个中心并在影子里跑一遍"，后者是
+	// "去标注"。合成一个码，值班只知道"被拦住了"，不知道该做什么。
+	StageReasonNeedsTwoCentres = "needs_two_centers"
 )
 
 // RuleStageState is the persisted position of one rule in the lifecycle.
@@ -89,8 +104,23 @@ type StageStats struct {
 	FalsePositiveHasData bool
 	// BudgetExceededDays 是连续超出噪声预算的天数（T-20 提供）。
 	BudgetExceededDays int
-	// CanarySites 是灰度阶段已经出真实告警的中心数。
+	// CanarySites 是**这条规则在影子窗口内覆盖到的中心数**（去重 dom）。
+	//
+	// 它同时承担两个问题：进 canary 前够不够 2 个（CanaryMinSites，PRD §5.2
+	// 「canary 在 2 个中心启用」），以及灰度面有没有超过上限（CanaryMaxSites）。
+	// 数据源见 ruleCentreCoverage：mechops_sites 的中心清单 × 该规则在每个中心
+	// 的 incident 投影（mechops_alert_scope.dom）。
 	CanarySites int
+	// CentresUnknown 为真表示"数不出中心覆盖"（Sites 或 Alerts 端口未装配）。
+	//
+	// 此时**不施加** 2 中心门槛：端口没接是装配事实，不是"这个部署只有一个
+	// 中心"。生产上两个端口都装配（bootstrap_mechops.go），所以真部署里这道
+	// 门槛总是生效的；只有单测/裁剪部署会走到跳过分支。
+	//
+	// 为什么用"零值 = 已知"的反向命名而不是 CentresKnown：默认必须是**严格**
+	// 的那一侧 —— 一个新调用方忘了填这个字段时，应该得到"门槛生效"（可能拦住
+	// 一条规则），而不是"门槛消失"（把没验证过的规则放进 2 个中心出真告警）。
+	CentresUnknown bool
 }
 
 // StageVerdict is the result of one pure evaluation.
@@ -177,6 +207,18 @@ func NextStage(cur RuleStageState, now time.Time, stats StageStats) StageVerdict
 			return StageVerdict{
 				Reason: StageReasonWaitShadow,
 				Detail: fmt.Sprintf("shadow for %d more day(s)", int((ShadowMinDuration-elapsed).Hours()/24)+1),
+			}
+		}
+		// 2 个中心门槛（PRD §5.2）。排在时间之后、误报率之前：它回答的是
+		// "这条规则能不能在 2 个中心跑"这个**结构性**前提，而误报率/标注数据
+		// 是"跑得准不准" —— 连地方都不够，谈准确率没有意义。
+		//
+		// CentresUnknown（端口未装配）时跳过：见 StageStats.CentresUnknown。
+		if !stats.CentresUnknown && stats.CanarySites < CanaryMinSites {
+			return StageVerdict{
+				Reason: StageReasonNeedsTwoCentres,
+				Detail: fmt.Sprintf("canary runs in %d centre(s) but this rule only has shadow data in %d; needs at least %d",
+					CanaryMaxSites, stats.CanarySites, CanaryMinSites),
 			}
 		}
 		if !stats.FalsePositiveHasData {
@@ -298,7 +340,7 @@ func (s *Service) EvaluateRuleStage(ctx context.Context, ruleKey string, now tim
 	if err != nil {
 		return nil, err
 	}
-	stats, err := s.stageStats(ctx, ruleKey)
+	stats, err := s.stageStats(ctx, ruleKey, now)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +366,10 @@ func (s *Service) EvaluateRuleStage(ctx context.Context, ruleKey string, now tim
 //
 // 端口没接（T-20/T-21 未完成）时按"没有数据"处理，而不是按 0：缺数据和
 // 零误报是两件事，前者必须拦住。
-func (s *Service) stageStats(ctx context.Context, ruleKey string) (StageStats, error) {
+//
+// 中心覆盖（CanarySites）同样按"数出来的"填：数不出 2 个中心就不许进 canary
+// —— 与"没有标注数据就不许进 canary"同一条 fail-closed 原则。
+func (s *Service) stageStats(ctx context.Context, ruleKey string, now time.Time) (StageStats, error) {
 	var stats StageStats
 	if s.dep.FalsePositive != nil {
 		rate, has, err := s.dep.FalsePositive.FalsePositiveRate(ctx, ruleKey)
@@ -340,7 +385,65 @@ func (s *Service) stageStats(ctx context.Context, ruleKey string) (StageStats, e
 		}
 		stats.BudgetExceededDays = days
 	}
+	centres, known, err := s.ruleCentreCoverage(ctx, ruleKey, now.Add(-ShadowMinDuration), now)
+	if err != nil {
+		return stats, err
+	}
+	stats.CanarySites = centres
+	stats.CentresUnknown = !known
 	return stats, nil
+}
+
+// ruleCentreCoverage 数这条规则在多少个中心（dom）有影子数据。
+//
+// 数据源的两段（不新增表/端口方法，两句都用既有端口）：
+//
+//	① 中心清单  mechops_sites 的去重 dom（SiteRepo.AllSites）。不猜中心 ——
+//	           "有几个中心"是台账事实，不是配置项。
+//	② 有没有数据 该规则在每个中心的 incident 投影（AlertRepo.NoiseRows 带
+//	           dom 过滤）。只用行数是否存在，不看条数：影子期"跑过"就算覆盖，
+//	           条数是噪声治理的口径，不是覆盖的口径。
+//
+// 为什么按中心逐个查而不是一次查全部：NoiseRows 的返回结构里没有 dom 字段
+// （NoiseRow 是 (rule, resource_type, section) 桶），要一次拿到"哪些中心有
+// 数据"就得改端口结构体 —— 那是跨切片的契约变更，而中心的量级是个位数
+// （一段高速 1~3 个中心），逐个查只是几次索引扫描。
+//
+// 端口未装配（Sites 或 Alerts 为 nil）时返回 known=false：**数不出来**与
+// "数是 0" 是两件事（同"没有标注数据"与"误报率 0%"的区别），由调用方决定怎么
+// 用 —— 见 StageStats.CentresUnknown：数不出来时这道门槛被跳过，而不是把每条
+// 规则永久锁在 shadow 里。
+func (s *Service) ruleCentreCoverage(ctx context.Context, ruleKey string, from, to time.Time) (int, bool, error) {
+	if s.dep.Alerts == nil || s.dep.Sites == nil || ruleKey == "" {
+		return 0, false, nil
+	}
+	sites, err := s.dep.Sites.AllSites(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	centres := make([]string, 0, len(sites))
+	seen := map[string]bool{}
+	for _, st := range sites {
+		if st == nil || st.Dom == "" || seen[st.Dom] {
+			continue
+		}
+		seen[st.Dom] = true
+		centres = append(centres, st.Dom)
+	}
+	covered := 0
+	for _, dom := range centres {
+		rows, err := s.dep.Alerts.NoiseRows(ctx, from, to, []string{dom})
+		if err != nil {
+			return 0, false, err
+		}
+		for _, r := range rows {
+			if r.RuleKey == ruleKey {
+				covered++
+				break
+			}
+		}
+	}
+	return covered, true, nil
 }
 
 // PromoteToShadow is the manual "confirm the candidate" step.

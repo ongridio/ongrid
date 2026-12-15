@@ -59,6 +59,27 @@ type Technician struct {
 	// 录一次，面板永远可用 —— 这一列买的是"面板的可读性不依赖别人的数据质量"。
 	Name string `gorm:"column:name;size:64;not null;default:''" json:"name"`
 
+	// WeComUserID 是**企微 userid**（企业微信通讯录里的成员帐号），H5 现场端
+	// 登录时唯一用来把"企微里的人"落到"平台用户"的凭据（DT-C-03）。
+	//
+	// 三条不能改的口径：
+	//
+	//  1. **它是映射，不是猜测**。H5 登录只按本列精确匹配（`H5IdentityDirectory`），
+	//     绝不拿 userid 的数字当平台用户 ID（那会让"企微里有个叫 1001 的人"直接
+	//     拿到平台 1001 号用户的全部权限，是最容易利用的越权口子 —— 见
+	//     service/mechops/h5_auth.go 的注释）。
+	//  2. **统一小写存储**（`biz.NormalizeWeComUserID`）。企微 userid 不区分大小写，
+	//     而 MySQL 的 `=` 走 collation（不区分）、SQLite 的 `=` 逐字节比较（区分）
+	//     —— 不归一化会让同一份数据在两个方言上得出两个结论。归一化在应用层做
+	//     （写侧落库前一次、读侧查询前一次，同一个函数）。
+	//  3. **空串 = 没配**（这个人还不能从 H5 登录）。默认值是空串而不是 NULL：读侧
+	//     少一个 nil 分支，与 name/team_code 同一形状。
+	//
+	// ⚠️ 本列**不做唯一索引**：MySQL 的唯一索引会让多行 `''` 互相冲突（不可登录
+	// 的人有很多），而 NULL 路径要改成本列可空 + 指针，得不偿失。重复值的后果由
+	// 查询侧兜住：命中多行时**拒绝登录**并报错（谁能登录这件事不允许"随便挑一个"）。
+	WeComUserID string `gorm:"column:wecom_user_id;size:64;not null;default:'';index:idx_tech_wecom" json:"wecom_user_id"`
+
 	// TeamCode 是班组。派单时由本列**复制**进工单的 assignee_team（一期快照）：
 	// 工单读路径不 JOIN 本表，历史单不会因为某人调组而显示新班组；T-29 的 409
 	// 响应"带 assignee_team"继续成立，语义是"当时那个班组"。

@@ -121,6 +121,28 @@ var faultFamilyByTemplate = map[string]string{
 
 	// 采集链路（1 条）
 	"collect_health": FaultFamilyCollectHealth,
+
+	// 备件供应链（1 条，FR-506）。登记为 other 是**刻意的**：它不是设备故障，
+	// 六个族里没有"备件风险"这一类，硬塞进 unreachable / service_down 会让
+	// 症状聚合把"这个件停产了"和"这台设备连不上"并进同一组 —— 那是一次
+	// 虚构的收敛。写在这里而不是让它落到默认的 other，是为了让"登记过、
+	// 判定为其他"与"漏登记"在 store 的穷尽断言里可区分（见
+	// TemplateHasFaultFamily）。
+	"spare_discontinued": FaultFamilyOther,
+}
+
+// TemplateHasFaultFamily reports whether a template code has an **explicit**
+// registration in faultFamilyByTemplate.
+//
+// 与 FaultFamilyOfTemplate 的区别就是"漏登记"与"登记为 other"：
+//   - FaultFamilyOfTemplate 对两者都返回 other（读路径必须有一个可用的族）
+//   - TemplateHasFaultFamily 只对登记过的返回 true
+//
+// 穷尽性断言（store 包的 seed_rules_test.go）用后来那个：新增模板忘了登记要
+// 打红，而"我确实想把它归到 other"只需显式写一行。
+func TemplateHasFaultFamily(templateCode string) bool {
+	family, ok := faultFamilyByTemplate[templateCode]
+	return ok && IsFaultFamily(family)
 }
 
 // FaultFamilyOfTemplate 返回规则模板的故障族。

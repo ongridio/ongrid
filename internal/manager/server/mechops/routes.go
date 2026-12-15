@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 
@@ -252,6 +253,17 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/collect/tiers/preview", "mechops:collect:list", h.previewTiers)
 	h.r(r, "POST", "/collect/tiers/apply", "mechops:collect:dispatch", h.applyTiers)
 	h.r(r, "GET", "/collect/adapters", "mechops:collect:list", h.listAdapters)
+
+	// T-16 / FR-207 按需深采（会话制，FR-201 的 B-3 裁决）。三条端点，
+	// **0 个新权限键**：全部挂 mechops:collect:test（A/D 持有），理由见
+	// handler_deepdive.go 文件头 ①。
+	//
+	// 段数：POST /collect/deep（2 段）、GET /collect/deep（2 段）、
+	// POST /collect/deep/{id}/stop（4 段）与既有的 /collect/tiers/*、
+	// /collect/targets/* 按整段字面匹配，互不冲突。
+	h.r(r, "GET", "/collect/deep", "mechops:collect:test", h.listDeepDives)
+	h.r(r, "POST", "/collect/deep", "mechops:collect:test", h.startDeepDive)
+	h.r(r, "POST", "/collect/deep/{id}/stop", "mechops:collect:test", h.stopDeepDive)
 
 	h.r(r, "GET", "/collect/health", "mechops:collect:list", h.collectHealth)
 	// T-17 时序质量：四值原因分布 + 归一完整度（FR-206）。
@@ -936,6 +948,26 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 			ev.DenyCode = string(biz.DenyCodeOrFallback(""))
 		}
 		auditmw.SetAuditEvent(r, ev)
+	}
+	// mechops.internal 的错误**不回原文**（DT-C-01 的现场证据就是从响应体里读出了
+	// `Error 1064 (42000): … near 'lines, COALESCE(SUM(CASE WHEN …'`）：那是一条
+	// 未分类错误，原文里通常就是驱动的 SQL 片段 —— 表名、列名、别名全在里面，
+	// 对调用方既没用（他改不了我们的 SQL），又是白送的结构泄露。
+	//
+	// 原始错误照旧进服务端日志（GORM 的 logger 会打 SQL 错误，这里再补一条带
+	// path/method 的错误日志），排障靠日志、不靠把 SQL 甩给浏览器。
+	//
+	// 只压 mechops.internal 这一档：`mechops.performance_invariant_broken` 也是
+	// 500，但它的文案与 details 是给人看的诊断（不变量破了），不能被这里吞掉。
+	if code == "mechops.internal" {
+		slog.Error("mechops: internal error",
+			slog.String("method", r.Method), slog.String("path", r.URL.Path),
+			slog.Any("err", err))
+		writeJSON(w, status, errorBody{
+			Error: "mechops.internal: 服务端内部错误（原始原因已写服务端日志）", Code: code,
+			Details: errorDetails(err),
+		})
+		return
 	}
 	writeJSON(w, status, errorBody{Error: err.Error(), Code: code, Details: errorDetails(err)})
 }

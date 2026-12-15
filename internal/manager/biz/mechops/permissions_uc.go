@@ -670,9 +670,14 @@ func (s *Service) AuditByResource(ctx context.Context, sc Scope, resourceID uint
 	out := map[string]any{"resource": res, "audit": []*AuditRow{}, "status_history": []*mechops.StatusHistory{}}
 	if s.dep.Audit != nil {
 		rows, _, err := s.dep.Audit.ListByResource(ctx, resourceID, nil, fromT, toT)
-		if err == nil {
-			out["audit"] = rows
+		if err != nil {
+			// D-07：这里原来是 `if err == nil { out["audit"] = rows }` —— 查询
+			// 坏了也返回 200 + 空数组，调用方（前端/验收）分不出"这台设备没有
+			// 审计"和"审计读面坏了"。47 上正是这一句让 1267 的 collation 错误
+			// 静默了两个验收轮次。现在上抛（handler 回 500 mechops.internal）。
+			return nil, err
 		}
+		out["audit"] = rows
 	}
 	if rows, _, err := s.dep.Status.ListHistory(ctx, Page{Page: 1, PageSize: 200}, resourceID, fromT, toT, ""); err == nil {
 		out["status_history"] = rows

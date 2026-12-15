@@ -172,6 +172,64 @@ func (s *T2SessionStore) ActiveFor(edgeID uint64) []*T2Session {
 	return out
 }
 
+// Active returns every live session of every edge, ordered by (edge_id, id).
+//
+// 与 ActiveFor 的区别只有一处：它先按**全局**清理过期会话，而不是只清某一个
+// Edge 的。GET /collect/deep 不带 edge_id 时走这里；如果只按某个 Edge 清理，
+// 其它 Edge 上已过期但没人访问过的会话会一直挂在列表里（惰性清理的固有代价）。
+func (s *T2SessionStore) Active() []*T2Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	edges := make([]uint64, 0, len(s.sessions))
+	for edgeID := range s.sessions {
+		edges = append(edges, edgeID)
+	}
+	sort.Slice(edges, func(i, j int) bool { return edges[i] < edges[j] })
+	out := make([]*T2Session, 0, len(edges))
+	for _, edgeID := range edges {
+		s.purgeLocked(edgeID, now)
+		for _, sess := range s.sessions[edgeID] {
+			cp := *sess
+			out = append(out, &cp)
+		}
+	}
+	// purgeLocked 只保证每个 Edge 内按 map 迭代，这里再按 id 排一次，
+	// 让接口输出与断言可复现（同 ActiveFor）。
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EdgeID != out[j].EdgeID {
+			return out[i].EdgeID < out[j].EdgeID
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// Find returns one session by id, or nil when it is unknown or already expired.
+//
+// Read-only lookup（不改 map）: 过期判定与 purgeLocked 用同一个比较，所以
+// "Find 说还在" 与 "Active 列得出来" 永远不会互相矛盾。
+func (s *T2SessionStore) Find(sessionID string) *T2Session {
+	if sessionID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := s.now()
+	for _, set := range s.sessions {
+		sess, ok := set[sessionID]
+		if !ok {
+			continue
+		}
+		if !sess.ExpiresAt.After(now) {
+			return nil
+		}
+		cp := *sess
+		return &cp
+	}
+	return nil
+}
+
 // End closes one session. 幂等：已经结束或已被惰性清理掉也算成功 ——
 // 结束一个不存在的会话不该让排障流程卡住。
 func (s *T2SessionStore) End(sessionID string) error {

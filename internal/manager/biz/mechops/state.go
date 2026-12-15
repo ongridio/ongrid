@@ -29,6 +29,13 @@ type StateInput struct {
 	Debounce            time.Duration
 	MaintenanceOverride bool
 	Retired             bool
+	// NoSuccessfulSample marks a snapshot whose ObservedAt is NOT a last-success
+	// sample time: a manual status change on a never-collected asset writes
+	// observed_at=now while resources.last_seen_at stays NULL (D-01). Failure
+	// evaluation then anchors the offline window on Prev.CreatedAt and leaves
+	// res.LastSeenAt nil (so last_seen_at stays NULL and the offline criterion
+	// still reaches offline).
+	NoSuccessfulSample bool
 }
 
 // StateResult is the computed next snapshot fields.
@@ -157,7 +164,7 @@ func EvaluateState(in StateInput) StateResult {
 		// failure keeps it untouched (it drives the offline criterion).
 		lastSuccess := in.Prev.ObservedAt
 		offlineRef = lastSuccess
-		if lastSuccess.IsZero() {
+		if in.NoSuccessfulSample || lastSuccess.IsZero() {
 			offlineRef = in.Prev.CreatedAt
 		} else {
 			ls := lastSuccess

@@ -2,9 +2,11 @@ package mechops
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -582,44 +584,180 @@ func (s *Service) TestTarget(ctx context.Context, id uint64) (map[string]any, er
 	return out, nil
 }
 
+// protocolDefaultPort 是"探测语义"下每个基准协议的默认端口。
+//
+// 为什么必须按协议取端口，而不是一律 :161：SNMP 之外的协议在 161 上没有服务
+// （摄像机 80、Modbus 502、agent exporter 9100）。一律 dial 161 会让
+// `POST /collect/targets/{id}/test` 对真实设备**系统性假阴性** —— QA 在 47 上
+// 实测 4 个目标全部 reachable=false，而同一台机器 ping/80/443/554/8080 全通
+// （验收缺陷 P1-2/P1-3）。可达性探测的目的是"网络路径存在"，不是"这个端口
+// 就是设备的采集端口"。
+//
+// 各协议的取值依据：
+//
+//	snmp            161   （RFC 3411，v2c/v3 统一的 agent 端口）
+//	modbus_tcp      502   （Modbus/TCP 规范）
+//	onvif           80    （WS-Discovery/device service 的 HTTP 端口；https 443
+//	                       由 spec_json.port 覆盖）
+//	agent_prom      9100  （node_exporter 默认端口，全行业约定）
+//	gb28181         5060  （SIP 信令端口，GB/T 28181 的会话建立口）
+//	http_probe      80    （走 HTTP 探测分支，此值只用于"endpoint 没写 scheme"时）
+var protocolDefaultPort = map[string]int{
+	mechops.ProtocolSNMP:      161,
+	mechops.ProtocolModbusTCP: 502,
+	mechops.ProtocolONVIF:     80,
+	mechops.ProtocolAgentProm: 9100,
+	mechops.ProtocolGB28181:   5060,
+	mechops.ProtocolHTTPProbe: 80,
+}
+
+// icmpFallbackPorts 是 icmp 目标的兜底探测端口。
+//
+// icmp 协议本身没有端口，而 manager 侧没有 raw socket / CAP_NET_RAW 时开不了
+// ICMP echo（跨平台还要区分 Windows 的 ICMP DLL）。既然本函数的语义是"网络
+// 路径是否存在"，就用一组"几乎所有在线设备都会开一个"的 TCP 端口代替：只要
+// 有一个握手成功，网络路径就成立。
+//
+// 为什么不是单个 :161 或单个 :80：单个端口关闭会被读成"设备不在"，而这正是
+// 本次要消灭的假阴性。四个端口串行探测，每个独立超时（见 icmpPortProbeTimeout），
+// 最坏 4×800ms，远小于 3s 的总预算。
+var icmpFallbackPorts = []int{80, 443, 161, 22}
+
+// icmpPortProbeTimeout 是 icmp 兜底探测里**单个端口**的预算。
+const icmpPortProbeTimeout = 800 * time.Millisecond
+
+// probeEndpoint 回答的是「从 manager 到这个 endpoint 的网络路径通不通」。
+//
+// 三条语义边界，改之前先读：
+//
+//  1. **不跟随重定向**：`CheckRedirect → http.ErrUseLastResponse` 把 3xx 当成
+//     最终响应。跟随 301 会撞到目标的自签 HTTPS 证书上（QA 实测
+//     `x509: cannot validate certificate … no IP SANs`），于是"HTTP 活着、
+//     只是把流量导到 https"被压成 reachable=false —— 这是本轮最典型的假阴性。
+//  2. **不校验证书**：探测只断网络可达，不做信任判定。证书链属于设备配置，
+//     与本函数的问句无关（`TLSClientConfig.InsecureSkipVerify`）。
+//  3. **按协议选端口**（protocolDefaultPort），spec_json 的 `port` 优先。
+//     无法合理探测的协议（serial_drycontact 根本没有 TCP 端点）给明确 error，
+//     绝不瞎 dial 一个端口。
 func probeEndpoint(ctx context.Context, profile *mechops.CollectProfile, endpoint string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if profile != nil && profile.Protocol == mechops.ProtocolHTTPProbe {
-		url := endpoint
-		if !strings.HasPrefix(url, "http") {
-			url = "http://" + url
-		}
-		path := "/health"
-		if p, ok := parseJSONObject(profile.SpecJSON)["path"].(string); ok && p != "" {
-			path = p
-		}
-		if !strings.HasSuffix(url, path) {
-			url = strings.TrimSuffix(url, "/") + path
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return err
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 500 {
-			return fmt.Errorf("http status %d", resp.StatusCode)
-		}
-		return nil
+	spec := map[string]any{}
+	protocol := ""
+	if profile != nil {
+		protocol = profile.Protocol
+		spec = parseJSONObject(profile.SpecJSON)
 	}
-	addr := endpoint
-	if !strings.Contains(addr, ":") {
-		addr += ":161"
+	if protocol == mechops.ProtocolHTTPProbe {
+		return probeHTTP(ctx, spec, endpoint, timeout)
 	}
+	return probeTCP(ctx, protocol, spec, endpoint, timeout)
+}
+
+// probeHTTP 在 HTTP/HTTPS 端点上确认可达：任何 <500 的响应（含 3xx/4xx）都算
+// "路径存在"。5xx 保留为失败：那说明对端虽然有响应，但它自己不自洽（QA 的
+// 口径是"5xx 不算可达"），与改动前一致。
+func probeHTTP(ctx context.Context, spec map[string]any, endpoint string, timeout time.Duration) error {
+	url := endpoint
+	if !strings.HasPrefix(url, "http") {
+		url = "http://" + url
+	}
+	path := "/health"
+	if p, ok := spec["path"].(string); ok && p != "" {
+		path = p
+	}
+	if !strings.HasSuffix(url, path) {
+		url = strings.TrimSuffix(url, "/") + path
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			//nolint:gosec // G402: 探测只断网络可达，不校验证书链（见 probeEndpoint ②）
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("http status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// probeTCP dials the protocol's port (spec_json.port wins).
+func probeTCP(ctx context.Context, protocol string, spec map[string]any, endpoint string, timeout time.Duration) error {
+	if protocol == mechops.ProtocolSerialDryContact {
+		// 串口干接点没有 IP 端点：从 manager 探测它属于"问错了问题"，
+		// 给一句能看懂的 error，而不是 dial 一个不存在的端口。
+		return invalid("serial_drycontact has no IP endpoint; reachability can only be probed by the edge that owns the serial port")
+	}
+	if hasExplicitPort(endpoint) {
+		return dialProbe(ctx, endpoint)
+	}
+	if p := jsonPositiveInt(spec["port"]); p > 0 && p <= 65535 {
+		return dialProbe(ctx, net.JoinHostPort(endpoint, strconv.Itoa(p)))
+	}
+	if protocol == mechops.ProtocolICMP {
+		return probeICMPFallback(ctx, endpoint)
+	}
+	port, ok := protocolDefaultPort[protocol]
+	if !ok {
+		return invalid("protocol %q has no probe port; set spec_json.port to make the target testable", protocol)
+	}
+	return dialProbe(ctx, net.JoinHostPort(endpoint, strconv.Itoa(port)))
+}
+
+// probeICMPFallback tries the fallback TCP ports one by one.
+func probeICMPFallback(ctx context.Context, endpoint string) error {
+	var firstErr error
+	for _, port := range icmpFallbackPorts {
+		sub, cancel := context.WithTimeout(ctx, icmpPortProbeTimeout)
+		err := dialProbe(sub, net.JoinHostPort(endpoint, strconv.Itoa(port)))
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("no tcp port accepted a connection")
+	}
+	return fmt.Errorf("icmp host %s unreachable on any of %v: %w", endpoint, icmpFallbackPorts, firstErr)
+}
+
+// dialProbe opens and immediately closes one TCP connection.
+func dialProbe(ctx context.Context, addr string) error {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
 	return conn.Close()
+}
+
+// hasExplicitPort reports whether the endpoint already carries ":port".
+//
+// 用 net.SplitHostPort 而不是 strings.Contains(":")：IPv6 字面量（"[::1]"）里
+// 的冒号不是端口分隔符，按 Contains 判会得出"已经有端口"然后 dial 一个坏地址。
+func hasExplicitPort(endpoint string) bool {
+	_, _, err := net.SplitHostPort(endpoint)
+	return err == nil
 }
 
 // jsonPositiveInt reads a positive int out of a decoded JSON value.

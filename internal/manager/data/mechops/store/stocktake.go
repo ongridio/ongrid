@@ -646,12 +646,19 @@ func requireEditableStocktake(tx *gorm.DB, id uint64) error {
 // 跨方言三禁不涉及）。`COALESCE(SUM(...), 0)` 兜住"0 行明细"：SUM 空集为 NULL，
 // 直接扫进 int 会在 Scan 阶段报类型错误，而那个错误的表现是"列表页 500"。
 func refreshHeaderCounts(tx *gorm.DB, id uint64, now time.Time) error {
+	// 别名必须是 line_count 而不是 lines（DT-C-01 / FR-505）：**LINES 是 MySQL 8
+	// 的保留字**（`LOAD DATA … LINES TERMINATED BY`），未加反引号的
+	// `COUNT(*) AS lines` 直接 1064 语法错。SQLite 没有这个保留字，所以本包的
+	// 单测（全走 SQLite）一条都没红 —— 47 上 Patch / CreateItem / Exclude /
+	// Reopen 四条写路径（共用这个函数的全部）则全部 500，FR-505 整条不可用。
+	// 顺带对齐：单头上那一列本来就叫 line_count，投影与目标列同名，读代码的人
+	// 不用再对着两个名字翻译一次。
 	var c struct {
-		Lines     int `gorm:"column:lines"`
+		LineCount int `gorm:"column:line_count"`
 		Unentered int `gorm:"column:unentered"`
 	}
 	if err := tx.Model(&mechops.StocktakeItem{}).
-		Select("COUNT(*) AS lines, COALESCE(SUM(CASE WHEN state = ? THEN 1 ELSE 0 END), 0) AS unentered",
+		Select("COUNT(*) AS line_count, COALESCE(SUM(CASE WHEN state = ? THEN 1 ELSE 0 END), 0) AS unentered",
 			mechops.StocktakeItemUnentered).
 		Where("stocktake_id = ? AND delete_marker = 0", id).
 		Scan(&c).Error; err != nil {
@@ -660,7 +667,7 @@ func refreshHeaderCounts(tx *gorm.DB, id uint64, now time.Time) error {
 	return tx.Model(&mechops.Stocktake{}).
 		Where("id = ?", id).
 		Updates(map[string]any{
-			"line_count":      c.Lines,
+			"line_count":      c.LineCount,
 			"unentered_count": c.Unentered,
 			"updated_at":      now,
 		}).Error

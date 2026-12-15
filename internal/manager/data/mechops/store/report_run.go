@@ -171,7 +171,40 @@ func (r *Repo) GroupClosedOrderCosts(ctx context.Context, q biz.PerfCostQuery) (
 	laborExpr := r.intDiv60("labor_minutes * labor_rate_cent + 30")
 	sumExpr := "(" + laborExpr + " + " + sqlPartsCent + " + " + sqlContractorCent + " + " + sqlDowntimeCent + ")"
 
-	sql := "SELECT " + groupExpr + " AS level_code, " +
+	// 分组键**先算在派生表里再 GROUP BY 列名**（D-02 / FR-705）。
+	//
+	// 为什么不能把分组表达式直接写进 GROUP BY（原来的形状）：vendor 口径的
+	// 分组表达式是一个带外层列引用的标量子查询
+	// （`WHERE r.id = mechops_work_orders.primary_resource_id`）。MySQL 8 在
+	// sql_mode=only_full_group_by 下报 1055 —— "SELECT list 里的 nonaggregated
+	// column primary_resource_id 不在 GROUP BY 里"。它给不出这条函数依赖：
+	// 子查询里的外层列不算"聚合外的裸列"，而 MySQL 不接受把整个标量子查询当
+	// 分组键。47 上 cost-analysis?group_by=vendor 因此 500，BuildPeriodReport
+	// 循环 fa/dom/vendor 三口径一遍，vendor 一红**整份报表 failed**（四类报表
+	// 100% 生成不出来）。
+	//
+	// 改法：内层把分组键（外加它要用到的所有列）先投影成列 `cost_group_key`，
+	// 外层只按这一列分组。两个方言都合法：
+	//   * MySQL：内层 select list 里有子查询 ⇒ 派生表不会被 merge 进外层
+	//     （derived_merge 的排除条件之一就是 select list 含子查询），于是 1055
+	//     的判定对象变成"派生表的列"，不再有非聚合列的问题；
+	//   * SQLite：派生表本来就没有这个限制。
+	// 三口径走同一段 SQL，聚合表达式（sqlCostComplete / sqlPartsCent / …）逐字
+	// 未动 —— 那是"分组表加起来 = overall"的前提。
+	//
+	// 别名用 cost_group_key 而不是 level_code：mechops_work_orders 自己就有一列
+	// level_code（P1..P4），内层 `SELECT *, … AS level_code` 会让派生表出现两个
+	// 同名列，MySQL 直接报 Duplicate column name。
+	inner := "SELECT *, " + groupExpr + " AS cost_group_key FROM " + (mechops.WorkOrder{}).TableName() + " " +
+		"WHERE delete_marker = 0 AND status <> 'cancelled' " +
+		"AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?"
+	args := []any{q.From, q.To}
+	if len(q.Domains) > 0 {
+		inner += " AND dom IN ?"
+		args = append(args, q.Domains)
+	}
+
+	sql := "SELECT cost_group_key AS level_code, " +
 		"COUNT(*) AS orders_total, " +
 		"COALESCE(SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END), 0) AS orders_closed, " +
 		"COALESCE(SUM(CASE WHEN " + sqlCostComplete + " THEN 1 ELSE 0 END), 0) AS orders_cost_complete, " +
@@ -183,17 +216,10 @@ func (r *Repo) GroupClosedOrderCosts(ctx context.Context, q biz.PerfCostQuery) (
 		"COALESCE(SUM(" + sqlPartsCent + "), 0) AS parts_cent, " +
 		"COALESCE(SUM(" + sqlContractorCent + "), 0) AS contractor_cent, " +
 		"COALESCE(SUM(" + sqlDowntimeCent + "), 0) AS downtime_cent " +
-		"FROM " + (mechops.WorkOrder{}).TableName() + " " +
-		"WHERE delete_marker = 0 AND status <> 'cancelled' " +
-		"AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?"
-	args := []any{q.From, q.To}
-	if len(q.Domains) > 0 {
-		sql += " AND dom IN ?"
-		args = append(args, q.Domains)
-	}
-	// 排序在 SQL 里做（按成本合计降序）：Top N 要在 Go 侧切，但顺序必须由
-	// 数据库给定 —— 用 map 遍历序去切 Top N 会得到随机的"前 10 名"。
-	sql += " GROUP BY " + groupExpr + " ORDER BY sum_complete_cent DESC, level_code ASC"
+		"FROM (" + inner + ") AS cost_group " +
+		// 排序在 SQL 里做（按成本合计降序）：Top N 要在 Go 侧切，但顺序必须由
+		// 数据库给定 —— 用 map 遍历序去切 Top N 会得到随机的"前 10 名"。
+		"GROUP BY cost_group_key ORDER BY sum_complete_cent DESC, cost_group_key ASC"
 
 	rows := make([]biz.CostSummaryAggRow, 0, 8)
 	if err := r.ctx(ctx).Raw(sql, args...).Scan(&rows).Error; err != nil {

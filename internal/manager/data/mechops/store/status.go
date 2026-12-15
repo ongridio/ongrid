@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -10,6 +11,11 @@ import (
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
+
+// errStatusCASLost 是 ApplyManualStatus 内部的控制流哨兵：CAS 没抢到（另一个
+// worker 先写了这一行）时必须把整笔事务回滚掉 —— 包括那条已经插进去的流水。
+// 它**不会**返回给调用方，见 ApplyManualStatus。
+var errStatusCASLost = errors.New("mechops: status CAS lost")
 
 func (r *Repo) GetCurrent(ctx context.Context, resourceID uint64) (*mechops.StatusCurrent, error) {
 	var out mechops.StatusCurrent
@@ -58,6 +64,16 @@ func (r *Repo) ListCurrent(ctx context.Context, p biz.Page, domains []string, st
 // means another worker won the race and the caller must drop the transition
 // (invariant #1).
 func (r *Repo) UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error) {
+	return upsertCurrent(r.ctx(ctx), sc, expectedGeneration)
+}
+
+// upsertCurrent 是 CAS 写法的本体。
+//
+// 为什么挂在 *gorm.DB 上而不是 *Repo 上：ApplyManualStatus 要在**一笔事务里**
+// 复用它（事务句柄 tx 不是 r.db），而两处各抄一份 "UPDATE 撞 0 行就 INSERT"
+// 的话，那两处必然会漂 —— 其中一处漂掉的那天，手工置状态与采集写状态就会给出
+// 两种 generation 语义。
+func upsertCurrent(db *gorm.DB, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error) {
 	nextGen := expectedGeneration + 1
 	updates := map[string]any{
 		"status": sc.Status, "reachability": sc.Reachability, "health": sc.Health,
@@ -67,7 +83,7 @@ func (r *Repo) UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, exp
 		"degraded_since": sc.DegradedSince, "consecutive_failures": sc.ConsecutiveFailures,
 		"generation": nextGen, "pending_incident_id": sc.PendingIncidentID,
 	}
-	res := r.ctx(ctx).Model(&mechops.StatusCurrent{}).
+	res := db.Model(&mechops.StatusCurrent{}).
 		Where("resource_id = ? AND generation = ?", sc.ResourceID, expectedGeneration).
 		Updates(updates)
 	if res.Error != nil {
@@ -81,13 +97,55 @@ func (r *Repo) UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, exp
 	row := *sc
 	row.Generation = nextGen
 	row.ID = 0
-	if err := r.ctx(ctx).Create(&row).Error; err != nil {
+	if err := db.Create(&row).Error; err != nil {
 		if isUniqueViolation(err) {
 			return false, nil
 		}
 		return false, err
 	}
 	return true, nil
+}
+
+// ApplyManualStatus 把"当前快照"与"一行流水"写进**同一笔事务**（D-01 / FR-205）。
+//
+// 为什么必须同事务：手工置状态原来是先 AppendHistory、再 UpsertCurrent 两次
+// 独立写。在没有 mechops_status_current 行的资源上，第二步会因为 observed_at
+// 被拷进零值（'0000-00-00'）而被 MySQL 的 NO_ZERO_DATE 拒绝 —— 于是 47 上出现
+// 了"流水说这台设备 online 过、当前状态表里没有它"（A 组 5 行 + B 组 3 行 +
+// C 组 1 行脏流水，共 10 行）。两个动作描述的是同一件事：流水是变更历史，快照
+// 是当前状态，只写一半的那一半比不写更坏 —— 它让"这台设备到底在什么状态"有
+// 两个互相矛盾的答案。
+//
+// 返回值沿用 UpsertCurrent 的 CAS 语义：false = 另一个 worker 赢了这次竞争，
+// 调用方丢弃整次跃迁。**这一次连流水一起回滚** —— 没生效的变更不该在历史里
+// 留痕，否则"流水有、当前无"会以另一种形式回来。
+func (r *Repo) ApplyManualStatus(ctx context.Context, next *mechops.StatusCurrent, expectedGeneration int64, history *mechops.StatusHistory) (bool, error) {
+	applied := false
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		ok, err := upsertCurrent(tx, next, expectedGeneration)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			// CAS 没抢到：回滚（含下面还没写的流水），由外层翻译成 (false, nil)。
+			return errStatusCASLost
+		}
+		if history != nil {
+			if err := tx.Create(history).Error; err != nil {
+				// 流水写不进去 → 连快照一起回滚。半写的状态机比慢更糟。
+				return err
+			}
+		}
+		applied = true
+		return nil
+	})
+	if errors.Is(err, errStatusCASLost) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return applied, nil
 }
 
 func isUniqueViolation(err error) bool {

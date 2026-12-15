@@ -190,7 +190,7 @@ func TestSpikeFilterDropsOnlyRelativeJumps(t *testing.T) {
 		t.Fatal("60→95 is a real load spike, not a glitch")
 	}
 
-	// 60 → 1000：16 倍，传感器抽风，丢掉。
+	// 60 → 1000：16 倍且超出量程（CPU 0~100），传感器抽风，丢掉。
 	if f.drop(2, "cpu_usage_pct", 60, threshold, now) {
 		t.Fatal("first reading must never be dropped")
 	}
@@ -198,12 +198,12 @@ func TestSpikeFilterDropsOnlyRelativeJumps(t *testing.T) {
 		t.Fatal("60→1000 must be dropped as a glitch")
 	}
 
-	// 持续恶化：上一轮已越界，本轮再跳也不算毛刺。
+	// 持续恶化：基线（上一轮）已越界，本轮再跳也不算毛刺。
 	if f.drop(3, "cpu_usage_pct", 90, threshold, now) {
 		t.Fatal("first reading must never be dropped")
 	}
-	if f.drop(3, "cpu_usage_pct", 400, threshold, now.Add(5*time.Second)) {
-		t.Fatal("already-over-threshold previous reading means sustained failure")
+	if f.drop(3, "cpu_usage_pct", 98, threshold, now.Add(5*time.Second)) {
+		t.Fatal("already-over-threshold baseline means sustained failure")
 	}
 
 	// 从 0 起跳：CO 浓度这类指标从零跳到高值是真实事件，不敢丢。
@@ -215,12 +215,73 @@ func TestSpikeFilterDropsOnlyRelativeJumps(t *testing.T) {
 	}
 }
 
+// TestSpikeFilterRejectsOutOfRangeReadings 是 PRD「量程」那一半：
+// 物理上不可能的读数与历史无关，一律丢（连窗口都不进）。
+func TestSpikeFilterRejectsOutOfRangeReadings(t *testing.T) {
+	f := newSpikeFilter()
+	now := time.Now()
+
+	// cpu_usage_pct 的量程是 0~100：400% 不可能。
+	// 即便基线已经越界（90），400 也要被丢 —— 量程判定先于中位数判定。
+	if f.drop(1, "cpu_usage_pct", 90, 85, now) {
+		t.Fatal("first reading must never be dropped")
+	}
+	if !f.drop(1, "cpu_usage_pct", 400, 85, now.Add(5*time.Second)) {
+		t.Fatal("400% CPU is outside the 0..100 range and must be dropped")
+	}
+	// 负值同理（cpu 不可能为负）。
+	if !f.drop(1, "cpu_usage_pct", -1, 85, now.Add(10*time.Second)) {
+		t.Fatal("negative CPU is outside the 0..100 range and must be dropped")
+	}
+	// 温度的量程是 -40~125℃。
+	if f.drop(2, "temperature_c", 25, 30, now) {
+		t.Fatal("first reading must never be dropped")
+	}
+	if !f.drop(2, "temperature_c", 999, 30, now.Add(5*time.Second)) {
+		t.Fatal("999℃ is outside the -40..125 range and must be dropped")
+	}
+	if f.drop(2, "temperature_c", 35, 30, now.Add(10*time.Second)) {
+		t.Fatal("35℃ is inside the range and only 1.4x the baseline: must not be dropped")
+	}
+}
+
+// TestSpikeFilterUsesSlidingMedianBaseline 是 PRD「滑动中位数」那一半。
+//
+// 窗口里的 5 个已接受读数构成基线：单个异常点不该把基线带偏，而"跨过一个
+// 稳定基线的大跳"必须被丢掉。
+func TestSpikeFilterUsesSlidingMedianBaseline(t *testing.T) {
+	f := newSpikeFilter()
+	now := time.Now()
+	const threshold = 85
+
+	// 先攒 5 个平稳点（都在阈值以下，逐点都不该被丢）。
+	base := []float64{20, 21, 20, 22, 21}
+	for i, v := range base {
+		if f.drop(7, "cpu_usage_pct", v, threshold, now.Add(time.Duration(i)*5*time.Second)) {
+			t.Fatalf("平稳点 %v 被丢", v)
+		}
+	}
+	// 中位数 = 21 → 95 > 85 且 > 21×3 = 63 → 判毛刺。
+	if !f.drop(7, "cpu_usage_pct", 95, threshold, now.Add(30*time.Second)) {
+		t.Fatal("越过平稳基线的 95 必须判毛刺（滑动中位数口径）")
+	}
+	// 被丢掉的读数不进窗口：基线仍是 21，所以再来一次还是毛刺。
+	if !f.drop(7, "cpu_usage_pct", 95, threshold, now.Add(35*time.Second)) {
+		t.Fatal("毛刺读数不该成为新基线")
+	}
+	// 读数回到基线附近 → 正常接受。
+	if f.drop(7, "cpu_usage_pct", 22, threshold, now.Add(40*time.Second)) {
+		t.Fatal("22 是正常读数")
+	}
+}
+
 func TestSpikeFilterExpiresStaleEntries(t *testing.T) {
 	f := newSpikeFilter()
 	now := time.Now()
 	f.drop(9, "cpu_usage_pct", 10, 85, now)
 	// 隔了 TTL 之后再比就没有意义了：不能拿半小时前的值当基线。
-	if f.drop(9, "cpu_usage_pct", 1000, 85, now.Add(defaultSpikeTTL+time.Minute)) {
+	// 用 90（量程内）而不是 1000：量程外的读数与基线无关，永远会被丢。
+	if f.drop(9, "cpu_usage_pct", 90, 85, now.Add(defaultSpikeTTL+time.Minute)) {
 		t.Fatal("a stale baseline must not be used to drop a reading")
 	}
 }
@@ -235,10 +296,17 @@ func TestClockSkewRaisesOneP3PerFiveMinutes(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	if !s.quality.skew(42, now) {
-		t.Fatal("first skew must be reported")
+	// PRD FR-206：连续 3 次超阈才开 P3。前两次只计数，不开单。
+	if s.quality.skew(42, now) {
+		t.Fatal("第 1 次偏差不该开单（要连续 3 次）")
 	}
-	s.raiseClockSkewAlert(ctx, 42, 3*time.Minute, now)
+	if s.quality.skew(42, now.Add(5*time.Second)) {
+		t.Fatal("第 2 次偏差不该开单（要连续 3 次）")
+	}
+	if !s.quality.skew(42, now.Add(10*time.Second)) {
+		t.Fatal("第 3 次连续偏差必须开 P3")
+	}
+	s.raiseClockSkewAlert(ctx, 42, 3*time.Second, now)
 	if alerts.calls != 1 {
 		t.Fatalf("alert upserts = %d, want 1", alerts.calls)
 	}
@@ -250,13 +318,58 @@ func TestClockSkewRaisesOneP3PerFiveMinutes(t *testing.T) {
 	}
 
 	// 五分钟内不再重复开单：一台时钟歪掉的设备每 5 秒报一次会淹掉告警列表。
-	if s.quality.skew(42, now.Add(time.Minute)) {
-		t.Fatal("second skew inside the throttle window must not alert")
+	if s.quality.skew(42, now.Add(20*time.Second)) {
+		t.Fatal("throttle window 内不得重复开单")
 	}
 	// 超过节流窗口后允许再报一次：偏差没有恢复信号，重复提醒是刻意的。
 	// 同 dedupe key 会更新既有 incident，不会新建一行。
-	if !s.quality.skew(42, now.Add(6*time.Minute)) {
-		t.Fatal("skew after the throttle window must alert again")
+	//
+	// 注意"再报"仍然要重新攒够连续 3 次（节流与连续计数是两件事）：6 分钟后
+	// 的第 1 次已经超出 streak 窗口 → 计数从 1 开始，第 3 次才开单。
+	later := now.Add(6 * time.Minute)
+	if s.quality.skew(42, later) {
+		t.Fatal("节流窗口之后重新计数的第 1 次不该开单")
+	}
+	if s.quality.skew(42, later.Add(5*time.Second)) {
+		t.Fatal("第 2 次不该开单")
+	}
+	if !s.quality.skew(42, later.Add(10*time.Second)) {
+		t.Fatal("节流窗口过去、又连续 3 次 → 必须再开一次")
+	}
+}
+
+// TestClockSkewStreakResetsAfterAGap 钉住"连续"两个字：
+// 两次偏差间隔超过 clockSkewStreakWindow 就重新从一开始数 —— 否则一台每周
+// 歪一下的设备迟早会攒够 3 次开单。
+func TestClockSkewStreakResetsAfterAGap(t *testing.T) {
+	s := newQualityService(t, &qualityStatusFake{}, &qualityCollectFake{},
+		&qualityResourceFake{}, &qualityAlertFake{})
+	now := time.Now()
+
+	if s.quality.skew(43, now) {
+		t.Fatal("第 1 次不该开单")
+	}
+	if s.quality.skew(43, now.Add(5*time.Second)) {
+		t.Fatal("第 2 次不该开单")
+	}
+	// 断了一大截（超过 streak 窗口）→ 连续计数清零，这一次变成第 1 次。
+	gap := clockSkewStreakWindow + time.Minute
+	if s.quality.skew(43, now.Add(gap)) {
+		t.Fatal("间隔超过连续窗口后必须重新计数")
+	}
+	// 重新攒够 3 次才开单。
+	if s.quality.skew(43, now.Add(gap+5*time.Second)) {
+		t.Fatal("重新计数的第 2 次不该开单")
+	}
+	if !s.quality.skew(43, now.Add(gap+10*time.Second)) {
+		t.Fatal("重新计数的第 3 次必须开单")
+	}
+}
+
+// TestClockSkewThresholdIsOneSecond 钉住阈值本身（PRD 原文 >1s）。
+func TestClockSkewThresholdIsOneSecond(t *testing.T) {
+	if clockSkewThreshold != time.Second {
+		t.Fatalf("clockSkewThreshold = %v，want 1s（PRD FR-206「>1s」）", clockSkewThreshold)
 	}
 }
 

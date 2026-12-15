@@ -105,9 +105,13 @@ type TechnicianCreateInput struct {
 	UserID uint64 `json:"user_id"`
 	// Name 是档案名（登记时录入）。**不是 IAM display_name 的缓存**：IAM 改名后
 	// 这里不跟着变是特性不是 bug（设计 §8.4.3）。空串 = 没录（面板显示 #<user_id>）。
-	Name       string `json:"name"`
-	TeamCode   string `json:"team_code"`
-	HomeSiteID uint64 `json:"home_site_id"`
+	Name string `json:"name"`
+	// WeComUserID 是企微 userid（H5 现场端登录的身份映射，DT-C-03）。空串 = 这个人
+	// 暂不能从 H5 登录。登记时填一次，之后要改走 PATCH（映射就是"谁能从 H5 登录"，
+	// 所以它和档案放在同一张表、同一个运维入口）。
+	WeComUserID string `json:"wecom_user_id"`
+	TeamCode    string `json:"team_code"`
+	HomeSiteID  uint64 `json:"home_site_id"`
 	// Skills 缺省 = 未登记（中性 50 分，不是 0）。
 	Skills TechnicianSkills `json:"skills"`
 	// OnDuty 为 true 时顺带写 on_duty_updated_at（否则一登记就是 stale）。
@@ -124,12 +128,15 @@ type TechnicianPatch struct {
 	HomeSiteID *uint64           `json:"home_site_id"`
 	Skills     *TechnicianSkills `json:"skills"`
 	OnDuty     *bool             `json:"on_duty"`
+	// WeComUserID 是企微 userid（H5 登录映射，DT-C-03）。传空串 = 解除绑定
+	// （这个人从此不能从 H5 登录），缺键 = 不动。
+	WeComUserID *string `json:"wecom_user_id"`
 }
 
 // IsEmpty 报告这次 PATCH 一个可改字段都没带。
 func (p TechnicianPatch) IsEmpty() bool {
 	return p.Name == nil && p.TeamCode == nil && p.HomeSiteID == nil &&
-		p.Skills == nil && p.OnDuty == nil
+		p.Skills == nil && p.OnDuty == nil && p.WeComUserID == nil
 }
 
 // touchesAnythingButOnDuty 是 F 写面守卫的判据。
@@ -142,8 +149,14 @@ func (p TechnicianPatch) IsEmpty() bool {
 // 反过来说，**不加权限键**：这与 field_scope.go 用 RoleIn(dom) 判"我在这个中心
 // 是不是 F"是同一个概念在读面与写面的两次使用（T-51 若要拆独立键，只换 guard
 // 字符串）。
+//
+// ⚠️ WeComUserID 必须算在"on_duty 以外的字段"里（DT-C-03 加的列）：它决定
+// **谁能从 H5 登录成这个人**。若 F 能自己写它，一个现场账号就能把别人的企微
+// userid 挂到自己档案上 —— 对方下次从 H5 登录拿到的是他的身份（反过来也能
+// 把自己挂到别人的档案上，直接拿到别人的可见范围）。身份映射只能由管理员配。
 func (p TechnicianPatch) touchesAnythingButOnDuty() bool {
-	return p.Name != nil || p.TeamCode != nil || p.HomeSiteID != nil || p.Skills != nil
+	return p.Name != nil || p.TeamCode != nil || p.HomeSiteID != nil || p.Skills != nil ||
+		p.WeComUserID != nil
 }
 
 // TechnicianListFilter 是 GET /technicians 的查询维度。
@@ -159,9 +172,13 @@ type TechnicianListFilter struct {
 
 // TechnicianView 是花名册 / 单条档案的响应形状。
 type TechnicianView struct {
-	ID           uint64 `json:"id"`
-	UserID       uint64 `json:"user_id"`
-	Name         string `json:"name"`
+	ID     uint64 `json:"id"`
+	UserID uint64 `json:"user_id"`
+	Name   string `json:"name"`
+	// WeComUserID 是企微 userid（H5 登录映射）。**必须能在读面看见**：它是
+	// "这个人为什么能从 H5 登录 / 为什么登不上"的唯一答案，藏起来会让现场
+	// 403 h5_identity_unmapped 变成一个只能查库才能回答的问题。
+	WeComUserID  string `json:"wecom_user_id"`
 	TeamCode     string `json:"team_code"`
 	HomeSiteID   uint64 `json:"home_site_id"`
 	HomeSiteCode string `json:"home_site_code"`
@@ -190,7 +207,8 @@ type TechnicianView struct {
 func technicianRowToView(row TechnicianRow, now time.Time, statuses map[uint64]string, directoryAvailable bool) TechnicianView {
 	skills, registered, invalid := ParseTechnicianSkills(row.SkillsJSON)
 	view := TechnicianView{
-		ID: row.ID, UserID: row.UserID, Name: row.Name, TeamCode: row.TeamCode,
+		ID: row.ID, UserID: row.UserID, Name: row.Name, WeComUserID: row.WeComUserID,
+		TeamCode:   row.TeamCode,
 		HomeSiteID: row.HomeSiteID, HomeSiteCode: row.HomeSiteCode,
 		SectionCode: row.SectionCode, Dom: row.Dom,
 		Skills: skills, SkillsUnregistered: !registered, SkillsInvalid: invalid,
@@ -316,7 +334,10 @@ func (s *Service) CreateTechnician(ctx context.Context, sc Scope, in TechnicianC
 	now := time.Now()
 	tech := &mechops.Technician{
 		UserID: in.UserID, Name: strings.TrimSpace(in.Name),
-		TeamCode: strings.TrimSpace(in.TeamCode), HomeSiteID: in.HomeSiteID,
+		// 归一化后落库（见 NormalizeWeComUserID 的理由）：写侧归一化、读侧再归一化
+		// 一次，两边都用同一个函数。
+		WeComUserID: NormalizeWeComUserID(in.WeComUserID),
+		TeamCode:    strings.TrimSpace(in.TeamCode), HomeSiteID: in.HomeSiteID,
 		SkillsJSON: MarshalTechnicianSkills(skills), OnDuty: in.OnDuty,
 		// ⚠️ **无条件盖时间戳，哪怕 on_duty=false**。
 		//
@@ -348,7 +369,8 @@ func (s *Service) CreateTechnician(ctx context.Context, sc Scope, in TechnicianC
 	}
 	statuses, available := s.userStatuses(ctx)
 	row := TechnicianRow{
-		ID: tech.ID, UserID: tech.UserID, Name: tech.Name, TeamCode: tech.TeamCode,
+		ID: tech.ID, UserID: tech.UserID, Name: tech.Name, WeComUserID: tech.WeComUserID,
+		TeamCode:   tech.TeamCode,
 		HomeSiteID: tech.HomeSiteID, SkillsJSON: tech.SkillsJSON, OnDuty: tech.OnDuty,
 		OnDutyUpdatedAt: tech.OnDutyUpdatedAt, CreatedAt: tech.CreatedAt, UpdatedAt: tech.UpdatedAt,
 		HomeSiteCode: site.SiteCode, SectionCode: site.SectionCode, Dom: site.Dom,
@@ -423,12 +445,17 @@ func (s *Service) UpdateTechnician(ctx context.Context, sc Scope, id uint64, pat
 		tech.OnDuty = *patch.OnDuty
 		tech.OnDutyUpdatedAt = &now
 	}
+	if patch.WeComUserID != nil {
+		// 传空串 = 解除绑定（此人从此不能从 H5 登录）。归一化口径与登记一致。
+		tech.WeComUserID = NormalizeWeComUserID(*patch.WeComUserID)
+	}
 	if err := s.dep.Technicians.UpdateTechnician(ctx, tech); err != nil {
 		return nil, err
 	}
 	statuses, available := s.userStatuses(ctx)
 	row := TechnicianRow{
-		ID: tech.ID, UserID: tech.UserID, Name: tech.Name, TeamCode: tech.TeamCode,
+		ID: tech.ID, UserID: tech.UserID, Name: tech.Name, WeComUserID: tech.WeComUserID,
+		TeamCode:   tech.TeamCode,
 		HomeSiteID: tech.HomeSiteID, SkillsJSON: tech.SkillsJSON, OnDuty: tech.OnDuty,
 		OnDutyUpdatedAt: tech.OnDutyUpdatedAt, CreatedAt: tech.CreatedAt, UpdatedAt: tech.UpdatedAt,
 		HomeSiteCode: site.SiteCode, SectionCode: site.SectionCode, Dom: site.Dom,

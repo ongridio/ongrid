@@ -30,10 +30,12 @@ import (
 //  2. **错误分流**：code 无效 → errs.ErrUnauthorized（401）；企微 5xx/超时 →
 //     bizmechops.ErrH5Upstream（502）。都报 401 会让"企微挂了"看起来像
 //     "每个人的 code 都过期了"，监控永远看不到真故障。
-//  3. **企微 userid → 平台用户由 Resolve 注入**：企微的 userid 是字符串，
-//     而平台用户是 uint64。这里不做"猜"（比如把数字当 ID），映射规则属于
-//     组织目录的职责；解析不到就给 403 h5_identity_unmapped，而不是拿 0 当
-//     用户继续往下走。
+//  3. **企微 userid → 平台用户由 Resolve 注入**（DT-C-03 前是恒 nil，等于
+//     "配了企微也 100% 403"）：企微的 userid 是字符串，而平台用户是 uint64，
+//     这里不做"猜"（比如把数字当 ID），映射规则属于身份的职责 —— 现在的来源是
+//     `mechops_technicians.wecom_user_id`（DirectoryResolver，运维入口是
+//     POST/PATCH /v1/mechops/technicians）。解析不到就给 403 h5_identity_unmapped，
+//     而不是拿 0 当用户继续往下走。
 // ---------------------------------------------------------------------------
 
 // wecomOAuth implements bizmechops.H5IdentityPort.
@@ -47,12 +49,40 @@ type WeComOAuth struct {
 	token       string
 	tokenExpiry time.Time
 
-	// resolve maps a WeCom userid onto a platform user. nil = 无法映射（还没接
-	// 组织目录），此时所有登录都返回 403 h5_identity_unmapped。
-	resolve func(ctx context.Context, wecomUserID string) (bizmechops.H5Identity, bool)
+	// resolve maps a WeCom userid onto a platform user. nil = 无法映射（目录未装配），
+	// 此时所有登录都返回 403 h5_identity_unmapped —— 这是 fail-closed，不是兜底。
+	//
+	// 生产值由 WithResolver 注入（bootstrap_mechops.go 的 H5 段）：它来自
+	// `mechops_technicians.wecom_user_id`（见 bizmechops.H5IdentityDirectory）。
+	resolve H5IdentityResolver
 
 	// now 注入，便于测试 token 过期。
 	now func() time.Time
+}
+
+// H5IdentityResolver is the one shape every resolver has to satisfy.
+//
+// 三个返回值的分工（DT-C-03 定死，别把第三项塞进第二项）：
+//
+//	(id, true, nil)   → 映射成功，签发这个身份
+//	(零值, false, nil) → 企微这个人没有平台账号 → 403 h5_identity_unmapped
+//	(零值, false, err) → **查不了**（数据库挂了 / 重复绑定）→ 原样上抛（5xx 家族）
+//
+// 第三项存在的理由：把"查不了"折叠成"没账号"会让现场技师收到"请找管理员开账号"，
+// 而真正该做的是看数据库 —— 与 h5_uc.go 里 ErrH5Upstream 的分流同一条纪律。
+type H5IdentityResolver func(ctx context.Context, wecomUserID string) (bizmechops.H5Identity, bool, error)
+
+// WithResolver 注入"企微 userid → 平台用户"的映射。
+//
+// 传 nil = 清除映射（回到 fail-closed 的 403）。返回 *WeComOAuth 以便链式构造：
+//
+//	wecom := NewWeComOAuth(cfg).WithResolver(DirectoryResolver(repo))
+func (w *WeComOAuth) WithResolver(fn H5IdentityResolver) *WeComOAuth {
+	if w == nil {
+		return w
+	}
+	w.resolve = fn
+	return w
 }
 
 func NewWeComOAuth(cfg WeComSettings) *WeComOAuth {
@@ -112,11 +142,17 @@ func (w *WeComOAuth) ExchangeCode(ctx context.Context, code string) (*bizmechops
 	if w.resolve == nil {
 		return nil, fmt.Errorf("%w: no directory mapping for %s", errs.ErrForbidden, wecomID)
 	}
-	id, ok := w.resolve(ctx, wecomID)
+	id, ok, err := w.resolve(ctx, wecomID)
+	if err != nil {
+		// 查不了 ≠ 没账号：原样上抛，让 HTTP 层按 5xx 家族处理（不要让运维去查
+		// "这个人为什么没账号"）。真实原因写在 error 里，日志/响应都看得到。
+		return nil, err
+	}
 	if !ok {
 		return nil, fmt.Errorf("%w: wecom user %s has no platform account", errs.ErrForbidden, wecomID)
 	}
 	cp := id
+	// WeComUserID 留原文（不归一化）：它只用于审计与排查，不是匹配键。
 	cp.WeComUserID = wecomID
 	return &cp, nil
 }
@@ -181,18 +217,42 @@ func (w *WeComOAuth) getJSON(ctx context.Context, path string, dst any) error {
 	return nil
 }
 
-// weComIdentityResolver maps WeCom userids onto platform users.
+// WeComIdentityResolver maps WeCom userids onto platform users from an explicit
+// in-memory table.
 //
-// 现在的实现只有一张显式的映射表（来自配置或未来接入的组织目录）。
-// **刻意不实现"userid 是数字就用它当 ID"** —— 那会让"企微里有个叫 1001 的人"
-// 直接拿到平台 1001 号用户的全部权限，是最好利用的越权口子。
-func WeComIdentityResolver(byWeComID map[string]uint64, names map[string]string) func(context.Context, string) (bizmechops.H5Identity, bool) {
-	return func(_ context.Context, wecomUserID string) (bizmechops.H5Identity, bool) {
-		id, ok := byWeComID[strings.ToLower(strings.TrimSpace(wecomUserID))]
+// 这个版本保留给"离线/无库"场景与测试：它是一张显式的 map，**没有任何推断**
+// （"userid 是数字就用它当 ID" 那条路刻意不存在 —— 那会让"企微里有个叫 1001
+// 的人"直接拿到平台 1001 号用户的全部权限，是最好利用的越权口子）。
+//
+// 生产走的是 DirectoryResolver（数据源是 mechops_technicians.wecom_user_id）。
+func WeComIdentityResolver(byWeComID map[string]uint64, names map[string]string) H5IdentityResolver {
+	return func(_ context.Context, wecomUserID string) (bizmechops.H5Identity, bool, error) {
+		key := bizmechops.NormalizeWeComUserID(wecomUserID)
+		id, ok := byWeComID[key]
 		if !ok || id == 0 {
-			return bizmechops.H5Identity{}, false
+			return bizmechops.H5Identity{}, false, nil
 		}
-		return bizmechops.H5Identity{UserID: id, UserName: names[strings.ToLower(wecomUserID)]}, true
+		return bizmechops.H5Identity{UserID: id, UserName: names[key]}, true, nil
+	}
+}
+
+// DirectoryResolver 把身份目录（bizmechops.H5IdentityDirectory）接成一个 resolver。
+//
+// DT-C-03 的落点：bootstrap 在 `cfg.WeCom.H5Enabled()` 分支里把它装进 WeComOAuth，
+// 数据源是 `mechops_technicians.wecom_user_id`（运维入口：POST / PATCH /technicians）。
+//
+// 目录为 nil 时返回 nil（= 保持 fail-closed 的 403 h5_identity_unmapped）：**不**回退
+// 到"userid 即用户 ID"那种兜底。
+func DirectoryResolver(dir bizmechops.H5IdentityDirectory) H5IdentityResolver {
+	if dir == nil {
+		return nil
+	}
+	return func(ctx context.Context, wecomUserID string) (bizmechops.H5Identity, bool, error) {
+		key := bizmechops.NormalizeWeComUserID(wecomUserID)
+		if key == "" {
+			return bizmechops.H5Identity{}, false, nil
+		}
+		return dir.H5IdentityByWeComUserID(ctx, key)
 	}
 }
 

@@ -167,7 +167,9 @@ func TestSRS81_30_ExportColumnListsAndRedaction(t *testing.T) {
 		},
 		{
 			name: "/audit/export",
-			path: "/v1/mechops/audit/export",
+			// `confirm_reason` 是 FR-903「导出需二次授权」的确认理由（DT-C-08）：
+			// 缺它 → 400 mechops.invalid_argument（不是 403：请求缺了必填的理由）。
+			path: "/v1/mechops/audit/export?confirm_reason=SRS+8.1+30+列清单取证",
 			header: []string{
 				"id", "occurred_at", "user_email", "action", "resource_type",
 				"resource_id", "status", "dom", "trace",

@@ -376,6 +376,19 @@ const (
 	//	{channel:"h5", items:N, synced:n, replayed:n, conflict:n, forbidden:n,
 	//	 failed:n, kinds:{"report":a, "inspection_run":b}}
 	ActionMechopsH5Sync = "mechops_h5_sync"
+
+	// PRD-001 FR-207「诊断深采」的两个动作（T-16 的 HTTP 接线，验收缺陷 P1-3）。
+	//
+	// 为什么 start / stop 分成两个动作而不是折叠成一个 deep_dive 加 payload：
+	// 这两件事在运维语义上方向相反 —— start 把一条边抬到 5 秒档（会把链路与
+	// Edge 压满），stop 把档位还回去。审计要能一眼回答"谁在什么时候把这条边
+	// 调到 5 秒档、又是什么时候调的回去"；折叠之后这个问题只能靠 payload
+	// 反推，而 payload 在列表页是折叠的。
+	//
+	// 会话自动到期（sweep）**不写审计**：那不是人的动作，写进去会让"谁调的
+	// 深采"这个问题在大量系统行里失去意义。到期只记 slog。
+	ActionMechopsDeepDiveStart = "mechops_deep_dive_start"
+	ActionMechopsDeepDiveStop  = "mechops_deep_dive_stop"
 )
 
 // 已下线但仍被保留的 mechops 审计动作（PRD-001 §2.3，裁决③）。

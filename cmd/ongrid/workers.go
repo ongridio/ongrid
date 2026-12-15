@@ -222,6 +222,20 @@ func runWorkers(rootCtx context.Context, cfg *config.Config, log *slog.Logger, n
 			// 改（一个 commit 撞两次）—— 两个 loop 各一行，diff 互不相交，这是
 			// 为并行付的一点点冗余（设计 §十 的注释）。
 			wg.Go(func() error { return mechops.domainSvc.RunRootCauseQualityLoop(wctx) })
+			// T-16 / FR-207：深采会话到期回收（sweep）。必须在这一组
+			// （advisory lock 内）：回收会**下发**（把档位降回原档、generation+1），
+			// 两个实例同时扫会让同一个 Edge 收到两次回退下发。
+			//
+			// 周期 30s 由 biz 定（DefaultDeepDiveSweepTick，理由写在
+			// RunDeepDiveSweepLoop 的注释里：T2 是 5s/轮，会话是分钟级）。
+			wg.Go(func() error {
+				return mechops.domainSvc.RunDeepDiveSweepLoop(wctx, bizmechops.DefaultDeepDiveSweepTick)
+			})
+			// T-19 / FR-304 规则阶段治理：启动先补一次「启用但还没有影子规则」的
+			// 模板实例化（老库升级后启动也补，不止首次 seed），然后周期性评估
+			// 阶段（连续 7 天超预算 → 自动回 shadow）。同样在这一组：两条都是
+			// 写（upsert alert_rules / 改 lifecycle_stage）。
+			wg.Go(func() error { return mechops.domainSvc.RunRuleGovernanceLoop(wctx) })
 			return wg.Wait()
 		})
 	}

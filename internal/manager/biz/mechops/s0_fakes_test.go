@@ -909,7 +909,8 @@ func (f *fakeTechnicianRepo) GetTechnicianByUser(_ context.Context, userID uint6
 // 的 JOIN）。
 func (f *fakeTechnicianRepo) technicianRowOf(t *mechops.Technician) TechnicianRow {
 	row := TechnicianRow{
-		ID: t.ID, UserID: t.UserID, Name: t.Name, TeamCode: t.TeamCode,
+		ID: t.ID, UserID: t.UserID, Name: t.Name, WeComUserID: t.WeComUserID,
+		TeamCode:   t.TeamCode,
 		HomeSiteID: t.HomeSiteID, SkillsJSON: t.SkillsJSON, OnDuty: t.OnDuty,
 		OnDutyUpdatedAt: t.OnDutyUpdatedAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 	}

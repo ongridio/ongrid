@@ -478,6 +478,12 @@ type StatusRepo interface {
 	ListCurrent(ctx context.Context, p Page, domains []string, status, sectionCode, resourceType, subtype, fieldUserID string) ([]*mechops.StatusCurrent, int64, error)
 	UpsertCurrent(ctx context.Context, sc *mechops.StatusCurrent, expectedGeneration int64) (bool, error)
 	AppendHistory(ctx context.Context, h *mechops.StatusHistory) error
+	// ApplyManualStatus 把"当前快照 CAS 写 + 一行流水"放进**同一笔事务**
+	// （D-01）。两个动作描述同一件事，只写一半会留下"流水说有、当前说没有"
+	// 的历史 —— 47 验收的 10 行脏流水就是这么来的。history 为 nil 表示这次
+	// 手工置状态没改变状态值（prev.Status == 目标状态），只需写快照。
+	// 返回 false = CAS 没抢到，整笔回滚（含流水）。
+	ApplyManualStatus(ctx context.Context, next *mechops.StatusCurrent, expectedGeneration int64, history *mechops.StatusHistory) (bool, error)
 	// fieldUserID 同上：非空时只返回可见设备上的状态变迁（resourceID == 0 的
 	// "全量历史"读面必须收窄，否则列表被隔离而历史没有）。
 	ListHistory(ctx context.Context, p Page, resourceID uint64, from, to *time.Time, fieldUserID string) ([]*mechops.StatusHistory, int64, error)
@@ -1870,10 +1876,16 @@ func SparePartQueryFor(sc Scope, f SparePartFilter) SparePartQuery {
 
 // FaultQuery 是 GET /fault-bindings 的过滤集。
 //
-// Subtype 空串的含义与存储层一致：**只匹配"通用绑定"（subtype=”）**，不是
-// "匹配所有子类型"。原因是绑定表里 subtype=” 是一个显式的登记（该类型通用），
-// 而"匹配所有"需要一个 OR 展开；本期的用法（工单详情带 subtype 参数）两条路
-// 都能用，选语义更窄的那条 —— 宽匹配会把只有球机才用的件推荐给枪机工单。
+// Subtype 空串的含义与存储层一致：**不过滤**（DT-C-05）。接口文档与 400 文案
+// 都只说 resource_type 与 fault_code 必填，subtype 可选 —— 所以"可选"必须
+// 意味着"不填就不收窄"，否则 47 上 camera + camera_offline 不带 subtype 会得到
+// 空集（带 subtype=dome 才有 1 条），现场读到的结论是"这台设备没有可换件"。
+//
+// 这里曾经是**刻意选的窄语义**（空串 = 只匹配 subtype='' 的"通用绑定"），
+// 理由是宽匹配会把只有球机才用的件推荐给枪机工单。改宽的理由：那要求调用方
+// **总是**带 subtype，而工单详情的设备子类型是可缺省的；缺省时回空集是最坏的
+// 一种"我不知道"（它看起来像"查过了，没有"）。宽匹配的每一行都带着自己的
+// subtype（BindingRow.Subtype），要收窄的调用方/前端自己筛即可。
 type FaultQuery struct {
 	ResourceType string
 	Subtype      string
@@ -3066,6 +3078,7 @@ type TechnicianRow struct {
 	Name            string     `gorm:"column:name"`
 	TeamCode        string     `gorm:"column:team_code"`
 	HomeSiteID      uint64     `gorm:"column:home_site_id"`
+	WeComUserID     string     `gorm:"column:wecom_user_id"`
 	SkillsJSON      string     `gorm:"column:skills_json"`
 	OnDuty          bool       `gorm:"column:on_duty"`
 	OnDutyUpdatedAt *time.Time `gorm:"column:on_duty_updated_at"`

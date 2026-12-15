@@ -389,20 +389,25 @@ func TestGovernanceGateOpensWithAnnotations(t *testing.T) {
 	// 还没有标注数据 → 卡住（这是既有行为，不能被 T-21 改坏）
 	verdict := NextStage(
 		RuleStageState{RuleKey: "r", Stage: StageShadow, EnteredAt: shadowEntered},
-		labelTestNow, StageStats{FalsePositiveHasData: false})
+		labelTestNow, StageStats{FalsePositiveHasData: false, CanarySites: CanaryMinSites})
 	if verdict.Reason != StageReasonNoFalsePositive {
 		t.Fatalf("reason = %q, want %q（没有数据时宁可卡住）", verdict.Reason, StageReasonNoFalsePositive)
 	}
 
 	// 接上端口后：10 条标注里 1 条误报 = 10% ≤ 20% → 放行
 	h.labels.fp["r"] = FPCounts{TrueCount: 9, FalseCount: 1}
-	stats, err := h.svc.stageStats(context.Background(), "r")
+	stats, err := h.svc.stageStats(context.Background(), "r", labelTestNow)
 	if err != nil {
 		t.Fatalf("stageStats: %v", err)
 	}
 	if !stats.FalsePositiveHasData {
 		t.Fatal("stageStats 没从标注端口取到数据：T-19 的闸门仍然打不开")
 	}
+	// 这条用例只验"标注数据能不能把误报率那道闸门打开"。中心覆盖是另一道
+	// 闸门（PRD §5.2 的 2 个中心），本 fake 没有装配 Sites/Alerts 端口，
+	// 所以在这里显式给到门槛值 —— 覆盖不足的情形由
+	// governance_uc_test.go 的 TestNextStageBlocksCanaryWithoutTwoCentres 覆盖。
+	stats.CanarySites = CanaryMinSites
 	verdict = NextStage(
 		RuleStageState{RuleKey: "r", Stage: StageShadow, EnteredAt: shadowEntered},
 		labelTestNow, stats)

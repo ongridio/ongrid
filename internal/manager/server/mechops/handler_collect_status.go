@@ -364,6 +364,12 @@ func (h *Handler) manualStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := h.svc.Domain().ManualStatus(r.Context(), sc, in.ResourceID, in.Status, in.Reason)
 	if err != nil {
+		// D-01 的另一半：失败的 5 次 500 在 audit_logs 里一行都没有（A 组 SQL
+		// 取证），于是"运维什么时候试图手工置过状态、为什么没成"无从追溯。
+		// 手工置状态是维护窗口里的越权面动作，失败也必须留痕（与同文件/相邻
+		// handler 的 auditFailure 同写法）。
+		auditFailure(r, auditmodel.ActionMechopsStatusManual, strconv.FormatUint(in.ResourceID, 10), err,
+			map[string]any{"status": in.Status, "reason": in.Reason})
 		writeErr(w, r, err)
 		return
 	}
@@ -499,10 +505,23 @@ func (h *Handler) previewTiers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	// P1-3：edge_id 之前没有透传，导致预览里的 T2 计数恒为 0 —— 深采会话是
+	// 按 Edge 建的（t2_session.go 注释），不看 edge_id 就无法判断"这台设备
+	// 此刻是不是在深采"。非法 edge_id 交给 svc.UintPtr 统一 400。
+	edgeID, err := svc.UintPtr(r.URL.Query().Get("edge_id"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var edge uint64
+	if edgeID != nil {
+		edge = *edgeID
+	}
 	out, err := h.svc.Domain().PreviewCollectTiers(r.Context(), sc, biz.TierPreviewQuery{
 		SectionCode:  r.URL.Query().Get("section_code"),
 		SiteCode:     r.URL.Query().Get("site_code"),
 		ResourceType: r.URL.Query().Get("resource_type"),
+		EdgeID:       edge,
 		Limit:        limit,
 	})
 	if err != nil {

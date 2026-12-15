@@ -554,8 +554,8 @@ func TestVerifySeedTemplatesFaultCodeCoverage(t *testing.T) {
 		t.Fatalf("query templates: %v", err)
 	}
 	// 自己数一遍：种子表里有几条，就对几条做断言。
-	if len(codes) != 13 {
-		t.Fatalf("种子模板 %d 条, want 13（%v）", len(codes), codes)
+	if len(codes) != 14 {
+		t.Fatalf("种子模板 %d 条, want 14（%v）", len(codes), codes)
 	}
 	asserted := 0
 	for _, code := range codes {
@@ -571,8 +571,8 @@ func TestVerifySeedTemplatesFaultCodeCoverage(t *testing.T) {
 		}
 		asserted++
 	}
-	if asserted != 13 {
-		t.Fatalf("只断言了 %d 条, want 13", asserted)
+	if asserted != 14 {
+		t.Fatalf("只断言了 %d 条, want 14", asserted)
 	}
 }
 

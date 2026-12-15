@@ -187,3 +187,39 @@ func TestAvailabilityRateExcludesUnknownFromDenominator(t *testing.T) {
 		t.Fatalf("rate = %v, want 25", got)
 	}
 }
+
+// TestNoSuccessfulSampleUsesCreatedAtAnchor: a manual confirmation on a
+// never-collected asset writes observed_at=now while resources.last_seen_at
+// stays NULL (D-01). That observed_at must not be treated as a successful
+// sample: the offline window anchors on CreatedAt and LastSeenAt stays nil.
+func TestNoSuccessfulSampleUsesCreatedAtAnchor(t *testing.T) {
+	now := time.Now()
+	prev := &mechops.StatusCurrent{
+		Status: mechops.StatusDegraded, ConsecutiveFailures: 0,
+		ObservedAt: now.Add(-10 * time.Second), // manual confirmation, not a sample
+		CreatedAt:  now.Add(-2 * time.Minute),
+	}
+	in := baseInput(prev)
+	in.Sample = false
+	in.DegradedFailures = 1
+	in.OfflineTimeout = time.Minute
+	in.NoSuccessfulSample = true
+	res := EvaluateState(in)
+	if res.Status != mechops.StatusOffline {
+		t.Fatalf("status = %q, want offline (CreatedAt anchor already past the window)", res.Status)
+	}
+	if res.LastSeenAt != nil {
+		t.Fatalf("LastSeenAt = %v, want nil for a never-collected asset", *res.LastSeenAt)
+	}
+
+	// Same snapshot without the flag: observed_at IS a real sample -> window not crossed yet.
+	in2 := in
+	in2.NoSuccessfulSample = false
+	res2 := EvaluateState(in2)
+	if res2.Status != mechops.StatusDegraded {
+		t.Fatalf("without NoSuccessfulSample status = %q, want degraded", res2.Status)
+	}
+	if res2.LastSeenAt == nil {
+		t.Fatal("without NoSuccessfulSample LastSeenAt should be the observed_at")
+	}
+}

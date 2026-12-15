@@ -22,12 +22,25 @@ func (r *Repo) CreateFA(ctx context.Context, fa *mechops.FunctionalAsset) error 
 // state / computed_at / state_reason belong to the status pipeline (T-12/T-13)
 // and are written by it, not by a PATCH — updating them from the modeling form
 // would let the UI assert "normal" for a broken service.
+//
+// `collect_tier_override` 曾漏在这张白名单外（QA 验收缺陷）：PATCH /fa/{id} 带着
+// 它进来，biz 侧已经合法归一（NormalizeCollectTier）并写进 cur，GORM 的
+// Select(白名单) 却把这一列静默丢掉 → 接口 200、库里没变，而"三档遥测的人工
+// 覆盖"（FR-102 / T-15）因此完全不可用，只能改库。逐字段核对见
+// internal/manager/biz/mechops/fa_uc.go 的 UpdateFA（那里是 PATCH 的全部可改
+// 列）：fa_type / template_code / fa_level / pattern / parent_fa_id / site_id(+code
+// /section/dom) / criticality_weight / redundancy_mode / min_required /
+// state_mode_override / collect_tier_override —— 现在 12 个全在名单里。
+// confirmed_at 不在 biz 的 PATCH 字段里，但 ConfirmFA 走的是同一个方法，必须留。
+// enabled 也留：它是 load-modify-write（biz 先读出整行再回写），写回的是原值；
+// 真正"不可 PATCH"由 biz 决定（PATCH 结构体里没有这个字段的写入路径）。
 func (r *Repo) UpdateFA(ctx context.Context, fa *mechops.FunctionalAsset) error {
 	res := r.ctx(ctx).Model(&mechops.FunctionalAsset{}).
 		Where("id = ? AND delete_marker = 0", fa.ID).
 		Select("fa_type", "template_code", "fa_level", "pattern", "parent_fa_id",
 			"site_id", "site_code", "section_code", "dom", "criticality_weight",
-			"redundancy_mode", "min_required", "state_mode_override", "confirmed_at",
+			"redundancy_mode", "min_required", "state_mode_override",
+			"collect_tier_override", "confirmed_at",
 			"enabled", "updated_at").
 		Updates(fa)
 	if res.Error != nil {

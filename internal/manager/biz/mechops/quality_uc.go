@@ -18,9 +18,10 @@ import (
 //  1. **失败原因四值**（offline / collect_failed / timeout / auth_failed）——
 //     这一条最容易被做成"字符串包含就映射"，然后 auth 超时被算成 auth_failed、
 //     设备断电被算成 collect_failed。分类规则写在 ClassifyFailure 里，顺序即优先级。
-//  2. **时钟偏差**：样本 Ts 与本地时钟差超阈值 → P3。偏差不修数据，只报——
-//     改时间戳等于替设备撒谎，历史曲线会凭空出现"提前发生的故障"。
-//  3. **毛刺过滤**：单点跳变不进健康度。这里刻意不做滑动窗口（见 spikeFilter）。
+//  2. **时钟偏差**：样本 Ts 与本地时钟差 >1s **连续 3 次** → P3。偏差不修
+//     数据，只报——改时间戳等于替设备撒谎，历史曲线会凭空出现"提前发生的
+//     故障"。
+//  3. **毛刺过滤**：量程 + 滑动中位数（见 spikeFilter）。单点跳变不进健康度。
 //  4. **频率归一**：5s 档和 300s 档直接比"失败条数"没有意义，必须换算成
 //     「实际轮数 / 应有轮数」才能横向比较路段。
 //
@@ -129,19 +130,38 @@ const (
 	defaultSpikeTTL  = 30 * time.Minute
 	defaultSpikeJump = 3.0
 	maxSpikeEntries  = 20000
+	// spikeWindowPoints 是滑动中位数窗口的点数。
+	//
+	// 5 点：少于 3 点算不出有意义的中位数（中位数要"多数点在中间"，2 点退化
+	// 成均值），而超过 5 点会让"设备刚刚真的开始过载"被前史拖住 —— 一个
+	// 20 点的窗口在 60→95 之后要 10 拍才认这个新基线，那段时间里所有真实的
+	// 高负载读数都会被当成毛刺丢掉。5 是"够稳"与"跟得上"之间的折中。
+	spikeWindowPoints = 5
+	// spikeMinMedianPoints 是算滑动中位数所需的最少点数。
+	spikeMinMedianPoints = 3
 )
 
-// spikeFilter 判定"单点跳变"。
+// spikeFilter 判定"单点跳变"（PRD FR-206 口径：量程 + 滑动中位数）。
 //
-// 只做两步，不保存三点窗口：
+// 两步，顺序即优先级：
 //
-//	上一轮正常、本轮 > 阈值×3   → 可疑，丢弃一次（不进健康度、不告警）
-//	下一轮仍超阈值（任何幅度）  → 真异常，正常降级
+//	① **量程**：读数落到该指标的物理量程之外（CPU 400%、温度 -200℃）→ 丢。
+//	   量程之外的值不可能是真的，与历史无关，所以这一步不看任何窗口。
+//	② **滑动中位数**：窗口内最近 5 个**已接受**读数的中位数是基线，本轮同时
+//	   > 阈值 且 > 基线×3 → 丢。
 //
-// 为什么不用"连续 3 点确认"：SRS 8.1 #13 要求的只是「单点跳变不产生新告警」，
-// 一次可疑判定就够；三点窗口要在热路径上维护每资源每指标的浮点队列，代价
-// 与收益不成比例。代价是"真的瞬间坏了又瞬间好了"会被丢一次——但那正是
-// 毛刺的定义。
+// 为什么用中位数而不是上一轮的值：上一轮的值本身可能就是那一次毛刺 ——
+// 60 → 1000 → 90 这条序列里，如果拿"上一轮"当基线，第二个点会被丢（对），
+// 但 60 → 95 → 1000 里 1000 会被拿去跟在 95 后面比（对）；反过来
+// 60 → 1000 → 1000 里第一次 1000 被丢、第二次就变成"上一轮已越界 → 持续恶化
+// → 不丢"，一次抽风的传感器会被读成真的过载。中位数在 5 点窗口里对单个
+// 异常点免疫，不会把噪声变成新基线。
+//
+// 量程从哪来：closed 的 metricRanges 表（与 metricThreshold 同一份"代码里的
+// 指标字典"）。**不从 spec_json / props_json 的 range_min/max 现读** ——
+// 这是样本热路径，一次 DB 往返会把 p99 绑在台账表上；而且量程的权威定义就
+// 在指标字典里（seedMetricDefs 的 metrics）。要接设备级量程时，在 metricRanges
+// 上加 override 入口，不要在这里加 I/O。
 type spikeFilter struct {
 	shards [spikeShardCount]spikeShard
 	ttl    time.Duration
@@ -154,9 +174,8 @@ type spikeShard struct {
 }
 
 type spikeEntry struct {
-	value   float64
-	at      time.Time
-	suspect bool
+	at     time.Time
+	window []float64
 }
 
 func newSpikeFilter() *spikeFilter {
@@ -201,39 +220,101 @@ func appendUint(b []byte, v uint64) []byte {
 	return append(b, tmp[i:]...)
 }
 
+// metricRanges 是各指标的量程（闭区间）。超出即"不可能读数"。
+//
+// 与 metricThreshold 同一份字典：量程和告警阈值都是"这个指标是什么"的一部分，
+// 拆成两处常量迟早会分叉（T-17 已经为阈值写过同一条论证）。
+//
+// 未登记量程的指标不做这步判定（宁可漏过滤，也不要凭猜测把真读数丢掉）——
+// 未知指标本来就会被 observe() 忽略，它的读数不会影响健康度。
+var metricRanges = map[string][2]float64{
+	"cpu_usage_pct":           {0, 100},
+	"mem_usage_pct":           {0, 100},
+	"disk_used_pct":           {0, 100},
+	"stream_success_rate":     {0, 100},
+	"error_rate":              {0, 100},
+	"http_error_rate":         {0, 100},
+	"temperature_c":           {-40, 125},
+	"co_ppm":                  {0, 5000},
+	"queue_depth":             {0, 1_000_000},
+	"replication_lag_seconds": {0, 86400},
+	"p95_latency_ms":          {0, 600000},
+}
+
+// metricRange returns the declared physical range of one metric.
+func metricRange(metric string) (lo, hi float64, ok bool) {
+	r, ok := metricRanges[metric]
+	if !ok {
+		return 0, 0, false
+	}
+	return r[0], r[1], true
+}
+
 // drop 返回 true 表示本次超阈值读数应被视为毛刺丢弃。
 //
-// 判定用的是**相对上一轮的跃变倍数**，不是相对阈值的倍数：
+// 判定顺序（改之前先读上面的类型注释）：
 //
-//	CPU 60% → 95%   1.6 倍，不丢（95% 是真实的高负载）
-//	CPU 60% → 1000% 16 倍，丢（传感器抽风）
-//
-// 两条保守边界，宁可漏过滤也不误杀：
-//   - 上一轮已越界：持续恶化不是毛刺
-//   - 上一轮为 0：从零起跳可能是真实事件（CO 浓度、队列长度、流量），
-//     任何倍数都可能是真的
+//	量程外                     → 丢（不看历史）
+//	窗口够 3 点 && 中位数 > 0  → 本轮 > 阈值 且 > 中位数×3 才丢
+//	窗口不足 3 点              → 退化成"跟上一次已接受读数比"（老口径）
+//	基线已越界 / 基线为 0      → 不丢（持续恶化 / 从零起跳都可能是真的）
 func (f *spikeFilter) drop(resourceID uint64, metric string, value, threshold float64, now time.Time) bool {
 	key := spikeKey(resourceID, metric)
 	sh := f.shard(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
-	prev, ok := sh.m[key]
-	if ok && now.Sub(prev.at) > f.ttl {
-		ok = false // 上一轮太久了，不能拿来比
+	entry, ok := sh.m[key]
+	if ok && now.Sub(entry.at) > f.ttl {
+		// 上一轮太久了：窗口不能当基线（与改动前的 TTL 语义一致）。
+		entry, ok = spikeEntry{}, false
 	}
-	sh.m[key] = spikeEntry{value: value, at: now, suspect: false}
 
-	if !ok {
-		return false
+	// ① 量程：物理上不可能的值。不更新窗口 —— 抽风的读数不该变成新基线。
+	if lo, hi, has := metricRange(metric); has && (value < lo || value > hi) {
+		sh.m[key] = entry
+		return true
 	}
-	if prev.value > threshold {
-		return false
+
+	// ② 滑动中位数 / 单点相对跃变。
+	dropped := false
+	baseline := 0.0
+	haveBaseline := false
+	if ok && len(entry.window) >= spikeMinMedianPoints {
+		baseline = medianOf(entry.window)
+		haveBaseline = baseline > 0
+	} else if ok && len(entry.window) > 0 {
+		baseline = entry.window[len(entry.window)-1]
+		haveBaseline = baseline > 0
 	}
-	if prev.value <= 0 {
-		return false
+	if haveBaseline && baseline <= threshold && value > threshold && value > baseline*f.jump {
+		dropped = true
 	}
-	return value > threshold && value > prev.value*f.jump
+
+	if !dropped {
+		entry.window = append(entry.window, value)
+		if len(entry.window) > spikeWindowPoints {
+			entry.window = entry.window[len(entry.window)-spikeWindowPoints:]
+		}
+	}
+	entry.at = now
+	sh.m[key] = entry
+	return dropped
+}
+
+// medianOf returns the median of a non-empty slice without mutating it.
+func medianOf(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	cp := make([]float64, len(values))
+	copy(cp, values)
+	sort.Float64s(cp)
+	mid := len(cp) / 2
+	if len(cp)%2 == 1 {
+		return cp[mid]
+	}
+	return (cp[mid-1] + cp[mid]) / 2
 }
 
 // sweep drops entries that have not been touched for longer than the TTL.
@@ -280,6 +361,13 @@ type resourceMeter struct {
 	clockSkew     int64
 	spikes        int64
 	lastSkewAlert time.Time
+	// skewStreak / lastSkewAt 是「连续 3 次超阈」的计数器（FR-206）。
+	//
+	// 它们是**进程内**状态，与其它滚动量一样重启清零（Notes 里已声明）。
+	// 为什么不是"3 次都记在同一个桶里就开单"：样本会丢、轮次会缺，把"三次"
+	// 理解成"三次互不相干的事件"会让一台只在网络抖动时偶发偏差的设备也开 P3。
+	skewStreak int
+	lastSkewAt time.Time
 }
 
 func newQualityMeter() *qualityMeter {
@@ -315,7 +403,16 @@ func (m *qualityMeter) round(resourceID uint64, now time.Time) {
 	e.lastSeen = now
 }
 
-// skew 记一次时钟偏差，并返回 true 表示本次应当发 P3（每资源最短 5 分钟一次）。
+// skew 记一次时钟偏差，并返回 true 表示本次应当发 P3。
+//
+// PRD FR-206 原文：「时钟偏差 >1s 连续 3 次 → P3」。所以判定有两级：
+//
+//	① 连续计数：本次偏差与上一次的间隔不超过 skewStreakWindow 才算"连续"，
+//	   超过就重新从一开始数。为什么用时间而不是"下一次调用"：样本会丢、采集
+//	   轮次会缺，一台偶尔歪一下的设备与一台持续歪着的设备必须在数据上可分。
+//	② 连续到 3 次才开单，开完之后同一资源 5 分钟内不再重复开（节流）——
+//	   节流与"连续 3 次"是两件事：前者防的是"一台时钟歪掉的设备每 5 秒报一次
+//	   会淹掉告警列表"，后者是"什么时候第一次开单"。
 func (m *qualityMeter) skew(resourceID uint64, now time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -325,7 +422,15 @@ func (m *qualityMeter) skew(resourceID uint64, now time.Time) bool {
 	}
 	e.clockSkew++
 	e.lastSeen = now
-	if now.Sub(e.lastSkewAlert) < 5*time.Minute {
+	if e.lastSkewAt.IsZero() || now.Sub(e.lastSkewAt) > clockSkewStreakWindow {
+		e.skewStreak = 0
+	}
+	e.lastSkewAt = now
+	e.skewStreak++
+	if e.skewStreak < clockSkewConfirmCount {
+		return false
+	}
+	if now.Sub(e.lastSkewAlert) < clockSkewAlertThrottle {
 		return false
 	}
 	e.lastSkewAlert = now
@@ -666,15 +771,35 @@ func (s *Service) sweepQualityMeters(now time.Time) {
 // 时钟偏差（FR-206）
 // ---------------------------------------------------------------------------
 
-// 时钟偏差阈值：样本时间与平台时钟相差超过 1 分钟就报。
+// 时钟偏差阈值：样本时间与平台时钟相差超过 **1 秒** 就记一次偏差。
 //
-// 为什么是 1 分钟而不是 5 秒：经 NTP 后的 Windows/嵌入式设备仍有秒级抖动，
-// 5 秒会让一半设备常驻告警；而 1 分钟的偏差已经足以让「故障发生在 10:00
-// 还是 10:02」这类排障判断出错——这正是本项要防的错误，不是精度竞赛。
+// 口径来自 PRD FR-206 原文「时钟偏差 >1s 连续 3 次 → P3」。此前的实现是
+// 1 分钟且不做连续计数（QA 验收缺陷 P1-6），于是 1~60 秒的偏差区间**永远不会
+// 触发** —— 而那正是最需要它的一段：NTP 没跑起来的设备通常偏差几十秒，
+// 「故障发生在 10:00 还是 10:02」的排障判断就错在这一段上。
+//
+// 单次超过 1 秒不开单，靠的是下面 clockSkewConfirmCount 的连续 3 次确认，
+// 而不是把阈值抬高。这两件事别搞混：抬高阈值会永久放过 1~60 秒的偏差；
+// 连续计数只是要求它稳定存在。
 //
 // 不进 Config 的理由：S1 没有任何运营入口能改它，加一个没人改的配置项只是
 // 把常量藏到 env 里。真有现场要求时再走 Config(见 T-15 的做法)。
-const clockSkewThreshold = time.Minute
+const clockSkewThreshold = time.Second
+
+// clockSkewConfirmCount 是开 P3 需要的连续超阈次数（PRD 原文：连续 3 次）。
+const clockSkewConfirmCount = 3
+
+// clockSkewStreakWindow 是"连续"的判定窗口：两次超阈偏差的间隔超过它，
+// 连续计数重新从 0 开始。
+//
+// 5 分钟：T2 档是 5 秒一轮、T1 是 15~60 秒、T0 是 300 秒，取最长的一档
+// （300s）作为允许的最大间隔 —— 一台按 T0 采集的设备，相邻两轮本来就可能
+// 差 5 分钟，窗口比它小会把"持续偏差"读成"偶发了一次"。
+const clockSkewStreakWindow = 5 * time.Minute
+
+// clockSkewAlertThrottle 是同一资源的 P3 节流窗口（同 dedupe key 会更新既有
+// incident，不会新建一行；节流的是 upsert 次数）。
+const clockSkewAlertThrottle = 5 * time.Minute
 
 const clockSkewRuleKey = "mechops_clock_skew"
 

@@ -481,19 +481,29 @@ func (r *Repo) ListBindings(ctx context.Context, partID uint64) ([]biz.BindingRo
 
 // ListBindingsByFault 是工单详情的反查（走 idx_fb_lookup）。
 //
-// Subtype 的语义见 biz.FaultQuery：空串 = 只匹配"通用绑定"（subtype=”），
-// 不是"匹配所有子类型"。这里就写成等值谓词，与索引列序一一对应。
+// Subtype 为空 = **不过滤**（DT-C-05）：接口文档（handler_spare_master.go 的
+// listFaultBindings）与 400 文案都只说 resource_type 与 fault_code 必填，运维
+// 也只会照着"要么填、要么不填"来用。原来把 subtype 写成等值谓词，于是调用方
+// 省略 subtype 时恒空 —— 47 实测 camera + camera_offline 不带 subtype 是 0 条、
+// 带上 subtype=dome 是 1 条，现场读到的结论是"这台设备没有可换件"。
+//
+// 取舍（写在这里，因为它曾经是一个刻意的选择）：老注释说"空串 = 只匹配通用
+// 绑定"，理由是"宽匹配会把只有球机才用的件推荐给枪机工单"。但那要求调用方
+// **总是**带 subtype，而工单详情的设备子类型是可缺省的 —— 缺省时给空集是最
+// 坏的一种"我不知道"：它看起来像"查过了，没有"。宽匹配的回答里每一行都带着
+// 自己的 subtype（bindingSelect 投影了 b.subtype），前端要收窄自己筛即可。
 func (r *Repo) ListBindingsByFault(ctx context.Context, q biz.FaultQuery) ([]biz.BindingRow, error) {
 	out := make([]biz.BindingRow, 0, 8)
-	if err := r.ctx(ctx).
+	db := r.ctx(ctx).
 		Table("mechops_spare_fault_bindings AS b").
 		Select(bindingSelect).
 		Joins("LEFT JOIN mechops_spare_parts AS p ON p.id = b.spare_part_id").
 		Where("b.delete_marker = 0").
-		Where("b.resource_type = ? AND b.subtype = ? AND b.fault_code = ?",
-			q.ResourceType, q.Subtype, q.FaultCode).
-		Order("b.qty_per_repair ASC, b.id ASC").
-		Scan(&out).Error; err != nil {
+		Where("b.resource_type = ? AND b.fault_code = ?", q.ResourceType, q.FaultCode)
+	if q.Subtype != "" {
+		db = db.Where("b.subtype = ?", q.Subtype)
+	}
+	if err := db.Order("b.qty_per_repair ASC, b.id ASC").Scan(&out).Error; err != nil {
 		return nil, err
 	}
 	return out, nil

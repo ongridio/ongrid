@@ -67,7 +67,7 @@ var stageNow = time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 
 // 验收 1：shadow 满 14 天 → 可进 canary（误报率过关时）。
 func TestNextStageShadowToCanaryAfterTwoWeeks(t *testing.T) {
-	stats := StageStats{FalsePositiveRate: 0.10, FalsePositiveHasData: true}
+	stats := StageStats{FalsePositiveRate: 0.10, FalsePositiveHasData: true, CanarySites: CanaryMinSites}
 
 	early := NextStage(stageAt(StageShadow, stageNow.Add(-13*24*time.Hour)), stageNow, stats)
 	if early.Next != "" || early.Reason != StageReasonWaitShadow {
@@ -83,7 +83,7 @@ func TestNextStageShadowToCanaryAfterTwoWeeks(t *testing.T) {
 // 验收 2：误报率 21% → 拒绝进 canary，文案说明原因。
 func TestNextStageBlocksCanaryOnHighFalsePositive(t *testing.T) {
 	v := NextStage(stageAt(StageShadow, stageNow.Add(-20*24*time.Hour)), stageNow,
-		StageStats{FalsePositiveRate: 0.21, FalsePositiveHasData: true})
+		StageStats{FalsePositiveRate: 0.21, FalsePositiveHasData: true, CanarySites: CanaryMinSites})
 	if v.Next != "" || v.Reason != StageReasonTooManyFalse {
 		t.Fatalf("21%% = next %q reason %q, want 拒绝（%s）", v.Next, v.Reason, StageReasonTooManyFalse)
 	}
@@ -92,7 +92,7 @@ func TestNextStageBlocksCanaryOnHighFalsePositive(t *testing.T) {
 	}
 	// 边界：正好 20% 可以进（"> 20%" 才是超标）。
 	edge := NextStage(stageAt(StageShadow, stageNow.Add(-20*24*time.Hour)), stageNow,
-		StageStats{FalsePositiveRate: 0.20, FalsePositiveHasData: true})
+		StageStats{FalsePositiveRate: 0.20, FalsePositiveHasData: true, CanarySites: CanaryMinSites})
 	if edge.Next != StageCanary {
 		t.Fatalf("20%% = next %q, want canary（门槛是 >20%%）", edge.Next)
 	}
@@ -101,12 +101,54 @@ func TestNextStageBlocksCanaryOnHighFalsePositive(t *testing.T) {
 // 验收 3：没有标注数据 → 也拒绝，文案说明"尚无标注数据"。
 func TestNextStageBlocksCanaryWithoutAnnotationData(t *testing.T) {
 	v := NextStage(stageAt(StageShadow, stageNow.Add(-30*24*time.Hour)), stageNow,
-		StageStats{FalsePositiveRate: 0, FalsePositiveHasData: false})
+		StageStats{FalsePositiveRate: 0, FalsePositiveHasData: false, CanarySites: CanaryMinSites})
 	if v.Next != "" || v.Reason != StageReasonNoFalsePositive {
 		t.Fatalf("无数据 = next %q reason %q, want 拒绝（%s）", v.Next, v.Reason, StageReasonNoFalsePositive)
 	}
 	if !strings.Contains(v.Detail, "no annotation data") {
 		t.Fatalf("detail = %q, want 明说没有标注数据", v.Detail)
+	}
+}
+
+// 验收 1b：进 canary 前要求 ≥2 个中心覆盖（PRD §5.2「canary 在 2 个中心启用」）。
+//
+// 正反例都钉住：1 个中心 → 拦住并给出 needs_two_centers；2 个中心 → 放行。
+func TestNextStageBlocksCanaryWithoutTwoCentres(t *testing.T) {
+	entered := stageAt(StageShadow, stageNow.Add(-20*24*time.Hour))
+	clean := StageStats{FalsePositiveRate: 0.05, FalsePositiveHasData: true}
+
+	one := NextStage(entered, stageNow, StageStats{
+		FalsePositiveRate: clean.FalsePositiveRate, FalsePositiveHasData: true, CanarySites: 1})
+	if one.Next != "" || one.Reason != StageReasonNeedsTwoCentres {
+		t.Fatalf("只有 1 个中心覆盖 = next %q reason %q, want 拦住（%s）",
+			one.Next, one.Reason, StageReasonNeedsTwoCentres)
+	}
+	if !strings.Contains(one.Detail, "2") {
+		t.Fatalf("detail = %q, want 说清门槛是 2 个中心", one.Detail)
+	}
+	// 一个中心都没有（比如站点台账里只有一个中心）同样拦住。
+	zero := NextStage(entered, stageNow, StageStats{
+		FalsePositiveRate: clean.FalsePositiveRate, FalsePositiveHasData: true})
+	if zero.Next != "" || zero.Reason != StageReasonNeedsTwoCentres {
+		t.Fatalf("0 个中心覆盖 = next %q reason %q, want 拦住（%s）",
+			zero.Next, zero.Reason, StageReasonNeedsTwoCentres)
+	}
+	// 正中门槛：2 个中心 → 放行。
+	two := NextStage(entered, stageNow, StageStats{
+		FalsePositiveRate: clean.FalsePositiveRate, FalsePositiveHasData: true, CanarySites: CanaryMinSites})
+	if two.Next != StageCanary || two.Reason != StageReasonShadowComplete {
+		t.Fatalf("2 个中心覆盖 = next %q reason %q, want canary/%s",
+			two.Next, two.Reason, StageReasonShadowComplete)
+	}
+}
+
+// 中心门槛排在误报率之前：两个条件都不满足时，先回答"能不能在 2 个中心跑"
+// 这个结构性问题（否则值班会去标注，标完还是被拦）。
+func TestTwoCentresGateRunsBeforeFalsePositiveGate(t *testing.T) {
+	v := NextStage(stageAt(StageShadow, stageNow.Add(-20*24*time.Hour)), stageNow,
+		StageStats{FalsePositiveRate: 0.9, FalsePositiveHasData: false, CanarySites: 1})
+	if v.Reason != StageReasonNeedsTwoCentres {
+		t.Fatalf("reason = %q, want %q（中心门槛先于误报率/标注数据）", v.Reason, StageReasonNeedsTwoCentres)
 	}
 }
 
@@ -194,7 +236,7 @@ func TestManualMovesRejectStageJumps(t *testing.T) {
 	}
 	// 也没有任何"直接到 active"的入口 —— 只能由 EvaluateRuleStage 在 canary 满 4 周后给出。
 	if got := NextStage(stageAt(StageShadow, stageNow.Add(-365*24*time.Hour)), stageNow,
-		StageStats{FalsePositiveRate: 0, FalsePositiveHasData: true}); got.Next != StageCanary {
+		StageStats{FalsePositiveRate: 0, FalsePositiveHasData: true, CanarySites: CanaryMinSites}); got.Next != StageCanary {
 		t.Fatalf("shadow 期满直接跳到 %q，want 只能到 canary", got.Next)
 	}
 }
@@ -240,7 +282,16 @@ func TestEvaluateRuleStagePersistsTransition(t *testing.T) {
 
 	t.Run("blocked_without_annotation_data", func(t *testing.T) {
 		repo := newFakeStageRepo()
-		svc := New(Options{RuleStages: repo, FalsePositive: &fakeFPPort{hasData: false}})
+		// 中心覆盖取 2（门槛值）：这条用例要验的是"没有标注数据 → 拦住"，
+		// 而不是 2 中心门槛（后者由 TestNextStageBlocksCanaryWithoutTwoCentres 覆盖）。
+		alerts := newFakeGovernanceAlerts()
+		alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "R-5", Incidents: 1}}
+		alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "R-5", Incidents: 1}}
+		svc := New(Options{
+			RuleStages: repo, FalsePositive: &fakeFPPort{hasData: false},
+			Alerts: alerts, Sites: &fakeGovernanceSites{doms: []string{"dom:1", "dom:2"}},
+			NoiseBudget: &fakeBudgetPort{},
+		})
 		repo.states["R-5"] = &RuleStageState{RuleKey: "R-5", Stage: StageShadow, EnteredAt: stageNow.Add(-30 * 24 * time.Hour)}
 
 		out, err := svc.EvaluateRuleStage(ctx, "R-5", stageNow)
@@ -260,7 +311,14 @@ func TestEvaluateRuleStagePersistsTransition(t *testing.T) {
 
 	t.Run("advances_to_canary_when_clean", func(t *testing.T) {
 		repo := newFakeStageRepo()
-		svc := New(Options{RuleStages: repo, FalsePositive: &fakeFPPort{rate: 0.05, hasData: true}})
+		alerts := newFakeGovernanceAlerts()
+		alerts.rowsByDom["dom:1"] = []NoiseRow{{RuleKey: "R-6", Incidents: 1}}
+		alerts.rowsByDom["dom:2"] = []NoiseRow{{RuleKey: "R-6", Incidents: 1}}
+		svc := New(Options{
+			RuleStages: repo, FalsePositive: &fakeFPPort{rate: 0.05, hasData: true},
+			Alerts: alerts, Sites: &fakeGovernanceSites{doms: []string{"dom:1", "dom:2"}},
+			NoiseBudget: &fakeBudgetPort{},
+		})
 		repo.states["R-6"] = &RuleStageState{RuleKey: "R-6", Stage: StageShadow, EnteredAt: stageNow.Add(-15 * 24 * time.Hour)}
 
 		out, err := svc.EvaluateRuleStage(ctx, "R-6", stageNow)

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -966,10 +967,56 @@ func (h *Handler) listAudit(w http.ResponseWriter, r *http.Request) {
 	writeItems(w, items, total)
 }
 
+// auditExportConfirmHeader / auditExportConfirmQuery 是"二次授权"的两个载体。
+//
+// FR-903 的验收列写着「导出需二次授权」。权限键（`mechops:audit:export`）不是
+// 二次授权 —— 它是**能不能点这个按钮**，而二次授权回答的是"这一次、为什么"。
+// 审计导出是把一个时间段里"谁改了什么"整批拿走（人员动向 + 设备台账 + 中心分布
+// 全在里面），一个被借用的 A/S 账号点一下就能把整月痕迹拷走，这是最需要留下
+// "为什么要"的一步。
+//
+// 取两个载体而不是一个：
+//   - 头 `X-Confirm-Reason`：浏览器下载（<a href>/window.open）带不了自定义头，
+//     所以它是给脚本/运维客户端用的；header 不进 URL，不会留在访问日志与历史记录里。
+//   - 查询参数 `confirm_reason`：前端下载链接只能用它（没有 dialog 时也能拼出来）。
+//
+// 两个都空 → 400（不是 403）：请求本身缺了必填的确认理由，而不是"你没权限"——
+// 报 403 会让人去求管理员开权限，而真正缺的是"写一句为什么"。
+const (
+	auditExportConfirmHeader = "X-Confirm-Reason"
+	auditExportConfirmQuery  = "confirm_reason"
+	// auditExportConfirmMinRunes 是最短理由（按 rune 数，中文一字算一）。
+	// 4 是"季度审计"的长度：再短的"ok"/"1" 只是走过场，留不下能读的痕迹。
+	auditExportConfirmMinRunes = 4
+)
+
+// auditExportConfirmReason 取二次授权的确认理由（头优先，其次查询参数）。
+func auditExportConfirmReason(r *http.Request) string {
+	if v := strings.TrimSpace(r.Header.Get(auditExportConfirmHeader)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.URL.Query().Get(auditExportConfirmQuery))
+}
+
 func (h *Handler) exportAudit(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	q, err := h.auditQuery(r)
 	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	// 二次授权（FR-903 / DT-C-08）：先要"为什么导"，再谈导什么。
+	reason := auditExportConfirmReason(r)
+	if utf8.RuneCountInString(reason) < auditExportConfirmMinRunes {
+		err := invalidErr(fmt.Sprintf(
+			"审计导出需要二次授权：请用请求头 %s 或查询参数 %s 写一句导出理由（≥%d 字，例如「2026Q4 内审取证」）",
+			auditExportConfirmHeader, auditExportConfirmQuery, auditExportConfirmMinRunes))
+		// 被拒的尝试也留痕：与「越权也留痕」同一条纪律 —— 谁在什么时候试图导出、
+		// 缺的是什么，事后要能回答。
+		auditFailure(r, auditmodel.ActionMechopsAuditExport, "", err, map[string]any{
+			"rows": 0, "obj": r.URL.Query().Get("obj"), "actor_id": r.URL.Query().Get("actor_id"),
+			"reconfirm": "missing",
+		})
 		writeErr(w, r, err)
 		return
 	}
@@ -982,8 +1029,11 @@ func (h *Handler) exportAudit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="mechops-audit.csv"`)
 	_ = svc.CSV(w, svc.AuditExportHeader, rows)
+	// reason 必须进审计 payload：导出本身已经留痕，但"为什么要这批数据"是二次授权
+	// 唯一的产物，不记它等于这一步什么都没有留下。
 	auditSuccess(r, auditmodel.ActionMechopsAuditExport, "", "", map[string]any{
 		"rows": len(rows), "obj": r.URL.Query().Get("obj"), "actor_id": r.URL.Query().Get("actor_id"),
+		"reason": reason,
 	})
 }
 

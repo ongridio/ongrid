@@ -128,7 +128,7 @@ func (h *Handler) updateTechnician(w http.ResponseWriter, r *http.Request) {
 
 // technicianPatchKeys 列出本次实际带上的键（顺序固定，便于比对审计行）。
 func technicianPatchKeys(p biz.TechnicianPatch) []string {
-	keys := make([]string, 0, 5)
+	keys := make([]string, 0, 6)
 	if p.Name != nil {
 		keys = append(keys, "name")
 	}
@@ -143,6 +143,11 @@ func technicianPatchKeys(p biz.TechnicianPatch) []string {
 	}
 	if p.OnDuty != nil {
 		keys = append(keys, "on_duty")
+	}
+	// DT-C-03：wecom_user_id 也要出现在审计的 changed 里 —— 它决定"谁能从 H5 登录"，
+	// 改它必须留痕（审计行看不出这次改了身份映射的话，事后追不到是谁开的门）。
+	if p.WeComUserID != nil {
+		keys = append(keys, "wecom_user_id")
 	}
 	return keys
 }

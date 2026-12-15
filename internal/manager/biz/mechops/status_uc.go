@@ -258,7 +258,17 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 		ReasonCode:          "manual",
 		ReasonDetail:        reason,
 		Source:              mechops.SourceManual,
-		ObservedAt:          prev.ObservedAt,
+		// D-01：手工置状态**本身就是一次观测**（运维在维护窗口里按下了这个
+		// 按钮，那一刻的状态就是它声称的值），所以 observed_at 取 now，与同一
+		// 笔事务里那条流水的 observed_at 逐字相同。
+		//
+		// 原来这里拷的是 prev.ObservedAt：
+		//   1. 首次置状态的资源没有快照行（prev 是兜底空结构）→ 零值
+		//      '0000-00-00' 被 MySQL 的 NO_ZERO_DATE 拒绝 → 500（47 上 100% 命中）；
+		//   2. 即便走 UPDATE 路径，observed_at 也停在上一次 edge 样本的时间 →
+		//      10 分钟后 RunStatusLoop 把它判成 stale/unknown，手工置的 online
+		//      根本救不回功能体（FR-105 的 normal 分支因此无法黑盒驱动）。
+		ObservedAt:          now,
 		LastChangeAt:        now,
 		Generation:          prev.Generation,
 		ConsecutiveFailures: prev.ConsecutiveFailures,
@@ -272,27 +282,29 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 	if next.Availability == "" {
 		next.Availability = mechops.AvailabilityUnknown
 	}
+	// 流水先攒在手里，和快照一起交给 ApplyManualStatus —— 它俩必须落在同一笔
+	// 事务里（D-01：先 AppendHistory 后 UpsertCurrent 的非原子写，在 MySQL 上
+	// 留下了 10 行"流水说有、当前无"的脏数据）。
+	var history *mechops.StatusHistory
 	if status != prev.Status {
-		if err := s.dep.Status.AppendHistory(ctx, &mechops.StatusHistory{
+		history = &mechops.StatusHistory{
 			ResourceID: resourceID, FromStatus: prev.Status, ToStatus: status,
 			Reachability: next.Reachability, Health: next.Health, Availability: next.Availability,
 			ReasonCode: "manual", Source: mechops.SourceManual,
 			SampleJSON: marshalJSON(map[string]string{"reason": reason}), ObservedAt: now,
-		}); err != nil {
-			return nil, err
 		}
 	}
-	if _, err := s.dep.Status.UpsertCurrent(ctx, next, prev.Generation); err != nil {
+	if _, err := s.dep.Status.ApplyManualStatus(ctx, next, prev.Generation, history); err != nil {
 		return nil, err
 	}
-	// Observe-at is "when this asset was last successfully sampled". A resource
-	// that has never been collected carries the zero time (prev is a synthesised
-	// empty snapshot in that case), and copying that into resources.last_seen_at
-	// is what made the ledger render 1/1/0001. Skip the field instead: NULL means
-	// "never seen", which is exactly the truth here.
+	// last_seen_at 是"最后一次成功采样的时刻"，手工确认不算采样：从未被采集过的
+	// 资源必须保持 NULL（零值曾让台账渲染成"1/1/0001"）。判据看资源行自己的
+	// last_seen_at，不能看 prev.ObservedAt —— 上一次手工确认已把 observed_at 写成
+	// now（见上），两次确认之间会把 never-collected 误认成"采过"。已采过的资源则
+	// 把 last_seen_at 推进到这次确认的时刻（与 observed_at 同源）。
 	var seenAt *time.Time
-	if !next.ObservedAt.IsZero() {
-		seenAt = timePtr(next.ObservedAt)
+	if res.LastSeenAt != nil {
+		seenAt = timePtr(now)
 	}
 	_ = s.dep.Resources.UpdateStatusSnapshot(ctx, resourceID, status, next.Reachability, next.Health, next.Availability, seenAt)
 	return next, nil

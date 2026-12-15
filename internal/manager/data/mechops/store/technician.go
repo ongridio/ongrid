@@ -39,6 +39,7 @@ var _ biz.TechnicianRepo = (*Repo)(nil)
 // 用 COALESCE 而不是裸列：LEFT JOIN 下站点行不存在时 `s.site_code` 是 NULL，
 // 直接 Scan 进 string 在 SQLite 上会报 "converting NULL to string is unsupported"。
 const technicianColumns = `t.id, t.user_id, t.name, t.team_code, t.home_site_id,
+	t.wecom_user_id,
 	t.skills_json, t.on_duty, t.on_duty_updated_at, t.created_at, t.updated_at,
 	COALESCE(s.site_code, '') AS home_site_code,
 	COALESCE(s.section_code, '') AS section_code,
@@ -78,7 +79,7 @@ func (r *Repo) CreateTechnician(ctx context.Context, t *mechops.Technician) erro
 func (r *Repo) UpdateTechnician(ctx context.Context, t *mechops.Technician) error {
 	return r.ctx(ctx).Model(&mechops.Technician{}).
 		Where("id = ? AND delete_marker = 0", t.ID).
-		Select("name", "team_code", "home_site_id", "skills_json",
+		Select("name", "team_code", "home_site_id", "wecom_user_id", "skills_json",
 			"on_duty", "on_duty_updated_at", "updated_at").
 		Updates(t).Error
 }

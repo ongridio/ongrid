@@ -18,7 +18,7 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
-func newTestOAuth(t *testing.T, handler http.HandlerFunc, resolve func(context.Context, string) (bizmechops.H5Identity, bool)) (*WeComOAuth, *int64) {
+func newTestOAuth(t *testing.T, handler http.HandlerFunc, resolve H5IdentityResolver) (*WeComOAuth, *int64) {
 	t.Helper()
 	var tokenCalls int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -29,7 +29,7 @@ func newTestOAuth(t *testing.T, handler http.HandlerFunc, resolve func(context.C
 	}))
 	t.Cleanup(srv.Close)
 	o := NewWeComOAuth(WeComSettings{CorpID: "corp", Secret: "s", AgentID: "1", BaseURL: srv.URL})
-	o.resolve = resolve
+	o.WithResolver(resolve)
 	return o, &tokenCalls
 }
 
@@ -37,12 +37,12 @@ func okToken(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(`{"errcode":0,"access_token":"tok-1","expires_in":7200}`))
 }
 
-func resolver(id uint64) func(context.Context, string) (bizmechops.H5Identity, bool) {
-	return func(_ context.Context, wecomID string) (bizmechops.H5Identity, bool) {
+func resolver(id uint64) H5IdentityResolver {
+	return func(_ context.Context, wecomID string) (bizmechops.H5Identity, bool, error) {
 		if wecomID != "zhangsan" {
-			return bizmechops.H5Identity{}, false
+			return bizmechops.H5Identity{}, false, nil
 		}
-		return bizmechops.H5Identity{UserID: id, UserName: "张三"}, true
+		return bizmechops.H5Identity{UserID: id, UserName: "张三"}, true, nil
 	}
 }
 
@@ -150,4 +150,130 @@ func TestWeComErrorClassification(t *testing.T) {
 			t.Fatalf("err = %v, want ErrForbidden", err)
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// DT-C-03：注入 resolver 后的 ExchangeCode（"配了企微就能登录"）
+//
+// 这一组是 DT-C-03 的回归锁：缺陷的形态是"resolve 恒 nil → 配了企微也 100% 403"，
+// 所以断言必须落在**注入真 resolver 之后能拿到身份**，而不是只断言"注入后不 403"。
+// ---------------------------------------------------------------------------
+
+// fakeDirectory 是 bizmechops.H5IdentityDirectory 的替身（数据源在 store，
+// 这里只验"resolver 怎么用它"）。
+type fakeDirectory struct {
+	byKey map[string]bizmechops.H5Identity
+	err   error
+	asked []string
+}
+
+func (d *fakeDirectory) H5IdentityByWeComUserID(_ context.Context, wecomUserID string) (bizmechops.H5Identity, bool, error) {
+	d.asked = append(d.asked, wecomUserID)
+	if d.err != nil {
+		return bizmechops.H5Identity{}, false, d.err
+	}
+	id, ok := d.byKey[wecomUserID]
+	if !ok {
+		return bizmechops.H5Identity{}, false, nil
+	}
+	return id, true, nil
+}
+
+// wecomServer 把 getuserinfo 固定回一个企微 userid，省掉每条用例重复写 handler。
+func wecomServer(userID string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/cgi-bin/gettoken") {
+			okToken(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"userid":"` + userID + `"}`))
+	}
+}
+
+// TestDirectoryResolverExchangeCodeSucceeds：注入目录后 ExchangeCode 拿到平台身份。
+func TestDirectoryResolverExchangeCodeSucceeds(t *testing.T) {
+	dir := &fakeDirectory{byKey: map[string]bizmechops.H5Identity{
+		// 目录按归一化后的键存（store 侧同一条口径）。
+		"zhangsan": {UserID: 4242, UserName: "张三"},
+	}}
+	o, _ := newTestOAuth(t, wecomServer("ZhangSan"), DirectoryResolver(dir))
+
+	id, err := o.ExchangeCode(context.Background(), "code-1")
+	if err != nil {
+		t.Fatalf("ExchangeCode: %v（DT-C-03 的形态就是这里恒 403）", err)
+	}
+	if id.UserID != 4242 || id.UserName != "张三" {
+		t.Fatalf("identity = %+v, want UserID=4242 UserName=张三", id)
+	}
+	// WeComUserID 留企微原文（审计与排查用），不是归一化后的值。
+	if id.WeComUserID != "ZhangSan" {
+		t.Fatalf("WeComUserID = %q, want 企微原文 ZhangSan", id.WeComUserID)
+	}
+	// resolver 必须把 userid 归一化后再查目录（否则 SQLite 上大小写敏感会查不到）。
+	if len(dir.asked) != 1 || dir.asked[0] != "zhangsan" {
+		t.Fatalf("目录收到的 key = %v, want [zhangsan]", dir.asked)
+	}
+}
+
+// TestDirectoryResolverUnmappedStaysForbidden：目录里没有这个人 → 仍然 403（不放水）。
+func TestDirectoryResolverUnmappedStaysForbidden(t *testing.T) {
+	dir := &fakeDirectory{byKey: map[string]bizmechops.H5Identity{
+		"zhangsan": {UserID: 4242, UserName: "张三"},
+	}}
+	o, _ := newTestOAuth(t, wecomServer("lisi"), DirectoryResolver(dir))
+
+	if _, err := o.ExchangeCode(context.Background(), "code-1"); !errors.Is(err, errs.ErrForbidden) {
+		t.Fatalf("err = %v, want errs.ErrForbidden（h5_identity_unmapped）", err)
+	}
+}
+
+// TestDirectoryResolverNilIsFailClosed：目录没装配 → 恒 403，不退回"猜一个用户"。
+func TestDirectoryResolverNilIsFailClosed(t *testing.T) {
+	if DirectoryResolver(nil) != nil {
+		t.Fatal("DirectoryResolver(nil) 必须返回 nil（fail-closed），不能造出一个永远成功的 resolver")
+	}
+	o, _ := newTestOAuth(t, wecomServer("zhangsan"), nil)
+	if _, err := o.ExchangeCode(context.Background(), "code-1"); !errors.Is(err, errs.ErrForbidden) {
+		t.Fatalf("err = %v, want errs.ErrForbidden", err)
+	}
+	// WithResolver 传 nil 也是同一个状态（可用来"拆掉映射"）。
+	o.WithResolver(DirectoryResolver(&fakeDirectory{}))
+	o.WithResolver(nil)
+	if _, err := o.ExchangeCode(context.Background(), "code-1"); !errors.Is(err, errs.ErrForbidden) {
+		t.Fatalf("err = %v, want errs.ErrForbidden（WithResolver(nil) 后必须回到 fail-closed）", err)
+	}
+}
+
+// TestDirectoryLookupErrorIsNotReportedAsForbidden
+//
+// 目录查不了（数据库挂了 / userid 重复绑定）**不是**"你没有账号"：把它报成 403
+// 会让现场技师去找管理员开账号，而真正该做的是看数据库。
+func TestDirectoryLookupErrorIsNotReportedAsForbidden(t *testing.T) {
+	boom := errors.New("db is down")
+	o, _ := newTestOAuth(t, wecomServer("zhangsan"),
+		DirectoryResolver(&fakeDirectory{err: boom}))
+
+	_, err := o.ExchangeCode(context.Background(), "code-1")
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want 原样上抛的 %v", err, boom)
+	}
+	if errors.Is(err, errs.ErrForbidden) || errors.Is(err, errs.ErrUnauthorized) {
+		t.Fatalf("目录故障被报成了 403/401（%v）—— 会让人去申请权限而不是看数据库", err)
+	}
+}
+
+// TestStaticMapResolverStillWorks：静态表版本（离线/无库场景）保持可用，且同样归一化。
+func TestStaticMapResolverStillWorks(t *testing.T) {
+	r := WeComIdentityResolver(map[string]uint64{"zhangsan": 77}, map[string]string{"zhangsan": "张三"})
+	o, _ := newTestOAuth(t, wecomServer("ZHANGSAN"), r)
+	id, err := o.ExchangeCode(context.Background(), "c")
+	if err != nil {
+		t.Fatalf("ExchangeCode: %v", err)
+	}
+	if id.UserID != 77 || id.UserName != "张三" {
+		t.Fatalf("identity = %+v, want 77/张三", id)
+	}
+	if _, ok, err := r(context.Background(), "  "); ok || err != nil {
+		t.Fatalf("空 userid 必须不映射（ok=%v err=%v）", ok, err)
+	}
 }

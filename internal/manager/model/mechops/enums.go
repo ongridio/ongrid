@@ -189,13 +189,17 @@ func IsValidProtocol(p string) bool {
 }
 
 // allowedProtocolsByType is the single source of truth for
-// "which benchmark protocol may a resource type bind" (SRS 3.10.1 / S-16).
+// "which benchmark protocol may a **built-in** resource type bind" (SRS 3.10.1
+// / S-16).
 //
 // The 13 entries are the PRD 3.1 built-in resource types. The last four
 // (lane_device / gantry_device / power_device / service_area_device) are the
 // S0 additions: a highway's 车道/门架/供配电/服务区 equipment is not a tunnel
 // device, and lumping them under tunnel_device made both the type catalog and
 // the FA templates wrong.
+//
+// ⚠️ 这张表只约束**内置 13 类**。表外的名字是运营自建的类型（FR-101
+// `POST /resource-types`），它们不再被这张表拦住 —— 理由见 ProtocolAllowed。
 var allowedProtocolsByType = map[string][]string{
 	"server":              {ProtocolAgentProm, ProtocolICMP, ProtocolSNMP},
 	"database":            {ProtocolAgentProm, ProtocolICMP},
@@ -212,12 +216,16 @@ var allowedProtocolsByType = map[string][]string{
 	"service_area_device": {ProtocolSNMP, ProtocolHTTPProbe, ProtocolICMP},
 }
 
-// AllowedProtocols returns the protocols a resource type may bind. An unknown
-// type returns nil, which callers treat as a validation failure.
+// AllowedProtocols returns the protocols a resource type may bind.
+//
+// 内置 13 类：返回该类的白名单（拷贝）。
+// 自定义类型（表外）：返回**全部 8 个基准协议** —— 见 ProtocolAllowed 的说明。
 func AllowedProtocols(resourceType string) []string {
 	src, ok := allowedProtocolsByType[resourceType]
 	if !ok {
-		return nil
+		// 自定义类型不限制协议（D-04）。返回 8 协议全集而不是 nil：调用方
+		// （校验、UI 下拉、契约表单）拿 nil 会当成"这个类型什么都不支持"。
+		return AllProtocols()
 	}
 	out := make([]string, len(src))
 	copy(out, src)
@@ -225,8 +233,35 @@ func AllowedProtocols(resourceType string) []string {
 }
 
 // ProtocolAllowed reports whether resourceType may bind protocol.
+//
+// 内置 13 类按 allowedProtocolsByType 严格判定（一个不多、一个不少）。
+//
+// **自定义（非内置）类型不限制协议**，只要 protocol 落在 8 个基准协议的闭集里。
+// 这是 D-04 的修复：原来 `allowedProtocolsByType[未知类型]` 返回 nil →
+// ProtocolAllowed 恒 false，于是"新建类型 + 契约"这条 FR-101 验收链路断在
+// 第一步（`POST /data-contracts` 400 `protocol "snmp" is not allowed for type
+// "acc_a_type_01"`），FR-906「新增设备类型零代码」也随之不成立。
+//
+// 为什么对自定义类型放开而不是给类型表加 allowed_protocols_json 列：
+//   - 新增类型的人**不可能**在没有任何默认值的情况下填对一张白名单 —— 白名单
+//     的默认值本来就得是"全集"，落一列只是把同一个默认值搬进 schema（还要动
+//     一张表 + 种子迁移 + 校验）。
+//   - 白名单的收益是"防止把 server 配成 modbus"这类**内置类型**的错配（它们的
+//     协议集是行业常识，代码里写死是对的）。自定义类型的语义只有定义它的人
+//     知道，代码没有资格替他决定 —— 那是零代码新增类型的对立面。
+//
+// 代价（如实记）：一个拼错的内置类型名（`camra`）会被当成自定义类型而放行任何
+// 协议。这一层由 `POST /resource-types` 的类型名唯一键与 `GET /resource-types`
+// 的清单兜住（建资源时类型必须已存在，见 resource_uc.go 的类型存在性校验），
+// 所以脏名字进不到这里来。
 func ProtocolAllowed(resourceType, protocol string) bool {
-	for _, p := range allowedProtocolsByType[resourceType] {
+	src, ok := allowedProtocolsByType[resourceType]
+	if !ok {
+		// 自定义类型：8 协议闭集内的都允许（闭集本身仍是硬约束 —— 一个从
+		// 未定义过的协议串不能因为"类型是自定义的"就混进来）。
+		return IsValidProtocol(protocol)
+	}
+	for _, p := range src {
 		if p == protocol {
 			return true
 		}

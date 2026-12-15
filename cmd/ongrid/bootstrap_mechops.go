@@ -275,9 +275,11 @@ func bootstrapMechOps(
 			CorpID: cfg.WeCom.CorpID, Secret: cfg.WeCom.Secret,
 			AgentID: cfg.WeCom.AgentID, BaseURL: cfg.WeCom.BaseURL,
 		})
-		// ⚠️ 企微 userid → 平台用户的映射表**还没有**（T-43 统一身份时才建）。
-		// 现在传 nil resolver：所有登录都返回 403 h5_identity_unmapped，
-		// 而不是靠"userid 恰好是数字"去猜一个平台用户。
+		// DT-C-03：企微 userid → 平台用户的映射。数据源是
+		// `mechops_technicians.wecom_user_id`（同一个 *store.Repo），运维入口是
+		// POST/PATCH /v1/mechops/technicians —— 不靠"userid 恰好是数字"去猜用户。
+		// 没有档案的企微成员仍然 403 h5_identity_unmapped（fail-closed）。
+		wecom.WithResolver(mechopssvc.DirectoryResolver(repo))
 		domain.SetH5Ports(wecom, mechopssvc.NewSignerIssuer(iam.signer))
 		mod.h5Enabled = true
 	}

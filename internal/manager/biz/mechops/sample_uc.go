@@ -263,8 +263,18 @@ func (s *Service) ApplyFailure(ctx context.Context, resourceID uint64, reason st
 		return nil
 	}
 	now := time.Now()
+	// A manual confirmation on a never-collected asset writes observed_at=now
+	// while resources.last_seen_at stays NULL (D-01); that observed_at is NOT a
+	// sample, so the failure path must not treat it as last success.
+	noSample := false
+	if s.dep.Resources != nil {
+		if row, rerr := s.dep.Resources.GetResource(ctx, resourceID); rerr == nil && row != nil && row.LastSeenAt == nil {
+			noSample = true
+		}
+	}
 	res := EvaluateState(StateInput{
 		Prev: prev, Now: now, Sample: false, Reason: reason, Source: mechops.SourceEdgeSample,
+		NoSuccessfulSample: noSample,
 		DegradedFailures: s.cfg.DegradedFailures,
 		OfflineTimeout:   time.Duration(s.cfg.OfflineTimeoutSeconds) * time.Second,
 		Debounce:         time.Duration(s.cfg.StateDebounceSeconds) * time.Second,

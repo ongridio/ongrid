@@ -187,19 +187,22 @@ const (
 	ActionMechopsAIEvalGoldenImport = auditctx.ActionMechopsAIEvalGoldenImport
 	ActionMechopsAIEvalEvidenceCard = auditctx.ActionMechopsAIEvalEvidenceCard
 	ActionMechopsAIEvalStage        = auditctx.ActionMechopsAIEvalStage
-	ResourceUser                   = auditctx.ResourceUser
-	ResourceDevice                 = auditctx.ResourceDevice
-	ResourceIncident               = auditctx.ResourceIncident
-	ResourceSetting                = auditctx.ResourceSetting
-	ResourceRule                   = auditctx.ResourceRule
-	ResourceChannel                = auditctx.ResourceChannel
-	ResourceRepo                   = auditctx.ResourceRepo
-	ResourceSkill                  = auditctx.ResourceSkill
-	ResourceLLM                    = auditctx.ResourceLLM
-	ResourceGitKey                 = auditctx.ResourceGitKey
-	ResourceGrafana                = auditctx.ResourceGrafana
-	ResourceRAG                    = auditctx.ResourceRAG
-	ResourceAudit                  = auditctx.ResourceAudit
-	ResourceAuth                   = auditctx.ResourceAuth
-	ResourceMechops                = auditctx.ResourceMechops
+	// FR-207 诊断深采（启动 / 结束）。同样的别名，注释见 auditctx。
+	ActionMechopsDeepDiveStart = auditctx.ActionMechopsDeepDiveStart
+	ActionMechopsDeepDiveStop  = auditctx.ActionMechopsDeepDiveStop
+	ResourceUser               = auditctx.ResourceUser
+	ResourceDevice             = auditctx.ResourceDevice
+	ResourceIncident           = auditctx.ResourceIncident
+	ResourceSetting            = auditctx.ResourceSetting
+	ResourceRule               = auditctx.ResourceRule
+	ResourceChannel            = auditctx.ResourceChannel
+	ResourceRepo               = auditctx.ResourceRepo
+	ResourceSkill              = auditctx.ResourceSkill
+	ResourceLLM                = auditctx.ResourceLLM
+	ResourceGitKey             = auditctx.ResourceGitKey
+	ResourceGrafana            = auditctx.ResourceGrafana
+	ResourceRAG                = auditctx.ResourceRAG
+	ResourceAudit              = auditctx.ResourceAudit
+	ResourceAuth               = auditctx.ResourceAuth
+	ResourceMechops            = auditctx.ResourceMechops
 )

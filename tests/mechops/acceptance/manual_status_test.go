@@ -88,10 +88,15 @@ func TestManualStatusDoesNotStampZeroTime(t *testing.T) {
 		t.Fatalf("GET /resources/%d last_seen_at = %v, want null", id, *body.LastSeenAt)
 	}
 
-	// ③ the snapshot itself still records "no successful sample yet": the zero
-	// observed_at is the marker the offline criterion reads.
-	if cur := h.statusOf(id); !cur.ObservedAt.IsZero() {
-		t.Fatalf("status snapshot observed_at = %v, want the zero time", cur.ObservedAt)
+	// ③ the snapshot's observed_at is now the manual confirmation time (D-01):
+	// MySQL NO_ZERO_DATE refuses a zero datetime on the NOT NULL observed_at
+	// column, and a manual status change is an explicit confirmation that the
+	// state is known at this moment. The never-collected offline anchor is
+	// covered separately by TestNeverCollectedResourceStillReachesOffline.
+	if cur := h.statusOf(id); cur.ObservedAt.IsZero() {
+		t.Fatalf("status snapshot observed_at is zero, want the manual confirmation time")
+	} else if d := time.Since(cur.ObservedAt); d < 0 || d > time.Minute {
+		t.Fatalf("status snapshot observed_at = %v, want ~now", cur.ObservedAt)
 	}
 }
 

@@ -70,6 +70,30 @@ var seedRules = []seedRule{
 	{"datacenter_temp_high", "机房温度超限", "Data center temperature high", "datacenter_env", "P3",
 		"mechops_datacenter_env_temperature_c", `mechops_datacenter_env_temperature_c{resource_type="datacenter_env"} > 30`, 0,
 		`{"summary":"机房温度超过 30℃"}`},
+	// FR-506「停产预警走规则模板」（验收缺陷 DT-C-06）。
+	//
+	// 这条模板存在的理由**不是**"再多一条告警"，而是把一个动作从临时接口搬
+	// 回规则体系：此前"停产"只有 `POST /spare-parts/{id}/discontinue` 的即时
+	// 影响面预览（bindings / open_orders）+ 列表红标 —— 那是一次性的问答，
+	// 不是可持续的预警。进了模板之后，"在役设备绑定的备件停产了"这条判断
+	// 有了级别、有了影子期、有了噪声预算与红黑榜，和其余 13 条同一条治理线。
+	//
+	// 三条口径，写在这里免得半年后被当成 bug：
+	//
+	//   - `resource_type = spare_part`：备件不是 13 类台账资源之一，但规则模板的
+	//     resource_type 是**告警面的分类**（用于列表筛选与 suppress_key），
+	//     不是外键。写 spare_part 比塞进某个设备类型更诚实 —— 这条告警的对象
+	//     是"某个件"，不是"某台设备"。
+	//   - 指标 `mechops_spare_part_discontinued`（1 = 停产且在役）**没有**进
+	//     `seed_catalog.go` 的 metric_defs：口径来自 T-36 的 mechops_spare_parts
+	//     （discontinued 列）与 bindings，生产它的采集器属 FR-606 二期；本期先把
+	//     规则模板就位（与 server_unreachable 引用 mechops_server_up 但字典里
+	//     没有该 metric 的先例相同 —— 没有序列的规则只是永不触发，不会误报）。
+	//   - 级别 P3：设备此刻仍在正常工作，这是"将来修不了"的供应链风险，不是
+	//     正在发生的故障 —— P1/P2 会让它抢在真实告警前面。
+	{"spare_discontinued", "备件停产预警", "Spare part discontinued", "spare_part", "P3",
+		"mechops_spare_part_discontinued", `mechops_spare_part_discontinued{part_status="discontinued"} == 1`, 0,
+		`{"summary":"在役设备绑定的备件已停产，需提前备货或切换替代件","runbook_ref":"docs/install/mechops-runbook.md#spare"}`},
 }
 
 func seedRuleTemplates(db *gorm.DB) error {

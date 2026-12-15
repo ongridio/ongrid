@@ -419,15 +419,33 @@ func TestSpareMasterQueriesAgainstRealSchema(t *testing.T) {
 	if row.QtyPerRepair != 2 || row.Note != "含支架" {
 		t.Fatalf("绑定投影丢了用量/备注：%+v", row)
 	}
-	// subtype 的等值语义：查 "" 不该命中 "dome"（窄匹配，不宽匹配）。
+	// subtype 的语义（DT-C-05 改了它，2026-xx 验收回归）：**空串 = 不过滤**。
+	//
+	// 这里原来断言"查 \"\" 不该命中 \"dome\"（窄匹配）"—— 那条窄语义要求调用方
+	// 总是带 subtype，而工单详情的设备子类型是可缺省的。缺省回空集的后果在 47
+	// 上被现场读成"这台设备没有可换件"（同一份数据带 subtype=dome 有 1 条）。
+	// 新语义：省略 subtype 返回该 (resource_type, fault_code) 下的全部绑定。
 	generic, err := repo.ListBindingsByFault(ctx, biz.FaultQuery{
 		ResourceType: "camera", FaultCode: "camera_offline",
 	})
 	if err != nil {
 		t.Fatalf("ListBindingsByFault(generic): %v", err)
 	}
-	if len(generic) != 0 {
-		t.Fatalf("subtype=\"\" 只该匹配通用绑定，got %d 行", len(generic))
+	if len(generic) != 1 {
+		t.Fatalf("subtype 省略 = 不过滤，应当命中 subtype=dome 的那条，got %d 行", len(generic))
+	}
+	if generic[0].ID != row.ID || generic[0].Subtype != "dome" {
+		t.Fatalf("省略 subtype 命中的行不对：%+v（期望 id=%d subtype=dome）", generic[0], row.ID)
+	}
+	// 另一个故障码不能被捎带进来（不过滤的是 subtype，不是 fault_code）。
+	other, err := repo.ListBindingsByFault(ctx, biz.FaultQuery{
+		ResourceType: "camera", FaultCode: "camera_tamper",
+	})
+	if err != nil {
+		t.Fatalf("ListBindingsByFault(other fault): %v", err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("fault_code 仍然必须精确匹配，got %d 行", len(other))
 	}
 	all, err := repo.ListBindings(ctx, f.part.ID)
 	if err != nil {
