@@ -61,8 +61,10 @@ func TestCookieIsOnlyAcceptedWhereAllowed(t *testing.T) {
 	}
 
 	// 3) H5 组：没有 cookie 也没有 header → 401（不能因为开了 cookie 就放行匿名）
+	//    用 /h5/me 而不是 /h5/session：后者是登录端点（企微 OAuth code 换 cookie），
+	//    调用时还没有 token 可带，T-24 的匿名 401 断言用错了路径（DT-C-03/H5 装配缺陷）。
 	rec3 := httptest.NewRecorder()
-	h5Router.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/api/v1/mechops/h5/session", nil))
+	h5Router.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/v1/mechops/h5/me", nil))
 	if rec3.Code != http.StatusUnauthorized {
 		t.Fatalf("H5 组匿名请求返回 %d, want 401", rec3.Code)
 	}
@@ -74,5 +76,28 @@ func TestCookieIsOnlyAcceptedWhereAllowed(t *testing.T) {
 	pcRouter.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusOK {
 		t.Fatalf("PC 组带 header 返回 %d, want 200", rec4.Code)
+	}
+}
+
+// TestPublicPathBypassesAuthMiddleware：H5 登录端点必须能匿名到达 handler
+// （它用企微 OAuth code 换 cookie，调用时没有 token）。同一组里其它路由仍然 401。
+func TestPublicPathBypassesAuthMiddleware(t *testing.T) {
+	signer := newTestSigner(t)
+	h5 := MiddlewareWithOptions(signer, Options{
+		AllowCookie: true, CookieName: "ongrid_h5_token",
+		PublicPaths: []string{"/api/v1/mechops/h5/session"},
+	})(okHandler())
+
+	// session path without any token → reaches the handler
+	rec := httptest.NewRecorder()
+	h5.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/mechops/h5/session", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public session path without token = %d, want 200", rec.Code)
+	}
+	// any other path in the same group still requires a token
+	rec2 := httptest.NewRecorder()
+	h5.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/v1/mechops/h5/me", nil))
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("other path without token = %d, want 401", rec2.Code)
 	}
 }

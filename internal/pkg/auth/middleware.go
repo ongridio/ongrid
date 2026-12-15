@@ -32,6 +32,14 @@ type Options struct {
 	AllowCookie bool
 	// CookieName is the cookie to read when AllowCookie is set.
 	CookieName string
+	// PublicPaths lists the only routes of this group that may be reached
+	// WITHOUT a token (exact full-URL-path match). The single production user
+	// is the H5 login endpoint POST /api/v1/mechops/h5/session: it exchanges
+	// a WeCom OAuth code for a session cookie, so the caller has no token yet
+	// when it calls it — gating it behind the auth middleware makes H5 login
+	// impossible ("missing bearer token"). Empty by default: every route in
+	// the group needs a token.
+	PublicPaths []string
 }
 
 // MiddlewareWithOptions is Middleware with the per-group cookie switch.
@@ -42,6 +50,12 @@ func MiddlewareWithOptions(signer *Signer, opts Options) func(http.Handler) http
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for _, p := range opts.PublicPaths {
+				if p != "" && r.URL.Path == p {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
 			tok := extractBearer(r)
 			if tok == "" && opts.AllowCookie {
 				if c, err := r.Cookie(cookieName); err == nil {

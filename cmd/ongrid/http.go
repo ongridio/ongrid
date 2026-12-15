@@ -191,6 +191,9 @@ func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Regi
 				h5.Use(auth.MiddlewareWithOptions(iam.signer, auth.Options{
 					AllowCookie: true,
 					CookieName:  bizmechops.H5SessionCookieName,
+					// H5 登录端点必须匿名可达：它用企微 OAuth code 换会话 cookie，
+					// 调用时还没有 token。其余 H5 路由仍走 cookie/bearer 鉴权。
+					PublicPaths: []string{"/api/v1/mechops/h5/session"},
 				}))
 				mechops.handler.RegisterH5(h5)
 			})
