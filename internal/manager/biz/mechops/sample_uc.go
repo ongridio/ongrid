@@ -310,6 +310,11 @@ func (s *Service) persistState(ctx context.Context, resourceID uint64, prev *mec
 			next.LastChangeAt = prev.LastChangeAt
 		}
 	}
+	// FR-205: an explicit observation instant (the online event's own event
+	// time) wins over the inherited one, including on the first snapshot.
+	if res.ObservedAt != nil && !res.ObservedAt.IsZero() {
+		next.ObservedAt = *res.ObservedAt
+	}
 	if res.Status == mechops.StatusDegraded && (prev == nil || prev.Status != mechops.StatusDegraded) {
 		next.DegradedSince = &now
 	}
@@ -321,11 +326,19 @@ func (s *Service) persistState(ctx context.Context, resourceID uint64, prev *mec
 		if prev != nil {
 			from = prev.Status
 		}
+		// FR-205: an event-driven transition records which event channel caused
+		// it next to the sample bookkeeping, so the timeline can answer "why did
+		// this flip at 03:14 without a collection round?".
+		meta := map[string]any{"failures": res.Failures, "reason": next.ReasonCode}
+		if res.EventSource != "" {
+			meta["channel"] = "event"
+			meta["event_source"] = res.EventSource
+		}
 		if err := s.dep.Status.AppendHistory(ctx, &mechops.StatusHistory{
 			ResourceID: resourceID, FromStatus: from, ToStatus: res.Status,
 			Reachability: next.Reachability, Health: next.Health, Availability: next.Availability,
 			ReasonCode: next.ReasonCode, Source: mechops.SourceEdgeSample,
-			SampleJSON: marshalJSON(map[string]any{"failures": res.Failures, "reason": next.ReasonCode}),
+			SampleJSON: marshalJSON(meta),
 			ObservedAt: now,
 		}); err != nil {
 			return err

@@ -91,6 +91,9 @@ func bootstrapTunnel(rootCtx context.Context, cfg *config.Config, log *slog.Logg
 		EdgeAuthn:      devices.edgeAuthn,
 		EdgeUC:         devices.edgeUC,
 		TargetHealthSink: newMechopsTargetHealthSink(mechops),
+		// FR-205 event-priority channel: nil (mechops disabled) means
+		// push_mechops_events is not registered at all.
+		MechopsEventIngester: newMechopsEventIngester(mechops, log),
 		MetricIngester: alerts.metricIngestSvc,
 		PromIngester:   mechopsPromIngester(mechops, promWiring),
 		PluginConfigUC: devices.pluginConfigUC,

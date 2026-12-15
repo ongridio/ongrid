@@ -70,6 +70,9 @@ type Plugin struct {
 	stoppedCh   chan struct{}
 	health      plugins.PluginHealth
 	targets     map[string]plugins.TargetHealth
+	// stopEvents closes the FR-205 event listeners (syslog / SNMP trap). nil
+	// when neither env var is set, which is the default configuration.
+	stopEvents func()
 
 	// Pool saturation observability (FR-204 / P2-1). poolSaturatedTotal counts
 	// every round that had to wait for a pool slot; poolSaturated is mirrored
@@ -182,6 +185,17 @@ func (p *Plugin) Start(ctx context.Context) error {
 	p.mu.Unlock()
 
 	go p.run(runCtx, cfgCopy, stopped)
+	// FR-205: the event-priority channel (syslog / SNMPv2c trap) is opt-in via
+	// env and lives for exactly one run — a reconfigure restarts the plugin, so
+	// the listeners always match the target list currently in effect.
+	if targets, terr := parseSpec(cfgCopy.Spec); terr == nil {
+		stop := p.startEventListeners(runCtx, targets)
+		p.mu.Lock()
+		p.stopEvents = stop
+		p.mu.Unlock()
+	} else {
+		p.log.Warn("mechops: event listeners skipped — spec unparsable", slog.Any("err", terr))
+	}
 	p.setState(plugins.StateRunning, nil)
 	return nil
 }
@@ -196,9 +210,17 @@ func (p *Plugin) Stop(ctx context.Context) error {
 	p.wantRunning = false
 	cancel := p.cancelRun
 	stopped := p.stoppedCh
+	// FR-205: take the event-listener closer with the same critical section so
+	// a Stop racing a Start cannot leave a socket bound after the plugin is
+	// reported stopped.
+	stopEvents := p.stopEvents
+	p.stopEvents = nil
 	p.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if stopEvents != nil {
+		stopEvents()
 	}
 	select {
 	case <-stopped:

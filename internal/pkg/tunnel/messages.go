@@ -29,6 +29,12 @@ const (
 	// one call carries every target credential of a single edge, because
 	// get_plugin_secret only addresses product-owned fixed slots.
 	MethodWriteMechopsSecrets = "write_mechops_secrets"
+	// MethodPushMechopsEvents (edge -> manager) is the event-priority channel
+	// of the mechops domain (FR-205). It carries link-state events observed by
+	// the Edge outside the collection loop (syslog lines, SNMPv2c traps) so a
+	// port going down is visible immediately instead of waiting for the next
+	// sample round and its debounce window.
+	MethodPushMechopsEvents = "push_mechops_events"
 	MethodPushNetworkDiscovery = "push_network_discovery"
 	MethodProbeNetworkSNMP     = "probe_network_snmp"
 	MethodPushK8sInventory     = "push_k8s_inventory"
@@ -1003,4 +1009,37 @@ type WriteMechopsSecretsResponse struct {
 	OK         bool  `json:"ok"`
 	Applied    int   `json:"applied"`
 	Generation int64 `json:"generation"`
+}
+
+// ---------------------------------------------------------------------
+// push_mechops_events (edge -> manager, FR-205 event-priority channel)
+// ---------------------------------------------------------------------
+
+// MechopsEventItem is one link-state event observed by the Edge outside the
+// collection loop. State is "offline" or "online"; Reason is the machine code
+// that explains where the event came from ("event_syslog" /
+// "event_snmp_trap"), which the manager records as the status reason so the
+// timeline shows WHY a resource flipped without a collection round in between.
+type MechopsEventItem struct {
+	ResourceID uint64 `json:"resource_id"`
+	Source     string `json:"source"`
+	State      string `json:"state"`
+	Reason     string `json:"reason"`
+	TsMs       int64  `json:"ts_ms"`
+}
+
+// PushMechopsEventsRequest carries the events of one Edge. EdgeID is the
+// canonical edge id the sender believes it has; the manager still rejects a
+// mismatch with the authenticated tunnel identity (same rule as
+// push_prom_samples).
+type PushMechopsEventsRequest struct {
+	EdgeID uint64             `json:"edge_id,omitempty"`
+	Events []MechopsEventItem `json:"events"`
+}
+
+// PushMechopsEventsResponse reports how many events the manager consumed. A
+// zero means "rejected/unsupported" — the Edge only logs it, it never replays
+// (a stale link-state event is worthless).
+type PushMechopsEventsResponse struct {
+	Accepted int `json:"accepted"`
 }

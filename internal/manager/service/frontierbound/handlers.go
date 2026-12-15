@@ -76,6 +76,18 @@ type TargetHealthSink interface {
 	IngestTargetHealth(ctx context.Context, edgeID uint64, plugin string, targets []edgebiz.PluginTargetHealth) error
 }
 
+// MechopsEventIngester consumes the Edge event-priority channel (FR-205):
+// link-state events the Edge noticed outside the collection loop (syslog
+// lines, SNMPv2c traps). Declared here, implemented in cmd/ongrid over
+// biz/mechops so this package stays free of the domain import.
+//
+// Optional: a nil value means the manager does not install
+// push_mechops_events at all, and an Edge that opens the channel gets the
+// "method not found" answer it would get from an older manager.
+type MechopsEventIngester interface {
+	IngestMechopsEvents(ctx context.Context, edgeID uint64, events []tunnel.MechopsEventItem) (accepted int, err error)
+}
+
 // Wiring is the set of biz dependencies the manager-side handlers need.
 // It is supplied by cmd/ongrid/main.go and consumed by Install.
 type Wiring struct {
@@ -86,6 +98,11 @@ type Wiring struct {
 	// (mechops), so a restarted manager re-learns target state from the next
 	// heartbeat instead of waiting for a full collection round (D-21).
 	TargetHealthSink TargetHealthSink
+	// MechopsEventIngester is optional. When non-nil, Install registers
+	// MethodPushMechopsEvents so an Edge can report link-state events ahead of
+	// the sample path (FR-205). When nil the method is not registered and the
+	// sample-driven path stays the only one.
+	MechopsEventIngester MechopsEventIngester
 	MetricIngester metricbiz.IngestService
 	// PromIngester is optional — nil means Prom is disabled. When nil the
 	// push_prom_samples handler still installs but silently accepts and
@@ -623,6 +640,47 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 		return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: n})
 	}); err != nil {
 		return fmt.Errorf("frontierbound: register %q: %w", tunnel.MethodPushPromSamples, err)
+	}
+
+	// push_mechops_events: the event-priority channel (FR-205). Registered only
+	// when the mechops domain is wired — an installation without it keeps the
+	// pre-FR-205 surface instead of silently accepting events nobody applies.
+	if w.MechopsEventIngester != nil {
+		if err := c.Register(ctx, tunnel.MethodPushMechopsEvents, func(rpcCtx context.Context, edgeID uint64, body []byte) ([]byte, error) {
+			var in tunnel.PushMechopsEventsRequest
+			if err := json.Unmarshal(body, &in); err != nil {
+				return nil, fmt.Errorf("push_mechops_events: decode: %w", err)
+			}
+			canonicalEdgeID := c.canonicalizeEdgeID(edgeID)
+			// Same rule as push_prom_samples: the body's edge_id is a claim,
+			// the authenticated tunnel identity is the fact.
+			if in.EdgeID != 0 && canonicalEdgeID != 0 && in.EdgeID != canonicalEdgeID {
+				return nil, fmt.Errorf("push_mechops_events: edge id mismatch")
+			}
+			if canonicalEdgeID == 0 {
+				// Registration incomplete: acknowledge nothing so the Edge does
+				// not believe the event landed.
+				return json.Marshal(tunnel.PushMechopsEventsResponse{Accepted: 0})
+			}
+			accepted, err := w.MechopsEventIngester.IngestMechopsEvents(rpcCtx, canonicalEdgeID, in.Events)
+			if err != nil {
+				log.Warn("frontierbound: mechops event ingest",
+					slog.Uint64("edge_id", canonicalEdgeID),
+					slog.Uint64("transport_edge_id", edgeID),
+					slog.Int("n", len(in.Events)),
+					slog.Any("err", err),
+				)
+				return nil, fmt.Errorf("push_mechops_events: %w", err)
+			}
+			log.Info("frontierbound: mechops events ingested",
+				slog.Uint64("edge_id", canonicalEdgeID),
+				slog.Int("n", len(in.Events)),
+				slog.Int("accepted", accepted),
+			)
+			return json.Marshal(tunnel.PushMechopsEventsResponse{Accepted: accepted})
+		}); err != nil {
+			return fmt.Errorf("frontierbound: register %q: %w", tunnel.MethodPushMechopsEvents, err)
+		}
 	}
 
 	if err := c.Register(ctx, tunnel.MethodPushNetworkDiscovery, func(rpcCtx context.Context, edgeID uint64, body []byte) ([]byte, error) {

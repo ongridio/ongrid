@@ -47,8 +47,19 @@ type StateResult struct {
 	ReasonCode   string
 	Failures     int
 	LastSeenAt   *time.Time
-	Changed      bool
-	PrevStatus   string
+	// ObservedAt, when non-nil, overrides the snapshot's observed_at. The
+	// state machine leaves it nil (persistState then falls back to
+	// LastSeenAt / the previous snapshot / now). The FR-205 event channel sets
+	// it because an online event carries its own event time and that time must
+	// reach observed_at even when there is no previous snapshot to inherit.
+	ObservedAt *time.Time
+	// EventSource marks a transition that came from the event-priority channel
+	// (FR-205). It is mirrored into mechops_status_history.sample_json so an
+	// audit reader can tell an event-driven flip from a sample-driven one
+	// without a schema change. Empty for every sample/failure path.
+	EventSource string
+	Changed     bool
+	PrevStatus  string
 }
 
 // EvaluateState applies the single offline criterion — consecutive failures
