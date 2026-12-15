@@ -1,4 +1,5 @@
 import { useAssistantPage } from '@/lib/assistantPage';
+import { LoginSessions } from '@/components/LoginSessions';
 import { Input, Label } from '@/components/ui';
 import { Hint } from '@/components/ui/Tooltip';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '@/components/ui/DropdownMenu';
@@ -104,14 +105,17 @@ export default function SettingsUsers() {
   const changeRole = async (u: User, next: SystemRole) => {
     if (u.role === next) return;
     try {
-      const updated = await setUserRole(u.id, next);
-      replaceRow(updated);
+      await setUserRole(u.id, next);
+      setItems(cur => cur.map(row => row.id === u.id ? { ...row, role: next } : row));
       setToast({
         kind: 'ok',
-        text: tr(`${updated.email} 角色已改为 ${next}`, `${updated.email} role set to ${next}`),
+        text: tr(`${u.email} 角色已改为 ${next}`, `${u.email} role set to ${next}`),
       });
     } catch (e) {
-      setToast({ kind: 'err', text: errMsg(e) });
+      const text = e instanceof ApiError && e.code === 'admin_password_required'
+        ? tr('提升为管理员前，请确认已设置本地密码且未启用“仅限此入口”。', 'Admins need password access. Check that the account has a local password and no required sign-in provider.')
+        : errMsg(e);
+      setToast({ kind: 'err', text });
     }
   };
 
@@ -271,10 +275,10 @@ export default function SettingsUsers() {
         <div
           role="status"
           className={cn(
-            'fixed bottom-6 right-6 z-50 max-w-sm rounded-lg px-4 py-2.5 text-sm shadow-2xl ring-1 ring-inset',
+            'fixed bottom-24 right-4 z-50 max-w-[min(24rem,calc(100vw-2rem))] rounded-lg bg-zinc-900 px-4 py-2.5 text-sm shadow-2xl ring-1 ring-inset [overflow-wrap:anywhere]',
             toast.kind === 'ok'
-              ? 'bg-emerald-500/15 text-emerald-200 ring-emerald-500/40'
-              : 'bg-red-500/15 text-red-200 ring-red-500/40',
+              ? 'text-emerald-200 ring-emerald-500/40'
+              : 'text-red-200 ring-red-500/40',
           )}
         >
           {toast.text}
@@ -306,8 +310,8 @@ function UserTable({
   const { tr } = useI18n();
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead>
+      <table className="w-full min-w-[42rem] text-sm">
+        <thead className="whitespace-nowrap">
           <tr className="border-b border-zinc-800/60 text-left text-[11px] uppercase tracking-wide text-zinc-500">
             <th className="px-4 py-2.5 font-medium">{tr('姓名', 'Name')}</th>
             <th className="px-4 py-2.5 font-medium">{tr('邮箱', 'Email')}</th>
@@ -322,11 +326,11 @@ function UserTable({
             const isSelf = u.id === meId;
             return (
               <tr key={u.id} className="hover:bg-zinc-900/40">
-                <td className="px-4 py-2.5 text-zinc-100">
+                <td className="min-w-28 max-w-72 px-4 py-2.5 text-zinc-100 [overflow-wrap:anywhere]">
                   {u.display_name || <span className="text-zinc-600">—</span>}
                   {isSelf && <Chip className="ml-2" tone="info">{tr('我', 'Me')}</Chip>}
                 </td>
-                <td className="px-4 py-2.5 font-mono text-[12px] text-zinc-300">{u.email}</td>
+                <td className="min-w-40 max-w-80 px-4 py-2.5 font-mono text-[12px] text-zinc-300 [overflow-wrap:anywhere]">{u.email}</td>
                 <td className="px-4 py-2.5 text-zinc-400">
                   {u.phone || <span className="text-zinc-600">—</span>}
                 </td>
@@ -394,12 +398,16 @@ function RowActionsMenu({
 }) {
   const { tr } = useI18n();
   const [open, setOpen] = useState(false);
+  const [sessions, setSessions] = useState(false);
   const run = (fn: () => void) => () => { setOpen(false); fn(); };
-  return <DropdownMenu open={open} onOpenChange={setOpen}>
+  return <><DropdownMenu open={open} onOpenChange={setOpen}>
     <DropdownMenuTrigger aria-label={tr('更多操作', 'More actions')} className="rounded-md p-1 text-text-muted hover:bg-zinc-800">
       <MoreVertical size={14} />
     </DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-44">
+          <MenuItem onClick={run(() => setSessions(true))} icon={<UserCog size={12} />}>
+            {tr('登录会话', 'Sign-in sessions')}
+          </MenuItem>
           <MenuItem onClick={run(onPassword)} icon={<KeyRound size={12} />}>
             {tr('重置密码', 'Reset password')}
           </MenuItem>
@@ -433,7 +441,9 @@ function RowActionsMenu({
             {tr('删除用户', 'Delete user')}
           </MenuItem>
     </DropdownMenuContent>
-  </DropdownMenu>;
+  </DropdownMenu>
+    {sessions && <LoginSessions userId={user.id} email={user.email} onClose={() => setSessions(false)} />}
+  </>;
 }
 
 function MenuItem({
@@ -790,7 +800,7 @@ function ResetPasswordModal({
       }
     >
       <div className="space-y-3">
-        <Field label={tr('新密码', 'New password')} required hint={tr('设置后请通过安全渠道告知用户', 'After setting, deliver it to the user through a secure channel')}>
+        <Field label={tr('新密码', 'New password')} required hint={tr('保存后该账号所有会话将下线，请通过安全渠道告知用户新密码。', 'Saving signs this user out on all devices. Share the new password securely.')}>
           <Input className={inputClass} value={pw} onChange={(e) => setPw(e.target.value)} placeholder={tr('至少 8 位', '8+ chars')} />
           {pw && !isPasswordLengthValid && (
             <p className="mt-1 text-[11px] text-amber-400">

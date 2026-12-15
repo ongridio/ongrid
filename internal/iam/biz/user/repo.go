@@ -15,6 +15,7 @@ type Repo interface {
 	List(ctx context.Context) ([]*model.User, error)
 	Count(ctx context.Context) (int64, error)
 	Delete(ctx context.Context, id uint64) error
+	// UpdateRole updates the legacy superuser flag and revokes sessions atomically.
 	UpdateRole(ctx context.Context, id uint64, role string) error
 	// UpdateProfile sets display_name + phone. ErrNotFound on missing row.
 	UpdateProfile(ctx context.Context, id uint64, displayName, phone string) error

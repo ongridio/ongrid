@@ -1,0 +1,188 @@
+import { StrictMode } from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { http, HttpResponse } from 'msw';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { server } from '@/test/msw-server';
+import { useAuth } from '@/store/auth';
+import { finishSSO } from '@/api/sso';
+import LoginPage from './Login';
+import OIDCCallback from './OIDCCallback';
+import AdminSSO from './settings/SSO';
+import { LoginSessions } from '@/components/LoginSessions';
+
+const key = 'ongrid.oidc.pending';
+const session = { access_token: 'fresh', refresh_token: 'refresh', role: 'viewer', email: 'user@example.test' };
+
+function callback(link: boolean, test = false) {
+  window.history.replaceState(null, '', '/login/oidc?code=sample&state=test' + (test ? '&iss=https%3A%2F%2Fid.example' : ''));
+  sessionStorage.setItem(key, JSON.stringify({ state: 'test', from: '/dashboard', link, test }));
+  render(
+    <StrictMode>
+      <MemoryRouter initialEntries={['/login/oidc']}>
+        <Routes>
+          <Route path="/login/oidc" element={<OIDCCallback />} />
+          <Route path="/dashboard" element={<p>Dashboard</p>} />
+          <Route path="/admin/sso" element={<AdminSSO />} />
+          <Route path="/account/identities" element={<p>Identities</p>} />
+        </Routes>
+      </MemoryRouter>
+    </StrictMode>,
+  );
+}
+
+describe('OIDC sign-in', () => {
+  beforeEach(() => {
+    localStorage.setItem('ongrid-locale', 'zh-CN');
+    sessionStorage.clear();
+    useAuth.getState().logout();
+  });
+
+  it('shows enabled providers alongside the existing password form', async () => {
+    server.use(http.get('/api/v1/auth/sso/providers', () => HttpResponse.json({ items: [{ id: 2, name: 'Team' }] })));
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    expect(await screen.findByRole('button', { name: '使用 Team 登录' })).toBeInTheDocument();
+    expect(screen.getByLabelText('密码')).toBeInTheDocument();
+  });
+
+  it('consumes a matching callback once in StrictMode and restores the original page', async () => {
+    let calls = 0;
+    server.use(http.post('/api/v1/auth/sso/complete', async ({ request }) => {
+      ++calls;
+      expect(request.headers.get('authorization')).toBeNull();
+      expect(await request.json()).toEqual({ state: 'test', code: 'sample' });
+      return HttpResponse.json(session);
+    }));
+    callback(false);
+    expect(await screen.findByText('Dashboard')).toBeInTheDocument();
+    expect(calls).toBe(1);
+    expect(window.location.search).toBe('');
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(useAuth.getState()).toMatchObject({ role: 'viewer', token: 'fresh' });
+  });
+
+  it('explains the provider requirement after password verification', async () => {
+    server.use(
+      http.get('/api/v1/auth/sso/providers', () => HttpResponse.json({ items: [{ id: 2, name: 'Team' }] })),
+      http.post('/api/v1/auth/login', () => HttpResponse.json({ code: 'oidc_required' }, { status: 403 })),
+    );
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    fireEvent.change(screen.getByLabelText('邮箱'), { target: { value: session.email } });
+    fireEvent.change(screen.getByLabelText('密码'), { target: { value: 'example-password' } });
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
+    expect(await screen.findByText(/此账号仅允许单点登录/)).toBeInTheDocument();
+    expect(useAuth.getState().token).toBeFalsy();
+  });
+
+  it('rejects a state from a different tab without consuming the pending flow', async () => {
+    sessionStorage.setItem(key, JSON.stringify({ state: 'expected' }));
+    await expect(finishSSO(new URLSearchParams('state=wrong&code=sample'))).rejects.toMatchObject({ code: 'invalid_login' });
+    expect(sessionStorage.getItem(key)).toContain('expected');
+  });
+
+  it.each(['state=expected', 'code=again', 'iss=other'])('rejects a duplicate callback parameter %s', async duplicate => {
+    sessionStorage.setItem(key, JSON.stringify({ state: 'expected', test: true }));
+    await expect(finishSSO(new URLSearchParams('state=expected&code=sample&iss=one&' + duplicate)))
+      .rejects.toMatchObject({ code: 'invalid_login' });
+    expect(sessionStorage.getItem(key)).toContain('expected');
+  });
+
+  it('tests the provider once as the admin without switching the session or issuing a real login', async () => {
+    useAuth.getState().setSession({ ...session, role: 'admin' });
+    let tests = 0, logins = 0;
+    server.use(
+      http.get('/api/v1/iam/sso/providers', () => HttpResponse.json({ items: [] })),
+      http.get('/api/v1/orgs', () => HttpResponse.json({ items: [] })),
+      http.post('/api/v1/auth/sso/complete', () => { ++logins; return HttpResponse.json(session); }),
+      http.post('/api/v1/iam/sso/test/complete', async ({ request }) => {
+        ++tests;
+        expect(request.headers.get('authorization')).toBe('Bearer fresh');
+        expect(await request.json()).toEqual({ state: 'test', code: 'sample', iss: 'https://id.example' });
+        return HttpResponse.json({ provider: 'Team', identity: 'u***@example.test', verified: true,
+          group_count: 0, org_ids: [], registration: 'group_denied' });
+      }),
+    );
+    callback(false, true);
+    expect(await screen.findByText('Team · 身份验证成功')).toBeInTheDocument();
+    expect(screen.getByText('未匹配到指定用户组')).toBeInTheDocument();
+    expect([tests, logins]).toEqual([1, 0]);
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(useAuth.getState()).toMatchObject({ role: 'admin', token: 'fresh' });
+  });
+
+  it('keeps a new connection disabled and submits explicit registration and claim mappings', async () => {
+    useAuth.getState().setSession({ ...session, role: 'admin' });
+    let sent;
+    server.use(
+      http.get('/api/v1/iam/sso/providers', () => HttpResponse.json({ items: [] })),
+      http.get('/api/v1/orgs', () => HttpResponse.json({ items: [{ id: 2, name: 'Ops' }] })),
+      http.post('/api/v1/iam/sso/providers', async ({ request }) => {
+        sent = await request.json();
+        return HttpResponse.json({ ...sent as object, id: 1, version: 1 });
+      }),
+    );
+    render(<MemoryRouter><AdminSSO /></MemoryRouter>);
+    await screen.findByText('尚未添加身份提供商');
+    fireEvent.click(screen.getByRole('button', { name: '添加身份提供商' }));
+    const fill = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
+    fill('登录入口名称', 'Team');
+    fill('签发方地址 (Issuer)', 'https://id.example');
+    fill('Client ID', 'client');
+    fill('Client Secret', 'test-secret');
+    fill('最长会话时间（小时）', '8');
+    fill('允许的邮箱域名', 'alpha.test， beta.test');
+    fireEvent.click(screen.getByRole('button', { name: '添加映射' }));
+    fill('用户组 1', 'Ops');
+    fireEvent.click(screen.getByRole('switch', { name: '仅允许匹配到用户组的新用户注册' }));
+    fireEvent.click(screen.getByText('属性映射与授权范围'));
+    fill('用户组', 'teams');
+    fill('额外授权范围', 'groups custom');
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('已停用')).toBeInTheDocument();
+    expect(sent).toMatchObject({ enabled: false, auto_register: true, org_id: 2, policy: {
+      allowed_domains: ['alpha.test', 'beta.test'], allow_all_domains: false, require_group: true, session_hours: 8,
+      group_mappings: [{ group: 'Ops', org_id: 2 }], groups_claim: 'teams', extra_scopes: ['groups', 'custom'],
+    } });
+  });
+
+  it('only revokes a selected user session after confirmation', async () => {
+    useAuth.getState().setSession({ ...session, role: 'admin' });
+    let revoked = 0;
+    const path = '/api/v1/users/12/sessions';
+    server.use(
+      http.get(path, () => HttpResponse.json({ items: [{ id: 'example', provider: 'Team',
+        current: false, created_at: '2026-11-01T10:00:00Z', expires_at: '2026-11-01T18:00:00Z' }] })),
+      http.delete(path + '/example', () => { ++revoked; return new HttpResponse(null, { status: 204 }); }),
+    );
+    render(<LoginSessions userId={12} email="subject@example.test" onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: '强制下线' }));
+    fireEvent.click(await screen.findByRole('button', { name: '取消' }));
+    expect(revoked).toBe(0);
+    fireEvent.click(await screen.findByRole('button', { name: '强制下线' }));
+    fireEvent.click(await screen.findByRole('button', { name: '确认' }));
+    expect(await screen.findByText('暂无有效会话')).toBeInTheDocument();
+    expect(revoked).toBe(1);
+    expect(useAuth.getState().token).toBe('fresh');
+  });
+
+  it('requires a separate confirmation before linking and preserves the local session', async () => {
+    useAuth.getState().setSession({ ...session, role: 'user' });
+    let confirmations = 0;
+    server.use(
+      http.post('/api/v1/me/identities/complete', () => HttpResponse.json({ provider: 'Team', identity: 'u***@example.test' })),
+      http.post('/api/v1/me/identities/confirm', async ({ request }) => {
+        ++confirmations;
+        expect(request.headers.get('authorization')).toBe('Bearer fresh');
+        expect(await request.json()).toEqual({ state: 'test' });
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    callback(true);
+    expect(await screen.findByText('Team · u***@example.test')).toBeInTheDocument();
+    expect(confirmations).toBe(0);
+    fireEvent.click(screen.getByRole('button', { name: '确认绑定' }));
+    expect(await screen.findByText('Identities')).toBeInTheDocument();
+    expect(confirmations).toBe(1);
+    expect(useAuth.getState().role).toBe('user');
+  });
+});

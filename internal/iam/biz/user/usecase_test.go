@@ -79,6 +79,7 @@ func (r *fakeRepo) UpdateRole(_ context.Context, id uint64, role string) error {
 		return errs.ErrNotFound
 	}
 	u.Role = role
+	u.IsSuperuser = role == model.RoleAdmin
 	return nil
 }
 
@@ -119,10 +120,17 @@ func (r *fakeRepo) UpdatePassHash(_ context.Context, id uint64, passHash string)
 	return nil
 }
 
+func (r *fakeRepo) Advance(context.Context, *model.User, *model.LoginSession, string) error {
+	return nil
+}
+
 func newTestUsecase(t *testing.T) *Usecase {
 	t.Helper()
 	signer := auth.NewSigner("test-secret", 15*time.Minute, 24*time.Hour)
-	return NewUsecase(newFakeRepo(), signer, nil)
+	repo := newFakeRepo()
+	uc := NewUsecase(repo, signer, nil)
+	uc.SetSessionPolicy(repo)
+	return uc
 }
 
 func TestBootstrapAdmin_SeedsThenNoops(t *testing.T) {
@@ -231,11 +239,11 @@ func TestPasswordLengthPolicy(t *testing.T) {
 
 	shortPasswords := []string{
 		"1", "1234567", "a", "short",
-		"密码短",        // 3 Unicode characters, but 9 UTF-8 bytes
-		"密码六个字",      // 5 Unicode characters
-		"七个字符的密码",    // 7 Unicode characters
-		"🔑🔑🔑",         // 3 emojis, 12 UTF-8 bytes
-		"🔑🔑🔑🔑🔑🔑🔑",     // 7 emojis, 28 UTF-8 bytes
+		"密码短",     // 3 Unicode characters, but 9 UTF-8 bytes
+		"密码六个字",   // 5 Unicode characters
+		"七个字符的密码", // 7 Unicode characters
+		"🔑🔑🔑",     // 3 emojis, 12 UTF-8 bytes
+		"🔑🔑🔑🔑🔑🔑🔑", // 7 emojis, 28 UTF-8 bytes
 	}
 	for _, pw := range shortPasswords {
 		// Register rejects short passwords
@@ -279,7 +287,7 @@ func TestPasswordLengthPolicy(t *testing.T) {
 	validNonAscii := []string{
 		"密码至少八个字符",     // 8 Chinese characters
 		"这是一段足够长的安全密码", // 11 Chinese characters
-		"🔑🔑🔑🔑🔑🔑🔑🔑",   // 8 emojis, 32 UTF-8 bytes
+		"🔑🔑🔑🔑🔑🔑🔑🔑",     // 8 emojis, 32 UTF-8 bytes
 	}
 	for i, pw := range validNonAscii {
 		email := fmt.Sprintf("nonascii-%d@example.com", i)

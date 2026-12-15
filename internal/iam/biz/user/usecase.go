@@ -2,6 +2,9 @@ package user
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,12 +41,17 @@ func validatePhone(phone string) bool {
 	return phoneRegex.MatchString(phone)
 }
 
+type SessionPolicy interface {
+	Advance(context.Context, *model.User, *model.LoginSession, string) error
+}
+
 // Usecase is the iam/user biz facade. It owns the authentication flows and
 // the admin-side user management operations.
 type Usecase struct {
-	repo   Repo
-	signer *auth.Signer
-	log    *slog.Logger
+	repo          Repo
+	sessionPolicy SessionPolicy
+	signer        *auth.Signer
+	log           *slog.Logger
 }
 
 // NewUsecase builds the usecase. log may be nil.
@@ -51,8 +59,12 @@ func NewUsecase(repo Repo, signer *auth.Signer, log *slog.Logger) *Usecase {
 	return &Usecase{repo: repo, signer: signer, log: log}
 }
 
+func (u *Usecase) SetSessionPolicy(policy SessionPolicy) { u.sessionPolicy = policy }
+
 // TokenPair is the return value of Login / Refresh.
 type TokenPair struct {
+	ProviderID   uint64
+	Provider     string
 	AccessToken  string
 	RefreshToken string
 	ExpiresIn    int64 // seconds until access token expiry
@@ -122,19 +134,70 @@ func (u *Usecase) Login(ctx context.Context, email, password string) (*TokenPair
 	if user.Status != model.StatusActive {
 		return nil, errs.ErrUnauthorized
 	}
-	if !verifyPassword(password, user.PassHash) {
+	if user.PassHash == "" || !verifyPassword(password, user.PassHash) {
 		return nil, errs.ErrUnauthorized
 	}
-	return u.issuePair(user)
+	pair, err := u.issuePair(ctx, user, 0, nil)
+	if errors.Is(err, errs.ErrForbidden) {
+		// Expose the required sign-in method only after password verification.
+		return nil, ErrOIDCRequired
+	}
+	return pair, err
+}
+
+var ErrOIDCRequired = errors.New("OIDC sign-in required")
+
+// NewSSOViewer creates a passwordless candidate only for a verified address.
+func NewSSOViewer(email, name string) *model.User {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if !validateEmail(email) {
+		return nil
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name, _, _ = strings.Cut(email, "@")
+	}
+	if utf8.RuneCountInString(name) > 128 {
+		name = string([]rune(name)[:128])
+	}
+	return &model.User{Email: email, DisplayName: name, Role: model.RoleViewer, Status: model.StatusActive}
+}
+
+// HasPassword prevents the UI from offering to remove a sole sign-in method.
+func (u *Usecase) HasPassword(ctx context.Context, id uint64) (bool, error) {
+	account, err := u.repo.GetByID(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return account.Status == model.StatusActive && account.PassHash != "", nil
+}
+
+// CheckPassword is required to add or remove a sign-in method.
+func (u *Usecase) CheckPassword(ctx context.Context, id uint64, password string) error {
+	account, err := u.repo.GetByID(ctx, id)
+	if err != nil || account.Status != model.StatusActive || password == "" || account.PassHash == "" || !verifyPassword(password, account.PassHash) {
+		return errs.ErrUnauthorized
+	}
+	return nil
+}
+
+// IssueForSSO rechecks current local status and privileges after OIDC verification.
+func (u *Usecase) IssueForSSO(ctx context.Context, id, bindingID uint64) (*TokenPair, string, error) {
+	account, err := u.repo.GetByID(ctx, id)
+	if err != nil || account.Status != model.StatusActive || bindingID == 0 || u.sessionPolicy == nil {
+		return nil, "", errs.ErrForbidden
+	}
+	pair, err := u.issuePair(ctx, account, bindingID, nil)
+	return pair, account.Email, err
 }
 
 // Refresh verifies a refresh token and issues a new access/refresh pair.
-// MVP: no rotation / revocation list; signature validity is enough.
+// Recheck the binding and any required sign-in method before extending a session.
 func (u *Usecase) Refresh(ctx context.Context, refreshToken string) (*TokenPair, error) {
 	if refreshToken == "" {
 		return nil, fmt.Errorf("%w: refresh_token required", errs.ErrInvalid)
 	}
-	claims, err := u.signer.Verify(refreshToken)
+	claims, err := u.signer.VerifyRefresh(refreshToken)
 	if err != nil {
 		return nil, errs.ErrUnauthorized
 	}
@@ -148,7 +211,11 @@ func (u *Usecase) Refresh(ctx context.Context, refreshToken string) (*TokenPair,
 	if user.Status != model.StatusActive {
 		return nil, errs.ErrUnauthorized
 	}
-	return u.issuePair(user)
+	pair, err := u.issuePair(ctx, user, claims.OIDCBindingID, claims)
+	if errors.Is(err, errs.ErrForbidden) {
+		return nil, errs.ErrUnauthorized
+	}
+	return pair, err
 }
 
 // BootstrapAdmin seeds the first admin on a fresh DB. Idempotent: if the
@@ -219,21 +286,18 @@ func (u *Usecase) Delete(ctx context.Context, id uint64) error {
 	return u.repo.Delete(ctx, id)
 }
 
-// SetRole updates a user's role. role must be admin or user. The
-// legacy is_superuser column is kept in sync (admin ⇔ superuser) so the
+// ErrAdminPasswordRequired prevents a promotion that would leave a platform
+// administrator dependent on a single external sign-in method.
+var ErrAdminPasswordRequired = fmt.Errorf("%w: admin requires password sign-in", errs.ErrConflict)
+
+// SetRole updates a user's role. The legacy is_superuser column
+// is kept in sync (admin ⇔ superuser) so the
 // casbin short-circuit in authzmw / JWT claim stay correct.
 func (u *Usecase) SetRole(ctx context.Context, id uint64, role string) error {
 	if !model.IsValidRole(role) {
 		return fmt.Errorf("%w: unknown role %q", errs.ErrInvalid, role)
 	}
-	if err := u.repo.UpdateRole(ctx, id, role); err != nil {
-		return err
-	}
-	// Best-effort: drift on the back-compat column doesn't break new
-	// flows (requireAdmin reads role only), but the casbin middleware
-	// still consults is_superuser, so keep them aligned.
-	_ = u.repo.UpdateSuperuser(ctx, id, role == model.RoleAdmin)
-	return nil
+	return u.repo.UpdateRole(ctx, id, role)
 }
 
 // UpdateProfile sets display_name + phone.
@@ -404,20 +468,51 @@ func (u *Usecase) EnsureSuperuser(ctx context.Context) error {
 	return nil
 }
 
-func (u *Usecase) issuePair(user *model.User) (*TokenPair, error) {
+func randomID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func refreshDigest(id string) string {
+	h := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(h[:])
+}
+
+func (u *Usecase) issuePair(ctx context.Context, user *model.User, bindingID uint64, prior *auth.Claims) (*TokenPair, error) {
+	if u.sessionPolicy == nil {
+		return nil, errs.ErrNotWiredYet
+	}
+	jti := randomID()
+	session := model.LoginSession{UserID: user.ID, BindingID: bindingID, RefreshDigest: refreshDigest(jti), ExpiresAt: time.Now().Add(u.signer.RefreshTTL())}
+	var previous string
+	if prior != nil {
+		session.ID = prior.SessionID
+		previous = refreshDigest(prior.ID)
+	} else {
+		session.ID = randomID()
+	}
+	if err := u.sessionPolicy.Advance(ctx, user, &session, previous); err != nil {
+		return nil, err
+	}
+	expires := min(u.signer.AccessTTL(), time.Until(session.ExpiresAt))
 	base := auth.Claims{
-		UserID:      user.ID,
-		Email:       user.Email,
-		Role:        user.Role,
-		IsSuperuser: user.IsSuperuser,
+		SessionID:     session.ID,
+		OIDCBindingID: bindingID,
+		UserID:        user.ID,
+		Email:         user.Email,
+		Role:          user.Role,
+		IsSuperuser:   user.IsSuperuser,
 		RegisteredClaims: jwt.RegisteredClaims{
-			Subject: fmt.Sprintf("%d", user.ID),
+			Subject:   fmt.Sprintf("%d", user.ID),
+			ExpiresAt: jwt.NewNumericDate(session.ExpiresAt),
 		},
 	}
 	access, err := u.signer.SignAccess(base)
 	if err != nil {
 		return nil, fmt.Errorf("sign access: %w", err)
 	}
+	base.ID = jti
 	refresh, err := u.signer.SignRefresh(base)
 	if err != nil {
 		return nil, fmt.Errorf("sign refresh: %w", err)
@@ -425,7 +520,9 @@ func (u *Usecase) issuePair(user *model.User) (*TokenPair, error) {
 	return &TokenPair{
 		AccessToken:  access,
 		RefreshToken: refresh,
-		ExpiresIn:    int64(u.signer.AccessTTL() / time.Second),
+		ExpiresIn:    int64(expires / time.Second),
+		Provider:     session.Provider,
+		ProviderID:   session.ProviderID,
 		Role:         user.Role,
 		UserID:       user.ID,
 	}, nil

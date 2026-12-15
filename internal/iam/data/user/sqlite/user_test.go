@@ -21,7 +21,7 @@ func userTestDB(t *testing.T) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.OrgMembership{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.OrgMembership{}, &model.ExternalIdentity{}, &model.SSOTransaction{}, &model.LoginSession{}))
 	return db
 }
 

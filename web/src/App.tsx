@@ -7,7 +7,13 @@ import { Layout } from '@/components/Layout';
 import { ChatLayout } from '@/components/ChatLayout';
 import { useAuth } from '@/store/auth';
 
-const LoginPage = lazy(() => import('@/pages/Login'));
+// Logging out replaces the authenticated layout synchronously. Both entry
+// pages must render without waiting for that layout's Suspense boundary.
+import LoginPage from '@/pages/Login';
+import OIDCCallback from '@/pages/OIDCCallback';
+
+const SignInMethods = lazy(() => import('@/pages/SignInMethods'));
+const AdminSSO = lazy(() => import('@/pages/settings/SSO'));
 const HomePage = lazy(() => import('@/pages/Home'));
 const ChatThreadPage = lazy(() => import('@/pages/ChatThread'));
 const EdgesPage = lazy(() => import('@/pages/Edges'));
@@ -97,6 +103,7 @@ export default function App() {
   const location = useLocation();
   return (
     <Routes>
+      <Route path="/login/oidc" element={<OIDCCallback />} />
       <Route
         path="/login"
         element={
@@ -117,6 +124,7 @@ export default function App() {
           <Route path="/chat/:sessionId" element={<ChatThreadPage />} />
         </Route>
         <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/account/identities" element={<SignInMethods />} />
         {/* /edges is the legacy route, kept as an alias to /devices for
             backward-compatible bookmarks; the canonical name post-split
             is /devices. */}
@@ -215,6 +223,7 @@ export default function App() {
           <Route index element={<Navigate to="users" replace />} />
           <Route path="users" element={<AdminUsers />} />
           <Route path="orgs" element={<AdminOrgs />} />
+          <Route path="sso" element={<AdminSSO />} />
           <Route path="audit" element={<AdminAuditLog />} />
         </Route>
         {/* Audit log lives under the Admin (Users & Orgs) section — it's

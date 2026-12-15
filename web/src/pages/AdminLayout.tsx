@@ -11,6 +11,7 @@
 // Routes mounted under /admin/*:
 //   /admin/users — system users (superuser-only writes)
 //   /admin/orgs — orgs + memberships
+//   /admin/sso — OpenID Connect sign-in and registration
 //   /admin/audit — audit log (who did what, when)
 //   /admin/webshell — WebSSH session audit + admin-kill
 //
@@ -19,6 +20,7 @@ import { Suspense } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   Building2,
+  KeyRound,
   Loader2,
   ScrollText,
   Shield,
@@ -27,7 +29,7 @@ import {
 import { cn } from '@/lib/cn';
 import type { IconType } from '@/lib/icon';
 import { Card, EmptyState, PageHeader } from '@/components/ui';
-import { tr } from '@/i18n/locale';
+import { useI18n } from '@/i18n/locale';
 import { usePermissions } from '@/store/me';
 
 type RailItem = {
@@ -37,16 +39,18 @@ type RailItem = {
   hint: string;
 };
 
-function railItems(): RailItem[] {
+function railItems(tr: (zh: string, en: string) => string): RailItem[] {
   return [
     { to: 'users', icon: UsersIcon, label: tr('用户', 'Users'), hint: tr('系统用户与系统角色', 'System users and system role') },
     { to: 'orgs', icon: Building2, label: tr('组织', 'Orgs'), hint: tr('组织与组织成员管理', 'Orgs and org memberships') },
+    { to: 'sso', icon: KeyRound, label: tr('单点登录', 'Single sign-on'), hint: tr('身份提供商与自动注册', 'Providers and registration') },
     { to: 'audit', icon: ScrollText, label: tr('审计日志', 'Audit log'), hint: tr('谁在何时做了什么', 'Who did what, when') },
   ];
 }
 
 export default function AdminLayout() {
-  const items = railItems();
+  const { tr } = useI18n();
+  const items = railItems(tr);
   const { isAdmin } = usePermissions();
   // route-level gate. The sidebar already hides /admin/* for
   // non-admins, but a stale deep-link / typed URL still lands here —
@@ -67,10 +71,10 @@ export default function AdminLayout() {
   }
   return (
     <main className="anim-fade flex flex-1 flex-col overflow-hidden">
-      <PageHeader title={tr('用户管理', 'Admin')} subtitle={tr('用户 / 组织 / 审计；platform governance', 'Users / orgs / audit — platform governance')} />
+      <PageHeader title={tr('用户管理', 'Admin')} subtitle={tr('用户、组织、单点登录与审计', 'Users, organizations, single sign-on and audit')} />
 
       <div className="flex-1 overflow-hidden">
-        <div className="grid h-full grid-cols-1 lg:grid-cols-[240px_1fr]">
+        <div className="grid h-full grid-cols-1 grid-rows-[auto_minmax(0,1fr)] lg:grid-cols-[240px_minmax(0,1fr)] lg:grid-rows-1">
           <nav
             aria-label={tr('管理分类', 'Admin categories')}
             className={cn(

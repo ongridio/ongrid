@@ -10,6 +10,29 @@ option go_package = "github.com/singchia/ongrid/api/gen/iam/v1;iamv1";
 // 所有 RPC 都不在请求体里带 org_id / user_id — 那些来自 JWT claims 与 URL path，
 // 由 internal/pkg/auth middleware 注入 context.Context（见 ADR-003）。
 service IamService {
+    // GET /me/sessions or /users/{id}/sessions. Targets other than
+    // the current login require admin permission.
+    rpc ListLoginSessions(ListLoginSessionsRequest) returns (ListLoginSessionsResponse);
+    rpc RevokeLoginSession(RevokeLoginSessionRequest) returns (RevokeLoginSessionResponse);
+    rpc Logout(LogoutRequest) returns (LogoutResponse);
+    // Public /api/v1/auth/sso routes. Start sets a short-lived HttpOnly
+    // browser cookie required to finish the authorization code exchange.
+    rpc ListLoginProviders(ListLoginProvidersRequest) returns (ListLoginProvidersResponse);
+    rpc StartSso(StartSsoRequest) returns (StartSsoResponse);
+    rpc CompleteSso(CompleteSsoRequest) returns (CompleteSsoResponse);
+    // Admin-only GET/POST /api/v1/iam/sso/providers.
+    rpc ListSsoProviders(ListSsoProvidersRequest) returns (ListSsoProvidersResponse);
+    rpc SaveSsoProvider(SaveSsoProviderRequest) returns (SaveSsoProviderResponse);
+    rpc StartOidcTest(StartOidcTestRequest) returns (StartOidcTestResponse);
+    rpc CompleteOidcTest(CompleteOidcTestRequest) returns (CompleteOidcTestResponse);
+    rpc ListOidcMembers(ListOidcMembersRequest) returns (ListOidcMembersResponse);
+    rpc SetOidcRequirement(SetOidcRequirementRequest) returns (SetOidcRequirementResponse);
+    // Authenticated /api/v1/me/identities routes use the caller's own user ID.
+    rpc ListIdentities(ListIdentitiesRequest) returns (ListIdentitiesResponse);
+    rpc StartLink(StartLinkRequest) returns (StartLinkResponse);
+    rpc CompleteLink(CompleteLinkRequest) returns (CompleteLinkResponse);
+    rpc ConfirmLink(ConfirmLinkRequest) returns (ConfirmLinkResponse);
+    rpc UnlinkIdentity(UnlinkIdentityRequest) returns (UnlinkIdentityResponse);
     // JWT + current admin role; GET/POST /api/v1/iam/mcp-tokens.
     rpc ListMcpTokens(ListMcpTokensRequest) returns (ListMcpTokensResponse);
     rpc CreateMcpToken(CreateMcpTokenRequest) returns (CreateMcpTokenResponse);
@@ -46,6 +69,154 @@ service IamService {
     // 目标 org 必须是当前 user 的成员，否则 403。
     rpc SwitchOrg(SwitchOrgRequest) returns (SwitchOrgResponse);
 }
+
+message ListLoginSessionsRequest { uint64 id = 1; }
+message ListLoginSessionsResponse { repeated LoginSession items = 1; }
+message LoginSession {
+    string id = 1;
+    uint64 provider_id = 2 [json_name = "provider_id"];
+    string provider = 3;
+    google.protobuf.Timestamp created_at = 4 [json_name = "created_at"];
+    google.protobuf.Timestamp expires_at = 5 [json_name = "expires_at"];
+    bool current = 6;
+}
+message RevokeLoginSessionRequest {
+    uint64 id = 1;
+    // Only admins may omit this to revoke all sessions of a user.
+    string session_id = 2 [json_name = "session_id"];
+}
+message RevokeLoginSessionResponse {}
+message LogoutRequest {}
+message LogoutResponse {}
+message LoginProvider {
+    uint64 id = 1;
+    string name = 2;
+    bool linked = 3;
+    bool required = 4;
+}
+message ListLoginProvidersRequest {}
+message ListLoginProvidersResponse { repeated LoginProvider items = 1; }
+message StartSsoRequest { uint64 id = 1; }
+message StartSsoResponse { string url = 1; }
+message CompleteSsoRequest {
+    string code = 1;
+    string state = 2;
+    string iss = 3;
+}
+message CompleteSsoResponse {
+    string access_token = 1 [json_name = "access_token"];
+    string refresh_token = 2 [json_name = "refresh_token"];
+    int64 expires_in = 3 [json_name = "expires_in"];
+    string role = 4;
+    string email = 5;
+}
+message OidcGroupMapping {
+    string group = 1;
+    uint64 org_id = 2 [json_name = "org_id"];
+}
+message OidcPolicy {
+    repeated string allowed_domains = 1 [json_name = "allowed_domains"];
+    bool allow_all_domains = 2 [json_name = "allow_all_domains"];
+    string email_claim = 3 [json_name = "email_claim"];
+    string verified_claim = 4 [json_name = "verified_claim"];
+    string name_claim = 5 [json_name = "name_claim"];
+    string groups_claim = 6 [json_name = "groups_claim"];
+    repeated string extra_scopes = 7 [json_name = "extra_scopes"];
+    bool userinfo = 8;
+    repeated OidcGroupMapping group_mappings = 9 [json_name = "group_mappings"];
+    bool require_group = 10 [json_name = "require_group"];
+    uint32 session_hours = 11 [json_name = "session_hours"];
+}
+message StartOidcTestRequest { uint64 id = 1; }
+message StartOidcTestResponse { string url = 1; }
+message CompleteOidcTestRequest {
+    string code = 1;
+    string state = 2;
+    string iss = 3;
+}
+message CompleteOidcTestResponse {
+    string provider = 1;
+    string identity = 2;
+    bool verified = 3;
+    bool has_name = 4 [json_name = "has_name"];
+    bool from_userinfo = 5 [json_name = "from_userinfo"];
+    uint32 group_count = 6 [json_name = "group_count"];
+    repeated uint64 org_ids = 7 [json_name = "org_ids"];
+    string registration = 8;
+}
+message OidcMember {
+    uint64 user_id = 1 [json_name = "user_id"];
+    string email = 2;
+    bool required = 3;
+    bool admin = 4;
+}
+message ListOidcMembersRequest { uint64 id = 1; }
+message ListOidcMembersResponse {
+    repeated OidcMember items = 1;
+    uint32 total = 2;
+}
+message SetOidcRequirementRequest {
+    uint64 id = 1;
+    uint64 user_id = 2 [json_name = "user_id"];
+    optional bool required = 3;
+}
+message SetOidcRequirementResponse {}
+
+message ListSsoProvidersRequest {}
+message ListSsoProvidersResponse { repeated SaveSsoProviderResponse items = 1; }
+message SaveSsoProviderRequest {
+    uint64 id = 1;
+    string name = 2;
+    string issuer = 3;
+    string client_id = 4 [json_name = "client_id"];
+    string redirect_url = 5 [json_name = "redirect_url"];
+    bool enabled = 6;
+    bool auto_register = 7 [json_name = "auto_register"];
+    uint64 org_id = 8 [json_name = "org_id"];
+    uint64 version = 9;
+    // Write only. Leave empty on edit to retain the current secret.
+    string client_secret = 10 [json_name = "client_secret"];
+    OidcPolicy policy = 11;
+}
+message SaveSsoProviderResponse {
+    uint64 id = 1;
+    string name = 2;
+    string issuer = 3;
+    string client_id = 4 [json_name = "client_id"];
+    string redirect_url = 5 [json_name = "redirect_url"];
+    bool enabled = 6;
+    bool auto_register = 7 [json_name = "auto_register"];
+    uint64 org_id = 8 [json_name = "org_id"];
+    uint64 version = 9;
+    OidcPolicy policy = 10;
+}
+message ListIdentitiesRequest {}
+message ListIdentitiesResponse {
+    repeated LoginProvider items = 1;
+    bool can_edit = 2 [json_name = "can_edit"];
+    bool required = 3;
+}
+message StartLinkRequest {
+    uint64 id = 1;
+    string password = 2;
+}
+message StartLinkResponse { string url = 1; }
+message CompleteLinkRequest {
+    string code = 1;
+    string state = 2;
+    string iss = 3;
+}
+message CompleteLinkResponse {
+    string provider = 1;
+    string identity = 2;
+}
+message ConfirmLinkRequest { string state = 1; }
+message ConfirmLinkResponse {}
+message UnlinkIdentityRequest {
+    uint64 id = 1;
+    string password = 2;
+}
+message UnlinkIdentityResponse {}
 
 message McpToken {
     string public_id = 1 [json_name = "public_id"];

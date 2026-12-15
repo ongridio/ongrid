@@ -87,8 +87,8 @@ export function patchUser(id: number, body: PatchUserBody): Promise<User> {
   return request<User>('PATCH', `/users/${id}`, body);
 }
 
-export function setUserRole(id: number, role: SystemRole): Promise<User> {
-  return request<User>('PATCH', `/users/${id}/role`, { role });
+export function setUserRole(id: number, role: SystemRole): Promise<void> {
+  return request<void>('PATCH', `/users/${id}/role`, { role });
 }
 
 export function setUserPassword(id: number, password: string): Promise<{ ok: boolean }> {

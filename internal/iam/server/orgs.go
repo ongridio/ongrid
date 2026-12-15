@@ -12,8 +12,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/ongridio/ongrid/internal/iam/biz/user"
 	"github.com/ongridio/ongrid/internal/iam/biz/org"
+	"github.com/ongridio/ongrid/internal/iam/biz/user"
 	"github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
@@ -22,13 +22,13 @@ import (
 // ----- DTOs -----
 
 type orgDTO struct {
-	ID          uint64    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
+	ID          uint64 `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
 	// ParentID nil → 顶级 org。前端用它在 list 之上构建树。
-	ParentID    *uint64   `json:"parent_id"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ParentID  *uint64   `json:"parent_id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type orgListResp struct {
@@ -88,10 +88,10 @@ type createOrgReq struct {
 // "parent_id_set" 是前端层面的 "用户确实想改 parent" 信号，避免 JSON null 与
 // "字段没传" 被同一种 zero-value 表示的歧义。
 type updateOrgReq struct {
-	Name         string  `json:"name"`
-	Description  string  `json:"description"`
-	ParentIDSet  bool    `json:"parent_id_set,omitempty"`
-	ParentID     *uint64 `json:"parent_id,omitempty"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
+	ParentIDSet bool    `json:"parent_id_set,omitempty"`
+	ParentID    *uint64 `json:"parent_id,omitempty"`
 }
 
 type addMemberReq struct {
@@ -110,7 +110,7 @@ type createUserReq struct {
 	Phone       string `json:"phone"`
 	Role        string `json:"role"`
 	// SkipDefaultOrg lets the caller opt out of the auto-join behavior.
-	// Default is to add the new user as `member` of "默认组织" so they
+	// Default is to add a viewer as `viewer` and others as `member` so they
 	// can do something useful immediately — the casbin policy denies
 	// every action when a user has no membership.
 	SkipDefaultOrg bool `json:"skip_default_org"`
@@ -448,7 +448,7 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	// Auto-join "默认组织" as member so the new user has something to
+	// Auto-join "默认组织" with the initial role so the new user has something to
 	// access immediately. Skip when the caller explicitly opts out (e.g.
 	// staged onboarding flows that add to a specific team next). Best-
 	// effort: a missing default org or a casbin hiccup is logged but
@@ -457,7 +457,11 @@ func (h *Handler) createUser(w http.ResponseWriter, r *http.Request) {
 		if orgs := h.svc.Orgs(); orgs != nil {
 			ms := h.svc.Memberships()
 			if seed, err := orgs.EnsureSeed(r.Context(), "默认组织", ""); err == nil && seed != nil && ms != nil {
-				if _, mErr := ms.AddOrUpdate(r.Context(), u.ID, seed.ID, "member"); mErr != nil {
+				role := model.MembershipRoleMember
+				if u.Role == model.RoleViewer {
+					role = model.MembershipRoleViewer
+				}
+				if _, mErr := ms.AddOrUpdate(r.Context(), u.ID, seed.ID, role); mErr != nil {
 					h.log.Warn("iam: auto-join default org",
 						"user_id", u.ID,
 						"err", mErr)
