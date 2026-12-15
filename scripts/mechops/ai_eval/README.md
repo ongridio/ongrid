@@ -20,9 +20,10 @@ scripts/mechops/ai_eval/
 ├── golden_template_rootcause_cases.csv    ← 根因案例模板（3 行，**全是示例占位**）
 ├── golden_template_knowledge_qa.csv       ← 知识问答模板（3 行，**全是示例占位**）
 ├── make_seed_candidates.py                ← ① 从 47 现有真实数据导出「候选」（只读，不导入）
+├── export_annotation_workbook.py          ← ①′ 导出**运营标注台账**（全量告警 + 排除原因；只读）+ 台账→可导入转换
 ├── import_golden.py                       ← ② 校验 + 分批 + 幂等导入（支持 --dry-run）
 ├── eval_report.py                         ← ③ 拉三份读数 → markdown + JSON 报告
-├── test_ai_eval_tools.py                  ← 自测（stdlib unittest，32 条，不联网）
+├── test_ai_eval_tools.py                  ← 自测（stdlib unittest，52 条，不联网）
 └── seed/                                  ← 第 6 批实跑产物（候选 CSV + manifest + 导入回执）
     ├── golden_rootcause_cases_seed.csv
     ├── golden_knowledge_qa_candidates.csv
@@ -32,6 +33,11 @@ scripts/mechops/ai_eval/
 ```
 
 只依赖 **Python 3 标准库**（`urllib` / `csv` / `json` / `ssl`），不需要 `pip install`。
+
+> 两条产线别混：
+> * `make_seed_candidates.py` → 出**候选**（只留可机械确认的样本，其余只留计数）→ 给**工程**导入；
+> * `export_annotation_workbook.py` → 出**标注台账**（**全部**告警一条不落，被排除的也列出并写明原因）
+>   → 给**运营/值班**人工标注 + 双人复核。台账详情见 §8。
 
 ---
 
@@ -201,3 +207,155 @@ python3 -m unittest discover -s scripts/mechops/ai_eval -p 'test_*.py' -v
 | 3 | 服务端不校验 `incident_id` / `resource_id` 存在性 | 规范 §7 第 10 条 | 工具侧 `--check-refs` 只 warn；脏 id 仍可能入库 |
 | 4 | `rootcause_cases` 抽样窗口与金标可能不重叠 | `top5.cases=0` 而不是 0% | 金标要覆盖抽样窗口里的告警，命中率才有意义（报告里已如实标注） |
 | 5 | 金标规模远低于门槛（8 / 200） | 数据积累问题，非工程缺陷 | FR-602/603/604/605 仍为「部分通过」，见《产品裁定 v1.0》R-08 |
+| 6 | 台账 `evidence_hint` 只是**入口清单**，不预取证据 | 只拼 `GET` 路径给人点，不代读症状聚合/拓扑/工单 | 标注人仍需按规范 §4.3 自己读证据定根因；这是有意为之（工具不替人判根因） |
+
+---
+
+## 8 运营标注台账（`export_annotation_workbook.py`，只读）
+
+> **它和 `make_seed_candidates.py` 不是一个东西**：那个只留「可机械确认的候选」；这个把
+> **全部告警**一条不落地列出来（含被排除项 + 排除原因），给运营/值班做人工标注 → 双人复核 →
+> 再回到工程侧转成可导入 CSV。**两个脚本都是只读的，都不写金标。**
+
+### 8.1 导出（在线，只读）
+
+```bash
+python3 scripts/mechops/ai_eval/export_annotation_workbook.py \
+    --base-url https://10.7.30.47 \
+    --email admin@ongrid.local --password '***' \
+    --out deliverables/acc/ops/alert_annotation_workbook.csv \
+    --summary deliverables/acc/ops/alert_annotation_workbook_summary.json
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--base-url` | `https://10.7.30.47` | manager 基址（不含 `/api/v1`） |
+| `--email` / `--password` | `admin@ongrid.local` / `ongrid@2026` | 验收环境默认值；生产务必显式传 |
+| `--token` | 空 | 已有令牌则跳过登录 |
+| `--out` | `deliverables/acc/ops/alert_annotation_workbook.csv` | **文件路径**（不是目录） |
+| `--summary` | 空（可选） | 摘要 JSON 路径 |
+| `--fixture-prefix` | `ACC-` | 判定 `source_tag`：命中 → `fixture`，否则 `prod` |
+| `--include-closed` / `--open-only` | 含已关闭（默认） | `--open-only` 只导未关闭告警 |
+| `--page-size` / `--max-pages` | `200` / `50` | 全量分页取完，**没有 `--days`**（台账要全量，不做时间窗裁剪） |
+| `--verify-tls` | 关 | 47 自签证书默认不校 |
+
+**只读保证（红线）**：只调 `GET /api/v1/mechops/alerts`（分页）与
+`GET /api/v1/mechops/resources/{id}`（补资源名/编码/类型/站点/路段）；**唯一的 POST 是
+`/api/v1/auth/login`**（换 900s 令牌）。脚本里**没有**任何写金标 / 写业务数据的代码路径。
+
+### 8.2 台账列说明（`wb-v1`，31 列，UTF-8 **BOM** 便于 Excel 打开）
+
+| 组 | 列 | 谁填 | 含义 |
+|---|---|---|---|
+| A 事实面 | `incident_id` | 脚本 | 告警 id（= `case_id` 的稳定来源：一条告警一条金标 → 重放幂等） |
+| | `rule_key` / `title` / `severity` / `level_code` | 脚本 | 规则、标题、严重度、等级（P1–P3） |
+| | `status` | 脚本 | **告警自身状态**（`open` / `resolved`）——⚠️ **不是标注状态**，标注状态看 `label_status` |
+| | `resource_id` / `resource_code` / `resource_name` / `resource_type` | 脚本 | 告警锚定的资源（`labels_json.resource_id` + `GET /resources/{id}`）；空 = 未锚到资源 |
+| | `fa_id` / `site_code` / `section_code` | 脚本 | 功能体、站点、路段（分层抽样 §4.2 用） |
+| | `first_fired_at` / `last_fired_at` / `event_count` | 脚本 | 首次/最近触发、事件数 |
+| | `evidence_hint` | 脚本 | **证据入口清单**（规则条件 + 注解 + `alerts/{id}`、`diagnosis/investigation/{id}`、`diagnosis/root-causes?incident_id=`、`diagnosis/impact?resource_id=`）；`needs_review` 行末尾带 ⚠ 复核提示 |
+| | `source_tag` | 脚本 | `fixture` / `prod`（按 `--fixture-prefix`） |
+| B 机器候选面 | `candidate_label_resource_id` / `candidate_fault_code` | 脚本 | **机器建议**（仅 `rule_confirmable` / `needs_review` 行有值），**不是答案** |
+| | `confidence` | 脚本 | `rule_confirmable` / `needs_review` / `excluded`（口径见 §8.3） |
+| | `exclude_reason` | 脚本 | 仅 `excluded` 行有值：中文可读的排除原因 |
+| C 人工标注面 | `annotator` | 运营 | 标注人姓名 |
+| | `label_resource_id` | 运营 | **根因所在资源**（不是"报警的那台"，规范 §4.3 第 4 步） |
+| | `label_fault_code` | 运营 | 规则模板 code |
+| | `evidence_ref` | 运营 | 证据出处（工单号 / 复盘结论 / 拓扑邻居…），规范 §7 第 5 条可追溯 |
+| | `label_status` | 脚本预填「**待标注**」 | 运营改成 `已标注` / `待定` / `剔除` 等；**只有这一列被预填** |
+| D 复核面 | `reviewer` | 复核人 | 第二人 100% 复核（规范 §4.4），须不同班次 |
+| | `review_result` | 复核人 | 通过才用 `通过`/`pass`/`ok`（转换模式就是认这个） |
+| | `review_note` | 复核人 | 分歧、改标理由、第三人裁定结论 |
+| | `imported_case_id` | 工程 | 导入后回填 `case_id`（与 `import_golden.py` 回执对齐，供复验抽样） |
+
+**脚本只预填 `label_status=待标注`，其余人工列一律留空**——工具**不替人填答案**
+（规范 §7 第 19 条：不得自动修正标注人的 `resource_id`）。`candidate_*` 是建议，分歧时以
+`label_*` 为准；被机器 `excluded` 的行，人工认为该进金标也可以填答案（转换模式**不拦**）。
+
+### 8.3 置信度与排除口径（与 `make_seed_candidates.py` **同一份代码**）
+
+直接复用 `make_seed_candidates.classify_incident` / `dedupe_suffix`，所以台账和候选文件
+不会互相打脸：
+
+- `rule_confirmable`：设备级告警 + 规则在白名单（`mechops_camera_offline` /
+  `mechops_tunnel_plc_offline` / `mechops_vms_comm_lost` / `mechops_network_unreachable` /
+  `mechops_business_app_down`）+ `labels_json.resource_id > 0` + 资源存在 +
+  `dedupe_key` 资源后缀与 `resource_id` 一致；
+- `needs_review`：同上但 `dedupe_key` 资源后缀与 `resource_id` **不一致**（`evidence_hint`
+  末尾 ⚠ 点名）；
+- `excluded`：其余全部，原因写在 `exclude_reason`（证据行 `parent_id` 非空 / 非设备级
+  `scope_type=fa` / 平台自产 `mechops_collect_*` / `mechops_clock_skew` /
+  `mechops_spare_discontinued` / `mechops_symptom` / 不在白名单 / `resource_id` 缺失 /
+  候选但 `GET /resources/{id}` 查不到）。
+
+**被排除 ≠ 没价值**：它们在台账里（只是不能当根因金标）。比如 `mechops_tunnel_fire_alarm`
+（火警）要人判断根因设备，`exclude_reason` 会写明"规则不在可机械确认白名单"。
+
+### 8.4 摘要 JSON 字段
+
+```
+generated_at / base_url / workbook_version(wb-v1) / endpoints / read_only(true)
+columns(31 列名) / column_count / rows_total
+alerts: total_reported, scanned, exported, include_closed, closed_in_export,
+        by_status / by_level / by_rule, resource_fetch_errors
+confidence: {rule_confirmable, needs_review, excluded}
+exclude_reasons / exclude_reason_top(前 5)
+source_tag: {fixture, prod}；label_status: {待标注: N}
+notes: 只读说明、台账口径、"机器建议≠答案"、人工列留空
+file: {path, rows}
+```
+计数全部**由行导出**，不写估算值；排序稳定（等级 → 置信度 → 时间倒序 → id），便于 diff。
+
+### 8.5 台账 → 可导入 CSV（转换，离线）
+
+运营填完标注 + 双人复核通过后，**不要手改模板**，用转换模式直接生成 `import_golden.py`
+吃得下的 CSV：
+
+```bash
+# ① 转换（离线，不联网）
+python3 scripts/mechops/ai_eval/export_annotation_workbook.py \
+    --convert-workbook deliverables/acc/ops/alert_annotation_workbook.csv \
+    --convert-out scripts/mechops/ai_eval/seed/golden_rootcause_cases_from_workbook.csv \
+    --convert-batch ACC-B6-W1 \
+    --convert-summary scripts/mechops/ai_eval/seed/convert_summary_W1.json
+
+# ② 预检（一个写请求都不发）
+python3 scripts/mechops/ai_eval/import_golden.py \
+    --file scripts/mechops/ai_eval/seed/golden_rootcause_cases_from_workbook.csv \
+    --facet rootcause_cases --only-confidence human_reviewed --dry-run --no-check-refs
+
+# ③ 正式导入（去掉 --dry-run，回执落盘）
+python3 scripts/mechops/ai_eval/import_golden.py \
+    --file ... --facet rootcause_cases --only-confidence human_reviewed \
+    --out scripts/mechops/ai_eval/seed/import_receipt_rootcause_W1.json
+```
+
+- **门槛**（缺一不进，`skipped` 记账）：`review_result` 通过（`pass`/`通过`/`ok`…）**且**
+  `label_resource_id > 0` **且** `label_fault_code` 非空。
+- 转换出的行：`case_id = incident_id`（重放幂等）、`scoring_version = rc-v1`、
+  `confidence = human_reviewed`、`status = confirmed`、`batch` 取 `--convert-batch`，
+  `note` 里带上「标注人 / 复核人 / 复核结论 / 证据 / 备注」（接口不收人名列，靠 `note` 留痕）。
+- ⚠️ 转换产物**不要用 `--only-confidence rule_confirmable`**：人工批次的 confidence 统一是
+  `human_reviewed`，按种子那套筛会筛出 0 条（这是故意的：两批不能混算）。
+- 若 `label_status` 还是「待标注」但 `review_result` 已通过，转换会打 ⚠ warning 提醒核对。
+- 转换产物逐条过 `import_golden` 的校验（有单测覆盖到 `validate_all`），不是"应该能进"。
+
+> 不想用转换模式也可以手工整理成 `golden_template_rootcause_cases.csv` 的列（规范 §3.2），
+> 但**别丢 `case_id`**（否则重放不幂等，见 §4）。
+
+### 8.6 第 6 批（收尾包 C）实跑记录（2026-12-15，47）
+
+| 项 | 值 |
+|---|---|
+| 命令 | `export_annotation_workbook.py --out deliverables/acc/ops/alert_annotation_workbook.csv --summary .../alert_annotation_workbook_summary.json` |
+| 告警总数 | **123**（`total_reported=123`，一页 `page_size=200` 取完）——**比 S0 那次的 115 多了 8 条**（活环境：新告警持续产生） |
+| 台账行数 | **123**（一条不落） |
+| confidence | `rule_confirmable=11` / `needs_review=3` / `excluded=109`（候选合计 14 条，S0 时为 11 条） |
+| 排除原因 top | 证据行（`parent_id` 非空）63 / 平台自产 `mechops_collect_*` 32 / 非设备级 `scope_type=fa` 5 / 不在白名单（`mechops_tunnel_fire_alarm`）4 / 时钟偏差 3 / 备件停产 2 |
+| 告警状态 | `resolved=90` / `open=33`；等级 `P3=94` / `P1=21` / `P2=8` |
+| `source_tag` | `fixture=123` / `prod=0`（47 验收环境全部是 `ACC-` 夹具） |
+| 资源补齐 | 83 个去重 `resource_id` 全部 `GET /resources/{id}` 成功（`resource_fetch_errors={}`） |
+| 产物 | `deliverables/acc/ops/alert_annotation_workbook.csv`（+ `_summary.json`）——**交付物目录不入 git** |
+
+⚠️ 47 是活环境：**重跑不会产生重复行/乱序**（行集合与排序由 incident 集合决定），但 open
+告警的 `last_fired_at` / `event_count` 每次都会涨，CSV 的这两列重跑会变（正常，不是不幂等）。
