@@ -11,7 +11,7 @@ import {
 } from '@/api/mechops';
 import { MeTable, InTableEmpty, PageEmpty, StaleBanner, blockState, errorText, formatTime, isConflict } from './_shared';
 
-// Collect — 采集配置：模板 / 目标 / 健康 / Adapter 注册表。
+// Collect — 采集：模板 / 目标 / 健康 / Adapter 注册表。
 // 单 Edge 目标上限 250、并发 20 的背压在这里可见（健康页 collect_lag_seconds）。
 //
 // 链路第一环是「模板 + 资产 + Edge → 目标」：没有目标资产就不会被采集。
@@ -343,7 +343,7 @@ export default function MeChopsCollect() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('采集配置', 'Collection configuration')}
+        title={tr('采集', 'Collection')}
         subtitle={tr('模板 → 目标 → 代际下发；短周期模板强制 timeout ≤ 3s 且 retry ≤ 1', 'Profile → target → generation dispatch; short cycles force timeout ≤ 3s and retry ≤ 1')}
         actions={
           <>

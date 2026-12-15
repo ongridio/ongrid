@@ -281,7 +281,7 @@ export default function MeChopsFunctionalAssets() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('功能体建模', 'Functional assets')}
+        title={tr('功能体', 'Functional assets')}
         subtitle={tr('功能体是台账设备之上的聚合视图：先定模式（通道/区段/节点/系统），再挂成员与角色，最后现场确认。隧道这类节点由子功能体组成，不直接挂设备。',
           'A functional asset is an aggregate over ledger devices: pick a mode, bind members and roles, then confirm in the field. Node-type assets such as a tunnel are composed of child functional assets, not of devices.')}
         actions={
@@ -651,7 +651,7 @@ export default function MeChopsFunctionalAssets() {
             'Modelling is not finished yet: a functional asset only joins state derivation and the availability denominator after its members are bound and it is confirmed in the field.')}
           {' '}
           <Link to="/mechops/resources" className="text-indigo-300 hover:underline">
-            {tr('去资产台账查看可挂设备', 'See bindable devices in the ledger')}
+            {tr('去设备台账查看可挂设备', 'See bindable devices in the ledger')}
           </Link>
         </div>
       </div>

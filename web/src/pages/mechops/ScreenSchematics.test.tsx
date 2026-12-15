@@ -184,7 +184,7 @@ describe('FaDetailPanel', () => {
     expect(screen.getByText('必需成员离线 1/2')).toBeInTheDocument();
     expect(screen.getByText('照明回路 1')).toBeInTheDocument();
     expect(screen.getByText('必需 · K12+300')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /功能体建模/ })).toHaveAttribute('href', '/mechops/fa?id=1');
+    expect(screen.getByRole('link', { name: /在功能体中打开/ })).toHaveAttribute('href', '/mechops/fa?id=1');
     // 等症状区块落定，避免用例结束后还有 setState 在跑。
     await screen.findByText('这个功能体还没有聚合出症状');
   });

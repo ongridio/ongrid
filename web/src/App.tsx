@@ -49,34 +49,30 @@ const FlowEditorPage = lazy(() => import('@/pages/FlowEditor'));
 const KnowledgePage = lazy(() => import('@/pages/Knowledge'));
 const KnowledgeReposPage = lazy(() => import('@/pages/KnowledgeRepos'));
 const TopologyPage = lazy(() => import('@/pages/Topology'));
-// 机电运维（模块代号 mechops）— 14 个侧栏页面 + 功能体详情，大屏脱离 Layout 全屏。
+// 机电运维（模块代号 mechops）— 附录 C 的 14 个页面 + 功能体详情，大屏脱离 Layout 全屏。
+// 路由与侧栏严格对齐 PRD-001 附录 C（14 条）；附录 C 之外的模块（类型与指标 /
+// 数据契约 / 告警规则 / 故障定位 / 台账抽检 / 日志留痕 / 视图模板）没有页面与
+// 入口 —— 它们的 REST 端点仍在，但不在 PC 导航里。
 const MeChOpsScreenPage = lazy(() => import('@/pages/mechops/Screen'));
 const MeChOpsOverviewPage = lazy(() => import('@/pages/mechops/Overview'));
 const MeChOpsSitesPage = lazy(() => import('@/pages/mechops/Sites'));
 const MeChOpsResourcesPage = lazy(() => import('@/pages/mechops/Resources'));
-const MeChOpsTypesPage = lazy(() => import('@/pages/mechops/Types'));
 const MeChOpsCollectPage = lazy(() => import('@/pages/mechops/Collect'));
 const MeChOpsAlertsPage = lazy(() => import('@/pages/mechops/Alerts'));
-const MeChOpsRuleTemplatesPage = lazy(() => import('@/pages/mechops/RuleTemplates'));
-const MeChOpsDiagnosisPage = lazy(() => import('@/pages/mechops/Diagnosis'));
 const MeChOpsOrdersPage = lazy(() => import('@/pages/mechops/Orders'));
 const MeChOpsInspectionPage = lazy(() => import('@/pages/mechops/Inspection'));
 const MeChOpsSparePage = lazy(() => import('@/pages/mechops/Spare'));
-const MeChOpsAuditPage = lazy(() => import('@/pages/mechops/Audit'));
-const MeChOpsViewsPage = lazy(() => import('@/pages/mechops/Views'));
-const MeChOpsContractsPage = lazy(() => import('@/pages/mechops/Contracts'));
-const MeChOpsLedgerCheckPage = lazy(() => import('@/pages/mechops/LedgerCheck'));
 const MeChOpsFunctionalAssetsPage = lazy(() => import('@/pages/mechops/FunctionalAssets'));
 const MeChOpsFaDetailPage = lazy(() => import('@/pages/mechops/FaDetail'));
 // 现场端（H5）— T-24。全屏、无 Layout、无 RequireAuth：凭据是 HttpOnly cookie。
 const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
-// T-52：系统设置（功能开关 / 通知渠道 / 数据保留）。只有 mechops_admin 有入口 —
+// T-52：设置（功能开关 / 通知渠道 / 数据保留）。只有 mechops_admin 有入口 —
 // 它的读端点自己就挂 mechops:settings:write（settings 域没有读键）。
 const MeChOpsSettingsPage = lazy(() => import('@/pages/mechops/Settings'));
 const MeChOpsKnowledgePage = lazy(() => import('@/pages/mechops/Knowledge'));
-// T-54：知识库的完整页（检索 + 条目 CRUD + 审核发布 + 候选队列）替换了 T-45 的
+// T-54：知识的完整页（检索 + 条目 CRUD + 审核发布 + 候选队列）替换了 T-45 的
 // 最小检索页；引用 URL 仍是 /mechops/knowledge?code=KB-...#anchor。
-// 绩效五维与周期报表同样只有 mechops:performance:list（A/S 专属）—— V/D/F 会
+// 绩效五维与报表同样只有 mechops:performance:list（A/S 专属）—— V/D/F 会
 // 走 MechopsPageGuard 的整页 403 空态，这是 PRD P0-3.1/3.2 的界面落点。
 const MeChOpsPerformancePage = lazy(() => import('@/pages/mechops/Performance'));
 const MeChOpsReportsPage = lazy(() => import('@/pages/mechops/Reports'));
@@ -143,7 +139,7 @@ export function FaRedirectWithId() {
 
 /**
  * MECHOPS_FA_REDIRECTS 是附录 C #4 的两条旧路径重定向（`/mechops/fa` 是功能体
- * 建模上线前的写法，旧书签与旧文档里还有）。
+ * 页面上线前的写法，旧书签与旧文档里还有）。
  *
  * 导出成数据而不是把两条 `<Route>` 内联进 JSX：FaRedirect.test.tsx 用**同一份
  * 定义**复刻路由，改错目标地址测试立刻红 —— 测试里再手抄一遍路径就测不出来了。
@@ -168,7 +164,7 @@ export default function App() {
           </PublicOnly>
         }
       />
-      {/* 机电运维大屏：全屏、无 Layout（与 /bigscreen 同级）。 */}
+      {/* 机电运维一屏统管（附录 C #2）：全屏、无 Layout（与 /bigscreen 同级）。 */}
       <Route
         path="/mechops/screen"
         element={
@@ -251,44 +247,36 @@ export default function App() {
             不含：/mechops/screen（全屏、独立路由）、/mechops/h5（现场端，cookie 鉴权）。 */}
         <Route element={<MechopsPageGuard />}>
           <Route path="/mechops/overview" element={<MeChOpsOverviewPage />} />
-          <Route path="/mechops/sites" element={<MeChOpsSitesPage />} />
           <Route path="/mechops/resources" element={<MeChOpsResourcesPage />} />
-          <Route path="/mechops/types" element={<MeChOpsTypesPage />} />
+          <Route path="/mechops/sites" element={<MeChOpsSitesPage />} />
           <Route path="/mechops/collect" element={<MeChOpsCollectPage />} />
           <Route path="/mechops/alerts" element={<MeChOpsAlertsPage />} />
-          {/* 告警规则紧挨告警中心：前者定义告警从哪来，后者处置已经来的。 */}
-          <Route path="/mechops/rules" element={<MeChOpsRuleTemplatesPage />} />
-          <Route path="/mechops/diagnosis" element={<MeChOpsDiagnosisPage />} />
           <Route path="/mechops/orders" element={<MeChOpsOrdersPage />} />
           {/* 巡检紧挨工单：工单是"坏了之后"，巡检是"没坏之前"。 */}
           <Route path="/mechops/inspection" element={<MeChOpsInspectionPage />} />
-          {/* 备件库存紧挨巡检：巡检与工单都在消耗备件，这一页是「消耗的是什么、
+          {/* 备件与库存紧挨巡检：巡检与工单都在消耗备件，这一页是「消耗的是什么、
              还剩多少」的落点。库存只能通过三条路径变（领用/补货/盘点），
              所以三个 Tab 就是这三条路径的入口。 */}
           <Route path="/mechops/spare" element={<MeChOpsSparePage />} />
-          <Route path="/mechops/audit" element={<MeChOpsAuditPage />} />
-          <Route path="/mechops/views" element={<MeChOpsViewsPage />} />
-          <Route path="/mechops/contracts" element={<MeChOpsContractsPage />} />
-          <Route path="/mechops/ledger-checks" element={<MeChOpsLedgerCheckPage />} />
-          {/* 功能体建模：列表 → 详情（四个建模步骤都在详情页）。
+          {/* 功能体：列表 → 详情（四个建模步骤都在详情页）。
               详情页不在 menu[] 里，守卫按精确路径匹配会放行它 —— 父列表页
               已经判过一次（见 PageGuard 的口径 ②）。 */}
           <Route path="/mechops/functional-assets" element={<MeChOpsFunctionalAssetsPage />} />
           <Route path="/mechops/functional-assets/:id" element={<MeChOpsFaDetailPage />} />
           {/* 附录 C #4：`/mechops/fa` 与 `/mechops/fa/:id` 是旧路径，重定向到
-              功能体建模。定义在 MECHOPS_FA_REDIRECTS 里（测试共用同一份）。 */}
+              功能体。定义在 MECHOPS_FA_REDIRECTS 里（测试共用同一份）。 */}
           {MECHOPS_FA_REDIRECTS.map((r) => (
             <Route key={r.path} path={r.path} element={r.element} />
           ))}
-          {/* T-52：系统设置。它**在** menu[] 里（key=settings），所以整页守卫对
+          {/* T-52：设置。它**在** menu[] 里（key=settings），所以整页守卫对
               非 admin 会画 403 空态，而不是"页面正常 + 一堆红报错"。 */}
           <Route path="/mechops/settings" element={<MeChOpsSettingsPage />} />
-          {/* T-45：知识库最小页（检索 + 引用 + 拒答态）。T-54 会整体替换它。
+          {/* T-45：知识（检索 + 引用 + 拒答态），T-54 已整体替换为完整页。
               引用 URL 是 /mechops/knowledge?code=KB-...#anchor，所以这条路由
               同时承担"详情"—— 没有它，点引用只会跳到空页面，而 FR-602 的
               验收原文就是"引用可点击"。 */}
           <Route path="/mechops/knowledge" element={<MeChOpsKnowledgePage />} />
-          {/* T-54：绩效五维（FR-704）与周期报表（FR-705）。两条都在 menu[] 里
+          {/* T-54：绩效五维（FR-704）与报表（FR-705）。两条都在 menu[] 里
               （key=performance / reports），所以 V 直连 URL 会被整页守卫画成
               403 空态，而不是"页面正常渲染 + 十三条红报错"（PRD P0-3.1/3.2）。 */}
           <Route path="/mechops/performance" element={<MeChOpsPerformancePage />} />

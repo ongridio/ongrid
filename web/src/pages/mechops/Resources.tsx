@@ -20,7 +20,7 @@ import {
   isConflict, isForbidden, isInvalidArgument,
 } from './_shared';
 
-// Resources — 资产台账。列表为 .og-resource-table + sticky 操作列。
+// Resources — 设备台账。列表为 .og-resource-table + sticky 操作列。
 //
 // 本页承担台账的三条写入路径：单条新增（POST）、单条修改（PATCH）、批量
 // 导入（POST /resources/import）。导入是一次性搬运 73k 量级资产清单的入口
@@ -878,7 +878,7 @@ function ResourceForm({
   );
 }
 
-// Resources — 资产台账。列表为 .og-resource-table + sticky 操作列。
+// Resources — 设备台账。列表为 .og-resource-table + sticky 操作列。
 export default function MeChopsResources() {
   const { tr } = useI18n();
   const [rows, setRows] = useState<MeResource[]>([]);
@@ -1401,7 +1401,7 @@ export default function MeChopsResources() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('资产台账', 'Asset ledger')}
+        title={tr('设备台账', 'Device ledger')}
         subtitle={tr('设备即监控对象：点位、厂商、质保、采集归属', 'Every asset is a monitored object: site, vendor, warranty, edge binding')}
         actions={
           <>

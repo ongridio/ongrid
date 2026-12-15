@@ -638,7 +638,7 @@ export default function MeChopsKnowledge() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('知识库', 'Knowledge base')}
+        title={tr('知识', 'Knowledge')}
         subtitle={tr(
           '按故障现象检索已发布的处置经验；没有匹配内容时系统会明确拒答，不会编造答案',
           'Search published handling experience by symptom. When nothing matches, the system refuses explicitly instead of inventing an answer',

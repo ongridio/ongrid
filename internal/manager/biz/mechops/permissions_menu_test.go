@@ -9,9 +9,12 @@ package mechops
 //	的路径"是 **fail-open**（返回 true）。它的理由是"新页面先上、后端后认"，
 //	代价则是：**后端菜单漏一条 → 那个入口对全部角色都显示，点进去 403**。
 //
-// T-43 之前正是这样漏了 4 条（contracts / functional-assets / ledger-checks /
-// spare），而三种角色看到的是"一个正常的菜单 + 点进去没权限"。这类缺陷在任何
-// 单点测试里都不会红 —— 只有"两个集合比一比"才会。
+// T-43 之前正是这样漏了 4 条（数据契约 / functional-assets / 台账抽检 / spare），
+// 而三种角色看到的是"一个正常的菜单 + 点进去没权限"。这类缺陷在任何单点测试里
+// 都不会红 —— 只有"两个集合比一比"才会。
+//
+// 2026 对齐之后，这条测试还多守一件事：**附录 C 之外的模块不许回到菜单里**
+// （它们没有页面，回来就是死入口）。
 //
 // 为什么把侧栏路径**抄成常量**而不是去解析 TSX：Go 测试读不到 SPA 的组件树，
 // 而"改侧栏时这条要一起改"本身就是要表达的约束 —— 常量放这里，侧栏加一项忘了
@@ -27,33 +30,28 @@ import (
 // 与 web/src/components/Sidebar.tsx 的 mechopsItems 一一对应（顺序也一致）。
 //
 // **改侧栏就要改这里** —— 这条清单是测试的输入，不是实现的副本。
+//
+// 2026 对齐：清单从 21 条收敛到 **14** 条，严格等于 PRD-001 附录 C 的页面路由
+// （overview / screen / resources / functional-assets / sites / collect / alerts /
+// orders / inspection / spare / knowledge / performance / reports / settings）。
+// 附录 C 之外的 7 个模块（类型与指标 / 数据契约 / 告警规则 / 故障定位 / 台账
+// 抽检 / 日志留痕 / 视图模板）的页面、路由、侧栏入口与后端菜单项一起删掉了 ——
+// 它们的 REST 端点与权限键仍在，只是不再占导航位置。
 var sidebarMechopsPaths = []string{
-	"/mechops/screen",
 	"/mechops/overview",
-	"/mechops/sites",
+	"/mechops/screen",
 	"/mechops/resources",
 	"/mechops/functional-assets",
-	"/mechops/types",
-	"/mechops/contracts",
+	"/mechops/sites",
 	"/mechops/collect",
 	"/mechops/alerts",
-	"/mechops/rules",
-	"/mechops/diagnosis",
 	"/mechops/orders",
 	"/mechops/inspection",
 	"/mechops/spare",
-	"/mechops/ledger-checks",
-	"/mechops/audit",
-	"/mechops/views",
-	// T-52：系统设置页（运行开关 / 通知渠道 / 数据保留）。
-	"/mechops/settings",
-	// T-45：知识库（检索框 + 引用 + 拒答态）。
 	"/mechops/knowledge",
-	// T-54：绩效评价（五维矩阵 / 锁定 / 导出）与周期报表（排期 / 跑批 / 重发）。
-	// 两条都只有 mechops:performance:list（A/S 专属），所以 V/D/F 的侧栏不显示
-	// 入口、直连 URL 由 MechopsPageGuard 画整页 403。
 	"/mechops/performance",
 	"/mechops/reports",
+	"/mechops/settings",
 }
 
 // menuPathsWithoutSidebar 是"在后端菜单里、但不在桌面侧栏里"的那几条。
@@ -149,6 +147,85 @@ func TestMenuItemsNameARealReadKey(t *testing.T) {
 		if actFor(item.ObjAct) == "write" {
 			t.Fatalf("%s 的门禁键 %q 是写类键：用它会让能读不能写的角色整页隐藏",
 				item.Path, item.ObjAct)
+		}
+	}
+}
+
+// TestMenuMatchesAppendixCExactly 钉住 PRD-001 附录 C 的 14 个页面。
+//
+// 上一条（TestMenuCoversEverySidebarEntry）守的是「菜单 == 侧栏」；这一条守的
+// 是「菜单 == 附录 C」。两者缺一不可：
+//
+//	只守"菜单 == 侧栏"，两边一起多出第 15 个页面也不会红；
+//	只守"菜单 == 附录 C"，侧栏漏了哪一条也不会红。
+//
+// 三件事一起断：**条数 15（14 页 + h5）**、**14 页的路径集合与顺序**、
+// **附录 C 之外的 7 个模块不再有任何菜单项**。最后一条不是"清理记录"——
+// 那 7 个模块的页面已经删了，菜单项若回来就是一条点进去 404 的死入口。
+func TestMenuMatchesAppendixCExactly(t *testing.T) {
+	svc := New(Options{})
+	view, err := svc.PermissionsMe(context.Background(), superScope())
+	if err != nil {
+		t.Fatalf("permissions me: %v", err)
+	}
+
+	// 附录 C 的 14 个页面，按附录编号排序。
+	appendixC := []string{
+		"/mechops/overview",          // #1 总览
+		"/mechops/screen",            // #2 一屏统管
+		"/mechops/resources",         // #3 设备台账
+		"/mechops/functional-assets", // #4 功能体
+		"/mechops/sites",             // #5 点位
+		"/mechops/collect",           // #6 采集
+		"/mechops/alerts",            // #7 告警与症状
+		"/mechops/orders",            // #8 工单
+		"/mechops/inspection",        // #9 巡检
+		"/mechops/spare",             // #10 备件与库存
+		"/mechops/knowledge",         // #11 知识
+		"/mechops/performance",       // #12 绩效
+		"/mechops/reports",           // #13 报表
+		"/mechops/settings",          // #14 设置
+	}
+
+	if len(view.Menu) != len(appendixC)+1 {
+		t.Fatalf("菜单 = %d 条，want %d（附录 C 的 14 页 + 不在侧栏的 h5）",
+			len(view.Menu), len(appendixC)+1)
+	}
+
+	// 前 14 条必须逐条等于附录 C 的路径与顺序；第 15 条是 h5。
+	got := make([]string, 0, len(view.Menu))
+	for _, item := range view.Menu {
+		got = append(got, item.Path)
+	}
+	for i, want := range appendixC {
+		if i >= len(got) {
+			t.Fatalf("菜单少了第 %d 条 %q", i+1, want)
+		}
+		if got[i] != want {
+			t.Fatalf("菜单第 %d 条 = %q，want %q（顺序必须与附录 C 一致）", i+1, got[i], want)
+		}
+	}
+	if got[len(appendixC)] != "/mechops/h5" {
+		t.Fatalf("菜单最后一条 = %q，want /mechops/h5（现场端入口，不占 PC 侧栏）",
+			got[len(appendixC)])
+	}
+
+	// 附录 C 之外的 7 个模块：页面已删，菜单项也不许在。
+	outlawed := []string{
+		"/mechops/types",         // 类型与指标
+		"/mechops/contracts",     // 数据契约
+		"/mechops/rules",         // 告警规则
+		"/mechops/diagnosis",     // 故障定位
+		"/mechops/ledger-checks", // 台账抽检
+		"/mechops/audit",         // 日志留痕
+		"/mechops/views",         // 视图模板
+	}
+	for _, path := range outlawed {
+		for _, item := range view.Menu {
+			if item.Path == path {
+				t.Errorf("菜单里还有附录 C 之外的 %q（%s）：页面已删，这是死入口",
+					path, item.Key)
+			}
 		}
 	}
 }

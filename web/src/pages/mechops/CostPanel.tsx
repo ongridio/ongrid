@@ -194,7 +194,7 @@ export function CostPanel({
             {err != null && (
               <span role="alert" className="text-[11px] text-red-300">
                 {isConflict(err)
-                  ? tr('费率未配置，先到系统设置里补工时/停机费率', 'Rate not configured: add it under system settings first')
+                  ? tr('费率未配置，先到设置里补工时/停机费率', 'Rate not configured: add it under Settings first')
                   : isInvalidArgument(err)
                     ? errorText(err)
                     : tr('保存失败，重试或查看 Manager 日志', 'Save failed; retry or check the Manager log')}

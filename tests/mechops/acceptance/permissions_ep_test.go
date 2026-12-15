@@ -231,45 +231,29 @@ func TestPermissionsMePayload(t *testing.T) {
 			}
 			var p payload
 			got.JSON(t, &p)
-			// 18 entries: the ten original pages, /mechops/sites and /mechops/rules
-			// (which the SPA sidebar already linked to while /permissions/me had
-			// no entry for them), the T-43 adds (contracts / functional-assets /
-			// spare / ledger-checks / types), plus the 2 T-56/T-24 adds — h5
-			// (现场端) and inspection (现场巡检). The count is asserted here rather
-			// than derived from len(p.Menu) so that "someone added a menu and forgot
-			// the client" still fails loudly.
+			// 15 entries: strictly the 14 pages of PRD-001 附录 C (#1 总览 …
+			// #14 设置) plus h5 — the field-app entry, which is a menu item but
+			// not a PC sidebar entry (the sidebar is intentionally absent on the
+			// phone-only surface). The count is asserted here rather than derived
+			// from len(p.Menu) so that "someone added a menu and forgot the client"
+			// still fails loudly.
 			//
-			// T-51 does not add a menu entry: performance/settings have no endpoint
-			// yet, and a menu entry on a key with no endpoint is a dead link
-			// (design §十 15).
-			//
-			// T-52 adds the 19th: /mechops/settings. Its key is
-			// `mechops:settings:write` — the settings domain has **no read key**
-			// (the surface is frozen at 45), and the page's own GET /settings is
-			// guarded by that same key. So "entry visible == page opens" still
-			// holds literally; what does not hold is the proxy "a menu obj_act is
-			// always a read-bucket key", which is why the entry is registered in
-			// menuWriteKeyAsReadKey (biz/mechops/permissions_uc.go) with a reason.
-			// Only mechops_admin holds the key, so no role loses a readable page.
-			//
-			// T-45 adds the 20th: /mechops/knowledge. 与备件线"不加菜单"的结论
-			// 相反，理由不同 —— 备件线没有页面，加了就是死入口；知识线有最小页
-			// （检索框 + 引用 + 拒答态），而 FR-602 的验收项「引用可点击」必须有
-			// 一个能点的界面，否则验收人只能自己拼 URL。
-			//
-			// 门禁键是 mechops:knowledge:list（五角色全给）：D/S/V 直接可见可
-			// 打开，A 额外看得到写按钮；F 被侧栏白名单裁掉（现场端在手机上），
-			// 但仍能直连该 URL。
-			//
-			// T-54 adds the 21st and 22nd: /mechops/performance 与 /mechops/reports
-			// （绩效评价 + 周期报表）。这两条把计数从 20 抬到 22：本文件是**旧**
-			// 计数点，T-54 落地时漏改，网关在 main 上一直红着。计数只说明"数量"，
-			// 「多出来的两条恰好是那两条、且 obj_act 都是 mechops:performance:list、
-			// can_write 恒 false」由 biz/mechops/qa_t54_menu_test.go 的
+			// 2026 alignment: the seven out-of-appendix pages (types / contracts /
+			// rules / diagnosis / ledger-checks / audit / views) lost their page,
+			// route, sidebar entry AND menu item together — their REST endpoints
+			// and permission keys are untouched, they simply no longer occupy a
+			// navigation slot. 22 → 15. 14 页的顺序（附录 C）由
+			// biz/mechops/permissions_menu_test.go 的 TestMenuMatchesAppendixCExactly
+			// 钉住；绩效/报表那两条的键与 can_write 由
 			// TestQAT54MenuGrewByExactlyThePerformanceAndReportsPages 钉住。
-			// 这里同步成 22，断言强度不变（仍然是"写死的数字，不是 len 派生"）。
-			if len(p.Menu) != 22 {
-				t.Fatalf("menu items = %d, want 22", len(p.Menu))
+			//
+			// Kept from the earlier rounds: /mechops/settings gates on
+			// `mechops:settings:write` (the settings domain has no read key, so the
+			// entry is registered in menuWriteKeyAsReadKey with a reason) and
+			// /mechops/knowledge gates on mechops:knowledge:list (all five roles
+			// hold it; F loses the entry to the sidebar whitelist, not to the key).
+			if len(p.Menu) != 15 {
+				t.Fatalf("menu items = %d, want 15 (附录 C 的 14 个页面 + h5)", len(p.Menu))
 			}
 			for _, m := range p.Menu {
 				if m.Key == "" || m.ObjAct == "" || m.Path == "" {
@@ -283,7 +267,6 @@ func TestPermissionsMePayload(t *testing.T) {
 			// obj:act its route guard evaluates, otherwise "the menu entry is
 			// visible" and "the page can load" become two different questions:
 			//   sites          → GET /sites            (routes.go:60)
-			//   rules          → GET /rule-templates   (routes.go:101)
 			//   overview       → GET /status/overview  (routes.go:94) — the overview
 			//                    page never calls a views:* endpoint, so gating it on
 			//                    mechops:views:list was wrong. All four built-in
@@ -292,7 +275,6 @@ func TestPermissionsMePayload(t *testing.T) {
 			// A path the payload omits is a menu entry the SPA cannot gate at all.
 			for path, wantObjAct := range map[string]string{
 				"/mechops/sites":    "mechops:sites:list",
-				"/mechops/rules":    "mechops:alerts:list",
 				"/mechops/overview": "mechops:status:list",
 			} {
 				found := false

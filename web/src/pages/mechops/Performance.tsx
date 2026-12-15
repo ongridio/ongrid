@@ -218,7 +218,7 @@ export default function MeChopsPerformance() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('绩效评价', 'Performance')}
+        title={tr('绩效', 'Performance')}
         subtitle={tr(
           '五个维度（中心 / 班组 / 外委 / 供应商 / 制造商）各自给出同样的六项指标；锁定即冻结快照，锁定后不可改',
           'Five dimensions (centre / team / contractor / supplier / manufacturer) each report the same six metrics. Locking freezes a snapshot that cannot be changed afterwards',

@@ -22,7 +22,7 @@ const statusOptions = [
 // 升级阶梯：P4 → P3 → P2 → P1，P1 为终点（人工升级与 FR-405 自动升级同一口径）。
 const NEXT_LEVEL: Record<string, string> = { P4: 'P3', P3: 'P2', P2: 'P1' };
 
-// Alerts — 告警中心。人工操作的唯一入口是本域端点（既有 /v1/alerts 对
+// Alerts — 告警与症状。人工操作的唯一入口是本域端点（既有 /v1/alerts 对
 // mechops: 前缀 incident 一律 403，VP-8）。
 export default function MeChopsAlerts() {
   const { tr } = useI18n();
@@ -140,7 +140,7 @@ export default function MeChopsAlerts() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('告警中心', 'Alerts')}
+        title={tr('告警与症状', 'Alerts & symptoms')}
         subtitle={tr('确认 / 静默 / 升级 / 人工恢复，全链路留痕', 'Ack, silence, escalate and resolve — every step audited')}
         actions={<Button variant="ghost" onClick={() => void load()}><RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}</Button>}
         extra={

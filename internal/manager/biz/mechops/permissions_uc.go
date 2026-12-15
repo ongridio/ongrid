@@ -129,34 +129,39 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 	// Every entry names the obj:act its route guard uses (routes.go), which is
 	// what makes can_read an honest answer: a page is visible exactly when its
 	// own read endpoint would accept the caller.
+	// 严格等于 PRD-001 附录 C 的 14 个页面（顺序、路由一一对齐 SPA 侧栏），
+	// 外加一条不在 PC 侧栏里的 h5（现场端入口，排在末尾）。
+	//
+	// 附录 C 之外的模块（类型与指标 / 数据契约 / 告警规则 / 故障定位 /
+	// 台账抽检 / 日志留痕 / 视图模板）**没有菜单项**：它们的 REST 端点、权限键
+	// 与表都还在（FR-101/107/302/903 等接口不受影响），但 PC 导航里没有入口，
+	// 所以菜单里也不能有 —— 菜单多一条 = 一条谁也用不上的授权说明。
 	out.Menu = []MenuItem{
-		{Key: "screen", Path: "/mechops/screen", ObjAct: "mechops:screen:view"},
-		// The overview page reads GET /status/overview (guard mechops:status:list,
-		// routes.go:94) plus alerts and orders; it never calls a views:* endpoint.
-		// Gating the entry on mechops:views:list made "entry visible" and "page can
-		// load" two different questions under fine-grained casbin grants. All four
-		// built-in roles hold both keys, so nothing changes for them.
+		// #1 总览。读端点是 GET /status/overview（guard mechops:status:list），
+		// 页面还会调 alerts / orders；它从不调 views:* 端点。
 		{Key: "overview", Path: "/mechops/overview", ObjAct: "mechops:status:list"},
-		{Key: "sites", Path: "/mechops/sites", ObjAct: "mechops:sites:list"},
+		// #2 一屏统管（全屏页，独立路由）。
+		{Key: "screen", Path: "/mechops/screen", ObjAct: "mechops:screen:view"},
+		// #3 设备台账。
 		{Key: "resources", Path: "/mechops/resources", ObjAct: "mechops:resources:list"},
-		// T-43：功能体建模（FR-104）。读端点 GET /fa 的守卫是 mechops:fa:list
+		// #4 功能体（FR-104）。读端点 GET /fa 的守卫是 mechops:fa:list
 		// （routes.go:95）—— 与 A/S/V/F 都持有该键的现状一致：入口可见 == 页面打得开。
 		{Key: "functional-assets", Path: "/mechops/functional-assets", ObjAct: "mechops:fa:list"},
-		{Key: "types", Path: "/mechops/types", ObjAct: "mechops:types:list"},
-		// T-43：数据契约（FR-101）。契约是类型目录的延伸，**读**端点
-		// GET /data-contracts 用的是 mechops:types:list（routes.go:88），只有写才是
-		// contracts:write（A 独有）。按 write 门禁会把"能看契约、不能改"的 S/V
-		// 整页藏掉，而他们本来就能读。
-		{Key: "contracts", Path: "/mechops/contracts", ObjAct: "mechops:types:list"},
+		// #5 点位（设备台账的挂载点）。
+		{Key: "sites", Path: "/mechops/sites", ObjAct: "mechops:sites:list"},
+		// #6 采集。
 		{Key: "collect", Path: "/mechops/collect", ObjAct: "mechops:collect:list"},
+		// #7 告警与症状（告警处置 + 症状/根因 Top-N 在同一页）。
 		{Key: "alerts", Path: "/mechops/alerts", ObjAct: "mechops:alerts:list"},
-		// The rule-template page is the alerting console's second tab and its
-		// list endpoint is guarded by mechops:alerts:list, so it shares the
-		// alerting read key instead of inventing a 29th obj:act.
-		{Key: "rules", Path: "/mechops/rules", ObjAct: "mechops:alerts:list"},
-		{Key: "diagnosis", Path: "/mechops/diagnosis", ObjAct: "mechops:diagnosis:list"},
+		// #8 工单。
 		{Key: "orders", Path: "/mechops/orders", ObjAct: "mechops:orders:list"},
-		// T-43：备件库存（T-36/37/38 三片的前端落点）。
+		// #9 巡检（计划 / 执行 / 报告）。门禁用 **list** 而不是 T-24 时的 write：
+		// 这一页的主调用是 GET /inspection/plans（守卫 inspection:list），按 write
+		// 门禁会让「能看不能建」的 O / V 两个角色连入口都看不见，而"入口可见 ==
+		// 它的读取端点会接受你"才是诚实的答案。建计划/启停按钮在页内另按
+		// inspection:plan 隐藏；F 仍持有 write，所以现场端入口不受影响。
+		{Key: "inspection", Path: "/mechops/inspection", ObjAct: "mechops:inspection:list"},
+		// #10 备件与库存（T-43：T-36/37/38 三片的前端落点）。
 		//
 		// T51-07：`obj_act` 从借用的 `mechops:resources:list` 改成**自有键**
 		// `mechops:spare:list`，与 18 条备件读路由**同一次提交**落地。
@@ -169,33 +174,7 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// 五角色都持 `spare:list`，所以内置角色的可见性零变化；写按钮仍按
 		// `stock:write`（menuWriteKey 明确映射，见上）。
 		{Key: "spare", Path: "/mechops/spare", ObjAct: "mechops:spare:list"},
-		// T-43：台账质量抽检（FR-107）。读端点 GET /ledger-checks 的守卫是
-		// mechops:resources:list（routes.go:114，那里的原文是"抽检读的是台账"），
-		// 写是 ledger:write。
-		{Key: "ledger-checks", Path: "/mechops/ledger-checks", ObjAct: "mechops:resources:list"},
-		{Key: "audit", Path: "/mechops/audit", ObjAct: "mechops:audit:list"},
-		{Key: "views", Path: "/mechops/views", ObjAct: "mechops:views:list"},
-		// T-24：现场端（F）的两个入口。h5 是设备卡/扫码，inspection 是巡检执行；
-		// 普通角色没有 h5:use / inspection:write，CanRead 自然是 false。
-		{Key: "h5", Path: "/mechops/h5", ObjAct: "mechops:h5:use"},
-		// T-41：管理端的巡检页（计划 / 执行 / 报告）。门禁用 **list** 而不是
-		// T-24 时的 write：这一页的主调用是 GET /inspection/plans（守卫
-		// inspection:list），按 write 门禁会让「能看不能建」的 O / V 两个角色
-		// 连入口都看不见，而"入口可见 == 它的读取端点会接受你"才是诚实的答案。
-		// 建计划/启停按钮在页内另按 write 隐藏；F 仍持有 write，所以现场端入口
-		// 不受影响。
-		{Key: "inspection", Path: "/mechops/inspection", ObjAct: "mechops:inspection:list"},
-		// T-52：系统设置（运行开关 / 通知渠道 / 数据保留）。
-		//
-		// 门禁键是 **mechops:settings:write**，不是读键 —— 因为 settings 域
-		// 没有读键（键面冻结在 45），而这一页的读端点 GET /settings 自己就挂
-		// 在这个键上。登记与理由见 menuWriteKeyAsReadKey（上方）。
-		//
-		// 效果：只有 mechops_admin 看得到入口，且看得到就打得开；D/S/V/F 既
-		// 看不到入口，直连 URL 也会被 MechopsPageGuard 判成整页 403（而不是
-		// "页面正常渲染 + 六条红报错"）。
-		{Key: "settings", Path: "/mechops/settings", ObjAct: "mechops:settings:write"},
-		// T-45：知识库（FR-601/602 的检索面）。
+		// #11 知识（FR-601/602 的检索面）。
 		//
 		// 门禁键是 **mechops:knowledge:list**，与 `GET /knowledge/entries` /
 		// `GET /knowledge/search` 的守卫同键 —— 五角色都持有它，所以 D/S/V 直接
@@ -206,13 +185,8 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// knowledge:list，但没有桌面侧栏入口。理由是现场端在手机上，
 		// "F 的菜单只留三件事"是既有裁定（T-44/45 设计 §7.3）；他仍能直连
 		// /mechops/knowledge（页面守卫按 knowledge:list 放行）。
-		//
-		// 为什么这一页**有**菜单（与备件线"不加菜单"的结论相反）：备件线没页面，
-		// 加了就是死入口；知识线有最小页（检索框 + 引用 + 拒答态），而 T-45 的
-		// 验收项"引用可点击"必须有一个能点的界面 —— 没有菜单项，验收人只能自己
-		// 拼 URL。
 		{Key: "knowledge", Path: "/mechops/knowledge", ObjAct: "mechops:knowledge:list"},
-		// T-54：绩效评价（FR-704）与周期报表（FR-705）。
+		// #12 绩效 与 #13 报表（FR-704 / FR-705）。
 		//
 		// 两条的门禁键都是 **mechops:performance:list** —— 与 13 条绩效/报表路由
 		// 的守卫同键（routes.go 的 ① .. ⑬：**含 5 条写路由**）。为什么写路由能挂
@@ -220,17 +194,27 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		// A/S 专属（roles.go 三段逐一核过：D / V / F 都没有）。所以"入口可见 ==
 		// 页面打得开"在两条上都是字面成立的。
 		//
-		// 这一条同时是 **PRD P0-3.1/3.2（V 不能看绩效、不能导出）的界面落点**：
+		// 这两条同时是 **PRD P0-3.1/3.2（V 不能看绩效、不能导出）的界面落点**：
 		// V 的 objs 里没有这个键 → CanRead=false → 侧栏不显示入口；直连
-		// /mechops/performance 会被 MechopsPageGuard 判成整页 403 空态
-		// （而不是"页面正常 + 十三条红报错"）。
-		//
-		// 为什么现在才加菜单（T-49/T-50 的 §3.8-① 曾裁定"不加菜单"，理由是页面
-		// 还不存在 = 死入口）：T-54 把两个页面做出来了，菜单才有落点。两条都是
-		// 独立页面，所以各占一条菜单项 —— 与 alerts/rules 两项共用一个键的现状
-		// 同一形状。
+		// /mechops/performance 会被 MechopsPageGuard 判成整页 403 空态。
 		{Key: "performance", Path: "/mechops/performance", ObjAct: "mechops:performance:list"},
 		{Key: "reports", Path: "/mechops/reports", ObjAct: "mechops:performance:list"},
+		// #14 设置（运行开关 / 通知渠道 / 数据保留）。
+		//
+		// 门禁键是 **mechops:settings:write**，不是读键 —— 因为 settings 域
+		// 没有读键（键面冻结在 45），而这一页的读端点 GET /settings 自己就挂
+		// 在这个键上。登记与理由见 menuWriteKeyAsReadKey（上方）。
+		//
+		// 效果：只有 mechops_admin 看得到入口，且看得到就打得开；D/S/V/F 既
+		// 看不到入口，直连 URL 也会被 MechopsPageGuard 判成整页 403（而不是
+		// "页面正常渲染 + 六条红报错"）。
+		{Key: "settings", Path: "/mechops/settings", ObjAct: "mechops:settings:write"},
+		// h5 不在 PC 侧栏里（现场端是全屏页，入口由企微下发），但**必须**留在
+		// 菜单里：否则 menuCanRead 对它也是 fail-open，任何角色都会"看得到"一个
+		// 自己打不开的现场端入口。它排在 14 条之后 —— 14 页的相对顺序与附录 C
+		// 一致，这一条是第 15 条、不占侧栏位置（见 permissions_menu_test.go 的
+		// menuPathsWithoutSidebar）。
+		{Key: "h5", Path: "/mechops/h5", ObjAct: "mechops:h5:use"},
 	}
 	for i := range out.Menu {
 		out.Menu[i].CanRead = containsString(out.Objs, out.Menu[i].ObjAct)

@@ -16,7 +16,7 @@ package mechops
 //	④ **自审留痕要进审计**：`self_reviewed` 是 payload 里的字段，而审计行由
 //	   handler 在事务外写 —— 只有真的过一遍中间件才看得到那一行。
 //	⑤ **调度表欠账与菜单计数**：`PendingEndpoints` 2 条 / `RouteKeys` 43 /
-//	   菜单 22 条（21 条侧栏 + h5）/ 表 41 张。
+//	   菜单 15 条（附录 C 的 14 个页面 + h5）/ 表 41 张。
 //
 // 档位钉在 **off**（`ONGRID_MECHOPS_RBAC_V2=off`）：既是最常见的回滚档，也顺带
 // 证明 T-51/T-52 的 off 行为没有被本次改动破坏。
@@ -1031,10 +1031,11 @@ func TestQAStateMachine409CodesOverHTTP(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ⑥ 门禁计数：欠账 2 / RouteKeys 43 / 表 41 / 菜单 22
+// ⑥ 门禁计数：欠账 2 / RouteKeys 43 / 表 41 / 菜单 15
 //
-// （"表 37 / 菜单 20"是 T-44/T-45 那轮的旧数字；本轮实测 41 张表、22 条菜单，
-// 两者都由本函数下方的 mechopsTableCount / 菜单长度断言钉住。）
+// （"表 37 / 菜单 20"是 T-44/T-45 那轮的旧数字；2026 按 PRD-001 附录 C 对齐后
+// 实测 41 张表、15 条菜单（14 个页面 + h5），两者都由本函数下方的
+// mechopsTableCount / 菜单长度断言钉住。）
 // ---------------------------------------------------------------------------
 
 // TestQAGateNumbersAfterT44T45 把这四个数字**一起**钉住。
@@ -1087,15 +1088,15 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 		t.Fatalf("mechopsTableCount = %d, want 41（T-49 绩效快照第 38 张、T-50 跑批第 39 张、T-46 评测两张第 40/41 张）", n)
 	}
 
-	// 菜单 22 条（21 条侧栏 + h5），且每条 ObjAct 都被某个路由用着。
+	// 菜单 15 条（附录 C 的 14 个页面 + h5），且每条 ObjAct 都被某个路由用着。
 	domain := biz.New(biz.Options{Log: qaKnowLogger()})
 	view, err := domain.PermissionsMe(context.Background(),
 		biz.Scope{UserID: 1, IsSuperuser: true})
 	if err != nil {
 		t.Fatalf("permissions me: %v", err)
 	}
-	if len(view.Menu) != 22 {
-		t.Fatalf("菜单 = %d 条，want 22（21 条侧栏 + h5；T-54 加了绩效评价与周期报表）", len(view.Menu))
+	if len(view.Menu) != 15 {
+		t.Fatalf("菜单 = %d 条，want 15（PRD-001 附录 C 的 14 个页面 + 不在侧栏的 h5）", len(view.Menu))
 	}
 	routeKeys := mechopsperm.RouteKeySet()
 	hasKnowledge := false

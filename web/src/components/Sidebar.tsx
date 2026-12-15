@@ -26,7 +26,6 @@ import {
   Route,
   MapPin,
   Siren,
-  ListChecks,
   Wrench,
   Hammer,
   BookOpen,
@@ -38,7 +37,6 @@ import {
   Network,
   PinOff,
   Settings2,
-  FileSignature,
   ClipboardCheck,
   Component,
   Warehouse,
@@ -82,7 +80,7 @@ export function Sidebar() {
   const { me } = useMe();
   const { isAdmin } = usePermissions();
   // /permissions/me 是后端算好的「谁能读哪个机电运维页面」。取一次并缓存
-  // 在 store 里（Sidebar 与资产台账共用一次请求）；请求还没回来或失败时
+  // 在 store 里（Sidebar 与设备台账共用一次请求）；请求还没回来或失败时
   // 一律 fail-open —— 见 store/mechopsPermissions.ts 里 fail-open 的口径。
   const { view: mechopsView } = useMechopsPermissions();
   const displayName = (me?.display_name?.trim() || email) ?? tr('Ongrid 用户', 'Ongrid user');
@@ -302,56 +300,57 @@ export function Sidebar() {
   // 机电运维的入口按 /permissions/me 的 menu[].can_read 过滤：只显示可读项；
   // 一项都读不了时连分组标题一起隐藏。这一层只是入口过滤 —— 后端每个端点
   // 都有自己的 mechops:*:* 守卫，藏起来是为了不让用户点了必然 403。
+  //
+  // 条目**严格等于 PRD-001 附录 C 的 14 个页面**（顺序、名称、路由一一对齐）：
+  //   1 总览 / 2 一屏统管 / 3 设备台账 / 4 功能体 / 5 点位 / 6 采集 /
+  //   7 告警与症状 / 8 工单 / 9 巡检 / 10 备件与库存 / 11 知识 / 12 绩效 /
+  //   13 报表 / 14 设置。
+  // 附录 C 之外的模块（类型与指标 / 数据契约 / 告警规则 / 故障定位 / 台账抽检 /
+  // 日志留痕 / 视图模板）**不再有页面与入口** —— 它们的 REST 端点仍在，但不占
+  // 侧栏位置。加条目前先问一句：附录 C 里有它吗？
   const mechopsItems: SidebarSectionItem[] = [
-    { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('运维大屏', 'Ops screen') },
+    // #1 总览 — 入口键 mechops:status:list（页面读 /status/overview）。
     { key: 'mechops-overview', to: '/mechops/overview', icon: LayoutDashboard, label: tr('总览', 'Overview') },
-    // 站点是资产台账的前置（站点 → 资产），所以排在台账之前。
-    { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('站点管理', 'Sites') },
-    { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('资产台账', 'Assets') },
-    // 功能体紧跟在台账后面：台账是「一台台设备」，功能体是「这些设备组成了什么服务」。
-    { key: 'mechops-functional-assets', to: '/mechops/functional-assets', icon: Component, label: tr('功能体建模', 'Functional assets') },
-    { key: 'mechops-types', to: '/mechops/types', icon: Boxes, label: tr('类型与指标', 'Types & metrics') },
-    // 契约是「类型 → 采集」之间的准入层：没有在用契约，非 ICMP 采集会被 409 挡住，
-    // 所以它紧跟类型目录、排在采集配置之前。
-    { key: 'mechops-contracts', to: '/mechops/contracts', icon: FileSignature, label: tr('数据契约', 'Data contracts') },
-    { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集配置', 'Collection') },
-    { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警中心', 'MechOps alerts') },
-    { key: 'mechops-rules', to: '/mechops/rules', icon: ListChecks, label: tr('告警规则', 'Alert rules') },
-    { key: 'mechops-diagnosis', to: '/mechops/diagnosis', icon: Share2, label: tr('故障定位', 'Diagnosis') },
-    { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('处置工单', 'Work orders') },
-    // 巡检紧挨工单：工单是「坏了之后」，巡检是「没坏之前」。菜单可读性由
+    // #2 一屏统管 — 全屏页（/mechops/screen 独立路由），门禁 mechops:screen:view。
+    { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('一屏统管', 'One-screen') },
+    // #3 设备台账 — 一台台设备；#4 功能体是「这些设备组成了什么服务」。
+    { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('设备台账', 'Device ledger') },
+    { key: 'mechops-functional-assets', to: '/mechops/functional-assets', icon: Component, label: tr('功能体', 'Functional assets') },
+    // #5 点位 — 设备台账的挂载点（点位 → 设备）。
+    { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('点位', 'Sites') },
+    // #6 采集 — 模板 → 目标 → 代际下发。
+    { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集', 'Collection') },
+    // #7 告警与症状 — 一页承载告警处置与症状（根因 Top-N 在页内）。
+    { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警与症状', 'Alerts & symptoms') },
+    // #8 工单 — 「坏了之后」；#9 巡检是「没坏之前」。菜单可读性由
     // mechops:inspection:list 决定（该页的读取端点用的就是它），建计划的按钮
     // 另由 **mechops:inspection:plan** 控制（T51-07 拆键；F 只有执行用的
     // inspection:write，没有 plan）—— 入口可见与能写是两件事。
-    { key: 'mechops-inspection', to: '/mechops/inspection', icon: ClipboardCheck, label: tr('巡检计划', 'Inspection') },
-    // 备件库存紧跟巡检：巡检/工单在消耗备件，这一页回答「消耗的是什么、还剩多少」。
+    { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('工单', 'Work orders') },
+    { key: 'mechops-inspection', to: '/mechops/inspection', icon: ClipboardCheck, label: tr('巡检', 'Inspection') },
+    // #10 备件与库存 — 巡检/工单在消耗备件，这一页回答「消耗的是什么、还剩多少」。
     // 入口可见由 **mechops:spare:list** 决定（T51-07 把 18 条备件读路由从借用的
     // resources:list 换成这个自有键），写动作另由 stock:write 控制。
-    { key: 'mechops-spare', to: '/mechops/spare', icon: Warehouse, label: tr('备件库存', 'Spare inventory') },
-    { key: 'mechops-ledger-checks', to: '/mechops/ledger-checks', icon: ClipboardCheck, label: tr('台账抽检', 'Ledger checks') },
-    { key: 'mechops-audit', to: '/mechops/audit', icon: FileText, label: tr('日志留痕', 'Audit') },
-    { key: 'mechops-views', to: '/mechops/views', icon: ChartLine, label: tr('视图模板', 'Views') },
-    // T-52：系统设置（功能开关 / 通知渠道 / 数据保留）。
+    { key: 'mechops-spare', to: '/mechops/spare', icon: Warehouse, label: tr('备件与库存', 'Spare & inventory') },
+    // #11 知识 — 入口由 **mechops:knowledge:list** 决定（五角色全给），所以
+    // D/S/V 直接可见；A 额外看得到写按钮（页内按 knowledge:write 隐藏）。
+    // F 虽然也持该键，但被侧栏白名单裁掉（现场端在手机上，"F 只留三件事"是
+    // 既有裁定），他仍能直连这个 URL。
+    { key: 'mechops-knowledge', to: '/mechops/knowledge', icon: BookOpen, label: tr('知识', 'Knowledge') },
+    // #12 绩效 与 #13 报表 — 两条入口的可见性都由 **mechops:performance:list**
+    // 决定 —— 与 13 条绩效/报表路由的守卫同键（键面冻结 45，没有
+    // performance:write；这个键事实上是 A/S 专属，D/V/F 都没有）。所以「入口
+    // 可见 == 页面打得开」在两条上都成立，而 V 看不到入口、直连 URL 也会被
+    // 整页守卫判成 403（PRD P0-3.1/3.2：V 不能看绩效）。
+    { key: 'mechops-performance', to: '/mechops/performance', icon: Gauge, label: tr('绩效', 'Performance') },
+    { key: 'mechops-reports', to: '/mechops/reports', icon: FileBarChart, label: tr('报表', 'Reports') },
+    // #14 设置（功能开关 / 通知渠道 / 数据保留）。
     //
     // 入口可见由 **mechops:settings:write** 决定 —— settings 域没有读键（T-51
     // 把键面冻结在 45），这一页的读端点本身也挂在这个键上，所以"入口可见 ==
     // 页面打得开"仍然成立。只有 mechops_admin 持有它，因此这一项对 D/S/V/F
     // 恒不可见（menuCanRead → can_read=false）。
-    { key: 'mechops-settings', to: '/mechops/settings', icon: Settings2, label: tr('系统设置', 'Settings') },
-    // T-45：知识库。入口由 **mechops:knowledge:list** 决定（五角色全给），所以
-    // D/S/V 直接可见；A 额外看得到写按钮（页内按 knowledge:write 隐藏）。
-    // F 虽然也持该键，但被侧栏白名单裁掉（现场端在手机上，"F 只留三件事"是
-    // 既有裁定），他仍能直连这个 URL。
-    { key: 'mechops-knowledge', to: '/mechops/knowledge', icon: BookOpen, label: tr('知识库', 'Knowledge') },
-    // T-54：绩效评价（FR-704）与周期报表（FR-705）。
-    //
-    // 两条入口的可见性都由 **mechops:performance:list** 决定 —— 与 13 条绩效/
-    // 报表路由的守卫同键（键面冻结 45，没有 performance:write；这个键事实上是
-    // A/S 专属，D/V/F 都没有）。所以「入口可见 == 页面打得开」在两条上都成立，
-    // 而 V 看不到入口、直连 URL 也会被整页守卫判成 403（PRD P0-3.1/3.2：
-    // V 不能看绩效）。
-    { key: 'mechops-performance', to: '/mechops/performance', icon: Gauge, label: tr('绩效评价', 'Performance') },
-    { key: 'mechops-reports', to: '/mechops/reports', icon: FileBarChart, label: tr('周期报表', 'Periodic reports') },
+    { key: 'mechops-settings', to: '/mechops/settings', icon: Settings2, label: tr('设置', 'Settings') },
   ].filter((item) => menuCanRead(mechopsView, item.to));
 
   return (

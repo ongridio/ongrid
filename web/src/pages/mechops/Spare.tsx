@@ -79,7 +79,7 @@ import {
 } from './_shared';
 
 // ---------------------------------------------------------------------------
-// T-42：备件库存页（主数据 / 两级库存 / 补货与流水 / 盘点）
+// T-42：备件与库存页（主数据 / 两级库存 / 补货与流水 / 盘点）
 //
 // 这一页把三个后端切片（T-36 主数据、T-37 库存与领用、T-38 盘点）变成一页能
 // 用的界面。三个 Tab 各回答一个问题，**不按后端切片切**：
@@ -878,7 +878,7 @@ export default function MeChOpsSpare() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('备件库存', 'Spare inventory')}
+        title={tr('备件与库存', 'Spare & inventory')}
         subtitle={tr('库位水位、看板补货与盘点；停用与停产只影响采购，不影响领用',
           'Levels per cabinet, kanban replenishment and stocktakes; disabled or discontinued parts can still be issued')}
         actions={

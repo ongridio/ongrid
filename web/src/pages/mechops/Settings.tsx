@@ -16,7 +16,7 @@ import { useMechopsPermissions, menuCanWrite } from '@/store/mechopsPermissions'
 import { PageEmpty, blockState, errorText, formatTime } from './_shared';
 
 // ---------------------------------------------------------------------------
-// T-52 / T-53：系统设置（运行开关 + 通知渠道 + 数据保留）
+// T-52 / T-53：设置（运行开关 + 通知渠道 + 数据保留）
 //
 // 三块各自回答一个问题，刻意不合并：
 //
@@ -174,7 +174,7 @@ export default function MeChopsSettings() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('系统设置', 'System settings')}
+        title={tr('设置', 'Settings')}
         subtitle={tr(
           '功能开关与数据保留期，改完即生效（无需重启）',
           'Feature switches and retention periods; changes apply without a restart',
@@ -191,7 +191,7 @@ export default function MeChopsSettings() {
           <PageEmpty
             reason={listState}
             error={error}
-            title={listState === 'forbidden' ? tr('没有权限查看系统设置', 'No access to system settings') : undefined}
+            title={listState === 'forbidden' ? tr('没有权限查看设置', 'No access to settings') : undefined}
             hint={
               listState === 'forbidden'
                 ? tr('需要 mechops:settings:write（只有运维管理员持有）', 'Requires mechops:settings:write (admin only)')

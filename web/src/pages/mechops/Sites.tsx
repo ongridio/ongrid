@@ -244,9 +244,9 @@ export default function MeChopsSites() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('站点管理', 'Site management')}
+        title={tr('点位', 'Sites')}
         subtitle={tr(
-          '路段 → 管理处 → 收费站/隧道/机房 → 桩号/车道/机柜；站点是资产台账的前置',
+          '路段 → 管理处 → 收费站/隧道/机房 → 桩号/车道/机柜；点位是设备台账的前置',
           'Section → office → station/tunnel/room → stake/lane/cabinet; sites are the prerequisite of the ledger',
         )}
         actions={

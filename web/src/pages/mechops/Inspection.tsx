@@ -253,7 +253,7 @@ export default function MeChOpsInspection() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('巡检计划', 'Inspection')}
+        title={tr('巡检', 'Inspection')}
         subtitle={tr('cron 计划按范围生成执行记录，正文在报告里单独读取', 'Cron plans produce runs; the report body is fetched on demand')}
         actions={
           <>

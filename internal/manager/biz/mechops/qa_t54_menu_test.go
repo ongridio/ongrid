@@ -1,18 +1,22 @@
 package mechops
 
 // ---------------------------------------------------------------------------
-// T-54 独立验证（QA）：菜单 20 → 22 的两条**是具名的**那两条
+// T-54 独立验证（QA）：绩效与报表那两条是**具名的**那两条
+//
+// 2026 按 PRD-001 附录 C 对齐后菜单是 15 条（14 个页面 + h5），本用例守的
+// 那两条（/mechops/performance、/mechops/reports）仍在，位次在附录 C 的 12 / 13。
 //
 // 为什么另开一条：qa_s3d_diag_independent_test.go 里的
-// TestQAS3DMenuUnchangedAndNoNewEntries 只钉「22 条」+「不出现 AI 评测/异常检测」。
+// TestQAS3DMenuUnchangedAndNoNewEntries 只钉「15 条」+「不出现 AI 评测/异常检测」。
 // 那两条断言对下面这个改法是瞎的：
 //
 //	把 /mechops/performance 那条删掉、再随便加一条别的（比如把 settings 复制
-//	一份换个 path）—— 仍然是 22 条，也仍然没有 ai:eval/anomaly。
+//	一份换个 path）—— 仍然是 15 条，也仍然没有 ai:eval/anomaly。
 //
-// 所以这里钉的是「多出来的两条正好是绩效与报表，而且它们是 A/S 专属读键」：
+// 所以这里钉的是「绩效与报表两条各自在，而且它们是 A/S 专属读键」：
 //
-//	① 22 条，且两条新路径各自只有一条（重复登记会让 CanRead 取到第一条的答案）；
+//	① 15 条（PRD-001 附录 C 的 14 个页面 + 不在侧栏的 h5），且两条路径各自只有
+//	   一条（重复登记会让 CanRead 取到第一条的答案）；
 //	② 两条的 obj_act 都是 mechops:performance:list（**读**端点那条键）；
 //	③ 两条的 can_write 必须是 false —— 键面冻结在 45、没有 performance:write，
 //	   所以 permissions_uc 的推导式算出来的是一个不存在的键。
@@ -31,8 +35,8 @@ func TestQAT54MenuGrewByExactlyThePerformanceAndReportsPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PermissionsMe: %v", err)
 	}
-	if len(view.Menu) != 22 {
-		t.Fatalf("菜单 = %d 条，want 22（T-54 前的 20 + 绩效评价 + 周期报表）", len(view.Menu))
+	if len(view.Menu) != 15 {
+		t.Fatalf("菜单 = %d 条，want 15（PRD-001 附录 C 的 14 个页面 + 不在侧栏的 h5）", len(view.Menu))
 	}
 
 	want := map[string]string{

@@ -386,7 +386,7 @@ export default function MeChopsReports() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('周期报表', 'Periodic reports')}
+        title={tr('报表', 'Reports')}
         subtitle={tr(
           '日报 / 周报 / 月报按排期自动生成并推送，专项报表按窗口手动触发；同一窗口不会产生第二份报告',
           'Daily, weekly and monthly reports are generated on schedule; ad hoc reports are triggered for a window. The same window never produces a second report',
@@ -929,11 +929,11 @@ function CreateScheduleModal({
             id="rs-channels"
             value={channels}
             onChange={(e) => setChannels(e.target.value)}
-            placeholder={tr('例如 1, 3（渠道在「系统设置」里建）', 'e.g. 1, 3 (channels live in Settings)')}
+            placeholder={tr('例如 1, 3（渠道在「设置」里建）', 'e.g. 1, 3 (channels live in Settings)')}
           />
           <p className="mt-1 text-[11px] text-zinc-500">
             {tr(
-              '渠道 id 取自「系统设置 → 通知渠道」。不填就没有人收到推送（投递记为"未配置渠道"）。',
+              '渠道 id 取自「设置 → 通知渠道」。不填就没有人收到推送（投递记为"未配置渠道"）。',
               'IDs come from Settings → Notification channels. Without them nobody is notified (delivery is recorded as "no channels").',
             )}
           </p>

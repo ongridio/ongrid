@@ -34,7 +34,7 @@ const nextStates: Record<string, { value: string; label: [string, string] }[]> =
   ],
 };
 
-// Orders — 处置工单闭环。工单一律人工创建且必须关联告警（S-13）。
+// Orders — 工单闭环。工单一律人工创建且必须关联告警（S-13）。
 export default function MeChOpsOrders() {
   const { tr } = useI18n();
   const perm = useMechopsPermissions();
@@ -128,7 +128,7 @@ export default function MeChOpsOrders() {
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
-        title={tr('处置工单', 'Work orders')}
+        title={tr('工单', 'Work orders')}
         subtitle={tr('一张工单可承载多资源；关闭后 24 小时内完成复盘', 'One order may cover many resources; review within 24h of closing')}
         actions={
           <>
