@@ -684,6 +684,13 @@ function RuleEditorModal(props: {
   return <RuleEditorModalInner {...props} />;
 }
 
+function conditionsForKind(kind: RuleKind, existing?: RuleCondition[]): RuleCondition[] | undefined {
+  if (kind !== 'metric_threshold') return undefined;
+  return existing?.length
+    ? existing.map((c) => ({ ...c }))
+    : [{ metric: 'cpu_pct', operator: '>=', threshold: 90, aggregator: 'last' }];
+}
+
 function RuleEditorModalInner({
   mode,
   rule,
@@ -703,18 +710,18 @@ function RuleEditorModalInner({
   const isBuiltin = rule?.source_type === 'ongrid_builtin';
 
   const [form, setForm] = useState<RuleInput>(() => {
+    const kind = rule?.kind ?? seed?.kind ?? 'metric_threshold';
     const base: RuleInput = {
       rule_key: rule?.rule_key ?? '',
-      kind: rule?.kind ?? 'metric_threshold',
+      kind,
       name: rule?.name ?? '',
       scope_type: rule?.scope_type ?? 'host',
       join_mode: rule?.join_mode ?? 'all',
       severity: rule?.severity ?? 'warning',
       enabled: rule?.enabled ?? true,
-      conditions: rule?.conditions?.length
-        ? rule.conditions.map((c) => ({ ...c }))
-        : [{ metric: 'cpu_pct', operator: '>=', threshold: 90, aggregator: 'last' }],
+      conditions: conditionsForKind(kind, rule?.conditions),
       spec: rule?.spec ?? {},
+      labels: rule?.labels,
       runbook_url: rule?.runbook_url ?? '',
       notify_channel_ids: rule?.notify_channel_ids ?? [],
       notify_window_seconds: rule?.notify_window_seconds ?? 0,
@@ -797,13 +804,7 @@ function RuleEditorModalInner({
       ...f,
       kind: next,
       scope_type: defaultScopeForKind(next),
-      // 切换到不需要 conditions 的 kind 时清空，避免后端校验报错
-      conditions:
-        next === 'metric_threshold'
-          ? f.conditions?.length
-            ? f.conditions
-            : [{ metric: 'cpu_pct', operator: '>=', threshold: 90, aggregator: 'last' }]
-          : [],
+      conditions: conditionsForKind(next, f.conditions),
     }));
   };
 
