@@ -268,6 +268,7 @@ func (uc *PluginConfigUC) ListForUI(ctx context.Context, edgeID uint64) ([]Plugi
 		model.PluginNameProcMetrics,
 		model.PluginNameCustomMetrics,
 		model.PluginNameDatabaseMetrics,
+		model.PluginNameMechOps,
 	}
 	out := make([]PluginRow, 0, len(knownPlugins))
 	for _, name := range knownPlugins {
@@ -499,6 +500,7 @@ func (uc *PluginConfigUC) FetchForEdge(ctx context.Context, edgeID uint64, unifi
 		model.PluginNameProcMetrics,
 		model.PluginNameCustomMetrics,
 		model.PluginNameDatabaseMetrics,
+		model.PluginNameMechOps,
 	}
 	out := &WireSnapshot{EdgeID: edgeID, Configs: make(map[string]WireConfig, len(knownPlugins))}
 	enabledNames := make([]string, 0, len(knownPlugins))
