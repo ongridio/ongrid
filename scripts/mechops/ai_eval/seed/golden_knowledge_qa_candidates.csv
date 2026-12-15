@@ -1,0 +1,2 @@
+facet,case_id,incident_id,resource_id,fault_code,scoring_version,entry_code,question,expect_refusal,status,note,knowledge_title,knowledge_status,fault_family,resource_type,batch,source
+knowledge_qa,0,0,0,camera_offline,qa-v1,KB-202612-0001,车道控制器失联，摄像机画面黑屏，收费车道无法抬杆，应该怎么处置？,false,proposed,待人工复核（question 为脚本按 symptom/title 拼的候选，需知识运营按现场问法重写）,ACC-C 车道控制器失联处置（camera_offline）,published,unreachable,camera,ACC-B6-S0,GET /api/v1/mechops/knowledge/entries

@@ -1,0 +1,48 @@
+{
+  "generated_at": "2026-12-15T22:45:38+08:00",
+  "batch": "ACC-B6-S0",
+  "sources": [
+    "GET /api/v1/mechops/alerts",
+    "GET /api/v1/mechops/knowledge/entries",
+    "GET /api/v1/mechops/resources/{id}"
+  ],
+  "alerts": {
+    "total_reported": 115,
+    "scanned": 115,
+    "candidates": 11,
+    "excluded": {
+      "平台自产告警（mechops_collect_*：采集健康类，不是设备根因）": 30,
+      "证据行（parent_id 非空，是症状的证据而不是设备告警）": 60,
+      "规则不在可机械确认白名单（rule=mechops_tunnel_fire_alarm）": 4,
+      "时钟偏差（采集侧指标，不是设备故障）": 3,
+      "非设备级告警（scope_type=fa）": 5,
+      "备件停产（台账提醒，不是设备故障）": 2
+    },
+    "rule_whitelist": [
+      "mechops_business_app_down",
+      "mechops_camera_offline",
+      "mechops_network_unreachable",
+      "mechops_tunnel_plc_offline",
+      "mechops_vms_comm_lost"
+    ]
+  },
+  "knowledge": {
+    "total_reported": 2,
+    "scanned": 2,
+    "candidates": 1,
+    "excluded": {
+      "knowledge 条目非 published（draft）": 1
+    }
+  },
+  "note": "候选 ≠ 金标：全部标 status=proposed / note=待人工复核，需按规范 §4.3-§4.4 做 evidence 复核 + 双人 100% 复核后才可导入。本脚本不自动导入。",
+  "files": {
+    "rootcause_candidates": {
+      "path": "seed\\golden_rootcause_cases_seed.csv",
+      "rows": 11
+    },
+    "knowledge_candidates": {
+      "path": "seed\\golden_knowledge_qa_candidates.csv",
+      "rows": 1
+    }
+  }
+}

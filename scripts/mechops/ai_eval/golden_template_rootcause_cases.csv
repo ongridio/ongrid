@@ -1,0 +1,4 @@
+﻿facet,case_id,incident_id,resource_id,fault_code,scoring_version,entry_code,question,expect_refusal
+rootcause_cases,0,11111,222,mechops_camera_offline,rc-v1,,,false
+rootcause_cases,0,11112,223,mechops_network_unreachable,rc-v1,,,false
+rootcause_cases,0,11113,224,mechops_business_app_down,rc-v1,,,false
