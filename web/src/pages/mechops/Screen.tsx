@@ -121,11 +121,21 @@ export default function MeChopsScreen() {
           <section className="lg:col-span-2 space-y-4">
             <div className="rounded-lg border border-zinc-800/60 bg-zinc-900/40 p-4">
               <h2 className="mb-2 text-sm text-zinc-400">{tr('路网态势', 'Network posture')}</h2>
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+              <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
                 <Kpi label={tr('纳管', 'Managed')} value={Math.round(kpi.total ?? 0)} />
                 <Kpi label={tr('在线', 'Online')} value={Math.round(kpi.online ?? 0)} tone="text-emerald-300" />
                 <Kpi label={tr('离线', 'Offline')} value={Math.round(kpi.offline ?? 0)} tone="text-red-300" />
                 <Kpi label={tr('可用率', 'Availability')} value={`${(kpi.availability_pct ?? 0).toFixed(1)}%`} />
+                <Kpi
+                  label={tr('不可用 FA 数', 'Unavailable FAs')}
+                  value={Math.round(kpi.unavailable_fa_count ?? 0)}
+                  tone={(kpi.unavailable_fa_count ?? 0) > 0 ? 'text-amber-300' : 'text-zinc-100'}
+                />
+                <Kpi
+                  label={tr('在办症状', 'Open symptoms')}
+                  value={Math.round(kpi.open_symptom_count ?? 0)}
+                  tone={(kpi.open_symptom_count ?? 0) > 0 ? 'text-amber-300' : 'text-zinc-100'}
+                />
                 {/* FR-105 / §5.4：数据可信度 = 状态已知时长 ÷ 应知时长（unknown 只进分母）。
                     它与可用率是两个数：可用率 99% 但可信度 60% 意思是"算法只算清了
                     六成时间"，只看可用率就会把它当成真实水位。

@@ -65,7 +65,19 @@ const MeChOpsSparePage = lazy(() => import('@/pages/mechops/Spare'));
 const MeChOpsFunctionalAssetsPage = lazy(() => import('@/pages/mechops/FunctionalAssets'));
 const MeChOpsFaDetailPage = lazy(() => import('@/pages/mechops/FaDetail'));
 // 现场端（H5）— T-24。全屏、无 Layout、无 RequireAuth：凭据是 HttpOnly cookie。
-const MeChOpsH5Page = lazy(() => import('@/pages/mechops/h5'));
+// 现场端（H5，T-24）按页面分别懒加载：App 这一层直接给出扁平路由，
+// 不再在 MeChOpsH5Page 里再套一层 <Routes> —— 后代 <Routes> 的绝对路径
+// 在 /mechops/h5 基址下匹配不到，浏览器里会整页空白（单测直接挂 H5Gate
+// 所以测不出来）。H5Gate 作为布局路由负责换 cookie 并渲染 Outlet。
+const MeChOpsH5Gate = lazy(() => import('@/pages/mechops/h5/H5Gate'));
+const MeChOpsH5Entry = lazy(() => import('@/pages/mechops/h5/H5Entry'));
+const MeChOpsH5DeviceCard = lazy(() => import('@/pages/mechops/h5/H5DeviceCard'));
+const MeChOpsH5Report = lazy(() => import('@/pages/mechops/h5/H5Report'));
+const MeChOpsH5Inspection = lazy(() => import('@/pages/mechops/h5/H5Inspection'));
+const MeChOpsH5Spare = lazy(() => import('@/pages/mechops/h5/H5Spare'));
+const MeChOpsH5SpareList = lazy(() =>
+  import('@/pages/mechops/h5/H5Spare').then((m) => ({ default: m.H5SpareOrderList })),
+);
 // T-52：设置（功能开关 / 通知渠道 / 数据保留）。只有 mechops_admin 有入口 —
 // 它的读端点自己就挂 mechops:settings:write（settings 域没有读键）。
 const MeChOpsSettingsPage = lazy(() => import('@/pages/mechops/Settings'));
@@ -177,8 +189,15 @@ export default function App() {
           身份来自企微 OAuth 换来的 HttpOnly cookie，SPA 的 localStorage 里没有
           token —— 套 RequireAuth 会直接把它踢到 /login，现场就是打不开。
           两条路由写在一起是因为 /mechops/h5 不带尾斜杠时不会命中 /* 。 */}
-      <Route path="/mechops/h5" element={<MeChOpsH5Page />} />
-      <Route path="/mechops/h5/*" element={<MeChOpsH5Page />} />
+      <Route path="/mechops/h5" element={<MeChOpsH5Gate />}>
+        <Route index element={<MeChOpsH5Entry />} />
+        <Route path="devices/:code" element={<MeChOpsH5DeviceCard />} />
+        <Route path="devices/:code/report" element={<MeChOpsH5Report />} />
+        <Route path="inspection" element={<MeChOpsH5Inspection />} />
+        <Route path="spare" element={<MeChOpsH5SpareList />} />
+        <Route path="spare/:orderId" element={<MeChOpsH5Spare />} />
+      </Route>
+      <Route path="/mechops/h5/*" element={<Navigate to="/mechops/h5" replace />} />
       <Route
         element={
           <RequireAuth>

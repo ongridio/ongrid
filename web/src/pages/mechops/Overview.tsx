@@ -137,7 +137,7 @@ export default function MeChopsOverview() {
           />
         ) : pageState === 'loading' ? null : (
         <>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-7">
           <KpiCard label={tr('纳管资源', 'Managed assets')} value={Math.round(kpi.total ?? 0)} />
           <KpiCard label={tr('在线', 'Online')} value={Math.round(kpi.online ?? 0)} />
           <KpiCard label={tr('降级', 'Degraded')} value={Math.round(kpi.degraded ?? 0)} />
@@ -147,6 +147,8 @@ export default function MeChopsOverview() {
             value={`${(kpi.availability_pct ?? 0).toFixed(1)}%`}
             hint={data?.computed_at ? `${tr('数据时间', 'Computed')} ${formatTime(data.computed_at)}` : undefined}
           />
+          <KpiCard label={tr('不可用 FA 数', 'Unavailable FAs')} value={Math.round(kpi.unavailable_fa_count ?? 0)} />
+          <KpiCard label={tr('在办症状', 'Open symptoms')} value={Math.round(kpi.open_symptom_count ?? 0)} />
         </div>
 
         <section className="min-w-0">

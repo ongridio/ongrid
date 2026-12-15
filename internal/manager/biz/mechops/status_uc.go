@@ -117,7 +117,15 @@ func (s *Service) Overview(ctx context.Context, sc Scope, sectionCode string) (*
 		return nil, err
 	}
 	computedAt, _ := s.dep.Status.SummaryComputedAt(ctx)
-	return buildStatusOverview(rows, computedAt), nil
+	out := buildStatusOverview(rows, computedAt)
+	// D-10：总览与一屏共用 KPI 口径 —— /status/overview 也给出「不可用 FA 数」
+	// 与「在办症状数」。ScreenWithSite 会用 site 过滤后的值覆盖这两个键。
+	if out.KPI == nil {
+		out.KPI = map[string]float64{}
+	}
+	out.KPI["unavailable_fa_count"] = float64(s.countUnavailableFAs(ctx, sc, sectionCode, "", nil, true))
+	out.KPI["open_symptom_count"] = float64(s.countOpenSymptomsForScreen(ctx, sc, sectionCode, "", nil, true))
+	return out, nil
 }
 
 // overviewForSites is Overview scoped to an explicit site subtree (D-10).

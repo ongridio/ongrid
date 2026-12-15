@@ -497,7 +497,7 @@ export default function MeChopsReports() {
                       {row.scope_key}
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-zinc-400">
-                      {row.channel_ids.length > 0 ? row.channel_ids.join(', ') : tr('未配置', 'None')}
+                      {((row.channel_ids ?? []).length > 0 ? (row.channel_ids ?? []).join(', ') : tr('未配置', 'None'))}
                     </td>
                     <td className="whitespace-nowrap px-3 py-2">
                       <Chip tone={row.enabled ? 'success' : 'default'} dense>
