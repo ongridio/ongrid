@@ -91,6 +91,7 @@ services:
       # Root-span head sampling. Keep local development at 100%; production
       # can lower this without rebuilding the manager image.
       ONGRID_OTEL_SAMPLING_RATIO: ${ONGRID_OTEL_SAMPLING_RATIO:-1}
+      ONGRID_TEMPO_SPLIT_TENANTS: ${ONGRID_TEMPO_SPLIT_TENANTS:-true}
       # Knowledge base / RAG: local BGE embedding + qdrant. This mirrors
       # the install package default so the dev stack has KB search without
       # an external embedding API key.
@@ -203,6 +204,8 @@ services:
         VERSION: ${VERSION:-dev}
     image: ongrid-web:${VERSION:-dev}
     container_name: ongrid-nginx
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       ongrid:
@@ -295,6 +298,8 @@ services:
   tempo:
     image: docker.cnb.cool/ongridio/ongrid/tempo:2.10.0
     container_name: ongrid-tempo
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     environment:
       TEMPO_BLOCK_RETENTION: ${ONGRID_TEMPO_BLOCK_RETENTION:-168h}
@@ -314,6 +319,8 @@ services:
   profiles-gateway:
     image: otel/opentelemetry-collector-contrib:0.157.0
     container_name: ongrid-profiles-gateway
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     command:
       - --config=/etc/otelcol/profiles-gateway.yaml
@@ -371,6 +378,8 @@ services:
   grafana:
     image: docker.cnb.cool/ongridio/ongrid/grafana-oss:11.1.4
     container_name: ongrid-grafana
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       - prometheus

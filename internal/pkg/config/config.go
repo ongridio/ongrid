@@ -105,6 +105,8 @@ type LogsConfig struct {
 // Built-in deployments default URL to http://tempo:3200 via the manager
 // docker-compose env block.
 type TracesConfig struct {
+	// SplitTenants is opt-in for standalone/external Tempo deployments.
+	SplitTenants bool
 	// URL is the Tempo HTTP listener root the manager talks to for
 	// /api/search, /api/traces/<id>, and /api/search/tag/<tag>/values.
 	// env: ONGRID_TRACE_QUERY_URL; defaults from docker-compose env
@@ -480,8 +482,11 @@ func Load() (*Config, error) {
 		K8sEventMaxPerCluster:   getEnvInt("ONGRID_K8S_EVENT_MAX_PER_CLUSTER", 5000),
 		K8sEventCleanupInterval: getEnvDuration("ONGRID_K8S_EVENT_CLEANUP_INTERVAL", time.Hour),
 		Logs:                    LogsConfig{URL: getOptionalURL("ONGRID_LOG_QUERY_URL", "http://loki:3100")},
-		Traces:                  TracesConfig{URL: getOptionalURL("ONGRID_TRACE_QUERY_URL", "http://tempo:3200")},
-		Profiles:                ProfilesConfig{URL: getOptionalURL("ONGRID_PROFILE_QUERY_URL", "http://pyroscope:4040")},
+		Traces: TracesConfig{
+			URL:          getOptionalURL("ONGRID_TRACE_QUERY_URL", "http://tempo:3200"),
+			SplitTenants: getEnvBool("ONGRID_TEMPO_SPLIT_TENANTS", false),
+		},
+		Profiles: ProfilesConfig{URL: getOptionalURL("ONGRID_PROFILE_QUERY_URL", "http://pyroscope:4040")},
 		PacketCapture: PacketCaptureConfig{
 			RawDir:                      getEnv("ONGRID_PACKET_CAPTURE_RAW_DIR", ""),
 			ParserURL:                   getEnv("ONGRID_PACKET_PARSER_URL", ""),

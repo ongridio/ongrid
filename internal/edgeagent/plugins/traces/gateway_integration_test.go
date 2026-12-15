@@ -26,12 +26,16 @@ import (
 
 func TestGatewayTempoTiming(t *testing.T) {
 	var gateway struct {
+		Exporters map[string]struct {
+			Headers map[string]string `yaml:"headers"`
+		} `yaml:"exporters"`
 		Processors map[string]struct {
 			DecisionWait time.Duration `yaml:"decision_wait"`
 			Timeout      time.Duration `yaml:"timeout"`
 		} `yaml:"processors"`
 	}
 	var tempo struct {
+		Multitenancy     bool `yaml:"multitenancy_enabled"`
 		MetricsGenerator struct {
 			IngestionSlack time.Duration `yaml:"metrics_ingestion_time_range_slack"`
 			Processor      struct {
@@ -49,6 +53,9 @@ func TestGatewayTempoTiming(t *testing.T) {
 		if err := yaml.Unmarshal(raw, target); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+	if !tempo.Multitenancy || gateway.Exporters["otlphttp/tempo"].Headers["X-Scope-OrgID"] != "business" {
+		t.Fatal("gateway must route external spans to the business partition")
 	}
 	decision := gateway.Processors["tail_sampling/sdk_preference"].DecisionWait
 	batch := gateway.Processors["batch/traces"].Timeout

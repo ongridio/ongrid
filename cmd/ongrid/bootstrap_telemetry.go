@@ -43,7 +43,7 @@ type telemetryModule struct {
 	logsBackendSvc      *managerbizlogs.Service
 	logsHandler         *managerserverlogs.Handler
 	tracesHandler       *managerservertraces.Handler
-	traceQuery          *managerbizagenttrace.ScopedQuerier
+	traceQuery          managerservertraces.Querier
 	profilesHandler     *managerserverprofiles.Handler
 	apmProm             managerbizapm.PromQuerier
 	apmService          *managerbizapm.Service
@@ -156,12 +156,17 @@ func bootstrapTelemetry(rootCtx context.Context, cfg *config.Config, log *slog.L
 	// nginx. The data plane /v1/traces ingest route stays auth_request-
 	// gated for OTLP push only —
 	var tracesHandler *managerservertraces.Handler
-	var traceQuery *managerbizagenttrace.ScopedQuerier
+	var traceQuery managerservertraces.Querier
+	var runQuery managerbizagenttrace.TraceQuerier
 	if cfg.Traces.URL != "" {
-		traceQuery = managerbizagenttrace.NewScopedQuerier(
-			pkgtracequery.New(cfg.Traces.URL, log.With(slog.String("comp", "tracequery"))),
-			manageraiopsdata.NewSessionRepo(storage.db),
-		)
+		client := pkgtracequery.New(cfg.Traces.URL, log.With(slog.String("comp", "tracequery")))
+		sessions := manageraiopsdata.NewSessionRepo(storage.db)
+		if cfg.Traces.SplitTenants {
+			traceQuery, runQuery = managerbizagenttrace.NewTenantQueries(client, sessions)
+		} else {
+			traceQuery = managerbizagenttrace.NewScopedQuerier(client, sessions)
+			runQuery = traceQuery
+		}
 		tracesHandler = managerservertraces.NewHandler(traceQuery)
 	} else {
 		// Tempo disabled — handler installs but every route returns 503.
@@ -178,7 +183,7 @@ func bootstrapTelemetry(rootCtx context.Context, cfg *config.Config, log *slog.L
 	}
 	apmService := managerbizapm.New(apmProm, apmTraces, logsBackendSvc).WithClusterScopes(devices.topologyUC)
 	apmHandler := managerserverapm.NewHandler(apmService, log)
-	agentTraceService := managerbizagenttrace.New(apmTraces)
+	agentTraceService := managerbizagenttrace.New(runQuery)
 	agentTraceHandler := managerserveragenttrace.NewHandler(agentTraceService, log)
 
 	return &telemetryModule{
