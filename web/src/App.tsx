@@ -1,7 +1,8 @@
 import { AgentSidePanel } from '@/components/AgentSidePanel';
 import { AssistantRoute } from '@/lib/assistantPage';
-import { lazy, type ReactNode } from 'react';
+import { Suspense, lazy, type ReactNode } from 'react';
 import { Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
+import { tr } from '@/i18n/locale';
 import { safeLoginReturn } from '@/lib/loginReturn';
 import { Layout } from '@/components/Layout';
 import { ChatLayout } from '@/components/ChatLayout';
@@ -130,6 +131,30 @@ function RequireAuth({ children }: { children: ReactNode }) {
   return <AssistantRoute.Provider value={location.key}>{children}<AgentSidePanel /></AssistantRoute.Provider>;
 }
 
+/**
+ * FullScreenLoading 是 Layout 之外的整屏路由（/mechops/screen 与 /mechops/h5）
+ * 在懒加载期间的兜底。
+ *
+ * 为什么必须有：这些路由的 page 组件是 lazy()，而它们**不在** Layout 里，也就
+ * 拿不到 Layout.tsx 那层 `<Suspense>`。客户端跳转（侧栏点「一屏统管」、H5 里
+ * 点 <Link>）会让路由组件挂起，没有边界时 React 抛 #426 并卸载整棵树 —— 表现
+ * 就是"URL 变了但整页白屏，刷新一下又好了"（B5-D1/D2）。
+ *
+ * 样式刻意用 zinc-950 铺满整屏：这一层没有 Layout 的侧栏，任何留白都会闪出
+ * body 底色。
+ */
+function FullScreenLoading() {
+  return (
+    <div
+      role="status"
+      data-testid="fullscreen-loading"
+      className="flex min-h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-500"
+    >
+      {tr('加载中…', 'Loading…')}
+    </div>
+  );
+}
+
 function PublicOnly({ children }: { children: ReactNode }) {
   const token = useAuth((s) => s.token);
   const location = useLocation();
@@ -150,6 +175,26 @@ export function FaRedirectWithId() {
 }
 
 /**
+ * FaListRedirect 把旧的 `/mechops/fa` 转到功能体页面，**保留查询串**。
+ *
+ * 本来这里是一行 `<Navigate to="/mechops/functional-assets" replace />`，而
+ * `<Navigate>` 只认 pathname —— `?id=9` 会被整段丢掉：旧书签、旧文档、以及
+ * 大屏功能体抽屉里的旧链接点进来只会落到列表页，那个功能体根本没打开
+ * （B5-D4）。带 id 就走详情路由，其余查询串（?code= / ?tab= 之类）原样带过去。
+ */
+export function FaListRedirect() {
+  const location = useLocation();
+  const params = new URLSearchParams(location.search);
+  const id = params.get('id');
+  params.delete('id');
+  const rest = params.toString();
+  const base = id
+    ? `/mechops/functional-assets/${encodeURIComponent(id)}`
+    : '/mechops/functional-assets';
+  return <Navigate to={`${base}${rest ? `?${rest}` : ''}`} replace />;
+}
+
+/**
  * MECHOPS_FA_REDIRECTS 是附录 C #4 的两条旧路径重定向（`/mechops/fa` 是功能体
  * 页面上线前的写法，旧书签与旧文档里还有）。
  *
@@ -160,7 +205,7 @@ export function FaRedirectWithId() {
  * menu 里 → fail-open 放行，跳过去后由目标路由自己再判一次（PageGuard 口径 ②）。
  */
 export const MECHOPS_FA_REDIRECTS: { path: string; element: ReactNode }[] = [
-  { path: '/mechops/fa', element: <Navigate to="/mechops/functional-assets" replace /> },
+  { path: '/mechops/fa', element: <FaListRedirect /> },
   { path: '/mechops/fa/:id', element: <FaRedirectWithId /> },
 ];
 
@@ -176,20 +221,33 @@ export default function App() {
           </PublicOnly>
         }
       />
-      {/* 机电运维一屏统管（附录 C #2）：全屏、无 Layout（与 /bigscreen 同级）。 */}
+      {/* 机电运维一屏统管（附录 C #2）：全屏、无 Layout（与 /bigscreen 同级）。
+          B5-D2：这条路由在 Layout 之外，拿不到 Layout.tsx 的 Suspense；页面组件是
+          lazy()，从侧栏客户端跳转过来会挂起 → React #426 白屏。所以自带边界。 */}
       <Route
         path="/mechops/screen"
         element={
           <RequireAuth>
-            <MeChOpsScreenPage />
+            <Suspense fallback={<FullScreenLoading />}>
+              <MeChOpsScreenPage />
+            </Suspense>
           </RequireAuth>
         }
       />
       {/* 现场端（H5，T-24）：全屏、无 Layout、**无 RequireAuth**。
           身份来自企微 OAuth 换来的 HttpOnly cookie，SPA 的 localStorage 里没有
           token —— 套 RequireAuth 会直接把它踢到 /login，现场就是打不开。
-          两条路由写在一起是因为 /mechops/h5 不带尾斜杠时不会命中 /* 。 */}
-      <Route path="/mechops/h5" element={<MeChOpsH5Gate />}>
+          两条路由写在一起是因为 /mechops/h5 不带尾斜杠时不会命中 /* 。
+          外面这层 Suspense 同 B5-D2：H5Gate 自己也是 lazy()；H5 内部的孙路由由
+          H5Gate 内部的 Suspense 兜住（见 H5Gate.tsx）。 */}
+      <Route
+        path="/mechops/h5"
+        element={
+          <Suspense fallback={<FullScreenLoading />}>
+            <MeChOpsH5Gate />
+          </Suspense>
+        }
+      >
         <Route index element={<MeChOpsH5Entry />} />
         <Route path="devices/:code" element={<MeChOpsH5DeviceCard />} />
         <Route path="devices/:code/report" element={<MeChOpsH5Report />} />

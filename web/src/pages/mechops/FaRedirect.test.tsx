@@ -11,10 +11,10 @@ import { MECHOPS_FA_REDIRECTS } from '@/App';
 //
 // 断言落在"地址栏变成什么"和"落到哪个页面"上，不看 className。
 
-/** LocationProbe 把当前 pathname 写进 DOM，供断言用。 */
+/** LocationProbe 把当前 pathname + search 写进 DOM，供断言用。 */
 function LocationProbe() {
   const loc = useLocation();
-  return <div data-testid="location">{loc.pathname}</div>;
+  return <div data-testid="location">{loc.pathname + loc.search}</div>;
 }
 
 function renderAt(entry: string) {
@@ -46,5 +46,29 @@ describe('mechops /mechops/fa redirects', () => {
 
     expect(await screen.findByText('FA-DETAIL-PAGE')).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/mechops/functional-assets/42'));
+  });
+
+  // B5-D4：旧写法是 `/mechops/fa?id=9`（大屏功能体抽屉、旧书签、旧文档里都有）。
+  // 原来的重定向是一行 <Navigate to="/mechops/functional-assets">，search 会被
+  // 整段丢掉 → 只落到列表页，那个功能体没打开。
+  it('opens the FA detail when a legacy /mechops/fa?id= carries the id in the query', async () => {
+    renderAt('/mechops/fa?id=9');
+
+    expect(await screen.findByText('FA-DETAIL-PAGE')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/mechops/functional-assets/9'));
+  });
+
+  it('carries the other query params over but drops id', async () => {
+    renderAt('/mechops/fa?id=9&code=KB-1');
+
+    expect(await screen.findByText('FA-DETAIL-PAGE')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/mechops/functional-assets/9?code=KB-1'));
+  });
+
+  it('keeps the query string on the plain list redirect', async () => {
+    renderAt('/mechops/fa?tab=review');
+
+    expect(await screen.findByText('FA-LIST-PAGE')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/mechops/functional-assets?tab=review'));
   });
 });

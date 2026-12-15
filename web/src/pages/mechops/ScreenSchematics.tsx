@@ -446,7 +446,7 @@ export function FaDetailPanel({ fa, onClose }: { fa: ScreenFA; onClose: () => vo
         <SymptomSection faId={fa.id} />
 
         <Link
-          to={`/mechops/fa?id=${fa.id}`}
+          to={`/mechops/functional-assets/${fa.id}`}
           className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200"
         >
           {tr('在功能体中打开', 'Open in Functional assets')}

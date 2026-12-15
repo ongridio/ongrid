@@ -13,7 +13,7 @@
 //   3. **脱离 Layout 也不走 RequireAuth**：H5 的凭据是 cookie，localStorage 里
 //      没有 token，RequireAuth 会立刻把它踢去 /login（那是 PC 的登录页）。
 
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Outlet } from 'react-router-dom';
 import { H5ApiError, exchangeH5Session, fetchH5Me } from '@/api/h5';
 import { tr } from '@/i18n/locale';
@@ -43,6 +43,25 @@ function buildAuthorizeURL(corpID: string): string {
 const CORP_ID = (import.meta.env.VITE_WECOM_CORP_ID ?? '').trim();
 
 type Phase = 'idle' | 'exchanging' | 'ready' | 'error';
+
+/**
+ * H5RouteLoading 是 H5 子路由懒加载时（<Suspense fallback>）的兜底。
+ *
+ * 深色居中文案，与 phase=exchanging 同一套写法：现场端固定深色主题，换成
+ * 白底 fallback 会在跳转瞬间闪一下白。role=status 让读屏知道这是"在加载"
+ * 而不是"页面空了"。
+ */
+function H5RouteLoading() {
+  return (
+    <div
+      role="status"
+      data-testid="h5-route-loading"
+      className="flex min-h-[50vh] items-center justify-center px-6 text-sm text-zinc-400"
+    >
+      {tr('加载中…', 'Loading…')}
+    </div>
+  );
+}
 
 export default function H5Gate() {
   const [phase, setPhase] = useState<Phase>('idle');
@@ -105,7 +124,15 @@ export default function H5Gate() {
     return (
       <FieldSessionProvider workerNo={workerNo}>
         <H5Shell>
-          <Outlet />
+          {/* B5-D1：H5 的子路由（入口/设备卡/巡检/领件）全是 lazy()，而这一层
+              原来直接渲染 <Outlet /> —— 没有 Suspense 边界。客户端跳转
+              （<Link> 点击）会让子路由挂起，React 抛 minified error #426 并把
+              整棵树卸载 → URL 变了但整页白屏；而整页刷新是新的根挂载，看起来
+              "刷新就好了"，所以只做刷新验证是发现不了的。
+              PC 侧的 Layout.tsx 一直有这层边界，H5 这层漏了。 */}
+          <Suspense fallback={<H5RouteLoading />}>
+            <Outlet />
+          </Suspense>
         </H5Shell>
       </FieldSessionProvider>
     );

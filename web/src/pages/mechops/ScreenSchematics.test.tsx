@@ -184,7 +184,10 @@ describe('FaDetailPanel', () => {
     expect(screen.getByText('必需成员离线 1/2')).toBeInTheDocument();
     expect(screen.getByText('照明回路 1')).toBeInTheDocument();
     expect(screen.getByText('必需 · K12+300')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /在功能体中打开/ })).toHaveAttribute('href', '/mechops/fa?id=1');
+    // B5-D4：这里原来指向旧路径 `/mechops/fa?id=1`，而 `/mechops/fa` 的重定向
+    // 会丢掉 `?id` → 点了只落到功能体列表，那个功能体根本没打开。直接链现行详情
+    // 路由，别再绕一层重定向。
+    expect(screen.getByRole('link', { name: /在功能体中打开/ })).toHaveAttribute('href', '/mechops/functional-assets/1');
     // 等症状区块落定，避免用例结束后还有 setState 在跑。
     await screen.findByText('这个功能体还没有聚合出症状');
   });

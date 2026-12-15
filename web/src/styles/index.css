@@ -400,6 +400,28 @@ html.light .text-amber-400           { color: rgb(180 83 9); }                 /
 html.light .border-amber-500\/30,
 html.light .border-amber-500\/40     { border-color: rgb(252 211 77); }        /* amber-300 */
 
+/* yellow 家族是 amber 之外的另一个色系，必须单独映射（B5-D3）。
+   告警级别色表里 P3 用的就是 yellow（_shared.tsx 的 levelTone.P3 =
+   border-yellow-500/40 bg-yellow-500/10 text-yellow-300），而在浅色主题上
+   /10 的底 + 300 的字都是近白 → 对比度 1.21，等于整个 P3 标签看不见。
+   口径与 amber 一致：底 → yellow-100，字 → yellow-700，边 → yellow-400。
+   yellow-700 (161 98 7) 在 yellow-100 (254 249 195) 上对比度 ≈ 4.9:1，
+   与 amber-700/amber-100 的观感对齐，也不会亮到看不清。 */
+html.light .bg-yellow-500\/10        { background-color: rgb(254 249 195); }   /* yellow-100 */
+html.light .bg-yellow-500\/15        { background-color: rgb(254 240 138); }   /* yellow-200 — 强调档再深一档 */
+html.light .text-yellow-100,
+html.light .text-yellow-200,
+html.light .text-yellow-300,
+html.light .text-yellow-400          { color: rgb(161 98 7); }                 /* yellow-700 */
+html.light .border-yellow-500\/30,
+html.light .border-yellow-500\/40    { border-color: rgb(250 204 21); }        /* yellow-400 */
+html.light .border-yellow-500\/50    { border-color: rgb(234 179 8); }         /* yellow-500 */
+html.light .ring-yellow-500\/30,
+html.light .ring-yellow-500\/40      { --tw-ring-color: rgb(234 179 8); }      /* yellow-500 */
+/* 深底芯片（AuditLog 的 bg-yellow-900/30 text-yellow-300）：浅色下 900 是
+   近黑、字也被上面的规则压成深黄，所以底同样收成 yellow-100。 */
+html.light .bg-yellow-900\/30        { background-color: rgb(254 249 195); }   /* yellow-100 */
+
 html.light .bg-red-500\/10           { background-color: rgb(254 226 226); }   /* red-100 */
 html.light .text-red-200,
 html.light .text-red-300             { color: rgb(185 28 28); }                /* red-700 */
