@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
@@ -32,8 +33,20 @@ func TestH5FieldSessionScopeIsPureField(t *testing.T) {
 	if len(sc.Domains) != 2 {
 		t.Fatalf("Domains=%v, want 两个可见中心（h5ScanAuthorized 依赖它做本中心范围判断）", sc.Domains)
 	}
-	if len(sc.MechopsRoles) != 0 {
-		t.Fatalf("MechopsRoles=%v, want 空（H5 会话不解析 per-中心角色）", sc.MechopsRoles)
+	// MechopsRoles 必须保留：enforce 档的键级守卫只认这张表（清空会让所有带键
+	// 的 H5 路由 403 DenyRoleUnresolved）。
+	if sc.MechopsRoles["dom:2"] != biz.RoleField {
+		t.Fatalf("MechopsRoles=%v, want dom:2=mechops_field", sc.MechopsRoles)
+	}
+	// 键级矩阵：F 仍持有 mechops:h5:use（MechopsRoles 保留后守卫按 dom:2=F 放行）。
+	found := false
+	for _, k := range mechopsperm.KeysOf(biz.RoleField) {
+		if k == "mechops:h5:use" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("F 的键集合缺少 mechops:h5:use")
 	}
 	if got := sc.RoleIn("dom:2"); got != biz.RoleField {
 		t.Fatalf("RoleIn(dom:2)=%q, want %q", got, biz.RoleField)

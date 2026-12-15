@@ -141,6 +141,14 @@ func (s Scope) RoleIn(dom string) string {
 // RoleIn(dom) 的活。混合角色（S in A + F in B）在这里得到 false —— 他是 PC
 // 用户，菜单不该被裁成 3 项。
 func (s Scope) IsFieldScope() bool {
+	// H5 现场会话令牌的 role 恒为 mechops_field（h5_auth.go），PC 平台角色只有
+	// admin / org_admin / member / viewer：令牌本身就是"这是现场会话"的证明。
+	// 不能只用 fieldDoms() 的 all 判定 —— 一个在多个中心有基础可见性、但只在
+	// 其中一个中心任 F 的技师会让 all=false：设备卡落入非 F 分支（绕过 F 行级
+	// 隔离），现场报修预检 403。
+	if canonicalMechopsRole(s.Role) == RoleField {
+		return true
+	}
 	_, all := s.fieldDoms()
 	return all
 }

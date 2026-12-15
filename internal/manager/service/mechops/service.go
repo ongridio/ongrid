@@ -61,18 +61,12 @@ func (s *Service) Scope(ctx context.Context) (biz.Scope, error) {
 			sc.Domains = append(sc.Domains, d)
 		}
 	}
-	// H5 现场会话：令牌的 role 恒为 mechops_field（h5_auth.go）。这是纯现场
-	// 身份，**不解析 per-中心 MechopsRoles** —— 否则一名在多个中心有基础可见
-	// 性、但只在其中一个中心任 F 的技师（Domains 多于 F 中心）会被
-	// IsFieldScope() 判成 false（all=false）：设备卡落入非 F 分支（绕过 F 行级
-	// 隔离），现场报修预检直接 403。Domains 仍解析，供「本中心扫码即授权」
-	// （h5ScanAuthorized）的范围判断；Role 保持 mechops_field，fieldDoms /
-	// RoleIn 走单值回落（全部可见中心都算 F）。
-	if t.Role == biz.RoleField {
-		return sc, nil
-	}
 	// Per-centre mechops roles, one round trip (design R-5: /permissions/me asks
 	// 44 times, and none of those may hit casbin).
+	//
+	// H5 现场令牌（role=mechops_field）也必须解析 MechopsRoles：键级守卫在
+	// enforce 档只认这张表，清空它会让所有带键的 H5 路由 403（DenyRoleUnresolved）。
+	// 「H5 是纯现场会话」的判定放在 Scope.IsFieldScope()（见 field_scope.go）。
 	roles, err := s.iam.MechopsRolesOf(ctx, t.UserID)
 	if err != nil {
 		// Fail closed: falling back to "no roles" would send the request down the
