@@ -527,7 +527,13 @@ type KnowledgeEntry struct {
 	// 关键词检索刻意只看 title / symptom / cause 三字段（设计 §6.1），把用户
 	// 可编辑的 tags 放进匹配面等于给"给自己上传的内容打标污染检索"开一个口
 	// （这正是 §3.1 拒绝复用平台 knowledge.Search 的障碍 ②）。
-	TagsJSON string `gorm:"column:tags_json;type:text;not null;default:'[]'" json:"tags_json"`
+	//
+	// ⚠️ 与 actions_json / conditions_json 同形：**不写 DB 默认值**。MySQL 8.0
+	// 的 TEXT 列不接受字面量 DEFAULT（GORM 会直出 `DEFAULT '[]'` → Error 1101，
+	// AutoMigrate 直接失败）。默认值由写入侧给（knowledge_uc 一律走
+	// MarshalStringList，nil → "[]"），而 Tags() 的 parseStringList 对 '' 与
+	// `[]` 都返回空数组，语义不退化。
+	TagsJSON string `gorm:"column:tags_json;type:text;not null" json:"tags_json"`
 
 	Status string `gorm:"column:status;size:16;not null;default:draft;index:idx_kb_status,priority:1;index:idx_kb_fault,priority:2;index:idx_kb_type,priority:2" json:"status"`
 

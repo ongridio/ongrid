@@ -171,7 +171,16 @@ type FunctionalAsset struct {
 	// 为什么快照而不是运行时读模板：PRD FR-104 规则 4「模板变更不自动改已确认
 	// 实例」。模板是代码资产，随版本发布就会变；实例必须留住它被建模那天的口径，
 	// 否则一次发版会悄悄改掉全场功能体的判定标准，而且没人能从数据上发现。
-	RedundancyRulesJSON string `gorm:"column:redundancy_rules_json;type:text;not null;default:'{}'" json:"redundancy_rules_json"`
+	//
+	// ⚠️ **不许给这一列加 `default:`**：MySQL 8.0 的 TEXT / BLOB / JSON 列
+	// 不接受字面量 DEFAULT（只接受 `DEFAULT (expr)`，8.0.13+），GORM 会把
+	// `default:'{}'` 直出成 `DEFAULT '{}'` → AutoMigrate 报
+	// `Error 1101 (42000): BLOB, TEXT, GEOMETRY or JSON column ... can't have
+	// a default value`，manager 启动即崩（生产上就是这条把 r15 打回 r14 的）。
+	// 默认值只在 Go 侧由 SnapshotRedundancyRules 给出（空规则就是 "{}"）；
+	// 去掉 DB 默认后落库的是 ''，解析侧（ParseFAStateGroups）同样接受。
+	// 守卫见 data/mechops/store/migrate_text_default_test.go。
+	RedundancyRulesJSON string `gorm:"column:redundancy_rules_json;type:text;not null" json:"redundancy_rules_json"`
 	// CollectTierOverride 是这个功能体对三档遥测的人工覆盖（T-15）。
 	// 取值 ''（不覆盖）/ T0 / T1 / T2；非法值在写入口就被归一成 ''（配置类的
 	// 脏值不能让采集停摆，也不该让一个拼错的档位把设备推成 5 秒深采）。

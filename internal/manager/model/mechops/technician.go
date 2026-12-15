@@ -77,7 +77,13 @@ type Technician struct {
 	// 两个键都可缺省。**空串 / 空对象 / 坏 JSON 都表示"未登记"，不是"什么都
 	// 不会"**：新库第一天的十几个人都没登记，全判 0 会让排序退化成"位置+负荷"，
 	// 而读者以为那是技能排序的结果（设计 R-2）。
-	SkillsJSON string `gorm:"column:skills_json;type:text;not null;default:''" json:"skills_json"`
+	//
+	// ⚠️ **不写 DB 默认值**：MySQL 8.0 的 TEXT 列不接受字面量 DEFAULT（连
+	// `default:''` 都会变成 `DEFAULT ''` → Error 1101，AutoMigrate 失败）。
+	// 空状态由写入侧给（MarshalTechnicianSkills 未登记写 "{}"），且
+	// ParseTechnicianSkills 对 '' / "{}" / 坏 JSON 都判"未登记"——
+	// 与上面那条"未登记 ≠ 什么都不会"的口径一致，去掉 DB 默认不改变语义。
+	SkillsJSON string `gorm:"column:skills_json;type:text;not null" json:"skills_json"`
 
 	// OnDuty 是排班开关。`false` = **硬过滤**（验收原文），不出现在候选里。
 	OnDuty bool `gorm:"column:on_duty;not null;default:false" json:"on_duty"`
