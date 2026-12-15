@@ -65,25 +65,51 @@ func (r *Repo) ListFAStateHistoryWindow(ctx context.Context, faID uint64, from, 
 
 // PruneFAStateHistory deletes rows older than `before`, at most `limit` per call.
 //
-// 与 PruneHistory 同一形状（先按 id 取出这一批再按 id 删）：一条 DELETE 扫掉
+// 与 PruneHistory 同一形状（先取出这一批再按 id 删）：一条 DELETE 扫掉
 // 180 天的量会把库锁住，分批 + 批间让出是既有约定。返回删除行数，调用方拿它
 // 决定是否还有下一批。
+//
+// FR-905：同一事务里先把本批整行 JSON 写进 mechops_archive_rows，再删原行。
+// 归档插入失败则事务回滚、一行不删并返回错误 —— 绝不静默丢数据。
 func (r *Repo) PruneFAStateHistory(ctx context.Context, before time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		return 0, nil
 	}
-	var ids []uint64
-	if err := r.ctx(ctx).Model(&mechops.FaStateHistory{}).
-		Where("occurred_at < ?", before).
-		Order("id asc").Limit(limit).
-		Pluck("id", &ids).Error; err != nil {
+	var deleted int64
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []mechops.FaStateHistory
+		if err := tx.Where("occurred_at < ?", before).
+			Order("id asc").Limit(limit).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		ids := make([]uint64, len(rows))
+		archived := make([]*mechops.ArchiveRow, len(rows))
+		now := time.Now()
+		for i := range rows {
+			ids[i] = rows[i].ID
+			payload, err := marshalArchivePayload(&rows[i])
+			if err != nil {
+				return err
+			}
+			archived[i] = newArchiveRow(mechops.ArchiveSourceFAStateHistory, rows[i].ID, payload, now)
+		}
+		if err := insertArchiveRows(tx, archived); err != nil {
+			return err
+		}
+		res := tx.Where("id IN ?", ids).Delete(&mechops.FaStateHistory{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	res := r.ctx(ctx).Where("id IN ?", ids).Delete(&mechops.FaStateHistory{})
-	return res.RowsAffected, res.Error
+	return deleted, nil
 }
 
 // ListFAsForState walks the functional assets by id cursor.

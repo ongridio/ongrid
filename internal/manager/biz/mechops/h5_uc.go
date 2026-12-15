@@ -58,8 +58,9 @@ func NormalizeH5DeviceID(raw string) (string, error) {
 //	身份：企微 OAuth 的 code → 平台用户。走 H5IdentityPort（生产是真实实现，
 //	      测试用替身）。**不允许**在 biz 里出现"解析失败就当某个默认用户"这种
 //	      兜底 —— 现场端拿错身份等于让他看别人的设备。
-//	绑定：扫码得到的设备必须在台账里，**且在 F 的可见范围内**，否则 403
-//	      device_unbound。可见范围复用 T-56 的 field_scope 谓词，不另起一套。
+//	绑定：扫码得到的设备必须在台账里，**且在 F 的授权中心内或可见范围内**，
+//	      否则 409 device_unbound（DT-C2-02 复测裁定：本中心扫到即授权，跨中心
+//	      仍拒；旧的严格隔离语义在 Domains 为空时保持）。
 // ---------------------------------------------------------------------------
 
 // H5Identity is who the H5 session belongs to.
@@ -127,8 +128,9 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 	//
 	// 两个分支的**判据不同，所以失败码也不同**（R-13 的替代方案，已登记风险）：
 	//
-	//	F   → 原严格路径，一字不改：台账没有 / 不在我的可见范围 → 409 device_unbound
-	//	      并写扫码留痕（`last_scanned_by`，那是 F 行级隔离的凭据）
+	//	F   → 台账没有 / 不在本中心且不在我的可见范围 → 409 device_unbound；
+	//	      判定通过后写扫码留痕（`last_scanned_by`，那是 F 行级隔离的凭据）
+	//	      （DT-C2-02 复测：本中心内扫到即授权，见 h5ScanAuthorized）
 	//	非F → 走 PC 读面：GetResourceByCode + requireDomain（等价于
 	//	      GET /scan/{code} 的读法）；未命中 → 404 mechops.not_found
 	//	      **不写 last_scanned_by**：扫码留痕是 F 的行级隔离凭据，给非 F 写会
@@ -158,36 +160,58 @@ func (s *Service) BindH5Device(ctx context.Context, sc Scope, resourceCode strin
 		}
 		return nil, err
 	}
-	// 可见范围：与列表同一套谓词（我名下工单的设备 ∪ 我扫过的设备）。
-	// 抽成方法而不是内联，是因为现场报修（T-26）要用同一套判定 —— 两处各写
-	// 一遍，迟早会出现"能报修但打不开设备卡"。
-	visible, err := s.h5ResourceVisible(ctx, sc, res)
+	// 扫码授权判定：既有可见范围（我名下工单的设备 ∪ 我扫过的设备）内的设备
+	// 放行；此外按 DT-C2-02 复测裁定新增「本中心扫到即授权」——资源所属中心在
+	// 调用方授权域内也放行（跨中心仍 409）。现场报修（T-26）共用同一个入口，
+	// 避免"能报修但打不开设备卡"。
+	authorized, err := s.h5ScanAuthorized(ctx, sc, res)
 	if err != nil {
 		return nil, err
 	}
-	if !visible {
+	if !authorized {
 		return nil, conflict("device_unbound: %s is not among your work orders or scans", resourceCode)
 	}
 
 	// 判定通过之后再写扫码留痕（T-25 的写侧；T-56 的读侧靠这一列）。
 	//
-	// ⚠️ **为什么不是先留痕再判定** —— 那样"第一次扫就能看"，体验更好，但
-	// 可见范围本身就包含「我扫过的设备」：先写等于自己给自己发通行证，行级隔离
-	// 会退化成"扫谁看谁"（F 拿到任意设备编码就能打开它的设备卡）。
+	// ⚠️ **为什么不是先留痕再判定** —— 那样会让"被拒的扫码"也留下可见性来源，
+	// 拒绝就失去了意义。授权只能来自显式规则（本中心扫到即授权 / 已有工单 /
+	// 此前扫过），不能靠"先写一笔，下一轮它就可见了"。
 	//
-	// **口径已定（2026-12-12 裁决）：保持严格隔离。** 现场第一次扫必须先有工单
-	// （或此前扫过该设备）。这与方案 §2.7「谁扫谁处理」的表述有张力，取舍是：
-	// 隔离是安全边界，体验是效率问题 —— 让技师找调度开单，比让任何人凭一个
-	// 设备编码打开设备卡要可接受得多。
-	//
-	// 若将来要放开，正确做法是在这里加一条**显式的**"扫到即授权"规则（最好是
-	// 带范围条件：本路段内才授权）并同步改隔离用例，而不是把这两行代码往上挪。
+	// **口径变更（DT-C2-02 复测裁定，PRD-001 验收缺口）**：原 2026-12-12 的
+	// 「保持严格隔离」会让新技师首次在本中心扫任何设备都 409 device_unbound
+	// （既无工单又无扫码记录 → 死锁）。现改为「本中心（路段）内扫到即授权，
+	// 跨中心仍 409」：判定显式拆到 h5ScanAuthorized 里，带范围条件；不满足
+	// Domains 的旧严格用例（Domains 为空）保持原判定。
 	if uid := FieldUserID(sc); uid != "" {
 		if err := s.dep.Resources.TouchScan(ctx, res.ID, uid, time.Now().UTC()); err != nil {
 			return nil, err
 		}
 	}
 	return res, nil
+}
+
+// h5ScanAuthorized 是扫码/现场报修两个入口的授权判定（DT-C2-02 复测裁定）。
+//
+// 两条放行路径（任一成立即可）：
+//
+//  1. 资源可见：我名下工单的设备 ∪ 我扫过的设备（h5ResourceVisible，仍带
+//     中心维度下推，见该函数注释）；
+//  2. 本中心（路段）内扫到即授权：资源所属中心在调用方授权中心列表内
+//     （domAllowed）。跨中心仍为 false → 调用方保持原 409 device_unbound
+//     文案不变。资源未归属中心（dom 为空）不放行。
+//
+// 注意 domAllowed 对 Domains 为空的 Scope（FieldScopeFor 构造的旧单测/回落
+// 形态）恒为 false，因此既有严格隔离用例不被放宽。这里刻意不使用
+// IsFieldScope（身份守卫，禁止用于行级/授权谓词）。
+func (s *Service) h5ScanAuthorized(ctx context.Context, sc Scope, res *mechops.Resource) (bool, error) {
+	if res == nil {
+		return false, nil
+	}
+	if res.Dom != "" && domAllowed(sc, res.Dom) {
+		return true, nil
+	}
+	return s.h5ResourceVisible(ctx, sc, res)
 }
 
 // h5ResourceVisible reports whether one ledger resource is inside the caller's

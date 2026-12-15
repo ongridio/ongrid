@@ -475,12 +475,20 @@ func TestQAHTTPErrorBodyStaysTwoKeys(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 			t.Fatalf("decode %s: %v", c.path, err)
 		}
-		if len(raw) != 2 {
-			t.Fatalf("%s 的 body 键 = %v, want 只有 error/code（details 只允许出现在 T-29 的两类 409）",
+		// PRD-001 §6.6 超集契约：{error, code, message}（message 与 error 同值），
+		// details/data 只允许出现在 T-29 的两类 409。
+		if len(raw) != 3 {
+			t.Fatalf("%s 的 body 键 = %v, want 只有 error/code/message（details 只允许出现在 T-29 的两类 409）",
 				c.path, raw)
 		}
 		if _, exists := raw["details"]; exists {
 			t.Fatalf("%s 的 body 里出现了 details", c.path)
+		}
+		if _, exists := raw["data"]; exists {
+			t.Fatalf("%s 的 body 里出现了 data", c.path)
+		}
+		if raw["message"] != raw["error"] {
+			t.Fatalf("%s 的 message=%v 与 error=%v 不一致", c.path, raw["message"], raw["error"])
 		}
 	}
 }

@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand"
+	"os"
 	"runtime/debug"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,9 +28,17 @@ const Name = "mechops"
 
 const (
 	defaultPushTimeout = 15 * time.Second
-	maxConcurrent      = 20 // per-edge collection pool (SRS 3.10.1 采集预算)
+	// defaultMaxConcurrent is the default per-edge collection pool
+	// (SRS 3.10.1 采集预算). FR-204: overridable via spec.max_concurrent >
+	// ONGRID_MECHOPS_POOL_SIZE > this default.
+	defaultMaxConcurrent = 20
+	// maxConcurrent 是默认池大小的旧名字，保留给既有调用方/测试。
+	maxConcurrent = defaultMaxConcurrent
+	minPoolSize   = 1
+	maxPoolSize   = 256
+	poolSizeEnv   = "ONGRID_MECHOPS_POOL_SIZE"
 	// MetricCollectPoolSaturated is emitted (value 1) on a round that had to
-	// wait because all maxConcurrent collection slots were busy. Manager maps
+	// wait because all collection pool slots were busy. Manager maps
 	// it to a P3 rule (collect_pool_saturated) and it must never be turned into
 	// a device-offline sample: the device did not fail, the pool is busy.
 	MetricCollectPoolSaturated = "mechops_collect_pool_saturated"
@@ -232,7 +244,8 @@ func (p *Plugin) run(ctx context.Context, cfg plugins.PluginConfig, stopped chan
 		p.setState(plugins.StateCrashed, err)
 		return
 	}
-	sem := make(chan struct{}, maxConcurrent)
+	poolSize := resolvePoolSize(cfg.Spec, os.Getenv, p.log)
+	sem := make(chan struct{}, poolSize)
 	var wg sync.WaitGroup
 	for _, t := range targets {
 		tt := t
@@ -498,6 +511,68 @@ func (p *Plugin) setState(state plugins.PluginState, err error) {
 	} else if state == plugins.StateRunning {
 		p.health.LastError = ""
 	}
+}
+
+// resolvePoolSize picks the collection pool size (FR-204):
+//
+//	spec.max_concurrent (1..256) > ONGRID_MECHOPS_POOL_SIZE (1..256) > 20
+//
+// Invalid values are ignored (logged as a warning) and fall through to the next
+// source; malformed configuration never crashes the plugin.
+func resolvePoolSize(spec map[string]any, lookupEnv func(string) string, log *slog.Logger) int {
+	if lookupEnv == nil {
+		lookupEnv = os.Getenv
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	if spec != nil {
+		if raw, ok := spec["max_concurrent"]; ok && raw != nil {
+			if n, ok := poolSizeFromAny(raw); ok && validPoolSize(n) {
+				return n
+			}
+			log.Warn("mechops: ignoring invalid spec.max_concurrent",
+				slog.Any("value", raw), slog.Int("min", minPoolSize), slog.Int("max", maxPoolSize))
+		}
+	}
+	if raw := strings.TrimSpace(lookupEnv(poolSizeEnv)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && validPoolSize(n) {
+			return n
+		}
+		log.Warn("mechops: ignoring invalid "+poolSizeEnv,
+			slog.String("value", raw), slog.Int("min", minPoolSize), slog.Int("max", maxPoolSize))
+	}
+	return defaultMaxConcurrent
+}
+
+func validPoolSize(n int) bool { return n >= minPoolSize && n <= maxPoolSize }
+
+func poolSizeFromAny(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || x != math.Trunc(x) || x < math.MinInt32 || x > math.MaxInt32 {
+			return 0, false
+		}
+		return int(x), true
+	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) || float64(x) != math.Trunc(float64(x)) {
+			return 0, false
+		}
+		return int(x), true
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case uint64:
+		if x > math.MaxInt32 {
+			return 0, false
+		}
+		return int(x), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		return n, err == nil
+	}
+	return 0, false
 }
 
 // parseSpec decodes the manager-pushed spec into targets.

@@ -346,22 +346,49 @@ func (r *Repo) CountAlertLabels(ctx context.Context, from, to time.Time) (int, e
 // 实际不可达 —— 标注只在关单时被要求（关单后 incident 已 resolved），而一年前
 // 的 incident 不可能还开着；即便如此，本方法也只在 before（一年前）之后不动，
 // 所以"刚关的单被删标注"这件事的窗口是零。
+//
+// FR-905：同一事务里先整行归档（含 incident_id / is_true / root_cause_confirmed /
+// rework / note / labeled_by / labeled_at 等全部业务列），再删原行；归档失败
+// 则回滚、不删除、返回错误。
 func (r *Repo) PruneAlertLabels(ctx context.Context, before time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		return 0, nil
 	}
-	var ids []uint64
-	if err := r.ctx(ctx).Model(&mechops.AlertLabel{}).
-		Where("labeled_at < ?", before).
-		Order("id asc").Limit(limit).
-		Pluck("id", &ids).Error; err != nil {
+	var deleted int64
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []mechops.AlertLabel
+		if err := tx.Where("labeled_at < ?", before).
+			Order("id asc").Limit(limit).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		ids := make([]uint64, len(rows))
+		archived := make([]*mechops.ArchiveRow, len(rows))
+		now := time.Now()
+		for i := range rows {
+			ids[i] = rows[i].ID
+			payload, err := marshalArchivePayload(&rows[i])
+			if err != nil {
+				return err
+			}
+			archived[i] = newArchiveRow(mechops.ArchiveSourceAlertLabels, rows[i].ID, payload, now)
+		}
+		if err := insertArchiveRows(tx, archived); err != nil {
+			return err
+		}
+		res := tx.Where("id IN ?", ids).Delete(&mechops.AlertLabel{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	res := r.ctx(ctx).Where("id IN ?", ids).Delete(&mechops.AlertLabel{})
-	return res.RowsAffected, res.Error
+	return deleted, nil
 }
 
 // CountAlertLabelsBefore 数还有多少行过期标注（T-53 验收"清理后过期数据为 0"

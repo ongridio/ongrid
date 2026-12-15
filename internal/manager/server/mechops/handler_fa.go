@@ -378,6 +378,48 @@ func (h *Handler) faAvailability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
+// POST /fa/availability/monthly-close —— FR-703 月度关账（快照冻结）。
+//
+// body: {"month":"YYYY-MM"}；幂等：已关账的月份返回既有快照且
+// already_closed=true（不重算、不覆盖）。月份格式非法 / 过于未来 → 400。
+func (h *Handler) faMonthlyClose(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		Month string `json:"month"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().CloseMonthlySA(r.Context(), sc, in.Month)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// GET /fa/availability/monthly-closing?month=YYYY-MM —— 读取月度关账快照。
+//
+// 按调用方作用域键点查：非超管读不到别人作用域的关账；不存在 → 404。
+func (h *Handler) faMonthlyClosing(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().GetMonthlyClosing(r.Context(), sc, r.URL.Query().Get("month"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // ---------------------------------------------------------------------------
 // 功能体模板（FR-104 / PRD 附录 B）
 // ---------------------------------------------------------------------------

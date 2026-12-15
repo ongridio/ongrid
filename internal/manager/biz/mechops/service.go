@@ -232,6 +232,12 @@ type Options struct {
 	// nil 时运行开关一律返回**默认值**（不是 501）：开关读不到就"整块功能
 	// 报错"会让漏装配的后果比"按默认值跑"严重得多（保留期默认 180 天，正确）。
 	Settings SettingsPort
+	// SAMonthly 是 FR-703 月度关账的存储端口（mechops_sa_monthly_closings）。
+	//
+	// 可以不显式装配：newService 会在它为空时尝试从 FA 做类型断言（生产的
+	// *store.Repo 同时实现 FaRepo 与 SAMonthlyRepo）。两者都没有时，关账端点
+	// 报 not-wired（501），而不是把「没存下来」伪装成已关账。
+	SAMonthly SAMonthlyRepo
 	// Retention 是 T-53 数据保留的写侧（两张表的硬删 + 过期行计数）。
 	//
 	// nil = 清理循环**跳过**这两张表（不是报错、更不是"删 0 行"），
@@ -539,6 +545,14 @@ func newService(opts Options) *Service {
 	opsTTL := opts.Tuning.OpsSettingsTTL
 	if opsTTL <= 0 {
 		opsTTL = DefaultOpsSettingsTTL
+	}
+	// FR-703：生产的 *store.Repo 同时实现 FaRepo 与 SAMonthlyRepo，但 bootstrap
+	// 只把同一个 repo 交给 FA（一行都不改）—— 这里做一次类型断言自动接上。
+	// 测试里的 FA 替身若没实现关账端口，SAMonthly 保持 nil → 关账端点 501。
+	if opts.SAMonthly == nil {
+		if sm, ok := opts.FA.(SAMonthlyRepo); ok {
+			opts.SAMonthly = sm
+		}
 	}
 	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, opsTTL: opsTTL, eval: newEvaluatorState(), quality: newQualityMeter(), collectHealth: newCollectHealthMeter()}
 	// T-20：没有外部注入时把噪声预算接到自身实现上。T-19 的「连续 7 天超

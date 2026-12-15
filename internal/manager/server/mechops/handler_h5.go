@@ -59,8 +59,9 @@ func (h *Handler) h5Session(w http.ResponseWriter, r *http.Request) {
 		// 在 handler 层分流而不是改 writeErr：只影响 H5 登录这一条，不动 PC 契约。
 		if errors.Is(err, biz.ErrH5IdentityUnmapped) {
 			writeJSON(w, http.StatusForbidden, errorBody{
-				Error: err.Error(),
-				Code:  "h5_identity_unmapped",
+				Error:   err.Error(),
+				Message: err.Error(),
+				Code:    "h5_identity_unmapped",
 			})
 			return
 		}

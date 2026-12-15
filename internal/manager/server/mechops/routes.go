@@ -119,6 +119,8 @@ func (h *Handler) Register(r chi.Router) {
 	// /fa/availability 必须注册在 /fa/{id} 之前：chi 静态段本身优先，但把它
 	// 摆在前面能让"这条不是详情页"在路由表上一眼可见。
 	h.r(r, "GET", "/fa/availability", "mechops:fa:list", h.faAvailability)
+	h.r(r, "POST", "/fa/availability/monthly-close", "mechops:fa:list", h.faMonthlyClose)
+	h.r(r, "GET", "/fa/availability/monthly-closing", "mechops:fa:list", h.faMonthlyClosing)
 	h.r(r, "POST", "/fa", "mechops:fa:write", h.createFA)
 	h.r(r, "GET", "/fa/{id}", "mechops:fa:list", h.getFA)
 	h.r(r, "PATCH", "/fa/{id}", "mechops:fa:write", h.updateFA)
@@ -516,6 +518,7 @@ func (h *Handler) Register(r chi.Router) {
 	// 保留期现状（过期行计数）。它是"清理后过期数据为 0"的验收观测点，
 	// 挂同一个键：能改保留期的人才需要看它现在删干净了没有。
 	h.r(r, "GET", "/retention/status", "mechops:settings:write", h.getRetentionStatus)
+	h.r(r, "GET", "/retention/archive", "mechops:settings:write", h.listRetentionArchive)
 
 	// H. screen & views
 	h.r(r, "GET", "/views/templates", "mechops:views:list", h.listViews)
@@ -813,7 +816,7 @@ func (h *Handler) denied(w http.ResponseWriter, r *http.Request, objAct string, 
 		DenyCode: string(biz.DenyCodeOrFallback(code)),
 		Payload:  deniedPayload(r.URL.Path, r.Method),
 	})
-	writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden", Code: "mechops.forbidden"})
+	writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden", Message: "forbidden", Code: "mechops.forbidden"})
 }
 
 // deniedPayload is the two request-shape fields of the 8-field trail
@@ -866,9 +869,18 @@ func auditFailure(r *http.Request, action, resourceID string, err error, payload
 // 两类 409 会填它（`mechops.order_duplicate` 的既有单、关单门禁的 blockers
 // 全集）。其余端点的响应字节与改动前完全一致 —— 这是"局部修复不改响应结构"
 // 那条规则的做法：只增字段，旧客户端忽略即兼容。
+// errorBody 是 mechops 的错误响应体。
+//
+// PRD-001 §6.6 约定的形状是 {code, message, data}；本域历史契约是
+// {error, code, details}（前端与大量单测按 error 字段解析）。两边不能二选一
+// 硬切：直接把 error 改名会让所有既有调用方读不到文案。因此这里做成**超集**：
+// message 与 error 同值，data 与 details 同值（均为同一内容），旧键原样保留。
+// 新代码读 message/data，旧代码读 error/details，语义一致、不破坏兼容。
 type errorBody struct {
-	Error   string `json:"error"`
 	Code    string `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+	Error   string `json:"error"`
 	Details any    `json:"details,omitempty"`
 }
 
@@ -971,13 +983,16 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		slog.Error("mechops: internal error",
 			slog.String("method", r.Method), slog.String("path", r.URL.Path),
 			slog.Any("err", err))
+		msg := "mechops.internal: 服务端内部错误（原始原因已写服务端日志）"
+		det := errorDetails(err)
 		writeJSON(w, status, errorBody{
-			Error: "mechops.internal: 服务端内部错误（原始原因已写服务端日志）", Code: code,
-			Details: errorDetails(err),
+			Error: msg, Message: msg, Code: code,
+			Details: det, Data: det,
 		})
 		return
 	}
-	writeJSON(w, status, errorBody{Error: err.Error(), Code: code, Details: errorDetails(err)})
+	msg, det := err.Error(), errorDetails(err)
+	writeJSON(w, status, errorBody{Error: msg, Message: msg, Code: code, Details: det, Data: det})
 }
 
 // errorDetails 取出 409 的结构化补充信息（没有就返回 nil → 字段被 omitempty

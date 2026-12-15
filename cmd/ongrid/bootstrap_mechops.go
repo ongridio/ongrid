@@ -110,6 +110,9 @@ func bootstrapMechOps(
 	// fails (helpers no-op on a nil vector).
 	bizmechops.RegisterMetrics(reg, log.With(slog.String("comp", "mechops-metrics")))
 	repo := mechopsdata.New(storage.db)
+	// FR-506：把「停产备件 × 受影响在役资源」投影成 mechops_spare_part_discontinued
+	// 序列供 Prometheus 抓取（规则模板 spare_discontinued 的指标生产者）。
+	bizmechops.RegisterSpareDiscontinuedCollector(reg, repo, log.With(slog.String("comp", "mechops-metrics")))
 	edgeConfig := newEdgeConfigAdapter(devices, log)
 	iamAdapter := newIAMDomainAdapter(iam)
 	userDirectory := newUserDirectoryAdapter(iam)

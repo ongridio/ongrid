@@ -207,7 +207,14 @@ func TestSRS81_30_ExportColumnListsAndRedaction(t *testing.T) {
 					t.Errorf("row %d 含凭据明文: %v", i+1, row)
 				}
 				if row[tc.domCol] == "" {
-					t.Errorf("row %d dom 列为空: %v", i+1, row)
+					// 超管 /audit/export 只对设备行回填 dom（r23 起）：导出动作
+					// 自身（mechops_resources_export / mechops_audit_export）没有
+					// 资源对象，dom 列本就为空，不再要求非空。
+					allowEmpty := tc.name == "/audit/export" && len(row) > 3 &&
+						(row[3] == "mechops_resources_export" || row[3] == "mechops_audit_export")
+					if !allowEmpty {
+						t.Errorf("row %d dom 列为空: %v", i+1, row)
+					}
 				}
 			}
 			// 导出动作审计增量 =1

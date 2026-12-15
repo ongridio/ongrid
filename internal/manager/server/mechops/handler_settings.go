@@ -24,6 +24,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
 )
 
 // getOpsSettings 是 GET /settings。
@@ -114,6 +115,41 @@ func (h *Handler) testNotification(w http.ResponseWriter, r *http.Request) {
 // getRetentionStatus 是 GET /retention/status。
 func (h *Handler) getRetentionStatus(w http.ResponseWriter, r *http.Request) {
 	out, err := h.svc.Domain().GetRetentionStatus(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// listRetentionArchive 是 GET /retention/archive（FR-905 归档可查）。
+//
+// 参数：table（可选，三张被清理表之一）、from/to（RFC3339 或 unix 秒，可选，
+// 按 archived_at）、page/page_size（默认 1/20，上限 100）。响应
+// {items,total,page,page_size}，payload 原样以 JSON 透出。
+func (h *Handler) listRetentionArchive(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	q := r.URL.Query()
+	from, err := svc.Time(q.Get("from"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	to, err := svc.Time(q.Get("to"))
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().ListRetentionArchive(r.Context(), sc, biz.ArchiveQuery{
+		SourceTable: q.Get("table"),
+		From:        from,
+		To:          to,
+		Page:        svc.Page(q.Get("page"), q.Get("page_size")),
+	})
 	if err != nil {
 		writeErr(w, r, err)
 		return

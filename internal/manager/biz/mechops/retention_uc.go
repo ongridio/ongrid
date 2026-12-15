@@ -32,6 +32,7 @@ package mechops
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -315,10 +316,12 @@ const (
 // 这是"清理后过期数据为 0"的**唯一**可验证口径：不看日志、不看"删了几行"，
 // 而是回头数一遍还剩多少行过期。数出来 0 才算 0。
 //
-// 三张表都数：mechops_status_history 没有加进 RetentionRepo（它走的是
-// StatusRepo.PruneHistory，T-53 没有给它加计数方法 —— 它的清理从 S2 起就在跑，
-// 本次不改它的删除路径），所以它的 OverdueKnown 恒为 false 并给出原因，
-// 而不是给出一个假的 0。
+// P2-9 修复：三张表都给出 wired=true 与实测 overdue（当端口装配、保留期启用时）。
+// mechops_status_history 的清理仍走 StatusRepo.PruneHistory（6h CleanupOnce），
+// 不走 RunRetentionPass，因此 last_pruned 保持 0（recordRetention 的 rows 里没有
+// 这一项）；但计数走 RetentionRepo.CountStatusHistoryBefore（切 observed_at，与
+// 删除谓词逐字一致），不再假装"没测"。保留期 0（禁用）时 measureRetentionTable
+// 已把 Overdue=0/OverdueKnown=true 填好。
 func (s *Service) GetRetentionStatus(ctx context.Context) (*RetentionStatus, error) {
 	policy := s.RetentionPolicyNow(ctx)
 	ops := s.OpsSettings(ctx)
@@ -338,12 +341,24 @@ func (s *Service) GetRetentionStatus(ctx context.Context) (*RetentionStatus, err
 		out.SweepAt = &at
 	}
 
+	// status_history 的 wired 同时要求 Status（清理循环的端口）与 Retention
+	// （过期计数端口）都已装配：只装一个时"能清不能数"或"能数不能清"，如实报
+	// wired=false 而不是给一个无法兑现的 true。
+	statusWired := s.dep.Status != nil && s.dep.Retention != nil
 	out.Tables = append(out.Tables,
-		measureRetentionTable(retentionTableStatusHistory, policy.StatusHistoryDays, false, last),
+		measureRetentionTable(retentionTableStatusHistory, policy.StatusHistoryDays, statusWired, last),
 		measureRetentionTable(retentionTableFAStateHistory, policy.FAStateHistoryDays, s.dep.Retention != nil, last),
 		measureRetentionTable(retentionTableAlertLabels, policy.AlertLabelsDays, s.dep.Retention != nil, last),
 	)
 	if s.dep.Retention != nil {
+		if row := out.Tables[0]; row.Enabled && row.Wired {
+			n, err := s.dep.Retention.CountStatusHistoryBefore(ctx, now.AddDate(0, 0, -row.RetentionDays))
+			if err != nil {
+				return nil, err
+			}
+			out.Tables[0].Overdue = n
+			out.Tables[0].OverdueKnown = true
+		}
 		if row := out.Tables[1]; row.Enabled {
 			n, err := s.dep.Retention.CountFAStateHistoryBefore(ctx, now.AddDate(0, 0, -row.RetentionDays))
 			if err != nil {
@@ -402,4 +417,94 @@ func (s *Service) requireRetention() error {
 		return fmt.Errorf("%w: mechops.retention_not_wired", errs.ErrNotWiredYet)
 	}
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// FR-905 归档查询（GET /retention/archive）
+// ---------------------------------------------------------------------------
+
+// RetentionArchiveItem 是一条归档行（Payload 以 JSON 原样透出，使调用方能
+// 直接读回原行业务列，而不是拿到一个被转义的字符串）。
+type RetentionArchiveItem struct {
+	ID          uint64          `json:"id"`
+	SourceTable string          `json:"source_table"`
+	SourceID    uint64          `json:"source_id"`
+	Payload     json.RawMessage `json:"payload"`
+	ArchivedAt  time.Time       `json:"archived_at"`
+}
+
+// RetentionArchivePage 是 GET /retention/archive 的响应体。
+type RetentionArchivePage struct {
+	Items    []RetentionArchiveItem `json:"items"`
+	Total    int64                  `json:"total"`
+	Page     int                    `json:"page"`
+	PageSize int                    `json:"page_size"`
+}
+
+// normalizeArchiveQuery 校验并钳制归档查询：
+//   - source_table 非空时必须是三张被清理表之一（拼错 → 400，不返回空列表）；
+//   - from/to 同时给出时 to 不能早于 from；
+//   - page 默认 1，page_size 默认 20、上限 100。
+func normalizeArchiveQuery(q ArchiveQuery) (ArchiveQuery, error) {
+	if q.SourceTable != "" && !mechops.IsArchiveSourceTable(q.SourceTable) {
+		return q, invalid("invalid archive table %q", q.SourceTable)
+	}
+	if q.From != nil && q.To != nil && !q.From.IsZero() && !q.To.IsZero() && q.To.Before(*q.From) {
+		return q, invalid("to must not be before from")
+	}
+	if q.Page.Page <= 0 {
+		q.Page.Page = 1
+	}
+	if q.Page.PageSize <= 0 {
+		q.Page.PageSize = 20
+	}
+	if q.Page.PageSize > 100 {
+		q.Page.PageSize = 100
+	}
+	return q, nil
+}
+
+// ListRetentionArchive 查询超出保留期后归档的行（FR-905「归档可查」）。
+//
+// 权限与域：归档行没有 dom 列，沿用 GET /retention/status 的权限键
+// （mechops:settings:write，由路由守卫执行）；这里不做域过滤，与 retention
+// status 一致。sc 保留在签名里以便与其它用例统一，且不改变既有 require 语义。
+func (s *Service) ListRetentionArchive(ctx context.Context, sc Scope, q ArchiveQuery) (*RetentionArchivePage, error) {
+	if err := s.requireRetention(); err != nil {
+		return nil, err
+	}
+	_ = sc // 归档行无 dom：见函数注释，与 retention status 一致不做域过滤
+	q, err := normalizeArchiveQuery(q)
+	if err != nil {
+		return nil, err
+	}
+	rows, total, err := s.dep.Retention.ListArchiveRows(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]RetentionArchiveItem, 0, len(rows))
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		raw := json.RawMessage(row.Payload)
+		if len(raw) == 0 || !json.Valid(raw) {
+			// 写入侧永远 json.Marshal；若遇到手工写入的坏 payload，不让整页
+			// 序列化失败（500），退化成一个空对象并在归档行上保留 source_id。
+			raw = json.RawMessage("{}")
+		}
+		items = append(items, RetentionArchiveItem{
+			ID:          row.ID,
+			SourceTable: row.SourceTable,
+			SourceID:    row.SourceID,
+			Payload:     raw,
+			ArchivedAt:  row.ArchivedAt,
+		})
+	}
+	return &RetentionArchivePage{
+		Items:    items,
+		Total:    total,
+		Page:     q.Page.Page,
+		PageSize: q.Page.PageSize,
+	}, nil
 }

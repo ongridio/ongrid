@@ -242,8 +242,9 @@ func TestSRS81_24_InvestigationThreeKeys(t *testing.T) {
 		t.Fatalf("status = %d (body %.300s)", got.Status, got.Body)
 	}
 	failed := h.decodeInvestigation(t, got.Body)
-	if failed["status"] != "failed" {
-		t.Fatalf("failed case status = %v, want failed", failed["status"])
+	// P2-11：无诊断记录时返回 no_report（与系统失败 failed 区分开）。
+	if failed["status"] != "no_report" {
+		t.Fatalf("no-report case status = %v, want no_report", failed["status"])
 	}
 	assertInvestigationKeys(t, failed, false)
 

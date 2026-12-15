@@ -63,8 +63,8 @@ func TestKnowledgeTableRegistered(t *testing.T) {
 	}
 	// T-49 的绩效快照（第 38 张）、T-50 的跑批行（第 39 张）之后是 39；
 	// T-46 的两张 AI 评测表（第 40/41 张）之后是 41。
-	if mechopsTableCount != 41 {
-		t.Fatalf("mechopsTableCount = %d, want 41（T-44 第 37、T-49 第 38、T-50 第 39、T-46 第 40/41）", mechopsTableCount)
+	if mechopsTableCount != 43 {
+		t.Fatalf("mechopsTableCount = %d, want 43（T-44 第 37、T-49 第 38、T-50 第 39、T-46 第 40/41、FR-703 第 42、FR-905 第 43）", mechopsTableCount)
 	}
 	found := false
 	for _, m := range allModels() {

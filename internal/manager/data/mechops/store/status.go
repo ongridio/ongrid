@@ -312,22 +312,60 @@ func (r *Repo) SummaryComputedAt(ctx context.Context) (time.Time, error) {
 //
 // limit <= 0 is a no-op rather than "unlimited": an accidental zero must never
 // turn into a full-table DELETE.
+//
+// FR-905：同一事务里先把本批整行归档到 mechops_archive_rows，再按 id 删除；
+// 归档失败则回滚、一行不删并返回错误。
 func (r *Repo) PruneHistory(ctx context.Context, before time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		return 0, nil
 	}
-	var ids []uint64
-	if err := r.ctx(ctx).Model(&mechops.StatusHistory{}).
-		Where("observed_at < ?", before).
-		Order("id asc").Limit(limit).
-		Pluck("id", &ids).Error; err != nil {
+	var deleted int64
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []mechops.StatusHistory
+		if err := tx.Where("observed_at < ?", before).
+			Order("id asc").Limit(limit).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		ids := make([]uint64, len(rows))
+		archived := make([]*mechops.ArchiveRow, len(rows))
+		now := time.Now()
+		for i := range rows {
+			ids[i] = rows[i].ID
+			payload, err := marshalArchivePayload(&rows[i])
+			if err != nil {
+				return err
+			}
+			archived[i] = newArchiveRow(mechops.ArchiveSourceStatusHistory, rows[i].ID, payload, now)
+		}
+		if err := insertArchiveRows(tx, archived); err != nil {
+			return err
+		}
+		res := tx.Where("id IN ?", ids).Delete(&mechops.StatusHistory{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	res := r.ctx(ctx).Where("id IN ?", ids).Delete(&mechops.StatusHistory{})
-	return res.RowsAffected, res.Error
+	return deleted, nil
+}
+
+// CountStatusHistoryBefore 数还有多少行过期的状态流水（P2-9 / FR-905）。
+//
+// 切 `observed_at`（与 PruneHistory 的删除谓词逐字一致；状态流水没有
+// occurred_at 列）。验收口径与另外两张表相同：清理后回头数一遍，而不是相信
+// "上一轮删了 N 行"的日志。
+func (r *Repo) CountStatusHistoryBefore(ctx context.Context, before time.Time) (int64, error) {
+	var n int64
+	err := r.ctx(ctx).Model(&mechops.StatusHistory{}).
+		Where("observed_at < ?", before).Count(&n).Error
+	return n, err
 }
 
 func (r *Repo) ListStaleCurrent(ctx context.Context, olderThan time.Time, limit int) ([]*mechops.StatusCurrent, error) {

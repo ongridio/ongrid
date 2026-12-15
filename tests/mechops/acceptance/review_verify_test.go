@@ -251,7 +251,7 @@ func TestVerifyReviewAdmissionAndWriteOnce(t *testing.T) {
 	id := vfyCreateOrder(t, h, inc, mechops.LevelP3)
 	vfyAdvanceTo(t, h, id, mechops.OrderProcessing)
 
-	first := vfyReviewOK(t, h, id, `{"root_cause_class":"光纤收发器光衰","parts_used":{"status":"none"}}`)
+	first := vfyReviewOK(t, h, id, `{"root_cause_class":"光纤收发器光衰","rework":"no","parts_used":{"status":"none"}}`)
 	colAfterFirst := vfyRawReviewedAt(t, h, id)
 	if colAfterFirst == "" {
 		t.Fatal("processing 上复盘成功却没写 reviewed_at 列：逾期判定没有依据了")
@@ -264,7 +264,7 @@ func TestVerifyReviewAdmissionAndWriteOnce(t *testing.T) {
 	// 睡过 1 秒：review_json.reviewed_at 是秒级 RFC3339，同秒内两次提交长得一样，
 	// 那样"两个 reviewed_at 语义不同"这件事就没被证明（会假绿）。
 	time.Sleep(1100 * time.Millisecond)
-	second := vfyReviewOK(t, h, id, `{"root_cause_class":"光纤收发器光衰（订正）","parts_used":{"status":"none"}}`)
+	second := vfyReviewOK(t, h, id, `{"root_cause_class":"光纤收发器光衰（订正）","rework":"no","parts_used":{"status":"none"}}`)
 
 	// **本设计的核心断言**：列不变，JSON 变。
 	colAfterSecond := vfyRawReviewedAt(t, h, id)
@@ -292,7 +292,7 @@ func TestVerifyReviewAdmissionAndWriteOnce(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	vfyReviewOK(t, h, id, `{"root_cause_class":"光纤收发器光衰（关单后补）","parts_used":{"status":"none"}}`)
+	vfyReviewOK(t, h, id, `{"root_cause_class":"光纤收发器光衰（关单后补）","rework":"no","parts_used":{"status":"none"}}`)
 	if got := vfyRawReviewedAt(t, h, id); got != colAfterFirst {
 		t.Fatalf("关单后补写复盘把 reviewed_at 列改成了 %q（原 %q）—— 列是 write-once", got, colAfterFirst)
 	}
@@ -412,7 +412,7 @@ func TestVerifyReportOrderReviewNotIncomplete(t *testing.T) {
 	// 只填根因分类 + 备件答案（复盘的**全部**可填项里与返修/根因无关的那些）。
 	vfyAdvanceTo(t, h, id, mechops.OrderResolved)
 	review := vfyReviewOK(t, h, id,
-		`{"root_cause_class":"栏杆机限位开关磨损","parts_used":{"status":"used","items":[{"name":"限位开关","qty":1}]}}`)
+		`{"root_cause_class":"栏杆机限位开关磨损","rework":"no","parts_used":{"status":"used","items":[{"name":"限位开关","qty":1}]}}`)
 	_ = review
 	d := vfyGetDetail(t, h, id)
 	if d.Review.Incomplete {
@@ -421,14 +421,14 @@ func TestVerifyReportOrderReviewNotIncomplete(t *testing.T) {
 			"用户也没法把它填完整（复盘里没有这两个字段）")
 	}
 
-	// 反向：不给 parts_used → 必须 incomplete（这是唯一允许置 true 的原因）。
+	// 反向：不给 parts_used → r25（FR-405）起三问必填，直接 400 拒绝（不再接受
+	// 后再标 incomplete；unknown 与「没换件」不可混，缺失就不该落库）。
 	id2 := vfyCreateOrder(t, h, inc, mechops.LevelP3)
 	vfySQL(t, h, "UPDATE mechops_work_orders SET incident_id = NULL, props_json = ? WHERE id = ?",
 		`{"source":"field_report"}`, id2)
 	vfyAdvanceTo(t, h, id2, mechops.OrderResolved)
-	vfyReviewOK(t, h, id2, `{"root_cause_class":"只写了叙述"}`)
-	if !vfyGetDetail(t, h, id2).Review.Incomplete {
-		t.Fatal("缺 parts_used 时必须 incomplete=true（unknown 与「没换件」不可混）")
+	if resp := vfyReview(t, h, id2, `{"root_cause_class":"只写了叙述","rework":"no"}`); resp.Status != http.StatusBadRequest {
+		t.Fatalf("缺 parts_used 时 status = %d, want 400（必填三问）", resp.Status)
 	}
 }
 
@@ -505,7 +505,7 @@ func TestVerifyCloseGatesTwoAndReviewAfterClose(t *testing.T) {
 
 	// 关单之后 POST /orders/{id}/review 必须 200（SubmitReview 早就对 closed 放开，
 	// 这里的价值是把"摘了门禁之后这条路真的通"钉住）。
-	vfyReviewOK(t, h, p1, `{"root_cause_class":"x","parts_used":{"status":"none"}}`)
+	vfyReviewOK(t, h, p1, `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"}}`)
 	after := vfyGetDetail(t, h, p1)
 	if after.Review.State != string(biz.ReviewStateDone) {
 		t.Fatalf("关单后补复盘，state = %q, want done（补了就不算逾期，没有标记要清）",
@@ -575,7 +575,7 @@ func TestVerifyReviewOverdueAfter24h(t *testing.T) {
 	}
 
 	// 补一版复盘 → 立刻变 done（"补了就不算逾期"，没有标记要清）。
-	vfyReviewOK(t, h, p1, `{"root_cause_class":"x","parts_used":{"status":"none"}}`)
+	vfyReviewOK(t, h, p1, `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"}}`)
 	done := vfyGetDetail(t, h, p1)
 	if done.Review.State != string(biz.ReviewStateDone) {
 		t.Fatalf("逾期后补复盘，state = %q, want done", done.Review.State)
@@ -610,7 +610,7 @@ func TestVerifyMTTRUsesResolvedAt(t *testing.T) {
 	vfySQL(t, h, "UPDATE mechops_work_orders SET fault_started_at = ?, resolved_at = ? WHERE id = ?",
 		startedAt, resolvedAt, id)
 
-	review := vfyReviewOK(t, h, id, `{"root_cause_class":"x","parts_used":{"status":"none"}}`)
+	review := vfyReviewOK(t, h, id, `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"}}`)
 	mttr, ok := review["mttr_minutes"].(float64)
 	if !ok {
 		t.Fatalf("mttr_minutes 不是数字：%v", review["mttr_minutes"])
@@ -632,7 +632,7 @@ func TestVerifyKnowledgeCandidateBoundaries(t *testing.T) {
 	id := vfyCreateOrder(t, h, inc, mechops.LevelP3)
 	vfyAdvanceTo(t, h, id, mechops.OrderResolved)
 	// 客户端伪造 status / submitted_by —— 服务端必须改写。
-	review := vfyReviewOK(t, h, id, `{"root_cause_class":"x","parts_used":{"status":"none"},`+
+	review := vfyReviewOK(t, h, id, `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"},`+
 		`"knowledge_candidates":[{"title":"隧道 PLC 失联先查光纤收发器","status":"published","submitted_by":999}]}`)
 	list, ok := review["knowledge_candidates"].([]any)
 	if !ok || len(list) != 1 {
@@ -677,13 +677,13 @@ func TestVerifyKnowledgeCandidateBoundaries(t *testing.T) {
 	}
 	id5 := vfyCreateOrder(t, h, inc, mechops.LevelP3)
 	vfyAdvanceTo(t, h, id5, mechops.OrderResolved)
-	vfyReviewOK(t, h, id5, `{"root_cause_class":"x","parts_used":{"status":"none"},"knowledge_candidates":[`+
+	vfyReviewOK(t, h, id5, `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"},"knowledge_candidates":[`+
 		strings.Join(okFive, ",")+`]}`)
 
 	six := append(okFive, `{"title":"第六条"}`)
 	id6 := vfyCreateOrder(t, h, inc, mechops.LevelP3)
 	vfyAdvanceTo(t, h, id6, mechops.OrderResolved)
-	resp := vfyReview(t, h, id6, `{"root_cause_class":"x","parts_used":{"status":"none"},"knowledge_candidates":[`+
+	resp := vfyReview(t, h, id6, `{"root_cause_class":"x","rework":"no","parts_used":{"status":"none"},"knowledge_candidates":[`+
 		strings.Join(six, ",")+`]}`)
 	if resp.Status != http.StatusBadRequest {
 		t.Fatalf("%d 条候选 = %d, want 400（设计定的是**拒绝**，不是截断）",

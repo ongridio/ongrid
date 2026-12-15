@@ -26,6 +26,7 @@ import (
 	auditbiz "github.com/ongridio/ongrid/internal/manager/biz/audit"
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	auditmodel "github.com/ongridio/ongrid/internal/manager/model/audit"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	auditmw "github.com/ongridio/ongrid/internal/manager/server/middleware"
 	svc "github.com/ongridio/ongrid/internal/manager/service/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/auditctx"
@@ -82,6 +83,18 @@ func (f *settingsRouteRetention) CountFAStateHistoryBefore(context.Context, time
 
 func (f *settingsRouteRetention) CountAlertLabelsBefore(context.Context, time.Time) (int64, error) {
 	return f.labels, nil
+}
+
+func (f *settingsRouteRetention) CountStatusHistoryBefore(context.Context, time.Time) (int64, error) {
+	return 0, nil
+}
+
+func (f *settingsRouteRetention) ListArchiveRows(_ context.Context, q biz.ArchiveQuery) ([]*mechops.ArchiveRow, int64, error) {
+	return []*mechops.ArchiveRow{}, 0, nil
+}
+
+func (f *settingsRouteRetention) CountArchiveRows(context.Context, biz.ArchiveQuery) (int64, error) {
+	return 0, nil
 }
 
 // settingsRouteProbe 是 NotifyProbePort 的替身。

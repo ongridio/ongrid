@@ -494,11 +494,15 @@ func TestErrorDetailsDoNotLeakToOtherEndpoints(t *testing.T) {
 	if err := json.Unmarshal(notFound.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(raw) != 2 {
-		t.Fatalf("404 body 的键 = %v, want 只有 error/code（details 不该外溢）", raw)
+	// PRD-001 §6.6 增补 message（与 error 同值）后的超集键集：error/code/message。
+	if len(raw) != 3 {
+		t.Fatalf("404 body 的键 = %v, want 只有 error/code/message（details 不该外溢）", raw)
 	}
 	if _, exists := raw["details"]; exists {
 		t.Fatal("404 里出现了 details：只有 T-29 的两类 409 允许带它")
+	}
+	if raw["message"] != raw["error"] {
+		t.Fatalf("404 的 message=%v 与 error=%v 不一致", raw["message"], raw["error"])
 	}
 
 	// 400：非法 status 过滤。同样只有两个键。
@@ -508,8 +512,8 @@ func TestErrorDetailsDoNotLeakToOtherEndpoints(t *testing.T) {
 	}
 	raw = map[string]any{}
 	_ = json.Unmarshal(badReq.Body.Bytes(), &raw)
-	if len(raw) != 2 {
-		t.Fatalf("400 body 的键 = %v, want 只有 error/code", raw)
+	if len(raw) != 3 {
+		t.Fatalf("400 body 的键 = %v, want 只有 error/code/message", raw)
 	}
 
 	// 409 的另一种可能（被判重之外的冲突）**也**不带 details —— 只有

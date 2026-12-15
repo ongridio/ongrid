@@ -200,6 +200,8 @@ func TestSRS81_27_P1ReviewAfterClose(t *testing.T) {
 
 	reviewBody := map[string]any{
 		"root_cause_class": "hardware",
+		"rework":           "no",
+		"parts_used":       map[string]any{"status": "none"},
 		"timeline":         []string{"t0 告警", "t1 到场", "t2 恢复"},
 		"improvements":     []string{"加强巡检"},
 		"sla_met":          true,

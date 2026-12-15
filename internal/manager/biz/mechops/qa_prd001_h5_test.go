@@ -96,19 +96,38 @@ func TestQAPRD001H5DeviceCardTouchesScanOnlyForField(t *testing.T) {
 		t.Fatalf("留痕写入的 userID = %v，want [8802]（FieldUserID 的十进制字符串）", fn.touchedBy)
 	}
 
-	// --- F 但设备不在我的可见集合里 → 409 device_unbound，且**不写留痕** ---
+	// --- F 跨中心（dom:2 不在 Domains 内）→ 409 device_unbound，且**不写留痕** ---
+	// DT-C2-02 复测裁定把「本中心扫到即授权」作为显式规则引入；跨中心仍是
+	// 严格隔离边界（Domains 只有 dom:1），因此这里用 dom:2 验证拒绝与零留痕。
 	res2 := &mechops.Resource{
-		ID: 5002, ResourceCode: "QA-CAM-10", Name: "别人的摄像机",
-		ResourceType: "camera", Subtype: "bullet", Dom: "dom:1",
+		ID: 5002, ResourceCode: "QA-CAM-10", Name: "外中心摄像机",
+		ResourceType: "camera", Subtype: "bullet", Dom: "dom:2",
 		SectionCode: "S01", SiteCode: "SITE-1", LastScannedBy: "9999",
 	}
 	fn2 := &qaH5ResRepo{rows: []*mechops.Resource{res2}}
 	fs2 := newService(Options{Resources: fn2})
 	if _, err := fs2.BindH5Device(context.Background(),
 		Scope{UserID: 8802, Role: RoleField, Domains: []string{"dom:1"}}, "QA-CAM-10"); err == nil {
-		t.Fatal("F 打开别人的设备卡成功了 —— 行级可见范围没生效")
+		t.Fatal("F 打开跨中心设备卡成功了 —— 跨中心隔离边界被削弱")
 	}
 	if fn2.touchCalls != 0 {
-		t.Fatalf("被拒的扫码写了 %d 次留痕 —— 先留痕再判定会让隔离退化成\"扫谁看谁\"", fn2.touchCalls)
+		t.Fatalf("被拒的扫码写了 %d 次留痕 —— 被拒的扫码不能留下可见性凭据", fn2.touchCalls)
+	}
+
+	// --- F 本中心冷启动（无工单、无扫码历史）→ 扫到即授权，且写入留痕 ---
+	// DT-C2-02 复测裁定：原严格隔离会让新技师在本中心任何设备上死锁（409）。
+	res3 := &mechops.Resource{
+		ID: 5003, ResourceCode: "QA-CAM-11", Name: "本中心摄像机",
+		ResourceType: "camera", Subtype: "bullet", Dom: "dom:1",
+		SectionCode: "S01", SiteCode: "SITE-1",
+	}
+	fn3 := &qaH5ResRepo{rows: []*mechops.Resource{res3}}
+	fs3 := newService(Options{Resources: fn3})
+	if _, err := fs3.BindH5Device(context.Background(),
+		Scope{UserID: 8802, Role: RoleField, Domains: []string{"dom:1"}}, "QA-CAM-11"); err != nil {
+		t.Fatalf("F 本中心首次扫码被拒：%v（DT-C2-02 裁定：本中心扫到即授权）", err)
+	}
+	if fn3.touchCalls != 1 || len(fn3.touchedBy) != 1 || fn3.touchedBy[0] != "8802" {
+		t.Fatalf("本中心授权后留痕 = %d 次 %v，want 1 次 [8802]", fn3.touchCalls, fn3.touchedBy)
 	}
 }

@@ -134,8 +134,8 @@ func TestPerformanceSnapshotTableRegistered(t *testing.T) {
 	if n := len(allModels()); n != mechopsTableCount {
 		t.Fatalf("allModels() = %d，want %d", n, mechopsTableCount)
 	}
-	if mechopsTableCount != 41 {
-		t.Fatalf("mechopsTableCount = %d，want 41（T-49 第 38、T-50 第 39、T-46 第 40/41）", mechopsTableCount)
+	if mechopsTableCount != 43 {
+		t.Fatalf("mechopsTableCount = %d，want 43（T-49 第 38、T-50 第 39、T-46 第 40/41、FR-703 第 42、FR-905 第 43）", mechopsTableCount)
 	}
 	if got := (mechops.PerformanceSnapshot{}).TableName(); got != "mechops_performance_snapshots" {
 		t.Fatalf("TableName() = %q：改名会让 AutoMigrate 悄悄建出第二张表", got)

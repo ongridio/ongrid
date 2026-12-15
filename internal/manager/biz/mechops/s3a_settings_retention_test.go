@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 )
 
 // ---------------------------------------------------------------------------
@@ -113,6 +115,10 @@ type fakeRetentionRepo struct {
 	mu     sync.Mutex
 	fa     []retentionRow
 	labels []retentionRow
+	// status 模拟 mechops_status_history 的过期行（P2-9 计数用）。
+	status []retentionRow
+	// archiveRows 是归档查询的替身数据（FR-905）。
+	archiveRows []*mechops.ArchiveRow
 	// delay 让每次删除耗时接近真实（用来验证"删完一批之后**还要**停"）。
 	delay time.Duration
 	// calls 记下每次调用拿到的 limit，供"上限是 5000"直接断言。
@@ -208,6 +214,60 @@ func (f *fakeRetentionRepo) CountAlertLabelsBefore(_ context.Context, before tim
 		if r.at.Before(before) {
 			n++
 		}
+	}
+	return n, nil
+}
+
+func (f *fakeRetentionRepo) CountStatusHistoryBefore(_ context.Context, before time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.countErr != nil {
+		return 0, f.countErr
+	}
+	var n int64
+	for _, r := range f.status {
+		if r.at.Before(before) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *fakeRetentionRepo) ListArchiveRows(_ context.Context, q ArchiveQuery) ([]*mechops.ArchiveRow, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var matched []*mechops.ArchiveRow
+	for _, r := range f.archiveRows {
+		if q.SourceTable != "" && r.SourceTable != q.SourceTable {
+			continue
+		}
+		if q.From != nil && r.ArchivedAt.Before(*q.From) {
+			continue
+		}
+		if q.To != nil && r.ArchivedAt.After(*q.To) {
+			continue
+		}
+		matched = append(matched, r)
+	}
+	total := int64(len(matched))
+	return matched, total, nil
+}
+
+func (f *fakeRetentionRepo) CountArchiveRows(_ context.Context, q ArchiveQuery) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var n int64
+	for _, r := range f.archiveRows {
+		if q.SourceTable != "" && r.SourceTable != q.SourceTable {
+			continue
+		}
+		if q.From != nil && r.ArchivedAt.Before(*q.From) {
+			continue
+		}
+		if q.To != nil && r.ArchivedAt.After(*q.To) {
+			continue
+		}
+		n++
 	}
 	return n, nil
 }

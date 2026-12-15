@@ -3355,6 +3355,9 @@ type NotifyProbeInput struct {
 type RetentionRepo interface {
 	// PruneFAStateHistory 删 occurred_at < before 的行，**单次最多 limit 行**，
 	// 返回实际删除行数。实现必须遵守上限 —— 分批是清理循环的骨架。
+	//
+	// FR-905：删除前先把本批整行归档到 mechops_archive_rows（同事务）；归档
+	// 失败则回滚、不删除、返回错误。
 	PruneFAStateHistory(ctx context.Context, before time.Time, limit int) (int64, error)
 	// PruneAlertLabels 删 labeled_at < before 的标注，单次最多 limit 行。
 	//
@@ -3368,6 +3371,40 @@ type RetentionRepo interface {
 	// 别的条件挡住）看起来一模一样。
 	CountFAStateHistoryBefore(ctx context.Context, before time.Time) (int64, error)
 	CountAlertLabelsBefore(ctx context.Context, before time.Time) (int64, error)
+	// CountStatusHistoryBefore 数 mechops_status_history 中 observed_at < before
+	// 的过期行（P2-9：让 status_history 这一行也能报 overdue_known=true）。
+	//
+	// 切 observed_at 而不是 occurred_at：状态流水的列就是 observed_at，且必须与
+	// PruneHistory 的删除谓词逐字一致（否则"数出来的过期行"和"会删掉的行"不是
+	// 同一批）。
+	CountStatusHistoryBefore(ctx context.Context, before time.Time) (int64, error)
+	// ListArchiveRows / CountArchiveRows 查询归档行（FR-905 归档可查）。
+	//
+	// 过滤：source_table（可选，白名单三张被清理表）、archived_at 的 from/to
+	// （可选）、分页（默认 1/20，上限 100）；排序 archived_at desc, id desc。
+	ListArchiveRows(ctx context.Context, q ArchiveQuery) ([]*mechops.ArchiveRow, int64, error)
+	CountArchiveRows(ctx context.Context, q ArchiveQuery) (int64, error)
+}
+
+// ArchiveQuery 是归档行查询的过滤集（FR-905）。
+type ArchiveQuery struct {
+	// SourceTable 可选；非空时必须是三张被清理表之一，否则 400 invalid。
+	SourceTable string
+	// From / To 按 archived_at 过滤（nil = 不限）。
+	From *time.Time
+	To   *time.Time
+	Page Page
+}
+
+// SAMonthlyRepo 是 FR-703 月度关账的存储端口（mechops_sa_monthly_closings）。
+//
+// 只有点查与插入：关账快照不可改（没有 Update / Delete），唯一索引
+// (month, scope_key) 是幂等锚点与并发冲突点。生产由 *store.Repo 同时实现
+// FaRepo 与它；Service.newService 会在 Options.SAMonthly 为空时从 Options.FA
+// 做类型断言自动接上，因此 bootstrap 不需要额外传参。
+type SAMonthlyRepo interface {
+	GetSAMonthlyClosing(ctx context.Context, month, scopeKey string) (*mechops.SAMonthlyClosing, error)
+	CreateSAMonthlyClosing(ctx context.Context, c *mechops.SAMonthlyClosing) error
 }
 
 // ---------------------------------------------------------------------------

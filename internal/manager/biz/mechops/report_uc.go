@@ -24,7 +24,8 @@ import (
 // 所以这里是 S-13 的**受控例外**，用三条约束关住：
 //
 //	1. 只有 F（H5 会话）能调 —— 非 F 的 scope 直接拒；
-//	2. 设备必须在台账里且在调用者可见范围内（与设备卡同一套谓词）；
+//	2. 设备必须在台账里且通过扫码授权判定（与设备卡同一入口：本中心扫到即授权
+//	   或已在可见范围内；跨中心仍 409）；
 //	3. 工单 props 里显式记 source=field_report 与故障类型 —— 于是
 //	   「现场报修里有多少条没有对应告警」是可统计的，它正是漏报率的分子。
 //
@@ -146,11 +147,13 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		}
 		return nil, err
 	}
-	visible, err := s.h5ResourceVisible(ctx, sc, res)
+	// DT-C2-02 复测裁定：与设备卡同一个扫码授权判定（本中心扫到即授权 +
+	// 既有可见范围）；跨中心仍 409 device_unbound。
+	authorized, err := s.h5ScanAuthorized(ctx, sc, res)
 	if err != nil {
 		return nil, err
 	}
-	if !visible {
+	if !authorized {
 		return nil, conflict("device_unbound: %s is not among your work orders or scans", code)
 	}
 
@@ -384,11 +387,12 @@ func (s *Service) PreviewFieldReport(ctx context.Context, sc Scope, resourceCode
 		}
 		return nil, err
 	}
-	visible, err := s.h5ResourceVisible(ctx, sc, res)
+	// DT-C2-02 复测裁定：与设备卡/报修同一个扫码授权判定。
+	authorized, err := s.h5ScanAuthorized(ctx, sc, res)
 	if err != nil {
 		return nil, err
 	}
-	if !visible {
+	if !authorized {
 		return nil, conflict("device_unbound: %s is not among your work orders or scans", code)
 	}
 	open, err := s.existingOpenOrdersFor(ctx, res)

@@ -18,13 +18,14 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **41 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **43 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
 // alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34,
 // the 2 spare-relation tables of T-36, the 2 stock tables of T-37, the
 // 2 stocktake tables of T-38, knowledge_entries (T-44), performance_snapshots
-// (T-49), report_runs (T-50) and the 2 anomaly tables of T-46 (anomaly_models
-// = 40, anomaly_results = 41):
+// (T-49), report_runs (T-50), the 2 anomaly tables of T-46 (anomaly_models
+// = 40, anomaly_results = 41), sa_monthly_closings (FR-703 = 42) and
+// archive_rows (FR-905 = 43):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -231,6 +232,15 @@ func allModels() []any {
 		// 只在行不存在时写它。别"顺手"把手动执行过的 UPDATE 挪进去。
 		&mechops.AnomalyModel{},
 		&mechops.AnomalyResult{},
+		// FR-703 的第 42 张表：月度关账（SA 快照冻结）。
+		//
+		// 没有 delete_marker / 没有 UPDATE 路径：关账是「这个月的数字以这份为准」，
+		// uk_sa_monthly_closing(month, scope_key) 既是幂等锚点也是并发冲突点。
+		&mechops.SAMonthlyClosing{},
+		// FR-905 的第 43 张表：归档（清理前写整行 JSON，再删原行）。
+		//
+		// 同样是 append-only、无 delete_marker：归档行是「曾经存在过」的事实。
+		&mechops.ArchiveRow{},
 	}
 }
 
@@ -245,8 +255,8 @@ func allModels() []any {
 // 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
 // 任务"。
 //
-// 现状：**41**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
-// T-49 = 38、T-50 = 39、T-46 = 40/41）。
+// 现状：**43**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
+// T-49 = 38、T-50 = 39、T-46 = 40/41、FR-703 月度关账 = 42、FR-905 归档 = 43）。
 // S2 备件线三个切片与 S3 的知识线已合入；T-44 的知识条目是第 37 张，它带来
 // 两条唯一索引 uk_kb_code(entry_code, delete_marker) 与 uk_kb_source(
 // source_order_id, delete_marker) —— 后者承载"同一工单最多 1 条"这条验收。
@@ -264,7 +274,10 @@ func allModels() []any {
 // 提交里落地，所以常量一次到 39。T-46 再把它推到 41（+2 张：40/41），**4 处
 // 字面量必须同提交**（本常量 + knowledge_verify_test.go + performance_verify_test.go
 // + server 的 qa_knowledge_http_test.go）：分两次改会让中间态的红灯与本次改动无关。
-const mechopsTableCount = 41
+//
+// PRD-001 验收收口：第 42 张 mechops_sa_monthly_closings（FR-703 月度关账）、
+// 第 43 张 mechops_archive_rows（FR-905 归档可查），常量推到 43。
+const mechopsTableCount = 43
 
 // TableCount exposes mechopsTableCount to callers outside this package.
 //
@@ -278,7 +291,7 @@ const mechopsTableCount = 41
 // 只读、无副作用：它的用途就是让两个包从同一个源头取数。
 func TableCount() int { return mechopsTableCount }
 
-// Migrate creates / patches the 41 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 43 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a

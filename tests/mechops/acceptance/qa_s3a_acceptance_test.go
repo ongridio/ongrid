@@ -343,10 +343,11 @@ func TestQA_T53_RetentionStatusEndpointProvesZeroOverdue(t *testing.T) {
 	if got := qaRowOf(before.Tables, "mechops_fa_state_history"); !got.OverdueKnown || got.Overdue < 3 {
 		t.Fatalf("清理前 fa 过期行 = %d (known=%v), want ≥3/true", got.Overdue, got.OverdueKnown)
 	}
-	// 保真性：没有计数端口的那张表不许声称测过。
-	if got := qaRowOf(before.Tables, "mechops_status_history"); got.OverdueKnown {
-		t.Fatal("mechops_status_history 报 overdue_known=true：它没有计数端口，" +
-			"这个 0 是把『没验』伪装成『没问题』")
+	// P2-9 修复后：status_history 也有计数端口（CountStatusHistoryBefore），
+	// 装配齐全（Status + Retention）时 wired/overdue_known 必须为 true ——
+	// 既不能把「没验」伪装成 0，也不能在端口已接时继续报未知。
+	if got := qaRowOf(before.Tables, "mechops_status_history"); !got.Wired || !got.OverdueKnown {
+		t.Fatalf("mechops_status_history wired=%v overdue_known=%v, want true/true", got.Wired, got.OverdueKnown)
 	}
 
 	// 跑一次真实清理，再用同一个端点回答。
@@ -374,8 +375,8 @@ func TestQA_T53_RetentionStatusEndpointProvesZeroOverdue(t *testing.T) {
 			t.Fatalf("%s enabled=%v wired=%v, want true/true", name, row.Enabled, row.Wired)
 		}
 	}
-	if got := qaRowOf(after.Tables, "mechops_status_history"); got.OverdueKnown {
-		t.Fatal("mechops_status_history 清理后改口说测过了")
+	if got := qaRowOf(after.Tables, "mechops_status_history"); !got.OverdueKnown || got.Overdue != 0 {
+		t.Fatalf("mechops_status_history 清理后 overdue=%d known=%v, want 0/true", got.Overdue, got.OverdueKnown)
 	}
 }
 

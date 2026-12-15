@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
@@ -124,6 +125,23 @@ func (q *qaRetentionStub) CountAlertLabelsBefore(_ context.Context, before time.
 		}
 	}
 	return n, nil
+}
+
+func (q *qaRetentionStub) CountStatusHistoryBefore(_ context.Context, _ time.Time) (int64, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.countErr != nil {
+		return 0, q.countErr
+	}
+	return 0, nil
+}
+
+func (q *qaRetentionStub) ListArchiveRows(_ context.Context, _ ArchiveQuery) ([]*mechops.ArchiveRow, int64, error) {
+	return []*mechops.ArchiveRow{}, 0, nil
+}
+
+func (q *qaRetentionStub) CountArchiveRows(_ context.Context, _ ArchiveQuery) (int64, error) {
+	return 0, nil
 }
 
 func (q *qaRetentionStub) snapshotFA() []qaPruneCall {
