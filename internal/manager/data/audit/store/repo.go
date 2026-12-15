@@ -47,13 +47,24 @@ func (r *Repo) Insert(ctx context.Context, log *model.Log) error {
 		if err := tx.Create(log).Error; err != nil {
 			return err
 		}
-		log.Hash = ComputeChainHash(log)
-		if err := tx.Model(&model.Log{}).Where("id = ?", log.ID).
-			UpdateColumns(map[string]any{"prev_hash": log.PrevHash, "hash": log.Hash}).Error; err != nil {
+		// 关键：哈希必须基于**数据库实际落盘的列值**计算，而不是内存里的 Go 值。
+		// MySQL 的 datetime(3) 会对纳秒级时间做毫秒舍入（Go 侧截断 vs DB 舍入可能差
+		// 1ms），字符集/列宽也可能规范化；用内存值算出的 hash 会在校验时与读回的行
+		// 不一致（r36 在 47 上实测 1717 行因此误报）。同一事务内重读该行再计算即可
+		// 消除所有“写入规范化”差异，且不削弱防篡改能力（之后任何 UPDATE 仍会破坏 hash）。
+		var stored model.Log
+		if err := tx.Where("id = ?", log.ID).First(&stored).Error; err != nil {
 			return err
 		}
+		stored.PrevHash = head.Hash
+		stored.Hash = ComputeChainHash(&stored)
+		if err := tx.Model(&model.Log{}).Where("id = ?", stored.ID).
+			UpdateColumns(map[string]any{"prev_hash": stored.PrevHash, "hash": stored.Hash}).Error; err != nil {
+			return err
+		}
+		log.Hash = stored.Hash
 		return tx.Model(&model.ChainHead{}).Where("id = ?", 1).
-			Updates(map[string]any{"last_id": log.ID, "hash": log.Hash}).Error
+			Updates(map[string]any{"last_id": stored.ID, "hash": stored.Hash}).Error
 	})
 }
 
