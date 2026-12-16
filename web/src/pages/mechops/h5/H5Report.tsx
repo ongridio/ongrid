@@ -132,6 +132,9 @@ export default function H5Report() {
   const [phase, setPhase] = useState<Phase>('loading');
   const [deviceName, setDeviceName] = useState('');
   const [existing, setExisting] = useState<H5OrderBrief[]>([]);
+  // R-07: when this device group already has open orders, the technician must
+  // explicitly confirm this is a new fault before a second order can be filed.
+  const [confirmedNew, setConfirmedNew] = useState(false);
   const [faultType, setFaultType] = useState<H5FaultType | ''>('');
   const [description, setDescription] = useState('');
   const [photos, setPhotos] = useState<H5ReportPhoto[]>([]);
@@ -197,6 +200,7 @@ export default function H5Report() {
         if (!alive) return;
         setDeviceName(p.device_name);
         setExisting(p.existing_orders ?? []);
+        setConfirmedNew(false);
         setPhase('form');
       })
       .catch((err: unknown) => {
@@ -285,6 +289,12 @@ export default function H5Report() {
 
   const submit = async () => {
     if (!canSubmit) return;
+    if (existing.length > 0 && !confirmedNew) {
+      setMessage(tr('该设备已有在途工单：请先核对上方工单，确认是新故障后勾选确认再提交。',
+        'Open orders already exist on this device: review them above and tick the confirmation box if this really is a new fault.'));
+      return;
+    }
+    setMessage('');
     setPhase('submitting');
     try {
       const out = await submitH5Report({
@@ -456,6 +466,17 @@ export default function H5Report() {
             {tr('如果是同一件事，可以返回设备卡等调度处理；确实是新故障再提交。',
               'If it is the same issue, wait for the dispatcher; submit only for a new fault.')}
           </p>
+          <label className="flex items-start gap-2 rounded border border-amber-500/30 bg-amber-500/5 p-2 text-[11px] text-amber-100">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={confirmedNew}
+              onChange={(e) => setConfirmedNew(e.target.checked)}
+              aria-label={tr('确认是新故障，仍要单独新建工单', 'Confirm this is a new fault and create a separate order')}
+            />
+            {tr('已核对以上在途单，确认这是新故障，仍要单独新建工单',
+              'I checked the open orders and confirm this is a new fault that needs a separate order')}
+          </label>
         </div>
       ) : null}
 
@@ -564,7 +585,7 @@ export default function H5Report() {
       <button
         type="button"
         className="w-full rounded bg-emerald-600 px-4 py-3 text-sm font-medium text-white disabled:opacity-40"
-        disabled={!canSubmit || phase === 'submitting'}
+        disabled={!canSubmit || phase === 'submitting' || (existing.length > 0 && !confirmedNew)}
         onClick={() => void submit()}
       >
         {phase === 'submitting' ? tr('提交中…', 'Submitting…') : tr('提交报修', 'Submit')}

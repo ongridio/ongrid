@@ -179,15 +179,20 @@ type Resource struct {
 	// Manufacturer is the FR-704 five-dimension supplier key. vendor is the
 	// commercial supplier, manufacturer is who built the device; they differ
 	// often enough (OEM vs integrator) to keep both.
-	Manufacturer string                `gorm:"column:manufacturer;size:64;not null;default:''" json:"manufacturer"`
-	StakeNumber  string                `gorm:"column:stake_number;size:32;not null;default:'';index:idx_res_stake,priority:2" json:"stake_number"`
-	LabelsJSON   string                `gorm:"column:labels_json;type:text;not null" json:"labels_json"`
-	PropsJSON    string                `gorm:"column:props_json;type:text;not null" json:"props_json"`
-	Enabled      bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`
-	CreatedAt    time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
-	UpdatedAt    time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
-	DeletedAt    *time.Time            `gorm:"column:deleted_at" json:"-"`
-	DeleteMarker soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_res_code,priority:2" json:"-"`
+	Manufacturer string `gorm:"column:manufacturer;size:64;not null;default:''" json:"manufacturer"`
+	StakeNumber  string `gorm:"column:stake_number;size:32;not null;default:'';index:idx_res_stake,priority:2" json:"stake_number"`
+	LabelsJSON   string `gorm:"column:labels_json;type:text;not null" json:"labels_json"`
+	PropsJSON    string `gorm:"column:props_json;type:text;not null" json:"props_json"`
+	// Read-model fields populated by ledger list/detail enrichment; never
+	// persisted (gorm:"-"). Empty CollectState means "no live collect target".
+	CollectState         string                `gorm:"-" json:"collect_state,omitempty"`
+	CollectFailureReason string                `gorm:"-" json:"collect_failure_reason,omitempty"`
+	CollectLastAt        *time.Time            `gorm:"-" json:"collect_last_at,omitempty"`
+	Enabled              bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	CreatedAt            time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt            time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt            *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker         soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_res_code,priority:2" json:"-"`
 }
 
 func (Resource) TableName() string { return "mechops_resources" }

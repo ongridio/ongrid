@@ -77,6 +77,13 @@ export default function MeChopsOverview() {
   const kpi = data?.kpi ?? {};
   // 路段筛选会同时收窄 KPI 与三张子表，是这一页唯一的筛选维度（空值 = 全部路段）。
   const filtered = section !== '';
+  // R-01: the overview reconciles with the ledger — total includes unknown and
+  // retired assets, and data_trust is computed over (known + unknown), retired
+  // excluded. "known" is what the availability number is actually measured on.
+  const known = Math.round((kpi.online ?? 0) + (kpi.degraded ?? 0) + (kpi.offline ?? 0));
+  const unknownCount = Math.round(kpi.unknown ?? 0);
+  const retiredCount = Math.round(kpi.retired ?? 0);
+  const trustPct = kpi.data_trust_pct ?? 0;
 
   // 趋势曲线的宽表整形：API 给的是长表 (bucket, key, pct)，recharts 要宽表。
   //
@@ -139,14 +146,18 @@ export default function MeChopsOverview() {
         ) : pageState === 'loading' ? null : (
         <>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 xl:grid-cols-7">
-          <KpiCard label={tr('纳管资源', 'Managed assets')} value={Math.round(kpi.total ?? 0)} />
+          <KpiCard
+            label={tr('台账资源', 'Ledger assets')}
+            value={Math.round(kpi.total ?? 0)}
+            hint={tr(`已纳采 ${known} · 未知 ${unknownCount} · 退役 ${retiredCount}`, `Collected ${known} · unknown ${unknownCount} · retired ${retiredCount}`)}
+          />
           <KpiCard label={tr('在线', 'Online')} value={Math.round(kpi.online ?? 0)} />
           <KpiCard label={tr('降级', 'Degraded')} value={Math.round(kpi.degraded ?? 0)} />
           <KpiCard label={tr('离线', 'Offline')} value={Math.round(kpi.offline ?? 0)} />
           <KpiCard
             label={tr('可用率', 'Availability')}
             value={`${(kpi.availability_pct ?? 0).toFixed(1)}%`}
-            hint={data?.computed_at ? `${tr('数据时间', 'Computed')} ${formatTime(data.computed_at)}` : undefined}
+            hint={`${tr(`按已纳采 ${known} 台计算 · 数据可信度 ${trustPct.toFixed(1)}%`, `Over ${known} collected · trust ${trustPct.toFixed(1)}%`)}${data?.computed_at ? ` · ${formatTime(data.computed_at)}` : ''}`}
           />
           <KpiCard label={tr('不可用 FA 数', 'Unavailable FAs')} value={Math.round(kpi.unavailable_fa_count ?? 0)} />
           <KpiCard label={tr('在办症状', 'Open symptoms')} value={Math.round(kpi.open_symptom_count ?? 0)} />
@@ -154,7 +165,7 @@ export default function MeChopsOverview() {
 
         <section className="min-w-0">
           <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('九类资源健康', 'Health by asset class')}</h2>
-          <MeTable head={[tr('资源类型', 'Type'), tr('合计', 'Total'), tr('在线', 'Online'), tr('降级', 'Degraded'), tr('离线', 'Offline'), tr('未知', 'Unknown')]}>
+          <MeTable head={[tr('资源类型', 'Type'), tr('合计', 'Total'), tr('在线', 'Online'), tr('降级', 'Degraded'), tr('离线', 'Offline'), tr('未知', 'Unknown'), tr('退役', 'Retired')]}>
             {(data?.by_type ?? []).length === 0 ? (
               <SubEmpty filtered={filtered}
                 title={tr('暂无状态汇总', 'No summary yet')}
@@ -170,6 +181,7 @@ export default function MeChopsOverview() {
                     <td className="px-3 py-2 tabular-nums text-amber-300">{row.degraded}</td>
                     <td className="px-3 py-2 tabular-nums text-red-300">{row.offline}</td>
                     <td className="px-3 py-2 tabular-nums text-zinc-400">{row.unknown}</td>
+                    <td className="px-3 py-2 tabular-nums text-zinc-500">{row.retired ?? 0}</td>
                   </tr>
                 );
               })
@@ -309,8 +321,8 @@ export default function MeChopsOverview() {
             ISSUE-04 修完之后 unknown 是**计入分母、不计入分子**的 —— 页面留着
             旧说法会让运维按错的口径解读数字，而数字本身是对的，最难查。 */}
         <div className="text-[11px] text-zinc-600">
-          {tr('说明：可用率分子为 online+degraded；unknown 计入分母但不计入分子（缺数据按不可用计）；maintenance / retired 不计入分母。',
-            'Availability counts online+degraded as up. Unknown enters the denominator but never the numerator (no data means unavailable); maintenance / retired stay out of the denominator.')}
+          {tr('说明：台账资源 = 台账全部在册资产（含未知与退役）；可用率按已纳采设备计算（分子 online+degraded，分母不含 unknown/退役）；数据可信度 = 已纳采 ÷（已纳采 + 未知），退役不计入。',
+            'Ledger assets = every asset on the ledger (including unknown and retired). Availability is measured on collected assets only (up = online+degraded; unknown/retired excluded). Data trust = collected ÷ (collected + unknown); retired excluded.')}
         </div>
         </>
         )}

@@ -290,7 +290,8 @@ func (r *Repo) UpdateResource(ctx context.Context, res *mechops.Resource) error 
 		Select("name", "subtype", "site_id", "site_code", "section_code", "dom", "edge_id",
 			"device_id", "node_id", "collect_target_id", "ip", "port", "protocol",
 			"credential_ref", "vendor", "model", "serial_no", "owner_team",
-			"maintenance_vendor", "stake_number", "props_json", "labels_json",
+			"maintenance_vendor", "manufacturer", "install_date", "warranty_until",
+			"stake_number", "props_json", "labels_json",
 			"enabled", "updated_at").
 		Updates(res).Error
 }
@@ -399,6 +400,37 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	if len(q.IDs) > 0 {
 		db = db.Where("id IN ?", q.IDs)
 	}
+	// ---- v1.1 operational filters (see biz.ResourceQuery) ----
+	if q.CollectState != "" {
+		switch q.CollectState {
+		case "bound":
+			db = db.Where("collect_target_id IS NOT NULL")
+		case "unbound":
+			db = db.Where("collect_target_id IS NULL")
+		case "failed", "running", "stopped":
+			db = db.Where("id IN (SELECT resource_id FROM mechops_collect_targets WHERE delete_marker = 0 AND state = ?)", q.CollectState)
+		}
+	}
+	if q.InFA != nil {
+		sub := "id IN (SELECT resource_id FROM mechops_fa_members WHERE delete_marker = 0)"
+		if !*q.InFA {
+			sub = "id NOT IN (SELECT resource_id FROM mechops_fa_members WHERE delete_marker = 0)"
+		}
+		db = db.Where(sub)
+	}
+	if q.HasOpenOrder {
+		db = db.Where("id IN (SELECT primary_resource_id FROM mechops_work_orders WHERE delete_marker = 0 AND status NOT IN (?, ?))",
+			mechops.OrderClosed, mechops.OrderCancelled)
+	}
+	if q.HasOpenAlert {
+		db = db.Where("id IN (SELECT s.primary_resource_id FROM mechops_alert_scope s JOIN alert_incidents i ON i.id = s.incident_id WHERE i.status <> ?)", "resolved")
+	}
+	if q.WarrantyExpired {
+		db = db.Where("warranty_until IS NOT NULL AND warranty_until < ?", time.Now())
+	}
+	if col, ok := missingFieldColumn(q.Missing); ok {
+		db = db.Where(col)
+	}
 	if q.Keyword != "" {
 		like := "%" + q.Keyword + "%"
 		// 台账关键字覆盖现场找设备的四个真实入口：名称、资产编号、IP，以及
@@ -436,6 +468,98 @@ func (r *Repo) CountResourcesBySite(ctx context.Context, siteID uint64) (int64, 
 	return n, err
 }
 
+// missingFieldColumn maps the whitelisted completeness filter keys to SQL
+// predicates. Keys are never interpolated from caller input — only the fixed
+// strings in this table reach the query.
+func missingFieldColumn(key string) (string, bool) {
+	switch key {
+	case "serial_no":
+		return "(serial_no IS NULL OR serial_no = '')", true
+	case "owner_team":
+		return "(owner_team IS NULL OR owner_team = '')", true
+	case "maintenance_vendor":
+		return "(maintenance_vendor IS NULL OR maintenance_vendor = '')", true
+	case "manufacturer":
+		return "(manufacturer IS NULL OR manufacturer = '')", true
+	case "ip":
+		return "(ip IS NULL OR ip = '')", true
+	case "protocol":
+		return "(protocol IS NULL OR protocol = '')", true
+	case "vendor":
+		return "(vendor IS NULL OR vendor = '')", true
+	case "model":
+		return "(model IS NULL OR model = '')", true
+	case "stake_number":
+		return "(stake_number IS NULL OR stake_number = '')", true
+	case "install_date":
+		return "install_date IS NULL", true
+	case "warranty_until":
+		return "warranty_until IS NULL", true
+	case "labels_json":
+		return "(labels_json IS NULL OR labels_json = '' OR labels_json = '{}')", true
+	}
+	return "", false
+}
+
+// ResourceCompleteness computes per-field missing counts in one round trip so
+// the ledger header can show completeness without pulling 73k rows.
+func (r *Repo) ResourceCompleteness(ctx context.Context, domains []string) (*biz.ResourceCompleteness, error) {
+	type row struct {
+		Total             int64 `gorm:"column:total"`
+		SerialNo          int64 `gorm:"column:m_serial_no"`
+		OwnerTeam         int64 `gorm:"column:m_owner_team"`
+		MaintenanceVendor int64 `gorm:"column:m_maintenance_vendor"`
+		Manufacturer      int64 `gorm:"column:m_manufacturer"`
+		IP                int64 `gorm:"column:m_ip"`
+		Protocol          int64 `gorm:"column:m_protocol"`
+		Vendor            int64 `gorm:"column:m_vendor"`
+		Model             int64 `gorm:"column:m_model"`
+		StakeNumber       int64 `gorm:"column:m_stake_number"`
+		InstallDate       int64 `gorm:"column:m_install_date"`
+		WarrantyUntil     int64 `gorm:"column:m_warranty_until"`
+		LabelsJSON        int64 `gorm:"column:m_labels_json"`
+	}
+	q := r.ctx(ctx).Table("mechops_resources").Where("delete_marker = 0")
+	if len(domains) > 0 {
+		q = q.Where("dom IN ?", domains)
+	}
+	var out row
+	err := q.Select(`COUNT(*) AS total,
+		COALESCE(SUM(CASE WHEN serial_no IS NULL OR serial_no = '' THEN 1 ELSE 0 END), 0) AS m_serial_no,
+		COALESCE(SUM(CASE WHEN owner_team IS NULL OR owner_team = '' THEN 1 ELSE 0 END), 0) AS m_owner_team,
+		COALESCE(SUM(CASE WHEN maintenance_vendor IS NULL OR maintenance_vendor = '' THEN 1 ELSE 0 END), 0) AS m_maintenance_vendor,
+		COALESCE(SUM(CASE WHEN manufacturer IS NULL OR manufacturer = '' THEN 1 ELSE 0 END), 0) AS m_manufacturer,
+		COALESCE(SUM(CASE WHEN ip IS NULL OR ip = '' THEN 1 ELSE 0 END), 0) AS m_ip,
+		COALESCE(SUM(CASE WHEN protocol IS NULL OR protocol = '' THEN 1 ELSE 0 END), 0) AS m_protocol,
+		COALESCE(SUM(CASE WHEN vendor IS NULL OR vendor = '' THEN 1 ELSE 0 END), 0) AS m_vendor,
+		COALESCE(SUM(CASE WHEN model IS NULL OR model = '' THEN 1 ELSE 0 END), 0) AS m_model,
+		COALESCE(SUM(CASE WHEN stake_number IS NULL OR stake_number = '' THEN 1 ELSE 0 END), 0) AS m_stake_number,
+		COALESCE(SUM(CASE WHEN install_date IS NULL THEN 1 ELSE 0 END), 0) AS m_install_date,
+		COALESCE(SUM(CASE WHEN warranty_until IS NULL THEN 1 ELSE 0 END), 0) AS m_warranty_until,
+		COALESCE(SUM(CASE WHEN labels_json IS NULL OR labels_json = '' OR labels_json = '{}' THEN 1 ELSE 0 END), 0) AS m_labels_json`).
+		Scan(&out).Error
+	if err != nil {
+		return nil, err
+	}
+	return &biz.ResourceCompleteness{
+		Total: out.Total,
+		Missing: map[string]int64{
+			"serial_no":          out.SerialNo,
+			"owner_team":         out.OwnerTeam,
+			"maintenance_vendor": out.MaintenanceVendor,
+			"manufacturer":       out.Manufacturer,
+			"ip":                 out.IP,
+			"protocol":           out.Protocol,
+			"vendor":             out.Vendor,
+			"model":              out.Model,
+			"stake_number":       out.StakeNumber,
+			"install_date":       out.InstallDate,
+			"warranty_until":     out.WarrantyUntil,
+			"labels_json":        out.LabelsJSON,
+		},
+	}, nil
+}
+
 func (r *Repo) SetResourceRetired(ctx context.Context, id uint64) error {
 	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", id).
 		Updates(map[string]any{"status": mechops.StatusRetired, "enabled": false}).Error
@@ -449,7 +573,11 @@ func (r *Repo) UpdateStatusSnapshot(ctx context.Context, resourceID uint64, stat
 	if seenAt != nil {
 		updates["last_seen_at"] = *seenAt
 	}
+	// A retired asset is terminal: collection targets should already be
+	// disabled by the retire side effect, but a late sample must never flip
+	// status back from retired (R-05 guard).
 	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", resourceID).
+		Where("lifecycle_state <> ?", mechops.LifecycleRetired).
 		Updates(updates).Error
 }
 

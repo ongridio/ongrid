@@ -81,6 +81,10 @@ export type MeResource = {
   install_date?: string;
   warranty_until?: string;
   labels_json?: string;
+  // v1.1 read-model: collect binding state on the ledger row (empty = unbound).
+  collect_state?: string;
+  collect_failure_reason?: string;
+  collect_last_at?: string;
   last_scanned_at?: string;
   last_scanned_by?: string;
   lifecycle_state?: string;
@@ -121,6 +125,9 @@ export type ResourceLifecycleResult = {
   resource: MeResource;
   from: string;
   to: string;
+  detached_fas?: string[];
+  warnings?: string[];
+  disabled_targets?: number;
 };
 
 export const setResourceLifecycle = (id: number, body: { lifecycle_state: string; reason: string }) =>
@@ -211,6 +218,7 @@ export type CollectTarget = {
   generation: number;
   last_collect_at?: string;
   last_error: string;
+  last_failure_reason?: string;
 };
 
 export type CollectHealth = {
@@ -387,7 +395,7 @@ export type ViewTemplate = {
 
 export type Overview = {
   kpi: Record<string, number>;
-  by_type: { resource_type: string; total: number; online: number; degraded: number; offline: number; unknown: number }[];
+  by_type: { resource_type: string; total: number; online: number; degraded: number; offline: number; unknown: number; retired?: number }[];
   by_status: { status: string; count: number }[];
   computed_at: string;
 };
@@ -575,9 +583,95 @@ export const printResourceQr = (id: number) =>
 export const scanResource = (code: string) =>
   request<MeResource>('GET', `${base}/scan/${encodeURIComponent(code)}`);
 export const createResource = (body: Partial<MeResource>) => request<MeResource>('POST', `${base}/resources`, body);
-export const updateResource = (id: number, body: Partial<MeResource>) =>
+export const updateResource = (id: number, body: Partial<MeResource> & { clear_fields?: string[] }) =>
   request<MeResource>('PATCH', `${base}/resources/${id}`, body);
 export const deleteResource = (id: number) => request<{ ok: boolean }>('DELETE', `${base}/resources/${id}`);
+
+// v1.1: 360° drawer context (FA / open alerts / in-flight orders / collect).
+export type ResourceCollectInfo = {
+  target_id: number;
+  edge_id: number;
+  profile_id?: number;
+  state: string;
+  enabled: boolean;
+  endpoint?: string;
+  last_collect_at?: string;
+  last_error?: string;
+  failure_reason?: string;
+};
+export type ResourceContextFA = {
+  id: number;
+  fa_code: string;
+  fa_type: string;
+  state: string;
+  member_role?: string;
+  redundancy_group?: string;
+  weight?: number;
+};
+export type ResourceContextAlert = {
+  id: number;
+  title: string;
+  level_code: string;
+  severity: string;
+  status: string;
+  last_fired_at: string;
+};
+export type ResourceContextOrder = {
+  id: number;
+  order_no: string;
+  title: string;
+  status: string;
+  level_code: string;
+  created_at: string;
+};
+export type ResourceContext = {
+  resource: MeResource;
+  fa: ResourceContextFA[];
+  open_alerts: number;
+  alerts: ResourceContextAlert[];
+  open_orders: number;
+  orders: ResourceContextOrder[];
+  collect?: ResourceCollectInfo;
+};
+export const getResourceContext = (id: number) =>
+  request<ResourceContext>('GET', `${base}/resources/${id}/context`);
+
+export type LifecycleFAImpact = {
+  id: number;
+  fa_code: string;
+  state: string;
+  member_count: number;
+  min_required: number;
+  will_detach: boolean;
+};
+export type LifecycleTargetImpact = {
+  id: number;
+  target_key: string;
+  edge_id: number;
+  state: string;
+  enabled: boolean;
+};
+export type LifecycleImpact = {
+  fas: LifecycleFAImpact[];
+  collect_targets: LifecycleTargetImpact[];
+  open_orders: number;
+  open_alerts: number;
+};
+export const getResourceLifecycleImpact = (id: number) =>
+  request<LifecycleImpact>('GET', `${base}/resources/${id}/lifecycle-impact`);
+
+export type ResourceCompletenessField = {
+  field: string;
+  missing: number;
+  total: number;
+  pct: number;
+};
+export type ResourceCompleteness = {
+  total: number;
+  fields: ResourceCompletenessField[];
+};
+export const getResourceCompleteness = () =>
+  request<ResourceCompleteness>('GET', `${base}/resources/completeness`);
 export const importResources = (rows: Partial<MeResource>[]) =>
   request<{ created: number; skipped: number; errors: { row: number; field: string; message: string }[] }>(
     'POST', `${base}/resources/import`, { rows });
@@ -1377,6 +1471,9 @@ export type LedgerCheckItem = {
   id: number;
   check_id: number;
   resource_id: number;
+  resource_code?: string;
+  resource_name?: string;
+  site_code?: string;
   stratum: string;
   result: LedgerCheckItemResult;
   error_type: string;
@@ -1437,6 +1534,8 @@ export const updateLedgerItem = (checkId: number, itemId: number, body: {
 }) => request<LedgerCheckItem>('PATCH', `${base}/ledger-checks/${checkId}/items/${itemId}`, body);
 export const submitLedgerCheck = (id: number) =>
   request<LedgerCheckDetail>('POST', `${base}/ledger-checks/${id}/submit`);
+export const deleteLedgerCheck = (id: number) =>
+  request<{ ok: boolean }>('DELETE', `${base}/ledger-checks/${id}`);
 
 // ---------------------------------------------------------------------------
 // 功能体（FR-104 / T-05 + T-06）

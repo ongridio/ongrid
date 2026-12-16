@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
+import { MemoryRouter } from 'react-router-dom';
 import MeChopsAlerts from './Alerts';
 
 // HLD 8.5 four-state contract for the alert console:
@@ -49,7 +50,7 @@ const incident = {
 };
 
 function renderAlerts() {
-  return render(<MeChopsAlerts />);
+  return render(<MemoryRouter><MeChopsAlerts /></MemoryRouter>);
 }
 
 describe('mechops alerts four-state rendering', () => {

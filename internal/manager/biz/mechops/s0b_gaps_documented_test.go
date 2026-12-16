@@ -207,46 +207,47 @@ func TestStratumSmallerThanCapTakesEverything(t *testing.T) {
 	}
 }
 
-// TestPeriodIsStoredVerbatim is B-2: PRD 的 period 是 "YYYY-Qn"，但没有任何
-// 校验，任意字符串都会原样落库。影响面用断言钉住：
-//   - 列表接口按 period 精确匹配 → 同一季度写成 "2026-Q1" 与 "2026Q1" 会变成
-//     两个互不可见的季度；
-//   - 默认 check_code 里嵌了 period → 脏 period 会连带污染单号；
-//   - 按季度汇总报表若 GROUP BY period，会多出伪季度行。
-func TestPeriodIsStoredVerbatim(t *testing.T) {
+// TestPeriodIsNormalizedAndInvalidRejected — R-09 (v1.1) tightened period:
+// the historical B-2 gap was that any string landed verbatim ("2026-Q1" vs
+// "2026Q1" became two invisible quarters). Now YYYYQn folds into YYYY-Qn and
+// anything else is refused with invalid_argument.
+func TestPeriodIsNormalizedAndInvalidRejected(t *testing.T) {
 	h := newLedgerService(t)
 	ctx := context.Background()
 	h.addCandidate("dom-a", "camera", "SEC-1")
 
-	cases := []struct{ period, code string }{
-		{"2026Q1", "LC-DIRTY-1"},  // 少了连字符
-		{"2026-q1", "LC-DIRTY-2"}, // 小写
-		{"2026-Q9", "LC-DIRTY-3"}, // 季度非法
-		{"今年一季度", "LC-DIRTY-4"},   // 完全非结构化
-	}
-	for _, c := range cases {
+	// Accepted spellings fold into the canonical YYYY-Qn form.
+	for i, raw := range []string{"2026Q1", "2026-q1"} {
 		out, err := h.svc.CreateLedgerCheck(ctx, superScope(), &CreateLedgerCheckInput{
-			Period: c.period, CheckCode: c.code,
+			Period: raw, CheckCode: "LC-NORM-" + itoa10(i),
 		})
 		if err != nil {
-			t.Fatalf("period=%q 被拒（这是收紧，需同步把本用例改成断言 400）：%v", c.period, err)
+			t.Fatalf("period=%q should be accepted after normalisation: %v", raw, err)
 		}
-		if out.Check.Period != c.period {
-			t.Fatalf("落库 period = %q, want 原样 %q", out.Check.Period, c.period)
+		if out.Check.Period != "2026-Q1" {
+			t.Fatalf("period=%q stored as %q, want 2026-Q1", raw, out.Check.Period)
 		}
 	}
-	// 精确匹配导致的分裂：同一个季度两种写法互相看不见。
+	// Invalid spellings are rejected (400), never stored verbatim.
+	for i, raw := range []string{"2026-Q9", "今年一季度", "2026/01"} {
+		if _, err := h.svc.CreateLedgerCheck(ctx, superScope(), &CreateLedgerCheckInput{
+			Period: raw, CheckCode: "LC-BAD-" + itoa10(i),
+		}); !errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("period=%q err = %v, want invalid_argument", raw, err)
+		}
+	}
+	// Both spellings now share one canonical bucket.
 	rows, _, err := h.svc.ListLedgerChecks(ctx, superScope(), Page{}, "2026-Q1", "")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	for _, r := range rows {
-		if r.Period == "2026Q1" {
-			t.Fatal("period 精确匹配失效：\"2026-Q1\" 查出了 \"2026Q1\"")
-		}
+	if len(rows) == 0 {
+		t.Fatal("normalised checks not found under 2026-Q1")
 	}
-	if len(rows) != 0 {
-		t.Fatalf("period=2026-Q1 查出 %d 条，want 0（该季度没建过单）", len(rows))
+	for _, r := range rows {
+		if r.Period != "2026-Q1" {
+			t.Fatalf("row period = %q, want 2026-Q1", r.Period)
+		}
 	}
 }
 

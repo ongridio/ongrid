@@ -104,6 +104,8 @@ export default function MeChopsFaDetail() {
   const [memberDraft, setMemberDraft] = useState<{ resource_id: string; role: string; group: string; weight: number }>({
     resource_id: '', role: 'required', group: '', weight: 1,
   });
+  // R-03/U-01: searchable member picker (a cabinet site can hold 57+ assets).
+  const [memberSearch, setMemberSearch] = useState('');
   const [childDraft, setChildDraft] = useState<{ template_code: string; fa_code: string }>({
     template_code: '', fa_code: '',
   });
@@ -283,14 +285,23 @@ export default function MeChopsFaDetail() {
     : members.length > 0;
   const childLevelFull = (detail?.fa_level ?? FA_LEVEL_MIN) >= FA_LEVEL_MAX;
 
-  const memberOptions = useMemo(() => {
+  const usableMembers = useMemo(() => {
     const taken = new Set(members.map((m) => m.resource_id));
-    const usable = resources.filter((r) => !taken.has(r.id));
+    const q = memberSearch.trim().toLowerCase();
+    return resources.filter((r) => {
+      if (taken.has(r.id)) return false;
+      if (r.lifecycle_state === 'retired') return false;
+      if (!q) return true;
+      return [r.resource_code, r.name, r.ip, r.site_code].some((v) => String(v ?? '').toLowerCase().includes(q));
+    });
+  }, [members, resources, memberSearch]);
+
+  const memberOptions = useMemo(() => {
     return [
       { value: '', label: tr('请选择台账设备', 'Choose a ledger device') },
-      ...usable.map((r) => ({ value: String(r.id), label: `${r.resource_code} ${r.name}`.trim() })),
+      ...usableMembers.map((r) => ({ value: String(r.id), label: `${r.resource_code} ${r.name}`.trim() })),
     ];
-  }, [members, resources, tr]);
+  }, [usableMembers, tr]);
 
   async function addMember() {
     if (!detail) return;
@@ -758,7 +769,15 @@ export default function MeChopsFaDetail() {
                   : ['可选', 'Optional'];
               return (
                 <tr key={m.id} className="border-b border-zinc-800/40 last:border-0">
-                  <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">{resourceLabel(m.resource_id)}</td>
+                  <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
+                    <Link
+                      to={`/mechops/resources?resource=${m.resource_id}`}
+                      className="hover:text-sky-300 hover:underline"
+                      title={tr('在设备台账中打开', 'Open in the ledger')}
+                    >
+                      {resourceLabel(m.resource_id)}
+                    </Link>
+                  </td>
                   <td className="whitespace-nowrap px-3 py-2 text-zinc-400">{tr(rolePair[0], rolePair[1])}</td>
                   <td className="whitespace-nowrap px-3 py-2 text-zinc-400">{m.redundancy_group || '—'}</td>
                   <td className="whitespace-nowrap px-3 py-2 tabular-nums text-zinc-400">{m.weight}</td>
@@ -800,6 +819,18 @@ export default function MeChopsFaDetail() {
                 </span>
               ) : null}
             </div>
+            {!deviceBlocked ? (
+              <div className="mt-2 max-w-sm">
+                <Label htmlFor="fd-member-search">{tr('搜索台账设备（编码 / 名称 / IP / 点位）', 'Search ledger devices')}</Label>
+                <Input
+                  id="fd-member-search"
+                  className="mt-1"
+                  value={memberSearch}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                  placeholder={tr(`可添加 ${usableMembers.length} 台，输入关键字过滤`, `${usableMembers.length} available — type to filter`)}
+                />
+              </div>
+            ) : null}
             <div className="mt-2 grid items-end gap-2 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.7fr)_auto]">
               <div>
                 <Label htmlFor="fd-member-res">{tr('台账设备', 'Ledger device')}</Label>

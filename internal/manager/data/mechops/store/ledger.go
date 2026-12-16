@@ -224,5 +224,22 @@ func (r *Repo) CountItemsInDomains(ctx context.Context, checkID uint64, domains 
 	return n, err
 }
 
+// DeleteCheck soft-deletes one draft check and its items in one transaction.
+// Submitted checks are never deleted here — the caller checks state first and
+// the WHERE clause refuses a submitted row as a second line of defence.
+func (r *Repo) DeleteCheck(ctx context.Context, id uint64) error {
+	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Where("id = ? AND delete_marker = 0 AND state = ?", id, mechops.LedgerCheckDraft).
+			Delete(&mechops.LedgerCheck{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("%w: ledger check %d is not a draft", errs.ErrConflict, id)
+		}
+		return tx.Where("check_id = ? AND delete_marker = 0", id).Delete(&mechops.LedgerCheckItem{}).Error
+	})
+}
+
 // compile-time proof the ledger consumer interface is implemented here.
 var _ biz.LedgerRepo = (*Repo)(nil)

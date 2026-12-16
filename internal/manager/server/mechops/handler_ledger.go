@@ -117,6 +117,32 @@ func (h *Handler) updateLedgerItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// deleteLedgerCheck DELETE /v1/mechops/ledger-checks/{id} — remove a draft
+// check and its items (submitted checks are immutable, 409).
+func (h *Handler) deleteLedgerCheck(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	check, gerr := h.svc.Domain().GetLedgerCheck(r.Context(), sc, id)
+	if err := h.svc.Domain().DeleteLedgerCheck(r.Context(), sc, id); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	code, period := strconv.FormatUint(id, 10), ""
+	if gerr == nil && check != nil && check.Check != nil {
+		code, period = check.Check.CheckCode, check.Check.Period
+	}
+	auditSuccess(r, auditmodel.ActionMechopsLedgerCheckDelete, code, period, nil)
+	writeOK(w)
+}
+
 func (h *Handler) submitLedgerCheck(w http.ResponseWriter, r *http.Request) {
 	sc, err := h.svc.Scope(r.Context())
 	if err != nil {

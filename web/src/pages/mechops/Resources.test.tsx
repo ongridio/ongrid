@@ -1,5 +1,6 @@
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
@@ -114,7 +115,7 @@ function handlers(
 // renderPage mounts the ledger and lets the mount-time fetches settle inside
 // act, so the "not wrapped in act(...)" noise does not bury real warnings.
 async function renderPage() {
-  await act(async () => { render(<MeChopsResources />); });
+  await act(async () => { render(<MemoryRouter><MeChopsResources /></MemoryRouter>); });
 }
 
 describe('mechops asset ledger tunnel split', () => {
@@ -174,9 +175,9 @@ describe('mechops asset ledger tunnel split', () => {
 
     await selectOption(screen.getByRole('combobox', { name: '类型' }), '隧道机电');
     await selectOption(screen.getByRole('combobox', { name: '子类型' }), '通风');
-    // 隧道选项带层级路径，同名的两个云台山隧道靠路段前缀区分。
-    expect(await screen.findByRole('combobox', { name: '隧道' })).toBeInTheDocument();
-    await selectOption(screen.getByRole('combobox', { name: '隧道' }), 'G3 京台高速 / 云台山隧道 (G3-YTS)');
+    // R-06: 点位筛选覆盖全部点位层级（不再只有隧道），选项带层级路径以便区分同名点位。
+    expect(await screen.findByRole('combobox', { name: '点位' })).toBeInTheDocument();
+    await selectOption(screen.getByRole('combobox', { name: '点位' }), 'G3 京台高速 / 云台山隧道 (G3-YTS)');
 
     await waitFor(() => expect(calls.at(-1)?.get('site_code')).toBe('G3-YTS'));
     const last = calls.at(-1);

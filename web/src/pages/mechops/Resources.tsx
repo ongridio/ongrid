@@ -7,15 +7,16 @@ import {
   Button, Card, Checkbox, Dialog, DialogContent, DialogTitle, Input, Label, PageHeader,
   PaginationFooter, SearchInput, Select, Textarea,
 } from '@/components/ui';
+import { useSearchParams } from 'react-router-dom';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
-  exportResourcesCsv, listResources, listResourceTypes, createResource, updateResource, importResources,
-  siteTree, manualStatus, setResourceLifecycle,
+  exportResourcesCsv, getResource, getResourceLifecycleImpact, listResources, listResourceTypes,
+  createResource, updateResource, importResources, siteTree, manualStatus, setResourceLifecycle,
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
   RESOURCE_TYPE_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, LIFECYCLE_TRANSITIONS,
   SUBTYPE_LABELS,
-  type MeResource, type ResourceType, type Site,
+  type LifecycleImpact, type MeResource, type ResourceType, type Site,
 } from '@/api/mechops';
 import { hasObjAct, MECHOPS_MANUAL_STATUS_OBJ_ACT, useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
@@ -24,6 +25,9 @@ import {
 } from './_shared';
 import { ResourceDetailDrawer } from './ResourceDetailDrawer';
 import { LedgerQualityDialog } from './LedgerQualityDialog';
+import { LedgerCompletenessDialog } from './LedgerCompletenessDialog';
+import { BindCollectDialog } from './BindCollectDialog';
+import { BatchQrPrintDialog } from './BatchQrPrintDialog';
 import { QrPrintBlock } from './QrPrintBlock';
 
 // 兼容既有引用：Resources.qr.test.tsx 从 './Resources' 引入 QrPrintBlock。
@@ -59,6 +63,7 @@ type Draft = {
   maintenance_vendor: string;
   manufacturer: string;
   props_json: string;
+  labels_json: string;
 };
 
 const emptyDraft = (): Draft => ({
@@ -80,6 +85,7 @@ const emptyDraft = (): Draft => ({
   maintenance_vendor: '',
   manufacturer: '',
   props_json: '',
+  labels_json: '',
 });
 
 function dateOnly(v?: string): string {
@@ -113,16 +119,71 @@ function draftFromResource(r: MeResource): Draft {
     maintenance_vendor: r.maintenance_vendor ?? '',
     manufacturer: r.manufacturer ?? '',
     props_json: r.props_json ?? '',
+    labels_json: r.labels_json && r.labels_json !== '{}' ? r.labels_json : '',
   };
 }
 
+/** Fields the edit form may clear explicitly (R-09 clear_fields contract). */
+const CLEARABLE_TEXT_FIELDS: { key: keyof Draft; api: string }[] = [
+  { key: 'subtype', api: 'subtype' },
+  { key: 'ip', api: 'ip' },
+  { key: 'protocol', api: 'protocol' },
+  { key: 'vendor', api: 'vendor' },
+  { key: 'model', api: 'model' },
+  { key: 'serial_no', api: 'serial_no' },
+  { key: 'owner_team', api: 'owner_team' },
+  { key: 'maintenance_vendor', api: 'maintenance_vendor' },
+  { key: 'manufacturer', api: 'manufacturer' },
+  { key: 'stake_number', api: 'stake_number' },
+  { key: 'props_json', api: 'props_json' },
+  { key: 'labels_json', api: 'labels_json' },
+];
+const CLEARABLE_DATE_FIELDS: { key: keyof Draft; api: string; orig: (r: MeResource) => string }[] = [
+  { key: 'port', api: 'port', orig: (r) => (r.port === undefined || r.port === null ? '' : String(r.port)) },
+  { key: 'install_date', api: 'install_date', orig: (r) => dateOnly(r.install_date) },
+  { key: 'warranty_until', api: 'warranty_until', orig: (r) => dateOnly(r.warranty_until) },
+];
+
+/** useIsNarrow drives the 390px card view without changing desktop DOM. */
+function useIsNarrow(): boolean {
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const onChange = () => setNarrow(Boolean(mq.matches));
+    onChange();
+    if (mq.addEventListener) mq.addEventListener('change', onChange);
+    else mq.addListener?.(onChange);
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener('change', onChange);
+      else mq.removeListener?.(onChange);
+    };
+  }, []);
+  return narrow;
+}
+
+const MISSING_FIELD_LABELS: Record<string, [string, string]> = {
+  serial_no: ['序列号', 'Serial no.'],
+  owner_team: ['责任班组', 'Owner team'],
+  maintenance_vendor: ['维保厂商', 'Maintenance vendor'],
+  manufacturer: ['制造商', 'Manufacturer'],
+  install_date: ['安装日期', 'Installed'],
+  warranty_until: ['质保到期', 'Warranty until'],
+  ip: ['IP', 'IP'],
+  protocol: ['协议', 'Protocol'],
+  vendor: ['厂商', 'Vendor'],
+  model: ['型号', 'Model'],
+  stake_number: ['桩号', 'Stake'],
+  labels_json: ['标签', 'Labels'],
+};
+
 /** FlatSite is one option of the site picker (depth is kept for the label). */
-type FlatSite = { id: number; label: string };
+type FlatSite = { id: number; code: string; label: string };
 
 function flattenSites(nodes: Site[], prefix = '', out: FlatSite[] = []): FlatSite[] {
   for (const node of nodes) {
     const label = prefix ? `${prefix} / ${node.name_zh}` : node.name_zh;
-    out.push({ id: node.id, label: `${label} (${node.site_code})` });
+    out.push({ id: node.id, code: node.site_code, label: `${label} (${node.site_code})` });
     flattenSites(node.children ?? [], label, out);
   }
   return out;
@@ -145,15 +206,6 @@ function siteLabelsByCode(nodes: Site[], prefix = '', out: Map<string, string> =
 type TunnelOption = { code: string; label: string };
 
 const SITE_TYPE_TUNNEL = 'tunnel';
-
-function collectTunnels(nodes: Site[], prefix = '', out: TunnelOption[] = []): TunnelOption[] {
-  for (const node of nodes) {
-    const label = prefix ? `${prefix} / ${node.name_zh}` : node.name_zh;
-    if (node.site_type === SITE_TYPE_TUNNEL) out.push({ code: node.site_code, label });
-    collectTunnels(node.children ?? [], label, out);
-  }
-  return out;
-}
 
 function tunnelIndexBySite(
   nodes: Site[],
@@ -480,6 +532,8 @@ function LifecyclePanel({
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [impact, setImpact] = useState<LifecycleImpact | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -487,6 +541,21 @@ function LifecyclePanel({
       rootRef.current.scrollIntoView({ block: 'nearest' });
     }
   }, []);
+
+  // R-05: preview what retiring will stop / detach before the operator commits.
+  useEffect(() => {
+    if (next !== 'retired') {
+      setImpact(null);
+      return;
+    }
+    let alive = true;
+    setImpactLoading(true);
+    getResourceLifecycleImpact(row.id)
+      .then((res) => { if (alive) setImpact(res); })
+      .catch(() => { if (alive) setImpact(null); })
+      .finally(() => { if (alive) setImpactLoading(false); });
+    return () => { alive = false; };
+  }, [row.id, next]);
 
   async function submit() {
     if (!next) return;
@@ -500,10 +569,15 @@ function LifecyclePanel({
       const out = await setResourceLifecycle(row.id, { lifecycle_state: next, reason: reason.trim() });
       const toPair = LIFECYCLE_LABELS[out.to] ?? [out.to, out.to];
       const fromPair = LIFECYCLE_LABELS[out.from] ?? [out.from, out.from];
-      onDone(tr(
+      const extra: string[] = [];
+      if (out.disabled_targets) extra.push(tr(`已停用 ${out.disabled_targets} 个采集目标`, `${out.disabled_targets} collect target(s) stopped`));
+      if (out.detached_fas?.length) extra.push(tr(`已移出功能体：${out.detached_fas.join('、')}`, `Detached from FA: ${out.detached_fas.join(', ')}`));
+      if (out.warnings?.length) extra.push(out.warnings.join('；'));
+      const base = tr(
         `已将 ${row.resource_code} 的生命周期从「${fromPair[0]}」改为「${toPair[0]}」`,
         `Lifecycle of ${row.resource_code} changed from ${fromPair[1]} to ${toPair[1]}`,
-      ));
+      );
+      onDone(extra.length > 0 ? `${base}；${extra.join('；')}` : base);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -566,6 +640,39 @@ function LifecyclePanel({
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />
+            {next === 'retired' ? (
+              <div className="mt-3 max-w-3xl rounded border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200">
+                <div className="font-medium">{tr('退役影响预检（R-05）', 'Retire impact preview')}</div>
+                {impactLoading ? (
+                  <p className="mt-1 text-amber-200/70">{tr('检查关联引用…', 'Checking references…')}</p>
+                ) : impact ? (
+                  <ul className="mt-1 space-y-0.5">
+                    <li>
+                      · {tr(
+                        `采集目标：${impact.collect_targets.length} 个启用中，将自动停用`,
+                        `Collect targets: ${impact.collect_targets.length} enabled, will be stopped`,
+                      )}
+                    </li>
+                    <li>
+                      · {tr(`功能体：${impact.fas.length} 个`, `Functional assets: ${impact.fas.length}`)}
+                      {impact.fas.length > 0 ? ` — ${impact.fas.map((f) => `${f.fa_code}（${
+                        f.will_detach
+                          ? tr('将自动移出', 'will detach')
+                          : tr(`成员 ${f.member_count}/下限 ${f.min_required}，低于下限，需手工处理`, `members ${f.member_count}/${f.min_required}, below floor`)
+                      }）`).join('；')}` : ''}
+                    </li>
+                    <li>
+                      · {tr(
+                        `在途工单：${impact.open_orders} 张；未关闭告警：${impact.open_alerts} 条（不阻断退役，但需跟进）`,
+                        `Open orders: ${impact.open_orders}; open alerts: ${impact.open_alerts} (not blocking, follow up)`,
+                      )}
+                    </li>
+                  </ul>
+                ) : (
+                  <p className="mt-1 text-amber-200/70">{tr('影响预检暂不可用（不影响提交）', 'Impact preview unavailable (does not block submit)')}</p>
+                )}
+              </div>
+            ) : null}
             {error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
             <div className="mt-3 flex gap-2">
               <Button disabled={busy} onClick={() => void submit()}>
@@ -832,12 +939,23 @@ function ResourceForm({
             onChange={(e) => setDraft({ ...draft, props_json: e.target.value })}
           />
         </div>
+        <div className="md:col-span-4">
+          <Label htmlFor="res-labels">{tr('标签 JSON（labels_json，可选）', 'Labels JSON (labels_json, optional)')}</Label>
+          <Textarea
+            id="res-labels"
+            className="mt-1"
+            rows={2}
+            placeholder='{"vendor":"hw"}'
+            value={draft.labels_json}
+            onChange={(e) => setDraft({ ...draft, labels_json: e.target.value })}
+          />
+        </div>
       </div>
       {mode === 'edit' ? (
         <p className="mt-2 text-[11px] text-zinc-600">
           {tr(
-            '资产编号与类型创建后不可修改；留空的字段不会提交（PATCH 忽略空值）。',
-            'Code and type are immutable after creation; empty fields are not sent (PATCH ignores empty values).',
+            '资产编号与类型创建后不可修改；把已填字段清空后保存会显式清空该字段（clear_fields）；未改动的空字段保持原值。',
+            'Code and type are immutable after creation; emptying a previously filled field clears it explicitly (clear_fields); untouched empty fields keep their value.',
           )}
         </p>
       ) : (
@@ -907,11 +1025,33 @@ export default function MeChopsResources() {
   // 台账质量抽检（FR-107 内嵌入口）
   const [qualityOpen, setQualityOpen] = useState(false);
 
+  // v1.1 operational filters (R-06)
+  const [collectStateFilter, setCollectStateFilter] = useState('');
+  const [inFaFilter, setInFaFilter] = useState<'' | 'in' | 'out'>('');
+  const [openOrderFilter, setOpenOrderFilter] = useState(false);
+  const [openAlertFilter, setOpenAlertFilter] = useState(false);
+  const [warrantyExpiredFilter, setWarrantyExpiredFilter] = useState(false);
+  const [missingField, setMissingField] = useState('');
+  const [completenessOpen, setCompletenessOpen] = useState(false);
+  const [collectSummary, setCollectSummary] = useState<{ bound: number; failed: number; unbound: number } | null>(null);
+  const [bindTarget, setBindTarget] = useState<MeResource | null>(null);
+  const [createdResource, setCreatedResource] = useState<MeResource | null>(null);
+  const [editOriginal, setEditOriginal] = useState<MeResource | null>(null);
+  // R-10: batch QR print selection mode (off by default so the default table
+  // keeps its exact column set / cell indexes).
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [batchPrintOpen, setBatchPrintOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const resourceParam = searchParams.get('resource');
+  const narrow = useIsNarrow();
+
   const { view: mechopsPermissions } = useMechopsPermissions();
   const canSetManualStatus = hasObjAct(mechopsPermissions, MECHOPS_MANUAL_STATUS_OBJ_ACT);
   const canWrite = hasObjAct(mechopsPermissions, 'mechops:resources:write');
   const canExport = hasObjAct(mechopsPermissions, 'mechops:resources:export');
   const canLedgerWrite = hasObjAct(mechopsPermissions, 'mechops:ledger:write');
+  const canBindCollect = hasObjAct(mechopsPermissions, 'mechops:collect:write');
   /** 只读视图：权限已加载且没有写键 —— 隐藏写按钮并给出说明。 */
   const readOnly = mechopsPermissions !== null && !canWrite;
   /** 操作列只给真正能做点什么的角色；V 只有 list 键，整列收起。 */
@@ -925,6 +1065,12 @@ export default function MeChopsResources() {
         resource_type: type || undefined, status: status || undefined,
         subtype: subtype || undefined, site_code: siteCode || undefined,
         lifecycle_state: lifecycle || undefined,
+        collect_state: collectStateFilter || undefined,
+        in_fa: inFaFilter === 'in' ? 1 : inFaFilter === 'out' ? 0 : undefined,
+        has_open_order: openOrderFilter ? 1 : undefined,
+        has_open_alert: openAlertFilter ? 1 : undefined,
+        warranty_expired: warrantyExpiredFilter ? 1 : undefined,
+        missing: missingField || undefined,
         sort_by: sortBy || undefined, order: sortBy ? order : undefined,
       });
       setRows(res.items ?? []);
@@ -935,7 +1081,49 @@ export default function MeChopsResources() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, q, type, status, subtype, siteCode, lifecycle, sortBy, order]);
+  }, [page, pageSize, q, type, status, subtype, siteCode, lifecycle, sortBy, order,
+    collectStateFilter, inFaFilter, openOrderFilter, openAlertFilter, warrantyExpiredFilter, missingField]);
+
+  // R-02: header "collection health" counts (bound / failed / unbound) respect
+  // the caller's domain filter, same as the list itself.
+  const loadCollectSummary = useCallback(async () => {
+    try {
+      const [bound, failed, unbound] = await Promise.all([
+        listResources({ page: 1, page_size: 1, collect_state: 'bound' }),
+        listResources({ page: 1, page_size: 1, collect_state: 'failed' }),
+        listResources({ page: 1, page_size: 1, collect_state: 'unbound' }),
+      ]);
+      setCollectSummary({
+        bound: bound.total ?? 0, failed: failed.total ?? 0, unbound: unbound.total ?? 0,
+      });
+    } catch {
+      /* advisory strip: ignore transient failures */
+    }
+  }, []);
+
+  useEffect(() => { void loadCollectSummary(); }, [loadCollectSummary]);
+
+  // R-03: /mechops/resources?resource=ID opens the detail drawer directly (used
+  // by FA members, alerts, orders and the ledger's own drawer cards).
+  useEffect(() => {
+    if (!resourceParam) return;
+    const id = Number(resourceParam);
+    if (!Number.isFinite(id) || id <= 0) return;
+    let alive = true;
+    void getResource(id)
+      .then((r) => { if (alive) setDetailTarget(r); })
+      .catch(() => { /* invalid or invisible id: leave the list as-is */ });
+    return () => { alive = false; };
+  }, [resourceParam]);
+
+  function closeDetailDrawer() {
+    setDetailTarget(null);
+    if (resourceParam) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('resource');
+      setSearchParams(next, { replace: true });
+    }
+  }
 
   useEffect(() => {
     void listResourceTypes({ page_size: 50 })
@@ -955,14 +1143,13 @@ export default function MeChopsResources() {
 
   const sites = useMemo(() => flattenSites(tree), [tree]);
   const siteLabels = useMemo(() => siteLabelsByCode(tree), [tree]);
-  const tunnelOptions = useMemo(() => collectTunnels(tree), [tree]);
   const tunnelOfSite = useMemo(() => tunnelIndexBySite(tree), [tree]);
 
-  useEffect(() => { setPage(0); }, [q, type, status, subtype, siteCode, lifecycle, sortBy, order, pageSize]);
+  useEffect(() => { setPage(0); }, [q, type, status, subtype, siteCode, lifecycle, sortBy, order, pageSize, collectStateFilter, inFaFilter, openOrderFilter, openAlertFilter, warrantyExpiredFilter, missingField]);
   useEffect(() => { void load(); }, [load]);
   // 任何写入面板/抽屉打开时暂停轮询：否则列表刷新会把行状态换掉，或让
   // 抽屉背后的资产在用户还在操作时被轮询覆盖。
-  const polling = formMode === null && !importOpen && statusTarget === null && lifecycleTarget === null && detailTarget === null;
+  const polling = formMode === null && !importOpen && statusTarget === null && lifecycleTarget === null && detailTarget === null && !bindTarget && !completenessOpen && !batchPrintOpen;
   usePoll(load, 30000, polling);
 
   const typeOptions = useMemo(
@@ -1003,9 +1190,12 @@ export default function MeChopsResources() {
     });
   }, [types, draft.resource_type, tr]);
 
-  const tunnelFilterOptions = useMemo(
-    () => tunnelOptions.map((t) => ({ value: t.code, label: `${t.label} (${t.code})` })),
-    [tunnelOptions],
+  // R-06: site filter covers EVERY site level (section / station / tunnel /
+  // lane / cabinet), not just tunnels — 105 of 161 assets hang off cabinet and
+  // lane sites that the old "全部隧道" selector could never reach.
+  const siteFilterOptions = useMemo(
+    () => sites.map((s) => ({ value: s.code, label: s.label })),
+    [sites],
   );
 
   function changeType(next: string) {
@@ -1020,9 +1210,17 @@ export default function MeChopsResources() {
     setSubtype('');
     setSiteCode('');
     setLifecycle('');
+    setCollectStateFilter('');
+    setInFaFilter('');
+    setOpenOrderFilter(false);
+    setOpenAlertFilter(false);
+    setWarrantyExpiredFilter(false);
+    setMissingField('');
   }
 
-  const narrowed = q.trim() !== '' || type !== '' || status !== '' || subtype !== '' || siteCode !== '' || lifecycle !== '';
+  const narrowed = q.trim() !== '' || type !== '' || status !== '' || subtype !== '' || siteCode !== ''
+    || lifecycle !== '' || collectStateFilter !== '' || inFaFilter !== '' || openOrderFilter
+    || openAlertFilter || warrantyExpiredFilter || missingField !== '';
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
   const tunnelGroups = useMemo(() => {
@@ -1075,6 +1273,8 @@ export default function MeChopsResources() {
     setDraft(emptyDraft());
     setFormError('');
     setNotice(null);
+    setCreatedResource(null);
+    setEditOriginal(null);
   }
 
   function openEdit(row: MeResource) {
@@ -1083,6 +1283,8 @@ export default function MeChopsResources() {
     setDraft(draftFromResource(row));
     setFormError('');
     setNotice(null);
+    setCreatedResource(null);
+    setEditOriginal(row);
   }
 
   function closeForm() {
@@ -1091,7 +1293,8 @@ export default function MeChopsResources() {
     setFormError('');
   }
 
-  /** bodyFromDraft drops empty fields so PATCH never blanks an existing value. */
+  /** bodyFromDraft drops empty fields so PATCH never blanks an existing value
+   * unless the field is explicitly listed in clear_fields (R-09). */
   function bodyFromDraft(d: Draft): Partial<MeResource> {
     const body: Partial<MeResource> = {};
     if (d.name.trim()) body.name = d.name.trim();
@@ -1110,7 +1313,22 @@ export default function MeChopsResources() {
     if (d.maintenance_vendor.trim()) body.maintenance_vendor = d.maintenance_vendor.trim();
     if (d.manufacturer.trim()) body.manufacturer = d.manufacturer.trim();
     if (d.props_json.trim()) body.props_json = d.props_json.trim();
+    if (d.labels_json.trim()) body.labels_json = d.labels_json.trim();
     return body;
+  }
+
+  /** clearedFieldsFor compares the edit draft with the original row: every
+   * previously filled field the operator emptied is sent in clear_fields. */
+  function clearedFieldsFor(d: Draft, original: MeResource): string[] {
+    const out: string[] = [];
+    for (const f of CLEARABLE_TEXT_FIELDS) {
+      const before = String((original as Record<string, unknown>)[f.api] ?? '').trim();
+      if (before !== '' && d[f.key].trim() === '') out.push(f.api);
+    }
+    for (const f of CLEARABLE_DATE_FIELDS) {
+      if (f.orig(original).trim() !== '' && d[f.key].trim() === '') out.push(f.api);
+    }
+    return out;
   }
 
   async function submitForm() {
@@ -1122,18 +1340,43 @@ export default function MeChopsResources() {
     setFormError('');
     try {
       if (formMode === 'edit' && editId !== null) {
-        await updateResource(editId, bodyFromDraft(draft));
+        const body = bodyFromDraft(draft);
+        const clears = editOriginal ? clearedFieldsFor(draft, editOriginal) : [];
+        await updateResource(editId, { ...body, ...(clears.length > 0 ? { clear_fields: clears } : {}) });
+        setCreatedResource(null);
         setNotice({ tone: 'ok', text: tr('资产已保存', 'Asset saved') });
       } else {
-        await createResource({
+        const saved = await createResource({
           ...bodyFromDraft(draft),
           resource_code: draft.resource_code.trim(),
           resource_type: draft.resource_type,
         });
+        setCreatedResource(saved && saved.id ? saved : null);
         setNotice({ tone: 'ok', text: tr('资产已创建', 'Asset created') });
+      }
+      // Duplicate-IP advisory (R-09): same IP is legitimate for shared hosts
+      // and NATed business apps, so it never blocks — it only surfaces it.
+      const ip = draft.ip.trim();
+      if (ip) {
+        try {
+          const dup = await listResources({ page: 1, page_size: 5, q: ip });
+          const others = Math.max(0, (dup.total ?? 0) - 1);
+          if (others > 0) {
+            setNotice({
+              tone: 'warn',
+              text: tr(
+                `已保存；另有 ${others} 台资产使用同一 IP（${ip}），请确认是共享宿主或存在重复录入。`,
+                `Saved; ${others} other asset(s) share IP ${ip} — confirm shared host or duplicate entry.`,
+              ),
+            });
+          }
+        } catch {
+          /* advisory only */
+        }
       }
       closeForm();
       await load();
+      void loadCollectSummary();
     } catch (err) {
       setFormError(isConflict(err)
         ? tr('该资产编号已存在，或点位与所选资源类型冲突', 'That resource code already exists, or the site conflicts with the type')
@@ -1154,6 +1397,12 @@ export default function MeChopsResources() {
         lifecycle_state: lifecycle || undefined,
         site_code: siteCode || undefined,
         q: q.trim() || undefined,
+        collect_state: collectStateFilter || undefined,
+        in_fa: inFaFilter === 'in' ? 1 : inFaFilter === 'out' ? 0 : undefined,
+        has_open_order: openOrderFilter ? 1 : undefined,
+        has_open_alert: openAlertFilter ? 1 : undefined,
+        warranty_expired: warrantyExpiredFilter ? 1 : undefined,
+        missing: missingField || undefined,
       });
     } catch (err) {
       setNotice({ tone: 'warn', text: errorText(err) });
@@ -1269,7 +1518,25 @@ export default function MeChopsResources() {
 
   const activeCols = useMemo(() => COLUMN_DEFS.filter((c) => visibleCols.includes(c.key)), [visibleCols]);
 
+  function toggleSelect(id: number) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function exitBatchMode() {
+    setBatchMode(false);
+    setSelectedIds([]);
+    setBatchPrintOpen(false);
+  }
+
   const head: ReactNode[] = [
+    ...(batchMode ? [
+      <Checkbox
+        key="sel-all"
+        checked={rows.length > 0 && rows.every((r) => selectedIds.includes(r.id))}
+        onCheckedChange={(checked: boolean) => setSelectedIds(checked ? rows.map((r) => r.id) : [])}
+        aria-label={tr('全选当前页', 'Select current page')}
+      />,
+    ] : []),
     ...activeCols.map((col) => {
       if (!col.sortable) return tr(col.zh, col.en);
       const active = sortBy === col.sortable;
@@ -1295,6 +1562,35 @@ export default function MeChopsResources() {
     ? (rows.find((r) => r.id === statusTarget.id)?.status ?? statusTarget.status)
     : '';
   const statusTargetReleasing = statusTargetLive === STATUS_MAINTENANCE;
+
+  /** ledgerStatusNode (U-03): split "unknown" into "未纳采" (no collect target)
+   * and "采集中断" (bound but no snapshot), so grey no longer hides two very
+   * different operational situations. */
+  function ledgerStatusNode(r: MeResource): ReactNode {
+    if (r.lifecycle_state === 'retired' || r.status === 'retired') return <StatusChip status="retired" />;
+    if (r.status === 'unknown') {
+      const bound = Boolean(r.collect_target_id || r.collect_state);
+      if (!bound) {
+        return (
+          <span
+            className="inline-flex items-center rounded border border-zinc-700 bg-zinc-800/40 px-1.5 py-0.5 text-[11px] text-zinc-400"
+            title={tr('未绑定采集目标：没有状态数据', 'No collect target bound: no status data')}
+          >
+            {tr('未纳采', 'Not bound')}
+          </span>
+        );
+      }
+      return (
+        <span
+          className="inline-flex items-center rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-300"
+          title={tr('已绑定采集但当前无状态快照', 'Bound to a target, but no status snapshot yet')}
+        >
+          {tr('采集中断', 'Collect stalled')}
+        </span>
+      );
+    }
+    return <StatusChip status={r.status} />;
+  }
 
   /** renderCell draws one cell of the ledger; returns null for unknown keys. */
   function renderCell(r: MeResource, key: ColumnKey): ReactNode {
@@ -1324,7 +1620,7 @@ export default function MeChopsResources() {
         );
       }
       case 'status':
-        return <td key={key} className="px-3 py-2"><StatusChip status={r.status} /></td>;
+        return <td key={key} className="px-3 py-2">{ledgerStatusNode(r)}</td>;
       case 'lifecycle':
         return <td key={key} className="px-3 py-2"><LifecycleChip state={r.lifecycle_state} /></td>;
       case 'ip': {
@@ -1363,6 +1659,15 @@ export default function MeChopsResources() {
     const inMaintenance = r.status === STATUS_MAINTENANCE;
     return (
       <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
+        {batchMode ? (
+          <td className="w-px px-3 py-2">
+            <Checkbox
+              checked={selectedIds.includes(r.id)}
+              onCheckedChange={() => toggleSelect(r.id)}
+              aria-label={tr(`选择 ${r.resource_code}`, `Select ${r.resource_code}`)}
+            />
+          </td>
+        ) : null}
         {activeCols.map((col) => renderCell(r, col.key))}
         {showActions ? (
           <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
@@ -1421,6 +1726,11 @@ export default function MeChopsResources() {
         subtitle={tr('设备即监控对象：点位、厂商、质保、采集归属', 'Every asset is a monitored object: site, vendor, warranty, edge binding')}
         actions={
           <>
+            {canWrite ? (
+              <Button variant="ghost" onClick={() => { if (batchMode) exitBatchMode(); else { setBatchMode(true); setSelectedIds([]); } }}>
+                {batchMode ? tr('退出批量选择', 'Exit selection') : tr('批量二维码', 'Batch QR')}
+              </Button>
+            ) : null}
             <Button variant="ghost" onClick={() => setQualityOpen(true)}>
               <ShieldCheck size={14} className="mr-1" />{tr('台账质量', 'Ledger quality')}
             </Button>
@@ -1489,10 +1799,10 @@ export default function MeChopsResources() {
             <Select
               value={siteCode}
               onValueChange={setSiteCode}
-              disabled={tunnelFilterOptions.length === 0}
-              options={[{ value: '', label: tr('全部隧道', 'All tunnels') }, ...tunnelFilterOptions]}
-              className="w-56"
-              aria-label={tr('隧道', 'Tunnel')}
+              disabled={siteFilterOptions.length === 0}
+              options={[{ value: '', label: tr('全部点位', 'All sites') }, ...siteFilterOptions]}
+              className="w-64"
+              aria-label={tr('点位', 'Site')}
             />
             {narrowed && listState === 'ready' ? (
               <Button variant="ghost" size="sm" onClick={clearFilters}>
@@ -1505,6 +1815,83 @@ export default function MeChopsResources() {
 
       <div className="space-y-3 px-6 py-4">
         {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
+
+        {/* R-02: collection health strip (domain-scoped) with one-click filters. */}
+        {collectSummary ? (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-zinc-800/70 bg-zinc-900/30 px-3 py-2 text-xs">
+            <span className="text-zinc-500">{tr('纳采健康', 'Collection health')}</span>
+            <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'bound' ? '' : 'bound')}
+              className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'bound' ? 'bg-emerald-500/15 text-emerald-200' : 'text-emerald-300'}`}>
+              {tr(`已纳采 ${collectSummary.bound}`, `Bound ${collectSummary.bound}`)}
+            </button>
+            <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'failed' ? '' : 'failed')}
+              className={`rounded px-1.5 py-0.5 hover:underline ${collectSummary.failed > 0 ? 'text-amber-300' : 'text-zinc-400'} ${collectStateFilter === 'failed' ? 'bg-amber-500/15' : ''}`}>
+              {tr(`采集失败 ${collectSummary.failed}`, `Failed ${collectSummary.failed}`)}
+            </button>
+            <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'unbound' ? '' : 'unbound')}
+              className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'unbound' ? 'bg-zinc-700/60 text-zinc-100' : 'text-zinc-300'}`}>
+              {tr(`未纳采 ${collectSummary.unbound}`, `Not bound ${collectSummary.unbound}`)}
+            </button>
+            <span className="ml-auto flex items-center gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setCompletenessOpen(true)}>
+                {tr('台账完整度', 'Completeness')}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => void loadCollectSummary()}>
+                {tr('刷新纳采', 'Refresh')}
+              </Button>
+            </span>
+          </div>
+        ) : null}
+
+        {/* R-06: one-click operational filters. */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {([
+            ['unbound', tr('未纳采', 'Not bound'), collectStateFilter === 'unbound', () => setCollectStateFilter(collectStateFilter === 'unbound' ? '' : 'unbound'), false],
+            ['failed', tr('采集失败', 'Collect failed'), collectStateFilter === 'failed', () => setCollectStateFilter(collectStateFilter === 'failed' ? '' : 'failed'), false],
+            ['nofa', tr('未入功能体', 'No FA'), inFaFilter === 'out', () => setInFaFilter(inFaFilter === 'out' ? '' : 'out'), false],
+            ['orders', tr('有在途工单', 'Open orders'), openOrderFilter, () => setOpenOrderFilter((v) => !v), false],
+            ['alerts', tr('有未关闭告警', 'Open alerts'), openAlertFilter, () => setOpenAlertFilter((v) => !v), false],
+            ['warranty', tr('已过保', 'Warranty expired'), warrantyExpiredFilter, () => setWarrantyExpiredFilter((v) => !v), false],
+          ] as [string, string, boolean, () => void, boolean][]).map(([key, label, active, onClick]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={active}
+              onClick={onClick}
+              className={`rounded-full border px-2 py-0.5 transition-colors ${active
+                ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
+                : 'border-zinc-700/70 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'}`}
+            >
+              {label}
+            </button>
+          ))}
+          {missingField ? (
+            <button
+              type="button"
+              onClick={() => setMissingField('')}
+              className="rounded-full border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-amber-200"
+            >
+              {tr(`缺少：${tr(...(MISSING_FIELD_LABELS[missingField] ?? [missingField, missingField]))} ×`, `Missing: ${MISSING_FIELD_LABELS[missingField]?.[1] ?? missingField} ×`)}
+            </button>
+          ) : null}
+        </div>
+
+        {createdResource ? (
+          <div className="flex flex-wrap items-center gap-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+            <span>{tr(`已创建 ${createdResource.resource_code}（${createdResource.name}）`, `Created ${createdResource.resource_code} (${createdResource.name})`)}</span>
+            <Button size="sm" variant="ghost" onClick={() => { setDetailTarget(createdResource); setCreatedResource(null); }}>
+              {tr('查看详情', 'Open details')}
+            </Button>
+            {canBindCollect && !createdResource.collect_target_id ? (
+              <Button size="sm" variant="ghost" onClick={() => setBindTarget(createdResource)}>
+                {tr('绑定采集', 'Bind collection')}
+              </Button>
+            ) : null}
+            <Button size="sm" variant="ghost" onClick={() => setCreatedResource(null)}>
+              {tr('知道了', 'Dismiss')}
+            </Button>
+          </div>
+        ) : null}
 
         {readOnly ? (
           <p className="text-[11px] text-zinc-500">
@@ -1557,8 +1944,9 @@ export default function MeChopsResources() {
             row={lifecycleTarget}
             onDone={(message) => {
               setLifecycleTarget(null);
-              setNotice({ tone: 'ok', text: message });
+              setNotice({ tone: message.includes('失败') || message.includes('未自动移出') ? 'warn' : 'ok', text: message });
               void load();
+              void loadCollectSummary();
             }}
             onCancel={() => setLifecycleTarget(null)}
           />
@@ -1651,6 +2039,16 @@ export default function MeChopsResources() {
           </Card>
         ) : null}
 
+        {batchMode ? (
+          <div className="flex flex-wrap items-center gap-2 rounded border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs text-sky-200">
+            <span>{tr(`批量选择：已选 ${selectedIds.length} 台（当前页 ${rows.length} 台）`, `Batch selection: ${selectedIds.length} selected (${rows.length} on this page)`)}</span>
+            <Button size="sm" disabled={selectedIds.length === 0} onClick={() => setBatchPrintOpen(true)}>
+              {tr('打印二维码', 'Print QR labels')}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={exitBatchMode}>{tr('退出', 'Exit')}</Button>
+          </div>
+        ) : null}
+
         {listState === 'ready' ? (
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <p className="min-w-0 flex-1 text-[11px] text-zinc-600">
@@ -1689,6 +2087,42 @@ export default function MeChopsResources() {
         ) : null}
 
         {listState === 'ready' ? (
+          narrow ? (
+            <div className="space-y-2" data-testid="ledger-cards">
+              {rows.map((r) => (
+                <div key={r.id} className="rounded border border-zinc-800/80 p-3 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDetailTarget(r)}
+                      className="min-w-0 truncate text-left text-sm font-medium text-zinc-100 hover:text-sky-300 hover:underline"
+                    >
+                      {r.name}
+                    </button>
+                    {ledgerStatusNode(r)}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-500">
+                    <span>{r.resource_code}</span>
+                    <span>{r.ip?.trim() ? `${r.ip}${r.port ? `:${r.port}` : ''}` : '—'}</span>
+                    <span>{r.site_code}</span>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <LifecycleChip state={r.lifecycle_state} />
+                    <span className="text-[11px] text-zinc-500">
+                      {typeLabels.get(r.resource_type)?.[0] ?? r.resource_type}
+                    </span>
+                    {batchMode ? (
+                      <Checkbox
+                        checked={selectedIds.includes(r.id)}
+                        onCheckedChange={() => toggleSelect(r.id)}
+                        aria-label={tr(`选择 ${r.resource_code}`, `Select ${r.resource_code}`)}
+                      />
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
           <MeTable stickyActions head={head}>
             {groupBy === 'tunnel'
               ? tunnelGroups.map((group) => {
@@ -1720,6 +2154,7 @@ export default function MeChopsResources() {
               })
               : rows.map(renderResourceRow)}
           </MeTable>
+          )
         ) : listState === 'loading' ? null : (
           <PageEmpty
             reason={listState}
@@ -1761,13 +2196,43 @@ export default function MeChopsResources() {
             : ''}
           siteLabel={siteLabels.get(detailTarget.site_code) ?? detailTarget.site_code}
           canWrite={canWrite}
-          onClose={() => setDetailTarget(null)}
-          onChanged={() => { void load(); }}
+          canBindCollect={canBindCollect}
+          onClose={closeDetailDrawer}
+          onChanged={() => { void load(); void loadCollectSummary(); }}
         />
       ) : null}
 
       {qualityOpen ? (
         <LedgerQualityDialog canWrite={canLedgerWrite} onClose={() => setQualityOpen(false)} />
+      ) : null}
+
+      {completenessOpen ? (
+        <LedgerCompletenessDialog
+          onClose={() => setCompletenessOpen(false)}
+          onPickMissing={(field) => { setMissingField(field); setPage(0); }}
+        />
+      ) : null}
+
+      {bindTarget ? (
+        <BindCollectDialog
+          resource={bindTarget}
+          existing={null}
+          onClose={() => setBindTarget(null)}
+          onBound={(message) => {
+            setBindTarget(null);
+            setNotice({ tone: 'ok', text: message });
+            setCreatedResource(null);
+            void load();
+            void loadCollectSummary();
+          }}
+        />
+      ) : null}
+
+      {batchPrintOpen ? (
+        <BatchQrPrintDialog
+          resources={rows.filter((r) => selectedIds.includes(r.id))}
+          onClose={() => setBatchPrintOpen(false)}
+        />
       ) : null}
 
       {columnDialogOpen ? (

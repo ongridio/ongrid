@@ -1,5 +1,6 @@
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
@@ -90,7 +91,7 @@ function wiring(opts: {
 }
 
 async function renderPage() {
-  await act(async () => { render(<MeChopsResources />); });
+  await act(async () => { render(<MemoryRouter><MeChopsResources /></MemoryRouter>); });
 }
 
 beforeEach(() => {

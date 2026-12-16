@@ -25,6 +25,9 @@ type TypeCount struct {
 	Degraded     int    `json:"degraded"`
 	Offline      int    `json:"offline"`
 	Unknown      int    `json:"unknown"`
+	// Retired is the terminal-lifecycle bucket, excluded from the health
+	// columns but included in Total so the ledger reconciles (R-01).
+	Retired int `json:"retired"`
 }
 
 // StatusCount is one status bucket.
@@ -144,7 +147,7 @@ func buildStatusOverview(rows []*mechops.StatusSummary, computedAt time.Time) *S
 	out := &StatusOverview{KPI: map[string]float64{}, ByType: []TypeCount{}, ByStatus: []StatusCount{}, ComputedAt: computedAt}
 	byType := map[string]*TypeCount{}
 	byStatus := map[string]int{}
-	total, online, degraded, offline, unknown := 0, 0, 0, 0, 0
+	total, online, degraded, offline, unknown, retired := 0, 0, 0, 0, 0, 0
 	for _, r := range rows {
 		total += r.ResourceCount
 		byStatus[r.Status] += r.ResourceCount
@@ -169,12 +172,18 @@ func buildStatusOverview(rows []*mechops.StatusSummary, computedAt time.Time) *S
 			// PRD-001 §2.6.3：unknown 原来只进 by_type / by_status，KPI 里没有它的
 			// 位置 —— 于是前端要回答"这个可用率有多可信"只能自己反推三个桶。
 			unknown += r.ResourceCount
+		case mechops.LifecycleRetired:
+			// R-01: retired assets are counted separately (not unavailable, not
+			// unknown) and excluded from data_trust / availability denominators.
+			tc.Retired += r.ResourceCount
+			retired += r.ResourceCount
 		}
 	}
 	out.KPI["total"] = float64(total)
 	out.KPI["online"] = float64(online)
 	out.KPI["degraded"] = float64(degraded)
 	out.KPI["offline"] = float64(offline)
+	out.KPI["retired"] = float64(retired)
 	out.KPI["availability_pct"] = AvailabilityRate(online, degraded, offline)
 	// PRD-001 §2.6.3 / FR-105 的两个新 KPI 键（`KPI` 是 map[string]float64，
 	// 天然可扩，不改既有键的语义）。
@@ -274,14 +283,14 @@ func (s *Service) ManualStatus(ctx context.Context, sc Scope, resourceID uint64,
 	}
 	now := time.Now()
 	next := &mechops.StatusCurrent{
-		ResourceID:          resourceID,
-		Status:              status,
-		Reachability:        prev.Reachability,
-		Health:              prev.Health,
-		Availability:        prev.Availability,
-		ReasonCode:          "manual",
-		ReasonDetail:        reason,
-		Source:              mechops.SourceManual,
+		ResourceID:   resourceID,
+		Status:       status,
+		Reachability: prev.Reachability,
+		Health:       prev.Health,
+		Availability: prev.Availability,
+		ReasonCode:   "manual",
+		ReasonDetail: reason,
+		Source:       mechops.SourceManual,
 		// D-01：手工置状态**本身就是一次观测**（运维在维护窗口里按下了这个
 		// 按钮，那一刻的状态就是它声称的值），所以 observed_at 取 now，与同一
 		// 笔事务里那条流水的 observed_at 逐字相同。

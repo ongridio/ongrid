@@ -92,6 +92,28 @@ func (r *Repo) TargetsByResource(ctx context.Context, resourceID uint64) ([]*mec
 	return out, nil
 }
 
+// TargetsByResourceIDs is the batch form used by the ledger list enrichment.
+func (r *Repo) TargetsByResourceIDs(ctx context.Context, resourceIDs []uint64) ([]*mechops.CollectTarget, error) {
+	if len(resourceIDs) == 0 {
+		return nil, nil
+	}
+	var out []*mechops.CollectTarget
+	if err := r.ctx(ctx).Where("resource_id IN ? AND delete_marker = 0", resourceIDs).
+		Order("id asc").Find(&out).Error; err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DisableTargetsByResource stops every live target of one resource while
+// keeping the rows for history (retire / replace side effect).
+func (r *Repo) DisableTargetsByResource(ctx context.Context, resourceID uint64) (int64, error) {
+	res := r.ctx(ctx).Model(&mechops.CollectTarget{}).
+		Where("resource_id = ? AND delete_marker = 0 AND enabled = 1", resourceID).
+		Updates(map[string]any{"enabled": false, "state": "stopped"})
+	return res.RowsAffected, res.Error
+}
+
 func (r *Repo) GetTarget(ctx context.Context, id uint64) (*mechops.CollectTarget, error) {
 	var out mechops.CollectTarget
 	if err := r.ctx(ctx).Where("id = ? AND delete_marker = 0", id).First(&out).Error; err != nil {

@@ -267,6 +267,9 @@ type OrderListFilter struct {
 	// 合法性由 ListOrders 校验（非法 → 400），handler 只做透传 ——
 	// 与 status / level_code 的既有分层一致。
 	ReviewState string
+	// ResourceID narrows the list to orders whose primary resource is this id
+	// (R-03/R-07: "这台设备上的在途工单"). 0 = no filter.
+	ResourceID uint64
 }
 
 // OrderListQuery builds the storage query from the caller's scope.
@@ -288,6 +291,9 @@ func OrderListQuery(sc Scope, p Page, f OrderListFilter) ListOrdersQuery {
 		Page: p, Status: f.Status, LevelCode: f.LevelCode, SectionCode: f.SectionCode,
 		FaID: f.FaID, FaultFamily: f.FaultFamily, IncidentID: f.IncidentID,
 		ReviewState: f.ReviewState,
+	}
+	if f.ResourceID > 0 {
+		q.PrimaryResourceIDs = []uint64{f.ResourceID}
 	}
 	q.Domains, _ = domFilter(sc)
 	doms, all := sc.fieldDoms()

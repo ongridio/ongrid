@@ -165,6 +165,9 @@ type ResourceRepo interface {
 	GetResourceByCode(ctx context.Context, code string) (*mechops.Resource, error)
 	ListResources(ctx context.Context, q ResourceQuery) ([]*mechops.Resource, int64, error)
 	CountResourcesBySite(ctx context.Context, siteID uint64) (int64, error)
+	// ResourceCompleteness returns the total and per-field missing counts over
+	// non-deleted resources in the caller's domains (R-09 completeness card).
+	ResourceCompleteness(ctx context.Context, domains []string) (*ResourceCompleteness, error)
 	SetResourceRetired(ctx context.Context, id uint64) error
 	UpdateStatusSnapshot(ctx context.Context, resourceID uint64, status, reachability, health, availability string, seenAt *time.Time) error
 	// SetLifecycleState writes mechops_resources.lifecycle_state only (FR-102).
@@ -342,6 +345,9 @@ type LedgerRepo interface {
 	// CountItemsInDomains counts a check's items whose resource sits inside the
 	// given domains — one query instead of a per-item lookup.
 	CountItemsInDomains(ctx context.Context, checkID uint64, domains []string) (int64, error)
+	// DeleteCheck soft-deletes one draft check and its items (R-09 cleanup).
+	// The caller must verify state == draft first.
+	DeleteCheck(ctx context.Context, id uint64) error
 }
 
 // SamplingCandidate is the slim projection the sampler needs. It carries the
@@ -422,6 +428,29 @@ type ResourceQuery struct {
 	IDs    []uint64
 	SortBy string
 	Order  string
+	// ---- v1.1 operational filters (all optional) ----
+	//
+	// CollectState filters by collection binding: "bound" (has a live target),
+	// "unbound" (no target), "failed" (bound to a target whose state is failed),
+	// "running" / "stopped" (target state).
+	CollectState string
+	// InFA true → member of at least one functional asset; false → not a member.
+	InFA *bool
+	// HasOpenOrder → at least one non-closed, non-cancelled work order on it.
+	HasOpenOrder bool
+	// HasOpenAlert → at least one non-resolved alert scope row pointing at it.
+	HasOpenAlert bool
+	// WarrantyExpired → warranty_until is set and earlier than now.
+	WarrantyExpired bool
+	// Missing filters assets where the named field is empty; the key set is a
+	// whitelist in the store layer (unknown keys are ignored, never SQL).
+	Missing string
+}
+
+// ResourceCompleteness is the ledger field-completeness roll-up (R-09).
+type ResourceCompleteness struct {
+	Total   int64            `json:"total"`
+	Missing map[string]int64 `json:"missing"`
 }
 
 // CollectRepo owns mechops_collect_profiles / mechops_collect_targets.

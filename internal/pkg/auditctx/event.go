@@ -185,6 +185,7 @@ const (
 	ActionMechopsLedgerCheckCreate = "mechops_ledger_check_create"
 	ActionMechopsLedgerCheckItem   = "mechops_ledger_check_item_update"
 	ActionMechopsLedgerCheckSubmit = "mechops_ledger_check_submit"
+	ActionMechopsLedgerCheckDelete = "mechops_ledger_check_delete"
 
 	// T-55：登记一次备件领用（POST /orders/{id}/part-issues）。写的是工单事件
 	// 而不是备件主数据，所以用 part_issue 这个名词；"谁在哪张单上领了什么、

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 import { Button, Card, PageHeader, PaginationFooter, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
@@ -51,11 +52,21 @@ export default function MeChOpsOrders() {
   const [summaryError, setSummaryError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<Partial<WorkOrder>>({ level_code: 'P3', title: '' });
+  // R-03/R-07: /mechops/orders?resource_id=N deep link from the ledger drawer.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const resourceFilter = searchParams.get('resource_id') || '';
+
+  function clearResourceFilter() {
+    const next = new URLSearchParams(searchParams);
+    next.delete('resource_id');
+    setSearchParams(next, { replace: true });
+    setPage(0);
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await listOrders({ page: page + 1, page_size: 20, status: status || undefined });
+      const res = await listOrders({ page: page + 1, page_size: 20, status: status || undefined, resource_id: resourceFilter || undefined });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
       setError(null);
@@ -64,7 +75,7 @@ export default function MeChOpsOrders() {
     } finally {
       setLoading(false);
     }
-  }, [page, status]);
+  }, [page, status, resourceFilter]);
 
   // 单均成本与列表分开取：它失败不该把工单列表变成错误态（反过来也一样）。
   const loadSummary = useCallback(async () => {
@@ -143,7 +154,7 @@ export default function MeChOpsOrders() {
     }
   }
 
-  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: status !== '' });
+  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: status !== '' || resourceFilter !== '' });
 
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
@@ -157,6 +168,7 @@ export default function MeChOpsOrders() {
           </>
         }
         extra={
+          <>
           <Select value={status} onValueChange={(v) => { setStatus(v); setPage(0); }}
             options={[
               { value: '', label: tr('全部状态', 'All states') },
@@ -167,6 +179,13 @@ export default function MeChOpsOrders() {
               { value: 'closed', label: tr('已关闭', 'Closed') },
             ]}
             className="w-36" aria-label={tr('状态', 'Status')} />
+          {resourceFilter ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/50 bg-sky-500/15 px-2 py-1 text-[11px] text-sky-200">
+              {tr(`仅看设备 #${resourceFilter}`, `Asset #${resourceFilter} only`)}
+              <button type="button" aria-label={tr('清除设备筛选', 'Clear asset filter')} onClick={clearResourceFilter} className="hover:text-white">×</button>
+            </span>
+          ) : null}
+          </>
         }
       />
 
@@ -215,7 +234,7 @@ export default function MeChOpsOrders() {
                 : listState === 'empty' ? tr('从告警详情人工建单', 'Create one from an alert detail') : undefined}
               action={listState === 'no-result'
                 // 筛选无结果必须给出口：`status` 是用户自己选的，能清。
-                ? <Button onClick={() => { setStatus(''); setPage(0); }}>{tr('清除筛选', 'Clear filters')}</Button>
+                ? <Button onClick={() => { setStatus(''); setPage(0); clearResourceFilter(); }}>{tr('清除筛选', 'Clear filters')}</Button>
                 // 首次无数据 + 有权限 → 卡片里给一个明确主按钮（决策表）。
                 // 页头已有「建单」不代表卡片内可以省 —— 空列表正是最需要它的时刻。
                 : listState === 'empty' && canWrite
@@ -248,6 +267,17 @@ export default function MeChOpsOrders() {
                 </div>
                 <div className="mt-1 font-mono text-[11px] text-zinc-500">
                   {selected.order.order_no} · {selected.order.section_code} · {selected.order.level_code}
+                  {selected.order.primary_resource_id ? (
+                    <>
+                      {' · '}
+                      <Link
+                        to={`/mechops/resources?resource=${selected.order.primary_resource_id}`}
+                        className="font-sans text-zinc-400 hover:text-sky-300 hover:underline"
+                      >
+                        {tr(`设备 #${selected.order.primary_resource_id}`, `asset #${selected.order.primary_resource_id}`)}
+                      </Link>
+                    </>
+                  ) : null}
                   {/* 巡检来源单独标出来：这张单是"被谁发现的"，与告警单/现场报修
                       是同一层级的信息，藏在 props 里就没人会去查。 */}
                   {selected.order.inspection_run_id != null && (

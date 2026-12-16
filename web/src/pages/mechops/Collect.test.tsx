@@ -117,7 +117,7 @@ describe('mechops collection target creation', () => {
 
     // 资产候选按模板类型过滤，一旦选中即把手填端点默认填成资产 IP。
     await act(async () => { await user.click(screen.getByRole('combobox', { name: '资产' })); });
-    await act(async () => { await user.click(await screen.findByRole('option', { name: 'K12 入口摄像机 (CAM-K12-01)' })); });
+    await act(async () => { await user.click(await screen.findByRole('option', { name: 'CAM-K12-01 K12 入口摄像机 · G3-K12' })); });
 
     await act(async () => { await user.click(screen.getByRole('combobox', { name: 'Edge' })); });
     await act(async () => { await user.click(await screen.findByRole('option', { name: 'K12 收费站 Edge (#3)' })); });
@@ -172,7 +172,7 @@ describe('mechops collection target creation', () => {
     await act(async () => { await user.click(screen.getByRole('combobox', { name: '采集模板' })); });
     await act(async () => { await user.click(await screen.findByRole('option', { name: '摄像机 60 秒 (camera)' })); });
     await act(async () => { await user.click(screen.getByRole('combobox', { name: '资产' })); });
-    await act(async () => { await user.click(await screen.findByRole('option', { name: 'K12 入口摄像机 (CAM-K12-01)' })); });
+    await act(async () => { await user.click(await screen.findByRole('option', { name: 'CAM-K12-01 K12 入口摄像机 · G3-K12' })); });
     await act(async () => { await user.click(screen.getByRole('combobox', { name: 'Edge' })); });
     await act(async () => { await user.click(await screen.findByRole('option', { name: 'K12 收费站 Edge (#3)' })); });
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 import { Button, Card, Input, PageHeader, PaginationFooter, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
@@ -43,6 +44,21 @@ export default function MeChopsAlerts() {
   const [selected, setSelected] = useState<Incident | null>(null);
   const [events, setEvents] = useState<AlertEvent[]>([]);
   const [deliveries, setDeliveries] = useState<{ id: number; channel_id: number; status: string; error_message: string }[]>([]);
+  // R-03: /mechops/alerts?resource_id=N deep link from the ledger drawer.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const resourceFilter = searchParams.get('resource_id') || '';
+
+  function clearResourceFilter() {
+    const next = new URLSearchParams(searchParams);
+    next.delete('resource_id');
+    setSearchParams(next, { replace: true });
+    setPage(0);
+  }
+
+  function resourceIdOf(inc: Incident | null): string {
+    if (!inc) return '';
+    try { return String(JSON.parse(inc.labels_json)?.resource_id || ''); } catch { return ''; }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -52,6 +68,7 @@ export default function MeChopsAlerts() {
         status: status || undefined, level_code: level || undefined,
         resource_type: resourceType || undefined,
         section_code: section || undefined,
+        resource_id: resourceFilter || undefined,
         // 后端只接受 RFC3339 / unix 秒（service.Time）。日期输入按本地时区
         // 取当天首尾，所以「结束日期」当天 23:59:59 的告警不会被漏掉。
         from: from ? new Date(`${from}T00:00:00`).toISOString() : undefined,
@@ -65,7 +82,7 @@ export default function MeChopsAlerts() {
     } finally {
       setLoading(false);
     }
-  }, [page, status, level, resourceType, section, from, to]);
+  }, [page, status, level, resourceType, section, from, to, resourceFilter]);
 
   useEffect(() => { void load(); }, [load]);
   usePoll(load, 15000);
@@ -134,7 +151,7 @@ export default function MeChopsAlerts() {
   }
 
   // status 的默认视图是 open，只有偏离默认才算"用户加了筛选"。
-  const narrowed = status !== 'open' || level !== '' || resourceType !== '' || section !== '' || from !== '' || to !== '';
+  const narrowed = status !== 'open' || level !== '' || resourceType !== '' || section !== '' || from !== '' || to !== '' || resourceFilter !== '';
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
   return (
@@ -173,9 +190,15 @@ export default function MeChopsAlerts() {
             <Input type="date" value={to} min={from || undefined}
               onChange={(e) => { setTo(e.target.value); setPage(0); }}
               aria-label={tr('结束日期', 'To date')} className="w-40" />
+            {resourceFilter ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/50 bg-sky-500/15 px-2 py-1 text-[11px] text-sky-200">
+                {tr(`仅看设备 #${resourceFilter}`, `Asset #${resourceFilter} only`)}
+                <button type="button" aria-label={tr('清除设备筛选', 'Clear asset filter')} onClick={clearResourceFilter} className="hover:text-white">×</button>
+              </span>
+            ) : null}
             {narrowed ? (
               <Button variant="ghost" onClick={() => {
-                setStatus('open'); setLevel(''); setResourceType(''); setSection(''); setFrom(''); setTo(''); setPage(0);
+                setStatus('open'); setLevel(''); setResourceType(''); setSection(''); setFrom(''); setTo(''); setPage(0); clearResourceFilter();
               }}>{tr('清除筛选', 'Clear filters')}</Button>
             ) : null}
           </div>
@@ -231,6 +254,16 @@ export default function MeChopsAlerts() {
                 <div className="mt-1 text-[11px] text-zinc-500">
                   {tr('首次触发', 'First fired')} {formatTime(selected.first_fired_at)} · {tr('事件数', 'events')} {selected.event_count}
                 </div>
+                {resourceIdOf(selected) ? (
+                  <div className="mt-1 flex flex-wrap gap-3 text-[11px]">
+                    <Link to={`/mechops/resources?resource=${resourceIdOf(selected)}`} className="text-zinc-400 hover:text-sky-300 hover:underline">
+                      {tr(`在设备台账中查看设备 #${resourceIdOf(selected)}`, `Open asset #${resourceIdOf(selected)} in the ledger`)}
+                    </Link>
+                    <Link to={`/mechops/orders?resource_id=${resourceIdOf(selected)}`} className="text-zinc-400 hover:text-sky-300 hover:underline">
+                      {tr('该设备的工单', 'Orders on this asset')}
+                    </Link>
+                  </div>
+                ) : null}
               </div>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" onClick={() => void act('ack')}>{tr('确认', 'Ack')}</Button>

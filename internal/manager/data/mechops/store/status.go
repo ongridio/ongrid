@@ -228,36 +228,30 @@ func (r *Repo) ReplaceSummary(ctx context.Context, rows []*mechops.StatusSummary
 }
 
 func (r *Repo) ListSummary(ctx context.Context, domains []string, sectionCode string) ([]*mechops.StatusSummary, error) {
-	q := r.ctx(ctx).Model(&mechops.StatusSummary{})
+	// R-01: aggregate from the ledger itself (resources LEFT JOIN current
+	// snapshot) instead of reading the rollup table that only contains assets
+	// with a snapshot. Resources without any snapshot are real "unknown" rows
+	// and retired assets are a separate bucket; leaving them out made the
+	// overview total (55) disagree with the ledger (161) and data_trust 100%.
+	q := r.ctx(ctx).Table("mechops_resources r").
+		Select(`r.section_code AS section_code, r.resource_type AS resource_type, r.subtype AS subtype,
+			CASE WHEN r.lifecycle_state = 'retired' THEN 'retired' ELSE COALESCE(sc.status, 'unknown') END AS status,
+			COUNT(*) AS resource_count`).
+		Joins("LEFT JOIN mechops_status_current sc ON sc.resource_id = r.id").
+		Where("r.delete_marker = 0")
 	if sectionCode != "" {
-		q = q.Where("section_code = ?", sectionCode)
+		q = q.Where("r.section_code = ?", sectionCode)
 	}
+	if len(domains) > 0 {
+		q = q.Where("r.dom IN ?", domains)
+	}
+	q = q.Group(`r.section_code, r.resource_type, r.subtype,
+		CASE WHEN r.lifecycle_state = 'retired' THEN 'retired' ELSE COALESCE(sc.status, 'unknown') END`)
 	var out []*mechops.StatusSummary
-	if err := q.Find(&out).Error; err != nil {
+	if err := q.Scan(&out).Error; err != nil {
 		return nil, err
 	}
-	if len(domains) == 0 {
-		return out, nil
-	}
-	// The summary key is section_code, not dom; filter through sites so a
-	// section outside the caller's domains never contributes to a KPI.
-	var allowed []string
-	if err := r.ctx(ctx).Model(&mechops.Site{}).
-		Where("site_type = ? AND delete_marker = 0 AND dom IN ?", mechops.SiteTypeSection, domains).
-		Distinct().Pluck("section_code", &allowed).Error; err != nil {
-		return nil, err
-	}
-	set := make(map[string]struct{}, len(allowed))
-	for _, a := range allowed {
-		set[a] = struct{}{}
-	}
-	filtered := out[:0]
-	for _, s := range out {
-		if _, ok := set[s.SectionCode]; ok {
-			filtered = append(filtered, s)
-		}
-	}
-	return filtered, nil
+	return out, nil
 }
 
 // ListSummaryForSites aggregates the KPI buckets for an explicit site subtree
@@ -269,11 +263,13 @@ func (r *Repo) ListSummaryForSites(ctx context.Context, domains []string, sectio
 	if len(siteIDs) == 0 {
 		return []*mechops.StatusSummary{}, nil
 	}
-	q := r.ctx(ctx).Table("mechops_status_current sc").
+	q := r.ctx(ctx).Table("mechops_resources r").
 		Select(`r.section_code AS section_code, r.resource_type AS resource_type,
-			r.subtype AS subtype, sc.status AS status, COUNT(*) AS resource_count`).
-		Joins("JOIN mechops_resources r ON r.id = sc.resource_id AND r.delete_marker = 0").
-		Where("r.site_id IN ?", siteIDs)
+			r.subtype AS subtype,
+			CASE WHEN r.lifecycle_state = 'retired' THEN 'retired' ELSE COALESCE(sc.status, 'unknown') END AS status,
+			COUNT(*) AS resource_count`).
+		Joins("LEFT JOIN mechops_status_current sc ON sc.resource_id = r.id").
+		Where("r.delete_marker = 0 AND r.site_id IN ?", siteIDs)
 	if sectionCode != "" {
 		q = q.Where("r.section_code = ?", sectionCode)
 	}
@@ -281,7 +277,8 @@ func (r *Repo) ListSummaryForSites(ctx context.Context, domains []string, sectio
 		q = q.Where("r.dom IN ?", domains)
 	}
 	var out []*mechops.StatusSummary
-	if err := q.Group("r.section_code, r.resource_type, r.subtype, sc.status").Scan(&out).Error; err != nil {
+	if err := q.Group(`r.section_code, r.resource_type, r.subtype,
+		CASE WHEN r.lifecycle_state = 'retired' THEN 'retired' ELSE COALESCE(sc.status, 'unknown') END`).Scan(&out).Error; err != nil {
 		return nil, err
 	}
 	return out, nil

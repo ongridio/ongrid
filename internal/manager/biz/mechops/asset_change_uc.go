@@ -31,6 +31,11 @@ type LifecycleResult struct {
 	Resource *mechops.Resource `json:"resource"`
 	From     string            `json:"from"`
 	To       string            `json:"to"`
+	// R-05 retire side effects: what was stopped / detached, plus anything the
+	// operator must finish by hand (e.g. an FA below its minimum floor).
+	DetachedFAs     []string `json:"detached_fas,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
+	DisabledTargets int      `json:"disabled_targets,omitempty"`
 }
 
 // SetResourceLifecycle moves one asset along the 6-state ledger lifecycle.
@@ -87,6 +92,7 @@ func (s *Service) SetResourceLifecycle(ctx context.Context, sc Scope, id uint64,
 	//
 	// Applying them whenever the target is retired makes both paths correct and
 	// keeps the self-loop idempotent: SetResourceRetired is a plain UPDATE.
+	result := &LifecycleResult{Resource: cur, From: from, To: next}
 	if next == mechops.LifecycleRetired {
 		if err := s.dep.Resources.SetResourceRetired(ctx, id); err != nil {
 			return nil, err
@@ -94,8 +100,15 @@ func (s *Service) SetResourceLifecycle(ctx context.Context, sc Scope, id uint64,
 		cur.LifecycleState = next
 		cur.Status = mechops.StatusRetired
 		cur.Enabled = false
+		// R-05: a retired asset must stop collecting and leave its functional
+		// assets (when the FA floor allows) — before this, retiring left the
+		// collect target enabled and the FA membership dangling.
+		detached, warnings, disabled := s.releaseResourceBindings(ctx, cur, false)
+		result.DetachedFAs = detached
+		result.Warnings = warnings
+		result.DisabledTargets = disabled
 	}
-	return &LifecycleResult{Resource: cur, From: from, To: next}, nil
+	return result, nil
 }
 
 // AssetChangeInput is the body of POST /resources/{id}/changes.
@@ -226,6 +239,16 @@ func (s *Service) CreateAssetChange(ctx context.Context, sc Scope, resourceID ui
 		if err := s.dep.Resources.SetResourceRetired(ctx, old.ID); err != nil {
 			s.log.Warn("mechops: asset change recorded but old status not retired",
 				"change", change.ChangeCode, "resource", old.ResourceCode, "err", err)
+		}
+		detached, warnings, _ := s.releaseResourceBindings(ctx, old, false)
+		_ = detached
+		if changeType == mechops.AssetChangeReplace && next != nil {
+			warnings = append(warnings, s.migrateCollectTargetsOnReplace(ctx, old, next)...)
+			warnings = append(warnings, s.migrateInspectionScopesOnReplace(ctx, old.ID, next.ID)...)
+		}
+		if len(warnings) > 0 {
+			s.log.Warn("mechops: asset change side effects incomplete",
+				"change", change.ChangeCode, "resource", old.ResourceCode, "warnings", warnings)
 		}
 	}
 	return change, nil

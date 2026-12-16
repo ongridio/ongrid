@@ -112,14 +112,19 @@ func (LedgerCheck) TableName() string { return "mechops_ledger_checks" }
 
 // LedgerCheckItem is one sampled asset of a check.
 type LedgerCheckItem struct {
-	ID           uint64                `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
-	CheckID      uint64                `gorm:"column:check_id;not null;index:idx_lci_check,priority:1;uniqueIndex:uk_lci,priority:1" json:"check_id"`
-	ResourceID   uint64                `gorm:"column:resource_id;not null;uniqueIndex:uk_lci,priority:2;index:idx_lci_res" json:"resource_id"`
-	Stratum      string                `gorm:"column:stratum;size:128;not null;default:''" json:"stratum"`
-	Result       string                `gorm:"column:result;size:16;not null;default:pending" json:"result"`
-	ErrorType    string                `gorm:"column:error_type;size:32;not null;default:''" json:"error_type"`
-	Note         string                `gorm:"column:note;size:512;not null;default:''" json:"note"`
-	OrderID      *uint64               `gorm:"column:order_id;index:idx_lci_order" json:"order_id,omitempty"`
+	ID         uint64  `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	CheckID    uint64  `gorm:"column:check_id;not null;index:idx_lci_check,priority:1;uniqueIndex:uk_lci,priority:1" json:"check_id"`
+	ResourceID uint64  `gorm:"column:resource_id;not null;uniqueIndex:uk_lci,priority:2;index:idx_lci_res" json:"resource_id"`
+	Stratum    string  `gorm:"column:stratum;size:128;not null;default:''" json:"stratum"`
+	Result     string  `gorm:"column:result;size:16;not null;default:pending" json:"result"`
+	ErrorType  string  `gorm:"column:error_type;size:32;not null;default:''" json:"error_type"`
+	Note       string  `gorm:"column:note;size:512;not null;default:''" json:"note"`
+	OrderID    *uint64 `gorm:"column:order_id;index:idx_lci_order" json:"order_id,omitempty"`
+	// Read-model projection joined from mechops_resources by GetLedgerCheck so
+	// the auditor sees "which asset" instead of a bare numeric id. Never stored.
+	ResourceCode string                `gorm:"-" json:"resource_code,omitempty"`
+	ResourceName string                `gorm:"-" json:"resource_name,omitempty"`
+	SiteCode     string                `gorm:"-" json:"site_code,omitempty"`
 	CreatedAt    time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
 	UpdatedAt    time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
 	DeletedAt    *time.Time            `gorm:"column:deleted_at" json:"-"`

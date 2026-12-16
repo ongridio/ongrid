@@ -521,6 +521,11 @@ func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	resourceID, err := optionalUint(q.Get("resource_id"), "resource_id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
 	items, total, err := h.svc.Domain().ListOrders(r.Context(), sc,
 		svc.Page(q.Get("page"), q.Get("page_size")),
 		biz.OrderListFilter{
@@ -531,6 +536,7 @@ func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 			FaultFamily: strings.TrimSpace(q.Get("fault_family")),
 			IncidentID:  incidentID,
 			ReviewState: strings.TrimSpace(q.Get("review_state")),
+			ResourceID:  resourceID,
 		})
 	if err != nil {
 		writeErr(w, r, err)

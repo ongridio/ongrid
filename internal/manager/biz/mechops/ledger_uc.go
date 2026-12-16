@@ -93,7 +93,94 @@ func (s *Service) GetLedgerCheck(ctx context.Context, sc Scope, id uint64) (*Led
 	if items == nil {
 		items = []*mechops.LedgerCheckItem{}
 	}
+	s.enrichLedgerItems(ctx, items)
 	return &LedgerDetail{Check: check, Items: items, Accuracy: acc}, nil
+}
+
+// enrichLedgerItems joins resource_code / name / site_code onto sample items
+// (R-04). Auditors used to see only "资源 #128", which is not enough to know
+// which asset on site they are looking at.
+func (s *Service) enrichLedgerItems(ctx context.Context, items []*mechops.LedgerCheckItem) {
+	if s.dep.Resources == nil || len(items) == 0 {
+		return
+	}
+	const chunkSize = 150 // Page.Normalize caps PageSize at 200
+	for start := 0; start < len(items); start += chunkSize {
+		end := start + chunkSize
+		if end > len(items) {
+			end = len(items)
+		}
+		ids := make([]uint64, 0, end-start)
+		for _, it := range items[start:end] {
+			if it != nil {
+				ids = append(ids, it.ResourceID)
+			}
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQuery{IDs: ids, Page: Page{Page: 1, PageSize: len(ids)}})
+		if err != nil {
+			continue
+		}
+		byID := make(map[uint64]*mechops.Resource, len(rows))
+		for _, r := range rows {
+			if r != nil {
+				byID[r.ID] = r
+			}
+		}
+		for _, it := range items[start:end] {
+			if it == nil {
+				continue
+			}
+			if r := byID[it.ResourceID]; r != nil {
+				it.ResourceCode = r.ResourceCode
+				it.ResourceName = r.Name
+				it.SiteCode = r.SiteCode
+			}
+		}
+	}
+}
+
+// normalizeLedgerPeriod validates the quarter format (YYYY-Q1..Q4) and folds
+// the historical YYYYQn spelling into it (R-09: one period format, no drift).
+func normalizeLedgerPeriod(raw string) (string, error) {
+	p := strings.ToUpper(strings.TrimSpace(raw))
+	if p == "" {
+		return "", nil
+	}
+	if len(p) == 6 && p[4] == 'Q' {
+		p = p[:4] + "-" + p[4:]
+	}
+	if len(p) != 7 || p[4] != '-' || p[5] != 'Q' || p[6] < '1' || p[6] > '4' {
+		return "", invalid("period must look like 2026-Q4 (YYYY-Q1..Q4)")
+	}
+	for i := 0; i < 4; i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return "", invalid("period must look like 2026-Q4 (YYYY-Q1..Q4)")
+		}
+	}
+	return p, nil
+}
+
+// DeleteLedgerCheck removes one draft check and its items (R-09 cleanup).
+// Submitted checks are immutable and refused with 409.
+func (s *Service) DeleteLedgerCheck(ctx context.Context, sc Scope, checkID uint64) error {
+	if err := s.requireLedger(); err != nil {
+		return err
+	}
+	check, err := s.dep.Ledger.GetCheck(ctx, checkID)
+	if err != nil {
+		return err
+	}
+	if err := s.requireCheckScope(ctx, sc, checkID); err != nil {
+		return err
+	}
+	if check.State != mechops.LedgerCheckDraft {
+		return conflict("ledger check %s is %s and cannot be deleted; only draft checks can be removed",
+			check.CheckCode, check.State)
+	}
+	return s.dep.Ledger.DeleteCheck(ctx, checkID)
 }
 
 // CreateLedgerCheck draws one stratified sample and stores it as a draft.
@@ -108,6 +195,11 @@ func (s *Service) CreateLedgerCheck(ctx context.Context, sc Scope, in *CreateLed
 	if period == "" {
 		period = defaultPeriod(time.Now())
 	}
+	normalized, err := normalizeLedgerPeriod(period)
+	if err != nil {
+		return nil, err
+	}
+	period = normalized
 	seed := in.RandomSeed
 	if seed == 0 {
 		seed = seedFromString(period)

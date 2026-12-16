@@ -83,6 +83,10 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/resources/{id}", "mechops:resources:list", h.getResource)
 	h.r(r, "PATCH", "/resources/{id}", "mechops:resources:write", h.updateResource)
 	h.r(r, "DELETE", "/resources/{id}", "mechops:resources:write", h.deleteResource)
+	// v1.1: completeness roll-up, 360° drawer context and lifecycle impact preview.
+	h.r(r, "GET", "/resources/completeness", "mechops:resources:list", h.resourceCompleteness)
+	h.r(r, "GET", "/resources/{id}/context", "mechops:resources:list", h.resourceContext)
+	h.r(r, "GET", "/resources/{id}/lifecycle-impact", "mechops:resources:list", h.lifecycleImpact)
 	// T-28 二维码：打印留痕（写操作，但只记审计不改资产，因此用 write 键）。
 	// 扫码入口放在 /scan 下而不是 /resources/code/{code}：现场设备上印的
 	// 就是这个码，路径越短，手抄/手输的出错面越小。
@@ -142,6 +146,7 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/ledger-checks/{id}", "mechops:resources:list", h.getLedgerCheck)
 	h.r(r, "PATCH", "/ledger-checks/{id}/items/{itemId}", "mechops:ledger:write", h.updateLedgerItem)
 	h.r(r, "POST", "/ledger-checks/{id}/submit", "mechops:ledger:write", h.submitLedgerCheck)
+	h.r(r, "DELETE", "/ledger-checks/{id}", "mechops:ledger:write", h.deleteLedgerCheck)
 
 	// A5. **`GET /spare-forecasts` 已按 PRD-001 §2.3.3（裁决③）删除**。
 	//

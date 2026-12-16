@@ -249,6 +249,11 @@ func (h *Handler) listResources(w http.ResponseWriter, r *http.Request) {
 		LifecycleState: q.Get("lifecycle_state"),
 		SiteCode:       q.Get("site_code"), SectionCode: q.Get("section_code"),
 		Keyword: q.Get("q"), SortBy: q.Get("sort_by"), Order: q.Get("order"),
+		CollectState: q.Get("collect_state"), InFA: svc.Bool(q.Get("in_fa")),
+		HasOpenOrder:    svc.Bool(q.Get("has_open_order")) != nil && *svc.Bool(q.Get("has_open_order")),
+		HasOpenAlert:    svc.Bool(q.Get("has_open_alert")) != nil && *svc.Bool(q.Get("has_open_alert")),
+		WarrantyExpired: svc.Bool(q.Get("warranty_expired")) != nil && *svc.Bool(q.Get("warranty_expired")),
+		Missing:         q.Get("missing"),
 	})
 	if err != nil {
 		writeErr(w, r, err)
@@ -333,6 +338,52 @@ func (h *Handler) getResource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// resourceContext GET /v1/mechops/resources/{id}/context — cross-module
+// context for the ledger drawer (FA / open alerts / in-flight orders / collect).
+func (h *Handler) resourceContext(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().GetResourceContext(r.Context(), sc, id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// lifecycleImpact GET /v1/mechops/resources/{id}/lifecycle-impact — preview of
+// what retiring the asset will stop / detach / leave for manual follow-up.
+func (h *Handler) lifecycleImpact(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().GetResourceLifecycleImpact(r.Context(), sc, id)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// resourceCompleteness GET /v1/mechops/resources/completeness — per-field
+// missing counts for the ledger completeness card (R-09).
+func (h *Handler) resourceCompleteness(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	out, err := h.svc.Domain().ResourceCompleteness(r.Context(), sc)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (h *Handler) updateResource(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	id, err := pathID(r, "id")
@@ -340,7 +391,10 @@ func (h *Handler) updateResource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
-	var in mechops.Resource
+	var in struct {
+		mechops.Resource
+		ClearFields []string `json:"clear_fields"`
+	}
 	if err := decode(r, &in); err != nil {
 		writeErr(w, r, err)
 		return
@@ -350,7 +404,7 @@ func (h *Handler) updateResource(w http.ResponseWriter, r *http.Request) {
 	if cur, gerr := h.svc.Domain().GetResource(ctx, sc, id); gerr == nil && cur != nil && cur.Resource != nil {
 		before = resourceAuditView(cur.Resource)
 	}
-	out, err := h.svc.Domain().UpdateResource(ctx, sc, id, &in)
+	out, err := h.svc.Domain().UpdateResourceWithClear(ctx, sc, id, &in.Resource, in.ClearFields)
 	if err != nil {
 		writeErr(w, r, err)
 		return
@@ -401,6 +455,11 @@ func (h *Handler) exportResources(w http.ResponseWriter, r *http.Request) {
 		ResourceType: q.Get("resource_type"), Subtype: q.Get("subtype"), Status: q.Get("status"),
 		LifecycleState: q.Get("lifecycle_state"),
 		SiteCode:       q.Get("site_code"), SectionCode: q.Get("section_code"), Keyword: q.Get("q"),
+		CollectState: q.Get("collect_state"), InFA: svc.Bool(q.Get("in_fa")),
+		HasOpenOrder:    svc.Bool(q.Get("has_open_order")) != nil && *svc.Bool(q.Get("has_open_order")),
+		HasOpenAlert:    svc.Bool(q.Get("has_open_alert")) != nil && *svc.Bool(q.Get("has_open_alert")),
+		WarrantyExpired: svc.Bool(q.Get("warranty_expired")) != nil && *svc.Bool(q.Get("warranty_expired")),
+		Missing:         q.Get("missing"),
 	})
 	if err != nil {
 		writeErr(w, r, err)

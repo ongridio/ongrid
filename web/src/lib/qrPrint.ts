@@ -35,3 +35,41 @@ export function printQrWindow(dataUrl: string, code: string, name: string): bool
   w.document.close();
   return true;
 }
+
+/**
+ * printQrSheet prints several asset labels on one sheet (R-10 batch QR).
+ * Same isolated-window approach as printQrWindow; labels flow in a 3-column
+ * grid so an A4 page holds ~12 40×30mm stickers without extra layout math.
+ */
+export function printQrSheet(items: { dataUrl: string; code: string; name: string }[]): boolean {
+  const w = window.open('', '_blank', 'width=820,height=1000');
+  if (!w) return false;
+  const esc = (s: string) =>
+    s.replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c] ?? c);
+  const cards = items.map((it) => `<div class="label">
+  <img src="${it.dataUrl}" alt="${esc(it.code)}">
+  <div class="code">${esc(it.code)}</div>
+  <div class="name">${esc(it.name)}</div>
+</div>`).join('');
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>资产标签 · ${items.length} 张</title>
+<style>
+  @page { margin: 8mm; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .sheet { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px; }
+  .label { width: 186px; box-sizing: border-box; border: 1px dashed #bbb; border-radius: 4px;
+           padding: 8px; display: flex; flex-direction: column; align-items: center; gap: 4px;
+           break-inside: avoid; }
+  img { width: 112px; height: 112px; image-rendering: pixelated; }
+  .code { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .03em; }
+  .name { font-size: 10px; color: #333; text-align: center; max-width: 166px;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style></head><body>
+<div class="sheet">${cards}</div>
+<script>window.addEventListener('load', function () { window.print(); });</script>
+</body></html>`;
+  w.document.open();
+  w.document.write(html);
+  w.document.close();
+  return true;
+}

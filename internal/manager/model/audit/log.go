@@ -152,6 +152,7 @@ const (
 	ActionMechopsLedgerCheckCreate       = auditctx.ActionMechopsLedgerCheckCreate
 	ActionMechopsLedgerCheckItem         = auditctx.ActionMechopsLedgerCheckItem
 	ActionMechopsLedgerCheckSubmit       = auditctx.ActionMechopsLedgerCheckSubmit
+	ActionMechopsLedgerCheckDelete       = auditctx.ActionMechopsLedgerCheckDelete
 	ActionMechopsPartIssue               = auditctx.ActionMechopsPartIssue
 	ActionMechopsAlertLabel              = auditctx.ActionMechopsAlertLabel
 	ActionMechopsTechnicianCreate        = auditctx.ActionMechopsTechnicianCreate

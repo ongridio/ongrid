@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import {
   Button, Dialog, DialogContent, DialogTitle, Input, Label, Select, Tabs, TabsContent, TabsList, TabsTrigger, Textarea,
 } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { Sparkline } from '@/components/Sparkline';
 import {
-  auditByResource, createResourceChange, getResource, listMetricDefs, listResourceChanges, listResources, queryMetrics,
+  auditByResource, createResourceChange, getResource, getResourceContext, listMetricDefs, listResourceChanges, listResources, queryMetrics,
   CHANGE_TYPE_LABELS, VERIFY_STATE_LABELS, STATUS_LABELS,
-  type AssetChange, type AssetChangeType, type MeResource, type MetricDef, type ResourceTimeline,
+  type AssetChange, type AssetChangeType, type MeResource, type MetricDef, type ResourceContext, type ResourceTimeline,
 } from '@/api/mechops';
 import { QrPrintBlock } from './QrPrintBlock';
+import { BindCollectDialog } from './BindCollectDialog';
 import { LifecycleChip, StatusChip, errorText, formatTime } from './_shared';
 
 // ---------------------------------------------------------------------------
@@ -79,6 +81,17 @@ function statusPair(code: string): [string, string] {
   return STATUS_LABELS[code] ?? [code, code];
 }
 
+const COLLECT_STATE_LABELS: Record<string, [string, string]> = {
+  running: ['采集中', 'Collecting'],
+  failed: ['采集失败', 'Failed'],
+  stopped: ['已停用', 'Stopped'],
+};
+
+function collectStatePair(code?: string): [string, string] {
+  if (!code) return ['未纳采', 'Not bound'];
+  return COLLECT_STATE_LABELS[code] ?? [code, code];
+}
+
 /** mergeTimeline interleaves audit rows and status transitions, newest first. */
 function mergeTimeline(timeline: ResourceTimeline | null, tr: Translator): TimelineItem[] {
   if (!timeline) return [];
@@ -135,6 +148,8 @@ export type ResourceDetailDrawerProps = {
   siteLabel?: string;
   /** mechops:resources:write — gates mutation UI inside the drawer. */
   canWrite: boolean;
+  /** mechops:collect:write — gates the inline "bind collection" dialog. */
+  canBindCollect?: boolean;
   onClose: () => void;
   /** Called after a change/lifecycle action so the page can refresh the list. */
   onChanged?: () => void;
@@ -146,6 +161,7 @@ export function ResourceDetailDrawer({
   subtypeLabel,
   siteLabel,
   canWrite,
+  canBindCollect = false,
   onClose,
   onChanged,
 }: ResourceDetailDrawerProps) {
@@ -173,6 +189,12 @@ export function ResourceDetailDrawer({
   const [changeError, setChangeError] = useState('');
   const [changeNotice, setChangeNotice] = useState('');
   const [replaceCandidates, setReplaceCandidates] = useState<MeResource[]>([]);
+
+  // R-03: cross-module context (FA / open alerts / in-flight orders / collect)
+  const [ctx, setCtx] = useState<ResourceContext | null>(null);
+  const [ctxError, setCtxError] = useState<unknown>(null);
+  const [bindOpen, setBindOpen] = useState(false);
+  const [ctxNotice, setCtxNotice] = useState('');
 
   useEffect(() => {
     setCurrent(resource);
@@ -238,6 +260,32 @@ export function ResourceDetailDrawer({
   }, [current.id]);
 
   useEffect(() => { void loadChanges(); }, [loadChanges]);
+
+  const loadContext = useCallback(async () => {
+    try {
+      const res = await getResourceContext(current.id);
+      setCtx(res);
+      setCtxError(null);
+      if (res.collect) {
+        setCurrent((prev) => ({
+          ...prev,
+          collect_state: res.collect?.state,
+          collect_failure_reason: res.collect?.failure_reason,
+          collect_last_at: res.collect?.last_collect_at,
+        }));
+      }
+    } catch (err) {
+      setCtxError(err);
+    }
+  }, [current.id]);
+
+  useEffect(() => {
+    setCtx(null);
+    setCtxError(null);
+    setCtxNotice('');
+    setBindOpen(false);
+    void loadContext();
+  }, [loadContext]);
 
   // Replace needs the list of possible replacement devices (same type, same
   // page-sized sample). Loaded only when the operator picks 换机.
@@ -325,6 +373,66 @@ export function ResourceDetailDrawer({
             <X size={14} />
           </Button>
         </div>
+
+        {/* R-03: 360° summary strip — one glance at what this asset is doing
+            across FA / alerts / orders / collection, each with a jump link. */}
+        <div className="mb-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded border border-zinc-800/70 px-2.5 py-2 text-[11px]">
+            <div className="text-zinc-500">{tr('所属功能体', 'Functional asset')}</div>
+            {ctx?.fa?.length ? (
+              <div className="mt-1 min-w-0">
+                {ctx.fa.slice(0, 2).map((f) => (
+                  <Link key={f.id} to={`/mechops/functional-assets/${f.id}`}
+                    className="block truncate font-mono text-zinc-200 hover:text-sky-300 hover:underline">
+                    {f.fa_code} · {f.state}
+                  </Link>
+                ))}
+                {ctx.fa.length > 2 ? <span className="text-zinc-500">+{ctx.fa.length - 2}</span> : null}
+              </div>
+            ) : <div className="mt-1 text-zinc-500">{tr('未归属', 'None')}</div>}
+          </div>
+          <div className="rounded border border-zinc-800/70 px-2.5 py-2 text-[11px]">
+            <div className="text-zinc-500">{tr('未关闭告警', 'Open alerts')}</div>
+            <Link to={`/mechops/alerts?resource_id=${current.id}`}
+              className={`mt-1 block hover:underline ${ctx && ctx.open_alerts > 0 ? 'text-red-300' : 'text-zinc-300'}`}>
+              {ctx ? ctx.open_alerts : '—'}
+            </Link>
+          </div>
+          <div className="rounded border border-zinc-800/70 px-2.5 py-2 text-[11px]">
+            <div className="text-zinc-500">{tr('在途工单', 'Open orders')}</div>
+            <Link to={`/mechops/orders?resource_id=${current.id}`}
+              className={`mt-1 block hover:underline ${ctx && ctx.open_orders > 0 ? 'text-amber-300' : 'text-zinc-300'}`}>
+              {ctx ? ctx.open_orders : '—'}
+            </Link>
+          </div>
+          <div className="rounded border border-zinc-800/70 px-2.5 py-2 text-[11px]">
+            <div className="text-zinc-500">{tr('采集', 'Collection')}</div>
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+              <span className={ctx?.collect ? (ctx.collect.state === 'running' ? 'text-emerald-300' : 'text-amber-300') : 'text-zinc-500'}>
+                {tr(...collectStatePair(ctx?.collect?.state))}
+              </span>
+              {ctx?.collect ? (
+                <Link to="/mechops/collect" className="text-zinc-500 hover:text-sky-300 hover:underline">
+                  {tr(`Edge #${ctx.collect.edge_id}`, `Edge #${ctx.collect.edge_id}`)}
+                </Link>
+              ) : canBindCollect ? (
+                <Button size="sm" variant="ghost" className="h-5 px-1.5 text-[11px]" onClick={() => setBindOpen(true)}>
+                  {tr('绑定采集', 'Bind')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+        {ctxError ? (
+          <p className="mb-2 text-[11px] text-amber-300">
+            {tr(`跨模块上下文加载失败：${errorText(ctxError)}`, `Failed to load cross-module context: ${errorText(ctxError)}`)}
+          </p>
+        ) : null}
+        {ctxNotice ? (
+          <p role="status" className="mb-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-200">
+            {ctxNotice}
+          </p>
+        ) : null}
 
         <Tabs defaultValue="timeline">
           <TabsList>
@@ -535,7 +643,8 @@ export function ResourceDetailDrawer({
           {/* ---------------- 资产信息 ---------------- */}
           <TabsContent value="info" className="pt-3">
             <h3 className="mb-2 text-sm font-medium text-zinc-200">{tr('资产信息', 'Asset info')}</h3>
-            <dl className="text-xs">
+            <div className="mb-1 text-[11px] font-medium text-zinc-500">{tr('基础信息', 'Basics')}</div>
+            <dl className="mb-4 text-xs">
               <InfoRow label={tr('类型', 'Type')} value={typeLabel || current.resource_type} />
               <InfoRow label={tr('子类型', 'Subtype')} value={subtypeLabel || current.subtype} />
               <InfoRow label={tr('点位', 'Site')} value={siteLabel || current.site_code} />
@@ -544,23 +653,68 @@ export function ResourceDetailDrawer({
               <InfoRow label={tr('厂商', 'Vendor')} value={current.vendor} />
               <InfoRow label={tr('型号', 'Model')} value={current.model} />
               <InfoRow label={tr('序列号', 'Serial no.')} value={current.serial_no} mono />
+            </dl>
+            <div className="mb-1 text-[11px] font-medium text-zinc-500">{tr('运维归属', 'Operations')}</div>
+            <dl className="mb-4 text-xs">
               <InfoRow label={tr('责任班组', 'Owner team')} value={current.owner_team} />
               <InfoRow label={tr('桩号', 'Stake')} value={current.stake_number} />
+              <InfoRow label={tr('采集归属', 'Collection binding')}
+                value={ctx?.collect
+                  ? [
+                    `Edge #${ctx.collect.edge_id}`,
+                    tr(`目标 #${ctx.collect.target_id}`, `target #${ctx.collect.target_id}`),
+                    tr(...collectStatePair(ctx.collect.state)),
+                  ].join(' · ')
+                  : (current.edge_id || current.collect_target_id
+                    ? [current.edge_id ? tr(`Edge #${current.edge_id}`, `Edge #${current.edge_id}`) : '', current.collect_target_id ? tr(`采集目标 #${current.collect_target_id}`, `target #${current.collect_target_id}`) : ''].filter(Boolean).join(' · ')
+                    : '')} />
+              {ctx?.collect?.last_collect_at ? (
+                <InfoRow label={tr('最近采集', 'Last collect')} value={formatTime(ctx.collect.last_collect_at)} />
+              ) : null}
+              {ctx?.collect && (ctx.collect.failure_reason || ctx.collect.last_error) ? (
+                <InfoRow label={tr('采集失败原因', 'Collect failure')}
+                  value={[ctx.collect.failure_reason, ctx.collect.last_error].filter(Boolean).join(' · ')} />
+              ) : null}
+              <InfoRow label={tr('最近扫码', 'Last scanned')} value={formatTime(current.last_scanned_at)} />
+              <InfoRow label={tr('最近采集', 'Last seen')} value={formatTime(current.last_seen_at)} />
+              <InfoRow label={tr('标签', 'Labels')} value={current.labels_json && current.labels_json !== '{}' ? current.labels_json : ''} mono />
+              <InfoRow label={tr('创建时间', 'Created')} value={formatTime(current.created_at)} />
+            </dl>
+            <div className="mb-1 text-[11px] font-medium text-zinc-500">{tr('采购与质保', 'Procurement & warranty')}</div>
+            <dl className="mb-4 text-xs">
               <InfoRow label={tr('制造商', 'Manufacturer')} value={current.manufacturer} />
               <InfoRow label={tr('维保厂商', 'Maintenance vendor')} value={current.maintenance_vendor} />
               <InfoRow label={tr('安装日期', 'Installed')} value={dateOnly(current.install_date)} />
               <InfoRow label={tr('质保到期', 'Warranty until')} value={dateOnly(current.warranty_until)} />
-              <InfoRow label={tr('采集归属', 'Collection binding')}
-                value={current.edge_id || current.collect_target_id
-                  ? [current.edge_id ? tr(`Edge #${current.edge_id}`, `Edge #${current.edge_id}`) : '', current.collect_target_id ? tr(`采集目标 #${current.collect_target_id}`, `target #${current.collect_target_id}`) : ''].filter(Boolean).join(' · ')
-                  : ''} />
-              <InfoRow label={tr('最近扫码', 'Last scanned')} value={formatTime(current.last_scanned_at)} />
-              <InfoRow label={tr('最近采集', 'Last seen')} value={formatTime(current.last_seen_at)} />
-              <InfoRow label={tr('创建时间', 'Created')} value={formatTime(current.created_at)} />
             </dl>
+            {ctx?.collect && canBindCollect ? (
+              <div className="mb-3 flex flex-wrap gap-2">
+                <Button size="sm" variant="ghost" onClick={() => setBindOpen(true)}>
+                  {tr('更换采集绑定', 'Change collection binding')}
+                </Button>
+                <Link to="/mechops/collect" className="inline-flex items-center text-[11px] text-zinc-500 hover:text-sky-300 hover:underline">
+                  {tr('去采集页管理目标', 'Manage targets on the Collection page')}
+                </Link>
+              </div>
+            ) : null}
             <QrPrintBlock resource={current} canPrint={canWrite} />
           </TabsContent>
         </Tabs>
+
+        {bindOpen ? (
+          <BindCollectDialog
+            resource={current}
+            existing={ctx?.collect ?? null}
+            onClose={() => setBindOpen(false)}
+            onBound={(message) => {
+              setBindOpen(false);
+              setCtxNotice(message);
+              void loadContext();
+              void refreshCurrent();
+              onChanged?.();
+            }}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

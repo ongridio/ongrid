@@ -12,10 +12,112 @@ import (
 )
 
 // ResourceDetail is the GET /resources/{id} payload: the ledger row plus the
-// current status snapshot.
+// current status snapshot and the collect binding projection (R-02).
 type ResourceDetail struct {
 	*mechops.Resource
-	Status *mechops.StatusCurrent `json:"status_detail,omitempty"`
+	Status  *mechops.StatusCurrent `json:"status_detail,omitempty"`
+	Collect *ResourceCollectInfo   `json:"collect,omitempty"`
+}
+
+// ResourceCollectInfo is the collect-target projection shown in the ledger
+// drawer: state, last collect time and the normalized failure reason.
+type ResourceCollectInfo struct {
+	TargetID      uint64     `json:"target_id"`
+	EdgeID        uint64     `json:"edge_id"`
+	ProfileID     uint64     `json:"profile_id,omitempty"`
+	State         string     `json:"state"`
+	Enabled       bool       `json:"enabled"`
+	Endpoint      string     `json:"endpoint,omitempty"`
+	LastCollectAt *time.Time `json:"last_collect_at,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	FailureReason string     `json:"failure_reason,omitempty"`
+}
+
+// applyCollectState copies the read-model collect fields onto a ledger row.
+func applyCollectState(r *mechops.Resource, t *mechops.CollectTarget) {
+	if r == nil || t == nil {
+		return
+	}
+	r.CollectState = t.State
+	r.CollectFailureReason = t.LastFailureReason
+	r.CollectLastAt = t.LastCollectAt
+}
+
+// enrichResourcesCollect batches the collect-state lookup for one ledger page
+// (R-02): one query for all resources instead of N+1 per row.
+func (s *Service) enrichResourcesCollect(ctx context.Context, rows []*mechops.Resource) {
+	if s.dep.Collect == nil || len(rows) == 0 {
+		return
+	}
+	ids := make([]uint64, 0, len(rows))
+	for _, r := range rows {
+		if r != nil {
+			ids = append(ids, r.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	// Batch lookup is an optional capability of the production repo (not part
+	// of CollectRepo, so lightweight test fakes without it simply skip
+	// enrichment instead of panicking on a promoted nil method).
+	batch, ok := s.dep.Collect.(interface {
+		TargetsByResourceIDs(ctx context.Context, resourceIDs []uint64) ([]*mechops.CollectTarget, error)
+	})
+	if !ok {
+		return
+	}
+	targets, err := batch.TargetsByResourceIDs(ctx, ids)
+	if err != nil {
+		return
+	}
+	byRes := make(map[uint64][]*mechops.CollectTarget, len(targets))
+	for _, t := range targets {
+		if t != nil && t.ResourceID != nil {
+			byRes[*t.ResourceID] = append(byRes[*t.ResourceID], t)
+		}
+	}
+	for _, r := range rows {
+		if r == nil {
+			continue
+		}
+		list := byRes[r.ID]
+		if len(list) == 0 {
+			continue
+		}
+		pick := list[0]
+		for _, t := range list {
+			if t.Enabled {
+				pick = t
+				break
+			}
+		}
+		applyCollectState(r, pick)
+	}
+}
+
+// collectInfoFor projects one resource's collect target for the detail payload.
+func (s *Service) collectInfoFor(ctx context.Context, resourceID uint64) *ResourceCollectInfo {
+	if s.dep.Collect == nil {
+		return nil
+	}
+	targets, err := s.dep.Collect.TargetsByResource(ctx, resourceID)
+	if err != nil || len(targets) == 0 {
+		return nil
+	}
+	pick := targets[0]
+	for _, t := range targets {
+		if t.Enabled {
+			pick = t
+			break
+		}
+	}
+	return &ResourceCollectInfo{
+		TargetID: pick.ID, EdgeID: pick.EdgeID, ProfileID: pick.ProfileID,
+		State: pick.State, Enabled: pick.Enabled, Endpoint: pick.Endpoint,
+		LastCollectAt: pick.LastCollectAt, LastError: pick.LastError,
+		FailureReason: pick.LastFailureReason,
+	}
 }
 
 // ListResources returns the ledger page.
@@ -48,7 +150,12 @@ func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) 
 		// —— 那会把整个台账当成「这个隧道里的设备」返回。
 		return []*mechops.Resource{}, 0, nil
 	}
-	return s.dep.Resources.ListResources(ctx, q)
+	rows, total, err := s.dep.Resources.ListResources(ctx, q)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.enrichResourcesCollect(ctx, rows)
+	return rows, total, nil
 }
 
 // expandSiteSubtree turns q.SiteCode into q.SiteIDs — the site plus every
@@ -167,8 +274,16 @@ func (s *Service) GetResource(ctx context.Context, sc Scope, id uint64) (*Resour
 		return nil, err
 	}
 	detail := &ResourceDetail{Resource: r}
-	if sc2, err := s.dep.Status.GetCurrent(ctx, id); err == nil {
-		detail.Status = sc2
+	if s.dep.Status != nil {
+		if sc2, err := s.dep.Status.GetCurrent(ctx, id); err == nil {
+			detail.Status = sc2
+		}
+	}
+	detail.Collect = s.collectInfoFor(ctx, id)
+	if s.dep.Collect != nil {
+		if ts, err := s.dep.Collect.TargetsByResource(ctx, id); err == nil && len(ts) > 0 {
+			applyCollectState(r, ts[0])
+		}
 	}
 	return detail, nil
 }
@@ -201,9 +316,12 @@ func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) 
 		return nil, err
 	}
 	detail := &ResourceDetail{Resource: r}
-	if st, err := s.dep.Status.GetCurrent(ctx, r.ID); err == nil {
-		detail.Status = st
+	if s.dep.Status != nil {
+		if st, err := s.dep.Status.GetCurrent(ctx, r.ID); err == nil {
+			detail.Status = st
+		}
 	}
+	detail.Collect = s.collectInfoFor(ctx, r.ID)
 	return detail, nil
 }
 
@@ -322,6 +440,17 @@ func validateSubtype(typ *mechops.ResourceType, subtype string) error {
 // table and the retire side effects. Accepting it here too would be a second,
 // weaker path to the same column.
 func (s *Service) UpdateResource(ctx context.Context, sc Scope, id uint64, patch *mechops.Resource) (*mechops.Resource, error) {
+	return s.UpdateResourceWithClear(ctx, sc, id, patch, nil)
+}
+
+// UpdateResourceWithClear is UpdateResource plus explicit field clearing
+// (R-09). The ledger form sends the names of fields the operator emptied in
+// clearFields; without this a non-empty value could never be reset to empty
+// (PATCH ignores empty strings to protect against partial updates).
+func (s *Service) UpdateResourceWithClear(ctx context.Context, sc Scope, id uint64, patch *mechops.Resource, clearFields []string) (*mechops.Resource, error) {
+	if patch == nil {
+		patch = &mechops.Resource{}
+	}
 	cur, err := s.dep.Resources.GetResource(ctx, id)
 	if err != nil {
 		return nil, err
@@ -417,10 +546,60 @@ func (s *Service) UpdateResource(ctx context.Context, sc Scope, id uint64, patch
 	if patch.LabelsJSON != "" {
 		cur.LabelsJSON = patch.LabelsJSON
 	}
+	if err := applyResourceClears(cur, clearFields); err != nil {
+		return nil, err
+	}
 	if err := s.dep.Resources.UpdateResource(ctx, cur); err != nil {
 		return nil, err
 	}
 	return cur, nil
+}
+
+// applyResourceClears resets the named fields to empty. The whitelist is the
+// contract: only fields an operator can reasonably empty are accepted, and
+// JSON columns collapse to "{}" so they never become NULL.
+func applyResourceClears(cur *mechops.Resource, fields []string) error {
+	for _, raw := range fields {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			continue
+		case "subtype":
+			cur.Subtype = ""
+		case "ip":
+			cur.IP = ""
+		case "port":
+			cur.Port = nil
+		case "protocol":
+			cur.Protocol = ""
+		case "credential_ref":
+			cur.CredentialRef = ""
+		case "vendor":
+			cur.Vendor = ""
+		case "model":
+			cur.Model = ""
+		case "serial_no":
+			cur.SerialNo = ""
+		case "owner_team":
+			cur.OwnerTeam = ""
+		case "maintenance_vendor":
+			cur.MaintenanceVendor = ""
+		case "manufacturer":
+			cur.Manufacturer = ""
+		case "stake_number":
+			cur.StakeNumber = ""
+		case "install_date":
+			cur.InstallDate = nil
+		case "warranty_until":
+			cur.WarrantyUntil = nil
+		case "props_json":
+			cur.PropsJSON = "{}"
+		case "labels_json":
+			cur.LabelsJSON = "{}"
+		default:
+			return invalid("field %q cannot be cleared", raw)
+		}
+	}
+	return nil
 }
 
 // DeleteResource retires the resource and soft-deletes the row (double write
@@ -433,10 +612,98 @@ func (s *Service) DeleteResource(ctx context.Context, sc Scope, id uint64) error
 	if err := requireDomain(sc, cur.Dom); err != nil {
 		return err
 	}
+	if err := s.assertResourceDeletable(ctx, cur); err != nil {
+		return err
+	}
+	// Hard-delete path also releases collect targets and FA membership so a
+	// cleaned-up asset cannot leave live references behind (R-05).
+	s.releaseResourceBindings(ctx, cur, true)
 	if err := s.dep.Resources.SetResourceRetired(ctx, id); err != nil {
 		return err
 	}
 	return s.dep.Resources.DeleteResource(ctx, id)
+}
+
+// assertResourceDeletable refuses DELETE while other modules still reference
+// the asset (R-05). Before this guard the API could orphan FA members, collect
+// targets, work orders and alerts; the UI hides DELETE but the API stayed open.
+func (s *Service) assertResourceDeletable(ctx context.Context, res *mechops.Resource) error {
+	if res == nil {
+		return nil
+	}
+	refs := make([]string, 0, 4)
+	if s.dep.FA != nil {
+		if ids, err := s.dep.FA.FAsOfResource(ctx, res.ID); err == nil && len(ids) > 0 {
+			refs = append(refs, fmt.Sprintf("%d functional asset(s)", len(ids)))
+		}
+	}
+	if s.dep.Collect != nil {
+		if ts, err := s.dep.Collect.TargetsByResource(ctx, res.ID); err == nil && len(ts) > 0 {
+			refs = append(refs, fmt.Sprintf("%d collect target(s)", len(ts)))
+		}
+	}
+	if s.dep.Orders != nil {
+		if _, n, err := s.dep.Orders.ListOrders(ctx, ListOrdersQuery{
+			Page: Page{Page: 1, PageSize: 1}, PrimaryResourceIDs: []uint64{res.ID},
+		}); err == nil && n > 0 {
+			refs = append(refs, fmt.Sprintf("%d work order(s)", n))
+		}
+	}
+	if s.dep.Alerts != nil {
+		if _, n, err := s.dep.Alerts.ListIncidents(ctx, IncidentQuery{
+			Page: Page{Page: 1, PageSize: 1}, ResourceID: res.ID,
+		}); err == nil && n > 0 {
+			refs = append(refs, fmt.Sprintf("%d alert(s)", n))
+		}
+	}
+	if len(refs) > 0 {
+		return conflict("resource %s is still referenced by %s; retire it via lifecycle or remove the references first",
+			res.ResourceCode, strings.Join(refs, ", "))
+	}
+	return nil
+}
+
+// CompletenessField is one row of the ledger completeness card (R-09).
+type CompletenessField struct {
+	Field   string  `json:"field"`
+	Missing int64   `json:"missing"`
+	Total   int64   `json:"total"`
+	Pct     float64 `json:"pct"`
+}
+
+// ResourceCompletenessView is GET /resources/completeness.
+type ResourceCompletenessView struct {
+	Total  int64               `json:"total"`
+	Fields []CompletenessField `json:"fields"`
+}
+
+var completenessFieldOrder = []string{
+	"serial_no", "owner_team", "maintenance_vendor", "manufacturer",
+	"install_date", "warranty_until", "ip", "protocol", "vendor", "model",
+	"stake_number", "labels_json",
+}
+
+// ResourceCompleteness rolls up per-field missing counts over the caller's
+// domain (R-09: "台账完整度" card with one-click "show missing").
+func (s *Service) ResourceCompleteness(ctx context.Context, sc Scope) (*ResourceCompletenessView, error) {
+	domains, _ := domFilter(sc)
+	raw, err := s.dep.Resources.ResourceCompleteness(ctx, domains)
+	if err != nil {
+		return nil, err
+	}
+	out := &ResourceCompletenessView{Total: raw.Total, Fields: make([]CompletenessField, 0, len(completenessFieldOrder))}
+	for _, field := range completenessFieldOrder {
+		missing := raw.Missing[field]
+		pct := 0.0
+		if raw.Total > 0 {
+			pct = float64(raw.Total-missing) / float64(raw.Total) * 100
+			pct = float64(int(pct*10+0.5)) / 10
+		}
+		out.Fields = append(out.Fields, CompletenessField{
+			Field: field, Missing: missing, Total: raw.Total, Pct: pct,
+		})
+	}
+	return out, nil
 }
 
 // ImportResult is the per-row回执 of POST /resources/import (FR-104).

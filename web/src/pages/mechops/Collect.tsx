@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Pencil, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { Button, Card, Input, Label, PageHeader, Select, Textarea } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { listEdges } from '@/api/edges';
@@ -84,6 +85,9 @@ export default function MeChopsCollect() {
   const [targetResources, setTargetResources] = useState<MeResource[]>([]);
   const [targetLoading, setTargetLoading] = useState(false);
   const [targetError, setTargetError] = useState('');
+  const [targetSearch, setTargetSearch] = useState('');
+  // R-02/U-04: id → asset for the targets table (code + name instead of a bare id).
+  const [resourceMap, setResourceMap] = useState<Record<number, MeResource>>({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -129,11 +133,41 @@ export default function MeChopsCollect() {
       .catch(() => setTypes([]));
   }, []);
 
+  useEffect(() => {
+    void listResources({ page: 1, page_size: 200 })
+      .then((res) => {
+        const map: Record<number, MeResource> = {};
+        for (const r of res.items ?? []) map[r.id] = r;
+        setResourceMap(map);
+      })
+      .catch(() => { /* table falls back to #id */ });
+  }, []);
+
   // 目标创建表单按「模板 → 资产」联动：后端要求 profile.resource_type 与
   // resource.resource_type 一致，所以资产候选只按所选模板的类型拉取。
   const selectedProfile = targetDraft
     ? profiles.find((p) => String(p.id) === targetDraft.profile_id)
     : undefined;
+
+  const targetCandidates = useMemo(() => {
+    const q = targetSearch.trim().toLowerCase();
+    return targetResources.filter((r) => {
+      if (r.lifecycle_state === 'retired') return false;
+      if (r.collect_target_id) return false;
+      if (!q) return true;
+      return [r.resource_code, r.name, r.ip, r.site_code].some((v) => String(v ?? '').toLowerCase().includes(q));
+    });
+  }, [targetResources, targetSearch]);
+
+  const TARGET_STATE_LABELS: Record<string, [string, string]> = {
+    running: ['采集中', 'Running'],
+    failed: ['采集失败', 'Failed'],
+    stopped: ['已停用', 'Stopped'],
+  };
+  const targetStateLabel = (state: string) => {
+    const pair = TARGET_STATE_LABELS[state] ?? [state, state];
+    return tr(pair[0], pair[1]);
+  };
 
   useEffect(() => {
     if (!selectedProfile) {
@@ -521,23 +555,36 @@ export default function MeChopsCollect() {
                   id="target-profile"
                   className="mt-1 w-full"
                   value={targetDraft.profile_id}
-                  onValueChange={(v) => setTargetDraft({ ...targetDraft, profile_id: v, resource_id: '' })}
+                  onValueChange={(v) => { setTargetDraft({ ...targetDraft, profile_id: v, resource_id: '' }); setTargetSearch(''); }}
                   options={profiles.map((p) => ({ value: String(p.id), label: `${p.name} (${p.resource_type})` }))}
                   aria-label={tr('采集模板', 'profile')}
                 />
               </div>
               <div>
-                <Label htmlFor="target-resource">{tr('资产', 'asset')}</Label>
+                <Label htmlFor="target-resource">{tr('资产（可搜索，已排除退役/已绑定）', 'asset (searchable; retired/bound hidden)')}</Label>
+                <Input
+                  className="mt-1"
+                  value={targetSearch}
+                  onChange={(e) => setTargetSearch(e.target.value)}
+                  placeholder={tr('输入编码 / 名称 / IP / 点位过滤', 'Filter by code, name, IP or site')}
+                  aria-label={tr('过滤资产', 'Filter assets')}
+                />
                 <Select
                   id="target-resource"
                   className="mt-1 w-full"
                   value={targetDraft.resource_id}
                   disabled={!selectedProfile || targetLoading}
                   onValueChange={(v) => {
-                    const hit = targetResources.find((r) => String(r.id) === v);
+                    const hit = targetCandidates.find((r) => String(r.id) === v);
                     setTargetDraft({ ...targetDraft, resource_id: v, endpoint: targetDraft.endpoint || (hit?.ip ?? '') });
                   }}
-                  options={targetResources.map((r) => ({ value: String(r.id), label: `${r.name} (${r.resource_code})` }))}
+                  options={[
+                    { value: '', label: tr(`请选择资产（候选 ${targetCandidates.length} 台）`, `Pick an asset (${targetCandidates.length} candidates)`) },
+                    ...targetCandidates.map((r) => ({
+                      value: String(r.id),
+                      label: `${r.resource_code} ${r.name} · ${r.site_code}`,
+                    })),
+                  ]}
                   aria-label={tr('资产', 'asset')}
                 />
               </div>
@@ -651,8 +698,14 @@ export default function MeChopsCollect() {
         </section>
 
         <section>
-          <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('采集目标', 'Targets')}</h2>
-          <MeTable stickyActions head={[tr('目标', 'Target'), tr('资源', 'Resource'), tr('Edge', 'Edge'), tr('端点', 'Endpoint'), tr('状态', 'State'), tr('代际', 'Generation'), tr('最近采集', 'Last collect'), tr('操作', 'Actions')]}>
+          <h2 className="mb-2 text-sm font-medium text-zinc-300">
+            {tr('采集目标', 'Targets')}
+            <span className="ml-2 text-[11px] font-normal text-zinc-500">
+              {tr(`共 ${targets.length} 个 · 失败 ${targets.filter((t) => t.state === 'failed').length}`,
+                `${targets.length} total · ${targets.filter((t) => t.state === 'failed').length} failed`)}
+            </span>
+          </h2>
+          <MeTable stickyActions head={[tr('目标', 'Target'), tr('资源', 'Resource'), tr('Edge', 'Edge'), tr('端点', 'Endpoint'), tr('状态', 'State'), tr('失败原因', 'Failure'), tr('代际', 'Generation'), tr('最近采集', 'Last collect'), tr('操作', 'Actions')]}>
             {targets.length === 0 ? (
               <InTableEmpty
                 reason={edgeFilter !== '' ? 'no-result' : 'empty'}
@@ -664,10 +717,32 @@ export default function MeChopsCollect() {
             ) : targets.map((t) => (
               <tr key={t.id} className="border-b border-zinc-800/40 last:border-0">
                 <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">{t.target_key}</td>
-                <td className="px-3 py-2 text-zinc-300">{t.resource_id ?? '—'}</td>
+                <td className="max-w-[220px] px-3 py-2 text-zinc-300">
+                  {t.resource_id ? (
+                    <Link to={`/mechops/resources?resource=${t.resource_id}`} className="block truncate hover:text-sky-300 hover:underline"
+                      title={resourceMap[t.resource_id] ? `${resourceMap[t.resource_id].resource_code} ${resourceMap[t.resource_id].name}` : `#${t.resource_id}`}>
+                      {resourceMap[t.resource_id]
+                        ? `${resourceMap[t.resource_id].resource_code} · ${resourceMap[t.resource_id].name}`
+                        : `#${t.resource_id}`}
+                    </Link>
+                  ) : '—'}
+                </td>
                 <td className="px-3 py-2 text-zinc-300">{t.edge_id}</td>
                 <td className="px-3 py-2 text-zinc-400">{t.endpoint || '—'}</td>
-                <td className="px-3 py-2 text-zinc-300">{t.state}</td>
+                <td className="px-3 py-2">
+                  <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] ${t.state === 'running'
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : t.state === 'failed'
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                      : 'border-zinc-700 text-zinc-400'}`}>
+                    {targetStateLabel(t.state)}
+                  </span>
+                </td>
+                <td className="max-w-[200px] px-3 py-2 text-[11px] text-zinc-500">
+                  <span className="block truncate" title={t.last_error || t.last_failure_reason || ''}>
+                    {(t.last_failure_reason ? `${t.last_failure_reason}` : '') + (t.last_error ? `${t.last_failure_reason ? ' · ' : ''}${t.last_error}` : '') || '—'}
+                  </span>
+                </td>
                 <td className="px-3 py-2 tabular-nums text-zinc-400">{t.generation}</td>
                 <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(t.last_collect_at)}</td>
                 <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
@@ -697,7 +772,7 @@ export default function MeChopsCollect() {
                 <li key={h.target_id} className="flex items-center justify-between gap-2">
                   <span className="truncate font-mono text-[11px] text-zinc-300">{h.target_key}</span>
                   <span className={h.collect_lag_seconds > 60 ? 'text-amber-300' : 'text-zinc-500'}>
-                    {h.state} · lag {h.collect_lag_seconds}s
+                    {targetStateLabel(h.state)} · lag {h.collect_lag_seconds}s
                   </span>
                 </li>
               ))}
