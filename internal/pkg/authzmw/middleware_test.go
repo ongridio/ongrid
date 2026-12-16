@@ -54,6 +54,12 @@ func TestRequire(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
+			name:       "viewer cannot write through a legacy member grant",
+			tenant:     &tenantctx.Tenant{UserID: 3, Role: "viewer"},
+			authorizer: &mockAuthorizer{allowAnyOrgFunc: func(context.Context, uint64, string, string) bool { return true }},
+			wantStatus: http.StatusForbidden,
+		},
+		{
 			name:   "authorized user returns 200",
 			tenant: &tenantctx.Tenant{UserID: 3, IsSuperuser: false},
 			authorizer: &mockAuthorizer{

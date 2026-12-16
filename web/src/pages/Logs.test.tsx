@@ -380,6 +380,31 @@ describe('LogsPage', () => {
     await waitFor(() => expect(screen.getByText('日志总数', { exact: false })).toHaveTextContent('5'));
   });
 
+  it('does not cancel a slow histogram on the next live tick', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    server.use(http.post('/api/v1/logs/histogram', async () => {
+      calls++;
+      await gate;
+      return HttpResponse.json({ code: 0, message: '', data: [] });
+    }));
+    const interval = vi.spyOn(window, 'setInterval');
+    try {
+      render(<MemoryRouter><LogsPage /></MemoryRouter>);
+      await screen.findByText('payment request completed');
+      await waitFor(() => expect(calls).toBe(1));
+      fireEvent.click(screen.getByRole('button', { name: '实时' }));
+      const tick = interval.mock.calls.find(([, ms]) => ms === 5000)?.[0];
+      if (typeof tick !== 'function') throw new Error('Live timer missing');
+      await act(async () => { tick(); });
+      expect(calls).toBe(1);
+    } finally {
+      interval.mockRestore();
+      await act(async () => { release(); });
+    }
+  });
+
   it('resolves a cluster name from topology when logs contain only cluster_id', async () => {
     const recordsWithoutClusterName = records.map((record) => ({
       ...record,

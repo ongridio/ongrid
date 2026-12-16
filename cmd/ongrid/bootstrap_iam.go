@@ -8,11 +8,12 @@ import (
 	iambizauthz "github.com/ongridio/ongrid/internal/iam/biz/authz"
 	iambizmembership "github.com/ongridio/ongrid/internal/iam/biz/membership"
 	iambizorg "github.com/ongridio/ongrid/internal/iam/biz/org"
+	iambizsso "github.com/ongridio/ongrid/internal/iam/biz/sso"
 	iambizuser "github.com/ongridio/ongrid/internal/iam/biz/user"
 	iamdatamembership "github.com/ongridio/ongrid/internal/iam/data/membership/store"
 	iamdataorg "github.com/ongridio/ongrid/internal/iam/data/org/store"
+	iamdatasso "github.com/ongridio/ongrid/internal/iam/data/sso"
 	iamdatauser "github.com/ongridio/ongrid/internal/iam/data/user/sqlite"
-	iammodel "github.com/ongridio/ongrid/internal/iam/model"
 	iamserver "github.com/ongridio/ongrid/internal/iam/server"
 	iamservice "github.com/ongridio/ongrid/internal/iam/service"
 	"github.com/ongridio/ongrid/internal/pkg/auth"
@@ -56,13 +57,13 @@ func bootstrapIAM(rootCtx context.Context, cfg *config.Config, log *slog.Logger,
 	//   1. Migrate existing admins to is_superuser=true (idempotent).
 	//   2. Build casbin Enforcer + seed role policies.
 	//   3. Build org / membership services with the casbin hook injected.
-	//   4. Hydrate casbin g rules from current memberships.
-	//   5. Seed "默认组织" if the table is empty + back-fill every existing
-	//      user as a member (admins also get org_admin).
+	//   4. Seed memberships once for installations predating organizations.
+	//   5. Hydrate casbin g rules from current memberships.
 	if err := userUC.EnsureSuperuser(rootCtx); err != nil {
 		log.Error("iam: ensure superuser migration", slog.Any("err", err))
 	}
-	authzEnf, err := iambizauthz.New(storage.db, log.With(slog.String("comp", "authz")))
+	membershipRepo := iamdatamembership.NewRepo(storage.db)
+	authzEnf, err := iambizauthz.New(storage.db, membershipRepo, log.With(slog.String("comp", "authz")))
 	if err != nil {
 		log.Error("iam: authz init", slog.Any("err", err))
 		return nil, err
@@ -72,33 +73,25 @@ func bootstrapIAM(rootCtx context.Context, cfg *config.Config, log *slog.Logger,
 		return nil, err
 	}
 	orgRepo := iamdataorg.NewRepo(storage.db)
-	membershipRepo := iamdatamembership.NewRepo(storage.db)
 	orgSvc := iambizorg.New(orgRepo, membershipRepo, authzEnf)
 	membershipSvc := iambizmembership.New(membershipRepo, authzEnf)
+	const seedName = "默认组织"
+	const seedDescription = "首次部署的默认组织，所有现有用户自动加入。可以保留或重命名。"
+	// The durable migration marker distinguishes an interrupted installation
+	// from one where administrators deliberately removed all memberships.
+	if err := orgRepo.SeedLegacyAccounts(rootCtx, seedName, seedDescription); err != nil {
+		return nil, fmt.Errorf("iam: seed legacy accounts: %w", err)
+	}
 	if rows, err := membershipRepo.All(rootCtx); err == nil {
 		if err := authzEnf.HydrateMemberships(rootCtx, rows); err != nil {
 			log.Warn("iam: hydrate casbin failed", slog.Any("err", err))
 		}
 	}
-	// Seed default org + back-fill memberships for existing users.
 	// "默认组织" is the ONLY top-level org by design — every other org
 	// must hang under it (enforced in Service.Create after May 2026).
-	if seedOrg, err := orgSvc.EnsureSeed(rootCtx, "默认组织", "首次部署的默认组织，所有现有用户自动加入。可以保留或重命名。"); err != nil {
+	if seedOrg, err := orgSvc.EnsureSeed(rootCtx, seedName, seedDescription); err != nil {
 		log.Warn("iam: seed default org", slog.Any("err", err))
 	} else if seedOrg != nil {
-		if existing, _ := userUC.List(rootCtx); existing != nil {
-			for _, u := range existing {
-				role := iammodel.MembershipRoleMember
-				if u.Role == iammodel.RoleAdmin {
-					role = iammodel.MembershipRoleAdmin
-				}
-				if _, err := membershipSvc.AddOrUpdate(rootCtx, u.ID, seedOrg.ID, role); err != nil {
-					log.Warn("iam: backfill membership",
-						slog.Uint64("user_id", u.ID),
-						slog.Any("err", err))
-				}
-			}
-		}
 		// Reparent any stray top-level org under the seed. Until May
 		// 2026 the platform also seeded an "ongridio" vendor org as
 		// a sibling of 默认组织; that was confusing UX. Now anything
@@ -132,6 +125,10 @@ func bootstrapIAM(rootCtx context.Context, cfg *config.Config, log *slog.Logger,
 	iamSvc.SetOrgs(orgSvc)
 	iamSvc.SetMemberships(membershipSvc)
 	iamSvc.SetAuthz(authzEnf)
+	ssoRepo := iamdatasso.New(storage.db)
+	userUC.SetSessionPolicy(ssoRepo)
+	signer.SetSessionValidator(ssoRepo)
+	iamSvc.SetSSO(iambizsso.New(ssoRepo, authzEnf))
 
 	// Manager-side casbin middleware. Built once, injected into each
 	// handler that wants RBAC on its mutating routes. Superuser short-

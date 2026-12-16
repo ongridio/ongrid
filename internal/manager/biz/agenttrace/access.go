@@ -13,6 +13,7 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 	"github.com/ongridio/ongrid/internal/pkg/tracequery"
+	"github.com/ongridio/ongrid/internal/pkg/tracing"
 )
 
 // SessionReader resolves authoritative ownership, including worker transcripts.
@@ -24,9 +25,13 @@ type SessionReader interface {
 // External SDK telemetry retains its deployment-wide scope. Do not cache an
 // authorization decision across requests: sessions can be deleted meanwhile.
 type ScopedQuerier struct {
-	traces   TraceQuerier
-	sessions SessionReader
-	reads    chan struct{}
+	// Business history still contains mixed traces. Exclude all private
+	// sessions from the ordinary trace surface, even for the owner/admin.
+	businessOnly bool
+	agentOnly    bool
+	traces       TraceQuerier
+	sessions     SessionReader
+	reads        chan struct{}
 }
 
 func NewScopedQuerier(traces TraceQuerier, sessions SessionReader) *ScopedQuerier {
@@ -56,7 +61,7 @@ func (q *ScopedQuerier) GetTrace(ctx context.Context, id string) (*tracequery.Tr
 	if out == nil {
 		return nil, fmt.Errorf("agenttrace: empty trace response")
 	}
-	if !traceAdmin(ctx) {
+	if q.businessOnly || !traceAdmin(ctx) {
 		if err := q.authorize(ctx, out.Body); err != nil {
 			return nil, err
 		}
@@ -93,7 +98,7 @@ func (q *ScopedQuerier) authorize(ctx context.Context, body []byte) error {
 			}
 		}
 		for _, group := range append(resource.Scopes, resource.Libraries...) {
-			internal := internalAgentScope(group.Scope.Name) || internalAgentScope(group.Library.Name)
+			internal := tracing.AgentScope(group.Scope.Name) || tracing.AgentScope(group.Library.Name)
 			for _, raw := range group.Spans {
 				spanCount++
 				var span rawSpan
@@ -104,7 +109,7 @@ func (q *ScopedQuerier) authorize(ctx context.Context, body []byte) error {
 				// Missing root metadata must never make Manager content public.
 				protected := internal
 				for _, attr := range span.Attributes {
-					if attr.Key == "ongrid.agent.session.id" || manager && (strings.HasPrefix(attr.Key, "gen_ai.") || strings.HasPrefix(attr.Key, "langfuse.")) {
+					if tracing.AgentAttribute(attr.Key, manager) {
 						protected = true
 					}
 				}
@@ -135,7 +140,14 @@ func (q *ScopedQuerier) authorize(ctx context.Context, body []byte) error {
 		}
 	}
 	if !private {
+		// The Agent partition never serves unclassified data to a non-admin.
+		if q.agentOnly {
+			return errs.ErrNotFound
+		}
 		return nil
+	}
+	if q.businessOnly {
+		return errs.ErrNotFound
 	}
 	if len(envelope.Resources)+len(envelope.Batches) > 1000 || spanCount > 20000 {
 		return fmt.Errorf("agenttrace: access metadata limit exceeded")
@@ -187,10 +199,6 @@ func (q *ScopedQuerier) authorize(ctx context.Context, body []byte) error {
 	return nil
 }
 
-func internalAgentScope(name string) bool {
-	return strings.HasPrefix(name, "github.com/ongridio/ongrid/internal/manager/biz/aiops/") || name == "github.com/ongridio/ongrid/internal/pkg/llm"
-}
-
 func (q *ScopedQuerier) SearchTraces(ctx context.Context, opts tracequery.SearchOptions) (*tracequery.SearchResult, error) {
 	return q.search(ctx, opts, nil)
 }
@@ -201,7 +209,7 @@ func (q *ScopedQuerier) search(ctx context.Context, opts tracequery.SearchOption
 	if q.traces == nil {
 		return nil, errs.ErrNotWiredYet
 	}
-	if traceAdmin(ctx) {
+	if !q.businessOnly && traceAdmin(ctx) {
 		return q.traces.SearchTraces(ctx, opts)
 	}
 	result, err := q.traces.SearchTraces(ctx, opts)
