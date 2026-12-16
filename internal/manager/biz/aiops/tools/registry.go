@@ -249,7 +249,7 @@ const defaultDeferralThreshold = 30
 //   - Use bag.SchemasForLLM() when feeding the graph (this is what the
 //     ChatModel sees; deferral may be active).
 //   - Pass the *ToolBag itself into anything that needs the unredacted
-//     view (chatruntime.Runtime.SetToolBag, ToolSearch).
+//     view (chatruntime.Runtime.SetToolBag).
 //   - bag.Append(...) to bolt on extra tools post-construction
 //     (mirrors the previous slice-append semantics for
 //     AppendHostFilesTools).
@@ -446,7 +446,7 @@ func (r *Registry) BuildBaseTools() *ToolBag {
 	// ToolSearch is always registered. When deferral is off it's a
 	// harmless no-op (the LLM has full schemas anyway); when deferral
 	// is on it's the only path to a redacted tool's parameters.
-	bag = bag.WithExtra(NewToolSearchTool(bag, r.log))
+	bag = bag.WithExtra(NewToolSearchTool(r.log))
 	return bag
 }
 

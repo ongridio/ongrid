@@ -153,26 +153,15 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// ToolBagProvider is the local mirror of tools.DeferredToolBagProvider —
-// chatruntime cannot import the tools package (cyclic: tools imports
-// nothing from chatruntime, but cmd-side wiring goes the other
-// direction and would close the loop). The shape is intentionally
-// identical so a *tools.ToolBag value satisfies this interface
-// directly without an adapter.
-//
-// — the runtime needs a handle on the unredacted tool
-// universe so future code paths (e.g. logging the active toolBag at
-// boot, exposing a /metrics list of registered tools) can introspect
-// what the LLM has access to even when deferral is on. Today the
-// handle is read-only — set once via SetToolBag, never mutated.
+// ToolBagProvider supplies the full catalog and its schema deferral threshold.
 type ToolBagProvider interface {
-	DeferredTools() []basetool.BaseTool
 	AllTools() []basetool.BaseTool
+	Threshold() int
 }
 
 // mutableToolBagProvider is intentionally optional so lightweight test
 // providers remain read-only. The concrete tools.ToolBag implements it and
-// keeps ToolSearch aligned with runtime-discovered MCP tools.
+// keeps the registry aligned with runtime-discovered MCP tools.
 type mutableToolBagProvider interface {
 	ToolBagProvider
 	ReplaceToolsByNamePrefix(prefix string, replacements []basetool.BaseTool)
@@ -272,16 +261,8 @@ func (rt *Runtime) SetAgentWriteEnabledProvider(fn func(ctx context.Context) boo
 	rt.cfg.AgentWriteEnabled = fn
 }
 
-// SetToolBag wires the unredacted ToolBag handle onto the Runtime so
-// downstream introspection (ToolSearch, future /metrics
-// surfaces) can query the full tool universe even when the LLM-facing
-// view is the deferred / redacted one. Idempotent; nil is a no-op so
-// tests can opt out without a panic.
-//
-// Note: the bag is INFORMATIONAL only. The graph still feeds the
-// LLM via cfg.ToolBag, which the caller assembles from
-// bag.SchemasForLLM() before calling NewRuntime — see
-// cmd/ongrid/main.go's buildAIOpsRuntime for the wiring.
+// SetToolBag snapshots full schemas for registered tool versions and provides
+// the deferral threshold. Executions retain the decorated cfg.ToolBag tools.
 func (rt *Runtime) SetToolBag(bag ToolBagProvider) {
 	if rt == nil {
 		return
@@ -564,6 +545,7 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 				slog.String("agent_id", personaName))
 		}
 	}
+	rt.expandToolSchemas(sessionToolBag)
 	// Tool exposure is governed by persona and permission policy above. Do
 	// not further prune it with request-keyword heuristics: the legacy kernel
 	// exposed its permitted registry schemas and relied on each tool's own
