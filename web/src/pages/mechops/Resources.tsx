@@ -1706,7 +1706,20 @@ export default function MeChopsResources() {
         const text = tr(label[0], label[1]);
         return (
           <td key={key} className="whitespace-nowrap px-3 py-2 text-zinc-300">
-            <span className="block max-w-[132px] truncate" title={text}>{text}</span>
+            {/* r44 修复轮二（en-1440 真机复验）：132 → **128**。
+                47 上实测 en-US 1440 的 table.scrollWidth=1162、容器 1158，还差 4px
+                （zh 已 1158=1158 正常）。这一列是**唯一**被 cap 顶住的列
+                （en 实测 164 = 132 cap + 左右 padding 32，1:1 由 cap 决定），所以缩它 4px
+                就是 1:1 的收益：表宽 1162 → 1158 == 容器（与今天的 zh 同一种"恰满"，
+                而 zh 的恰满是 47 上验过不横滚的）。
+                为什么不缩 site（142→138）：实测 site 列只有 153，cap 142 根本没顶到
+                （顶到会是 174）—— 缩它不改变宽度，是白改。
+                为什么不缩 name/code：R-4 写明 name 是第一识别信息；code 是现场找设备
+                的键（换机核对按编号），两者都不该先让位。
+                表头 "Type" 只有 ~28px 宽，160 的列宽不会挤压表头换行；数据侧仍是
+                `truncate` + `title`（悬停看全名），最长的 "Service Area Device" 多截
+                一个字符，但不会让任何一行变得不可读 —— 这是本轮最不伤信息的选择。 */}
+            <span className="block max-w-[128px] truncate" title={text}>{text}</span>
           </td>
         );
       }
