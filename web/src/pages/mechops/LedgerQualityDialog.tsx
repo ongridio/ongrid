@@ -45,7 +45,8 @@ function currentQuarter(): string {
 function accuracyText(detail: LedgerCheckDetail | null, tr: (zh: string, en: string) => string): string {
   const a = detail?.accuracy;
   if (!a || !a.accuracy_set) return tr('未判定', 'Not judged yet');
-  return `${(a.accuracy * 100).toFixed(2)}%`;
+  // The backend already computes accuracy as a percentage (correct/decided*100).
+  return `${a.accuracy.toFixed(2)}%`;
 }
 
 export function LedgerQualityDialog({
@@ -372,7 +373,7 @@ export function LedgerQualityDialog({
                         <span>{c.period}</span>
                         <span className={c.state === 'submitted' ? 'text-emerald-300' : 'text-amber-300'}>{tr(statePair[0], statePair[1])}</span>
                         <span className="text-zinc-500">
-                          {tr('准确率', 'Accuracy')}：{c.accuracy !== undefined && c.accuracy !== null ? `${(c.accuracy * 100).toFixed(2)}%` : tr('未判定', 'n/a')}
+                          {tr('准确率', 'Accuracy')}：{c.accuracy !== undefined && c.accuracy !== null ? `${c.accuracy.toFixed(2)}%` : tr('未判定', 'n/a')}
                         </span>
                         <span className="ml-auto text-zinc-500">{formatTime(c.created_at)}</span>
                       </button>

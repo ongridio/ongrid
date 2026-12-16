@@ -282,7 +282,7 @@ describe('device ledger r41: export, permissions, lifecycle, drawer, quality', (
       http.get(`${LEDGER_CHECKS_URL}/3`, () => HttpResponse.json({
         check: { id: 3, check_code: 'LC-2026-Q4-7', period: '2026-Q4', random_seed: 7, state: checkState },
         items: [{ id: 501, check_id: 3, resource_id: 1, stratum: 'tunnel_device|G3', result: itemResult, error_type: '', note: '' }],
-        accuracy: { correct: itemResult === 'correct' ? 1 : 0, wrong: 0, pending: itemResult === 'pending' ? 1 : 0, decided: itemResult === 'pending' ? 0 : 1, accuracy: 1, accuracy_set: itemResult !== 'pending' },
+        accuracy: { correct: itemResult === 'correct' ? 1 : 0, wrong: 0, pending: itemResult === 'pending' ? 1 : 0, decided: itemResult === 'pending' ? 0 : 1, accuracy: 100, accuracy_set: itemResult !== 'pending' },
       })),
       http.patch(`${LEDGER_CHECKS_URL}/3/items/501`, async ({ request }) => {
         const body = (await request.json()) as Record<string, unknown>;
@@ -296,7 +296,7 @@ describe('device ledger r41: export, permissions, lifecycle, drawer, quality', (
         return HttpResponse.json({
           check: { id: 3, check_code: 'LC-2026-Q4-7', period: '2026-Q4', random_seed: 7, state: checkState, submitted_at: '2026-12-16T10:00:00+08:00' },
           items: [{ id: 501, check_id: 3, resource_id: 1, stratum: 'tunnel_device|G3', result: 'correct', error_type: '', note: '' }],
-          accuracy: { correct: 1, wrong: 0, pending: 0, decided: 1, accuracy: 1, accuracy_set: true },
+          accuracy: { correct: 1, wrong: 0, pending: 0, decided: 1, accuracy: 100, accuracy_set: true },
         });
       }),
     );

@@ -1303,7 +1303,7 @@ export default function MeChopsResources() {
         return <td key={key} className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>;
       case 'name':
         return (
-          <td key={key} className="max-w-[220px] px-3 py-2 text-zinc-200">
+          <td key={key} className="max-w-[196px] px-3 py-2 text-zinc-200">
             <button
               type="button"
               onClick={() => setDetailTarget(r)}
@@ -1319,7 +1319,7 @@ export default function MeChopsResources() {
         const text = tr(label[0], label[1]);
         return (
           <td key={key} className="whitespace-nowrap px-3 py-2 text-zinc-300">
-            <span className="block max-w-[150px] truncate" title={text}>{text}</span>
+            <span className="block max-w-[140px] truncate" title={text}>{text}</span>
           </td>
         );
       }
@@ -1371,10 +1371,12 @@ export default function MeChopsResources() {
                 variant="ghost"
                 size="sm"
                 className="px-1.5"
-                disabled={!canSetManualStatus}
-                title={canSetManualStatus
-                  ? undefined
-                  : tr('当前账号没有 mechops:status:manual 权限', 'This account lacks the mechops:status:manual grant')}
+                disabled={!canSetManualStatus || r.lifecycle_state === 'retired'}
+                title={r.lifecycle_state === 'retired'
+                  ? tr('已退役资产不可置态（生命周期为退役终态）', 'A retired asset cannot be put under maintenance')
+                  : (canSetManualStatus
+                    ? undefined
+                    : tr('当前账号没有 mechops:status:manual 权限', 'This account lacks the mechops:status:manual grant'))}
                 aria-label={inMaintenance
                   ? tr(`解除维护 ${r.resource_code}`, `End maintenance for ${r.resource_code}`)
                   : tr(`标记维护 ${r.resource_code}`, `Mark ${r.resource_code} under maintenance`)}

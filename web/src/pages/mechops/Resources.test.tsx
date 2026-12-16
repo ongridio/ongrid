@@ -105,6 +105,9 @@ function handlers(
       const items = pick(params);
       return HttpResponse.json({ items, total: items.length });
     }),
+    // The detail drawer loads change history when it opens; the timeline tests
+    // open it, so give MSW a default empty page instead of an unhandled request.
+    http.get(`${RESOURCES_URL}/:id/changes`, () => HttpResponse.json({ items: [], total: 0 })),
   ];
 }
 
