@@ -398,6 +398,12 @@ type ResourceQuery struct {
 	ResourceType string
 	Subtype      string
 	Status       string
+	// LifecycleState filters on the FR-102 six-state ledger lifecycle
+	// (planning / purchased / installed / in_service / maintenance / retired).
+	// It is a different axis from Status (the runtime reachability state): an
+	// in_service asset can be offline, and a retired asset keeps its old
+	// status row until the retire side effects land.
+	LifecycleState string
 	// SiteCode is the caller-facing filter: a site code from GET /sites/tree.
 	// It means "this site and everything under it" — tunnel devices hang off
 	// the stakes / lanes / cabinets inside the tunnel, not off the tunnel row —

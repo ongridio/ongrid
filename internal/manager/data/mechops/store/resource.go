@@ -382,6 +382,9 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	if q.Status != "" {
 		db = db.Where("status = ?", q.Status)
 	}
+	if q.LifecycleState != "" {
+		db = db.Where("lifecycle_state = ?", q.LifecycleState)
+	}
 	// SiteIDs is the resolved form of a site filter: the site plus every
 	// descendant (see biz ResourceQuery). The exact-match branch below stays as
 	// the fallback for callers that hand a raw code straight to the repo.
@@ -398,7 +401,14 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	}
 	if q.Keyword != "" {
 		like := "%" + q.Keyword + "%"
-		db = db.Where("name LIKE ? OR resource_code LIKE ?", like, like)
+		// 台账关键字覆盖现场找设备的四个真实入口：名称、资产编号、IP，以及
+		// 换机核对用的序列号 / 厂商 / 型号 / 桩号 / 点位编码。现场手里拿的
+		// 可能是任意一项，只搜三列会让「按序列号找设备」「按桩号找摄像机」
+		// 全部落空。整组 OR 必须包在括号里，避免逃逸成全表返回。
+		db = db.Where(
+			"(name LIKE ? OR resource_code LIKE ? OR ip LIKE ? OR serial_no LIKE ? OR vendor LIKE ? OR model LIKE ? OR stake_number LIKE ? OR site_code LIKE ?)",
+			like, like, like, like, like, like, like, like,
+		)
 	}
 	var total int64
 	if err := db.Count(&total).Error; err != nil {

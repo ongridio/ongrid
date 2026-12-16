@@ -33,6 +33,12 @@ func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) 
 	if q.Status != "" && !mechops.IsValidStatus(q.Status) {
 		return nil, 0, invalid("invalid status")
 	}
+	if q.LifecycleState != "" {
+		q.LifecycleState = strings.ToLower(strings.TrimSpace(q.LifecycleState))
+		if !mechops.IsValidLifecycleState(q.LifecycleState) {
+			return nil, 0, invalid("invalid lifecycle_state")
+		}
+	}
 	empty, err := s.expandSiteSubtree(ctx, &q)
 	if err != nil {
 		return nil, 0, err
@@ -379,6 +385,19 @@ func (s *Service) UpdateResource(ctx context.Context, sc Scope, id uint64, patch
 	if patch.MaintenanceVendor != "" {
 		cur.MaintenanceVendor = patch.MaintenanceVendor
 	}
+	if patch.Manufacturer != "" {
+		cur.Manufacturer = patch.Manufacturer
+	}
+	// InstallDate / WarrantyUntil are pointers so the form can set them without
+	// touching the rest of the row. Clearing them is intentionally not part of
+	// this PATCH contract (an empty string cannot be decoded into time.Time);
+	// the ledger form shows them as optional after-the-fact annotations.
+	if patch.InstallDate != nil {
+		cur.InstallDate = patch.InstallDate
+	}
+	if patch.WarrantyUntil != nil {
+		cur.WarrantyUntil = patch.WarrantyUntil
+	}
 	if patch.StakeNumber != "" {
 		cur.StakeNumber = patch.StakeNumber
 	}
@@ -448,6 +467,29 @@ func (s *Service) ImportResources(ctx context.Context, sc Scope, rows []*mechops
 	}
 	out := &ImportResult{Errors: []ImportRowError{}}
 	for i, row := range rows {
+		// Accept the business key `site_code` as well as the numeric site_id:
+		// a CSV exported from the ledger (or from the asset system) carries the
+		// code, never the internal id, so requiring only site_id made every
+		// export→import roundtrip fail with "site_id is required". The code is
+		// resolved through the same domain-checked lookup as every other write.
+		if row.SiteID == 0 && strings.TrimSpace(row.SiteCode) != "" {
+			site, serr := s.dep.Sites.GetSiteByCode(ctx, strings.TrimSpace(row.SiteCode))
+			if serr != nil {
+				out.Errors = append(out.Errors, ImportRowError{
+					Row: i + 1, Field: "site_code",
+					Message: fmt.Sprintf("unknown site_code %q", strings.TrimSpace(row.SiteCode)),
+				})
+				continue
+			}
+			if derr := requireDomain(sc, site.Dom); derr != nil {
+				out.Errors = append(out.Errors, ImportRowError{
+					Row: i + 1, Field: "site_code",
+					Message: derr.Error(),
+				})
+				continue
+			}
+			row.SiteID = site.ID
+		}
 		created, err := s.CreateResource(ctx, sc, row)
 		if err != nil {
 			if isDuplicate(err) {
@@ -464,20 +506,49 @@ func (s *Service) ImportResources(ctx context.Context, sc Scope, rows []*mechops
 }
 
 // ExportRow is one CSV line of GET /resources/export (fixed column order).
+//
+// The column set mirrors the import template (service.ResourceExportHeader):
+// everything an operator needs to take the ledger away for a stocktake or
+// warranty review, edit it in a spreadsheet and import it back without losing
+// the fields that were shown in the UI. `dom` stays for the cross-domain
+// acceptance check; `lifecycle_state` / `site_code` let a roundtrip keep the
+// row on the same lifecycle and site rather than silently resetting it.
 type ExportRow struct {
-	ResourceCode string
-	Name         string
-	ResourceType string
-	Subtype      string
-	Status       string
-	SiteCode     string
-	SectionCode  string
-	Dom          string
-	IP           string
-	Vendor       string
-	Model        string
-	SerialNo     string
-	CreatedAt    string
+	ResourceCode      string
+	Name              string
+	ResourceType      string
+	Subtype           string
+	Status            string
+	LifecycleState    string
+	SiteCode          string
+	SectionCode       string
+	Dom               string
+	IP                string
+	Port              string
+	Protocol          string
+	Vendor            string
+	Model             string
+	SerialNo          string
+	OwnerTeam         string
+	StakeNumber       string
+	MaintenanceVendor string
+	Manufacturer      string
+	InstallDate       string
+	WarrantyUntil     string
+	LabelsJSON        string
+	PropsJSON         string
+	CreatedAt         string
+	LastSeenAt        string
+}
+
+// formatDateCell renders an optional date column as RFC3339 so the same CSV
+// can be imported back (Go decodes time.Time from RFC3339; a bare yyyy-mm-dd
+// would be rejected). Empty pointer → empty cell.
+func formatDateCell(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
 }
 
 // ExportResources streams at most 50k rows through the caller's writer.
@@ -500,11 +571,24 @@ func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery
 			return nil, err
 		}
 		for _, r := range batch {
+			port := ""
+			if r.Port != nil {
+				port = fmt.Sprintf("%d", *r.Port)
+			}
+			lastSeen := ""
+			if r.LastSeenAt != nil && !r.LastSeenAt.IsZero() {
+				lastSeen = r.LastSeenAt.Format(time.RFC3339)
+			}
 			out = append(out, ExportRow{
 				ResourceCode: r.ResourceCode, Name: r.Name, ResourceType: r.ResourceType,
-				Subtype: r.Subtype, Status: r.Status, SiteCode: r.SiteCode,
-				SectionCode: r.SectionCode, Dom: r.Dom, IP: r.IP, Vendor: r.Vendor,
-				Model: r.Model, SerialNo: r.SerialNo, CreatedAt: r.CreatedAt.Format(time.RFC3339),
+				Subtype: r.Subtype, Status: r.Status, LifecycleState: r.LifecycleState,
+				SiteCode: r.SiteCode, SectionCode: r.SectionCode, Dom: r.Dom,
+				IP: r.IP, Port: port, Protocol: r.Protocol, Vendor: r.Vendor, Model: r.Model,
+				SerialNo: r.SerialNo, OwnerTeam: r.OwnerTeam, StakeNumber: r.StakeNumber,
+				MaintenanceVendor: r.MaintenanceVendor, Manufacturer: r.Manufacturer,
+				InstallDate: formatDateCell(r.InstallDate), WarrantyUntil: formatDateCell(r.WarrantyUntil),
+				LabelsJSON: r.LabelsJSON, PropsJSON: r.PropsJSON,
+				CreatedAt: r.CreatedAt.Format(time.RFC3339), LastSeenAt: lastSeen,
 			})
 		}
 		if int64(len(out)) >= total || len(batch) == 0 || len(out) >= 50000 {

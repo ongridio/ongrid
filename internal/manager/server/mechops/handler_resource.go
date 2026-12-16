@@ -246,7 +246,8 @@ func (h *Handler) listResources(w http.ResponseWriter, r *http.Request) {
 	out, total, err := h.svc.Domain().ListResources(r.Context(), sc, biz.ResourceQuery{
 		Page:         svc.Page(q.Get("page"), q.Get("page_size")),
 		ResourceType: q.Get("resource_type"), Subtype: q.Get("subtype"), Status: q.Get("status"),
-		SiteCode: q.Get("site_code"), SectionCode: q.Get("section_code"),
+		LifecycleState: q.Get("lifecycle_state"),
+		SiteCode:       q.Get("site_code"), SectionCode: q.Get("section_code"),
 		Keyword: q.Get("q"), SortBy: q.Get("sort_by"), Order: q.Get("order"),
 	})
 	if err != nil {
@@ -398,7 +399,8 @@ func (h *Handler) exportResources(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	rows, err := h.svc.ResourceExportCSV(r.Context(), sc, biz.ResourceQuery{
 		ResourceType: q.Get("resource_type"), Subtype: q.Get("subtype"), Status: q.Get("status"),
-		SiteCode: q.Get("site_code"), SectionCode: q.Get("section_code"), Keyword: q.Get("q"),
+		LifecycleState: q.Get("lifecycle_state"),
+		SiteCode:       q.Get("site_code"), SectionCode: q.Get("section_code"), Keyword: q.Get("q"),
 	})
 	if err != nil {
 		writeErr(w, r, err)

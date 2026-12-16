@@ -6,7 +6,7 @@ import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import { chartTooltipStyle, chartTooltipLabelStyle } from '@/lib/chartTheme';
 import {
-  availability, availabilityExportUrl, listAlerts, listOrders, listSites, statusOverview,
+  availability, exportAvailabilityCsv, listAlerts, listOrders, listSites, statusOverview,
   RESOURCE_TYPE_LABELS,
   type AvailabilityPoint, type Incident, type Overview, type WorkOrder,
 } from '@/api/mechops';
@@ -33,6 +33,7 @@ export default function MeChopsOverview() {
   const [granularity, setGranularity] = useState<'day' | 'week' | 'month'>('day');
   const [availabilityRows, setAvailabilityRows] = useState<AvailabilityPoint[]>([]);
   const [loading, setLoading] = useState(true);
+  const [exportError, setExportError] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -234,10 +235,12 @@ export default function MeChopsOverview() {
                   { value: 'month', label: tr('按月', 'Monthly') },
                 ]} />
               <Button variant="ghost" onClick={() => {
-                window.location.href = availabilityExportUrl({
+                setExportError('');
+                void exportAvailabilityCsv({
                   granularity, group_by: groupBy, section_code: section || undefined,
-                });
+                }).catch((err: unknown) => setExportError(err instanceof Error ? err.message : String(err)));
               }}>{tr('导出 CSV', 'Export CSV')}</Button>
+              {exportError ? <span className="text-[11px] text-red-300">{exportError}</span> : null}
             </div>
           </div>
           {/* 趋势曲线：只在后端真的分桶时出现（有 bucket）。不分桶时这一块

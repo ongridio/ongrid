@@ -160,10 +160,12 @@ func TestSRS81_30_ExportColumnListsAndRedaction(t *testing.T) {
 			name: "/resources/export",
 			path: "/v1/mechops/resources/export",
 			header: []string{
-				"resource_code", "name", "resource_type", "subtype", "status", "site_code",
-				"section_code", "dom", "ip", "vendor", "model", "serial_no", "created_at",
+				"resource_code", "name", "resource_type", "subtype", "status", "lifecycle_state",
+				"site_code", "section_code", "dom", "ip", "port", "protocol", "vendor", "model",
+				"serial_no", "owner_team", "stake_number", "maintenance_vendor", "manufacturer",
+				"install_date", "warranty_until", "labels_json", "props_json", "created_at", "last_seen_at",
 			},
-			domCol: 7,
+			domCol: 8,
 		},
 		{
 			name: "/audit/export",

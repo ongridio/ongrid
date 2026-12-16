@@ -10,7 +10,7 @@ import { tr as translate, useI18n } from '@/i18n/locale';
 import type { IconType } from '@/lib/icon';
 import { cn } from '@/lib/cn';
 import { EmptyState, EmptyStateCard } from '@/components/ui';
-import { STATUS_LABELS, LEVEL_LABELS, ORDER_STATUS_LABELS } from '@/api/mechops';
+import { LIFECYCLE_LABELS, STATUS_LABELS, LEVEL_LABELS, ORDER_STATUS_LABELS } from '@/api/mechops';
 
 const statusTone: Record<string, string> = {
   online: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
@@ -52,6 +52,47 @@ export function StatusChip({ status }: { status: string }) {
     // whitespace-nowrap: a squeezed status column used to wrap 「维护中」 into
     // one glyph per line (30x46px), which reads as a broken cell.
     <span className={cn('inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px]', toneClass)}>
+      <Icon size={12} aria-hidden="true" />
+      {tr(pair[0], pair[1])}
+    </span>
+  );
+}
+
+/**
+ * lifecycleTone / lifecycleIcon 是 FR-102 六态生命周期的颜色 + 图标 + 文字
+ * 三重表达。它与 StatusChip（运行状态：在线/离线…）是两个不同的维度，
+ * 台账里并排出现时必须一眼分得清：运行状态回答「现在通不通」，生命周期
+ * 回答「处在采购到退役的哪一步」。
+ */
+const lifecycleTone: Record<string, string> = {
+  planning: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
+  purchased: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
+  installed: 'border-sky-500/30 bg-sky-500/10 text-sky-300',
+  in_service: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
+  maintenance: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
+  retired: 'border-zinc-700 bg-zinc-800/40 text-zinc-500',
+};
+
+const lifecycleIcon: Record<string, IconType> = {
+  planning: CircleHelp,
+  purchased: CircleHelp,
+  installed: CircleHelp,
+  in_service: CircleCheck,
+  maintenance: Wrench,
+  retired: Archive,
+};
+
+/** LifecycleChip renders one of the six FR-102 lifecycle states. */
+export function LifecycleChip({ state }: { state?: string }) {
+  const { tr } = useI18n();
+  const key = state || 'in_service';
+  const pair = LIFECYCLE_LABELS[key] ?? [key, key];
+  const Icon = lifecycleIcon[key] ?? CircleHelp;
+  return (
+    <span className={cn(
+      'inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px]',
+      lifecycleTone[key] ?? lifecycleTone.in_service,
+    )}>
       <Icon size={12} aria-hidden="true" />
       {tr(pair[0], pair[1])}
     </span>

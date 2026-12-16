@@ -146,13 +146,15 @@ func TestSRS81_34_CrossDomainExports(t *testing.T) {
 		}
 		header := rows[0]
 		wantHeader := []string{
-			"resource_code", "name", "resource_type", "subtype", "status", "site_code",
-			"section_code", "dom", "ip", "vendor", "model", "serial_no", "created_at",
+			"resource_code", "name", "resource_type", "subtype", "status", "lifecycle_state",
+			"site_code", "section_code", "dom", "ip", "port", "protocol", "vendor", "model",
+			"serial_no", "owner_team", "stake_number", "maintenance_vendor", "manufacturer",
+			"install_date", "warranty_until", "labels_json", "props_json", "created_at", "last_seen_at",
 		}
 		if strings.Join(header, ",") != strings.Join(wantHeader, ",") {
 			t.Fatalf("header = %v\nwant %v", header, wantHeader)
 		}
-		domCol := 7
+		domCol := 8
 		data := rows[1:]
 		if len(data) != len(h.DS.ResourcesIn(fixtures.DomA)) {
 			t.Errorf("rows = %d, want %d (fixture dom A resources)", len(data), len(h.DS.ResourcesIn(fixtures.DomA)))

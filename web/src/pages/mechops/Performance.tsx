@@ -21,7 +21,7 @@ import {
   getPerformance,
   listPerformanceLocks,
   lockPerformance,
-  performanceExportUrl,
+  exportPerformanceCsv,
   type PerfAdditive,
   type PerfDimension,
   type PerfLockRow,
@@ -137,6 +137,7 @@ export default function MeChopsPerformance() {
   const [lockNote, setLockNote] = useState('');
   const [locking, setLocking] = useState(false);
   const [lockError, setLockError] = useState('');
+  const [exportError, setExportError] = useState('');
   const [notice, setNotice] = useState('');
 
   const load = useCallback(async () => {
@@ -241,15 +242,17 @@ export default function MeChopsPerformance() {
             <Button
               variant="outline"
               onClick={() => {
-                window.location.href = performanceExportUrl({
+                setExportError('');
+                void exportPerformanceCsv({
                   period: period.trim() || undefined,
                   scope: scope || undefined,
-                });
+                }).catch((err: unknown) => setExportError(err instanceof Error ? err.message : String(err)));
               }}
             >
               <Download size={14} className="mr-1" />
               {tr('导出 CSV', 'Export CSV')}
             </Button>
+            {exportError ? <span className="text-[11px] text-red-300">{exportError}</span> : null}
             <Button
               variant="primary"
               disabled={!view || view.locked}

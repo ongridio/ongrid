@@ -24,6 +24,75 @@ type RequestOpts = {
 const BASE = '/api/v1';
 let refreshInFlight: Promise<string | null> | null = null;
 
+function filenameFromDisposition(disposition: string | null): string | null {
+  if (!disposition) return null;
+  // RFC 5987 first (filename*=UTF-8''...), then the plain filename="..." form.
+  const star = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/.exec(disposition);
+  if (star) {
+    try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')); } catch { /* fall through */ }
+  }
+  const plain = /filename\s*=\s*("([^"]*)"|[^;]+)/.exec(disposition);
+  if (!plain) return null;
+  return (plain[2] ?? plain[1]).trim();
+}
+
+export type DownloadedFile = { blob: Blob; filename: string };
+
+/**
+ * download fetches one authenticated file endpoint and returns its blob.
+ *
+ * CSV exports used to be triggered with `window.location.href = "/api/v1/..."`,
+ * which is a fresh navigation: it carries no `Authorization` header (tokens
+ * live in localStorage, there is no auth cookie), so every export button
+ * landed on a 401 text page instead of downloading. Fetching with the same
+ * bearer token as request() — and refreshing once on 401 — keeps the download
+ * inside the authenticated session. The caller turns the blob into a save via
+ * saveBlob() (see lib/download.ts).
+ */
+export async function download(path: string, fallbackName: string, opts: RequestOpts = {}): Promise<DownloadedFile> {
+  const buildHeaders = (token: string | null): Record<string, string> => {
+    const headers: Record<string, string> = {
+      Accept: 'text/csv, application/octet-stream, application/json',
+      'Accept-Language': getLocale(),
+      ...(opts.headers ?? {}),
+    };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    return headers;
+  };
+  const url = path.startsWith('http') ? path : `${BASE}${path.startsWith('/') ? path : `/${path}`}`;
+
+  let res: Response;
+  try {
+    res = await fetch(url, { method: 'GET', headers: buildHeaders(getToken()), signal: opts.signal });
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    throw new ApiError((err as Error).message || 'Network error', 0);
+  }
+  if (res.status === 401 && !opts.noAuth) {
+    const nextToken = await refreshAccessToken();
+    if (nextToken) {
+      res = await fetch(url, { method: 'GET', headers: buildHeaders(nextToken), signal: opts.signal });
+    }
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    let code: string | undefined;
+    const ct = res.headers.get('content-type') ?? '';
+    if (ct.includes('application/json')) {
+      const parsed = await res.json().catch(() => null) as Record<string, unknown> | null;
+      if (parsed && typeof parsed.error === 'string') msg = parsed.error;
+      else if (parsed && typeof parsed.message === 'string') msg = parsed.message;
+      if (parsed && typeof parsed.code === 'string') code = parsed.code;
+    } else {
+      const text = (await res.text().catch(() => '')).trim();
+      if (text) msg = `HTTP ${res.status}: ${text.length > 200 ? text.slice(0, 200) + '…' : text}`;
+    }
+    throw new ApiError(msg, res.status, code);
+  }
+  const filename = filenameFromDisposition(res.headers.get('content-disposition')) || fallbackName;
+  return { blob: await res.blob(), filename };
+}
+
 export async function request<T = unknown>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH',
   path: string,

@@ -1,31 +1,43 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, RotateCcw, Trash2, Upload, Wrench, X } from 'lucide-react';
-import { Button, Card, Input, Label, PageHeader, PaginationFooter, SearchInput, Select, Textarea } from '@/components/ui';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  ArrowDown, ArrowRightLeft, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Pencil, Plus,
+  RefreshCw, RotateCcw, Settings2, ShieldCheck, Upload, Wrench, X,
+} from 'lucide-react';
+import {
+  Button, Card, Checkbox, Dialog, DialogContent, DialogTitle, Input, Label, PageHeader,
+  PaginationFooter, SearchInput, Select, Textarea,
+} from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
-  listResources, listResourceTypes, resourcesExportUrl, deleteResource, createResource,
-  updateResource, importResources, siteTree, manualStatus, auditByResource, listMetricDefs, queryMetrics,
-  printResourceQr,
+  exportResourcesCsv, listResources, listResourceTypes, createResource, updateResource, importResources,
+  siteTree, manualStatus, setResourceLifecycle,
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
-  RESOURCE_TYPE_LABELS, STATUS_LABELS, SUBTYPE_LABELS,
-  type MetricDef, type ResourceTimeline, type MeResource, type ResourceType, type Site,
+  RESOURCE_TYPE_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, LIFECYCLE_TRANSITIONS,
+  SUBTYPE_LABELS,
+  type MeResource, type ResourceType, type Site,
 } from '@/api/mechops';
-import { Sparkline } from '@/components/Sparkline';
-import QRCode from 'qrcode';
-import { printQrWindow } from '@/lib/qrPrint';
 import { hasObjAct, MECHOPS_MANUAL_STATUS_OBJ_ACT, useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
-  MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, formatTime,
+  LifecycleChip, MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, formatTime,
   isConflict, isForbidden, isInvalidArgument,
 } from './_shared';
+import { ResourceDetailDrawer } from './ResourceDetailDrawer';
+import { LedgerQualityDialog } from './LedgerQualityDialog';
+import { QrPrintBlock } from './QrPrintBlock';
+
+// 兼容既有引用：Resources.qr.test.tsx 从 './Resources' 引入 QrPrintBlock。
+export { QrPrintBlock };
 
 // Resources — 设备台账。列表为 .og-resource-table + sticky 操作列。
 //
-// 本页承担台账的三条写入路径：单条新增（POST）、单条修改（PATCH）、批量
-// 导入（POST /resources/import）。导入是一次性搬运 73k 量级资产清单的入口
-// （FR-104），所以后端只接受 JSON 行数组 —— 文件在这里解析，不上传 multipart。
-// 页面根的类名约束与横向溢出的判定口径见 _shared.tsx「页面根与横向溢出」。
+// 本页承担台账的写入路径：单条新增（POST）、单条修改（PATCH）、批量导入
+// （POST /resources/import）、生命周期迁移（PATCH /resources/{id}/lifecycle）。
+// 退役不再是 DELETE 软删：六态生命周期的 retired 是终态但行仍留在台账里，
+// 「停用并退役」改走生命周期迁移并强制填写原因（FR-102 / D-2）。
+//
+// 导出走 exportResourcesCsv（fetch 带 Authorization 取 blob）：旧的
+// window.location.href 导航不带 bearer、也没有 cookie，真实点击只会得到 401。
 
 /** Draft keeps every field as a string; numbers are converted once on submit. */
 type Draft = {
@@ -42,6 +54,10 @@ type Draft = {
   serial_no: string;
   owner_team: string;
   stake_number: string;
+  install_date: string;
+  warranty_until: string;
+  maintenance_vendor: string;
+  manufacturer: string;
   props_json: string;
 };
 
@@ -59,8 +75,23 @@ const emptyDraft = (): Draft => ({
   serial_no: '',
   owner_team: '',
   stake_number: '',
+  install_date: '',
+  warranty_until: '',
+  maintenance_vendor: '',
+  manufacturer: '',
   props_json: '',
 });
+
+function dateOnly(v?: string): string {
+  return v ? v.slice(0, 10) : '';
+}
+
+/** toDatePayload turns a yyyy-mm-dd input value into RFC3339 for Go's time.Time. */
+function toDatePayload(v: string): string {
+  const t = v.trim();
+  if (!t) return '';
+  return t.length === 10 ? `${t}T00:00:00+08:00` : t;
+}
 
 function draftFromResource(r: MeResource): Draft {
   return {
@@ -77,6 +108,10 @@ function draftFromResource(r: MeResource): Draft {
     serial_no: r.serial_no ?? '',
     owner_team: r.owner_team ?? '',
     stake_number: r.stake_number ?? '',
+    install_date: dateOnly(r.install_date),
+    warranty_until: dateOnly(r.warranty_until),
+    maintenance_vendor: r.maintenance_vendor ?? '',
+    manufacturer: r.manufacturer ?? '',
     props_json: r.props_json ?? '',
   };
 }
@@ -93,30 +128,24 @@ function flattenSites(nodes: Site[], prefix = '', out: FlatSite[] = []): FlatSit
   return out;
 }
 
+/** siteLabelsByCode maps every site code to its full ancestor path for the drawer. */
+function siteLabelsByCode(nodes: Site[], prefix = '', out: Map<string, string> = new Map()): Map<string, string> {
+  for (const node of nodes) {
+    const label = prefix ? `${prefix} / ${node.name_zh}` : node.name_zh;
+    out.set(node.site_code, label);
+    siteLabelsByCode(node.children ?? [], label, out);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
-// 隧道筛选与分组
-//
-// 后端 GET /resources 的 site_code 过滤是「该点位及其整棵子树」：
-// biz/resource_uc.go 的 expandSiteSubtree 把 code 解析成「站点 + 全部后代」
-// 的 id 集合，DAO 再按 `site_id IN (...)` 查，所以按隧道能筛出挂在隧道下面
-// 桩号 / 车道 / 机柜上的设备。据此：
-//   1. 下拉仍然只列 site_type='tunnel' 的节点 —— 这不是后端限制，而是让选项
-//      语义单一：这个下拉回答的是「哪条隧道」，不是通用点位选择器。
-//   2. 分组按「资产的 site_code 往上找到的第一个隧道祖先」归并，与筛选口径
-//      一致：子树里的每一行都落回它所属的那条隧道。
+// 隧道筛选与分组（与后端 site_code 子树过滤同一口径）
 // ---------------------------------------------------------------------------
 
-/** TunnelOption is one choice of the tunnel filter. */
 type TunnelOption = { code: string; label: string };
 
-/** SITE_TYPE_TUNNEL mirrors mechops.SiteTypeTunnel on the backend. */
 const SITE_TYPE_TUNNEL = 'tunnel';
 
-/**
- * collectTunnels flattens the site tree into tunnel options, keeping the full
- * ancestor path in the label — two tunnels called 「云台山隧道」 on different
- * expressways are otherwise indistinguishable in a dropdown.
- */
 function collectTunnels(nodes: Site[], prefix = '', out: TunnelOption[] = []): TunnelOption[] {
   for (const node of nodes) {
     const label = prefix ? `${prefix} / ${node.name_zh}` : node.name_zh;
@@ -126,13 +155,6 @@ function collectTunnels(nodes: Site[], prefix = '', out: TunnelOption[] = []): T
   return out;
 }
 
-/**
- * tunnelIndexBySite maps every site_code in the tree to the nearest tunnel
- * ancestor (or the node itself when it is a tunnel), labelled with the full
- * ancestor path — the same label the tunnel filter shows, so a group header and
- * its filter option read identically. A site that sits outside any tunnel is
- * absent from the map, so callers can fall back instead of inventing a group.
- */
 function tunnelIndexBySite(
   nodes: Site[],
   owner: TunnelOption | null = null,
@@ -150,12 +172,6 @@ function tunnelIndexBySite(
   return out;
 }
 
-/**
- * parseSubtypeDefs decodes `resource_type.subtype_defs_json` (a plain JSON
- * string array in the seed catalog) into the option list of the subtype
- * picker. A malformed column degrades to "no subtypes" instead of throwing:
- * one bad catalog row must not take the whole ledger page down.
- */
 function parseSubtypeDefs(raw?: string): string[] {
   if (!raw) return [];
   try {
@@ -170,23 +186,19 @@ function parseSubtypeDefs(raw?: string): string[] {
 // ---------------------------------------------------------------------------
 // Import file parsing
 //
-// The manager endpoint is `POST /resources/import` with {"rows": [...]}
-// (server/mechops/handler_resource.go importResources — a JSON body, no
-// multipart). Both accepted file shapes are therefore read in the browser:
-//   *.json  → an array of row objects, or {"rows": [...]}
-//   *.csv   → first line is the header, one row per line
-// Column names match the Resource JSON tags so a CSV can be produced straight
-// from GET /resources/export or from the asset system's export.
+// 列集合与 GET /resources/export 的表头一致（service.ResourceExportHeader）：
+// 一份导出的 CSV 可以直接改完再导回来。site_code 由后端解析为 site_id（不再
+// 要求用户手填内部数字 ID），日期列接受 yyyy-mm-dd 并归一为 RFC3339。
 // ---------------------------------------------------------------------------
 
 /** IMPORT_COLUMNS is the accepted CSV header set, in export order. */
 const IMPORT_COLUMNS = [
-  'resource_code', 'name', 'resource_type', 'subtype', 'site_id', 'ip', 'port',
+  'resource_code', 'name', 'resource_type', 'subtype', 'site_code', 'site_id', 'ip', 'port',
   'protocol', 'vendor', 'model', 'serial_no', 'owner_team', 'stake_number',
-  'maintenance_vendor', 'credential_ref', 'props_json', 'labels_json',
+  'maintenance_vendor', 'manufacturer', 'install_date', 'warranty_until', 'lifecycle_state',
+  'credential_ref', 'props_json', 'labels_json',
 ] as const;
 
-/** parseDelimited splits a CSV/TSV body honouring quoted fields and CRLF. */
 function parseDelimited(text: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
@@ -208,7 +220,6 @@ function parseDelimited(text: string): string[][] {
   return rows.filter((cells) => cells.some((cell) => cell.trim() !== ''));
 }
 
-/** toNumberOrUndefined keeps an empty cell out of the payload. */
 function toNumberOrUndefined(raw: string): number | undefined {
   const trimmed = raw.trim();
   if (trimmed === '') return undefined;
@@ -216,7 +227,6 @@ function toNumberOrUndefined(raw: string): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-/** rowsFromObjects normalises decoded JSON objects into import rows. */
 function rowsFromObjects(input: unknown[]): Partial<MeResource>[] {
   const out: Partial<MeResource>[] = [];
   for (const item of input) {
@@ -231,6 +241,11 @@ function rowsFromObjects(input: unknown[]): Partial<MeResource>[] {
         if (Number.isFinite(n)) row[key] = n;
         continue;
       }
+      if (key === 'install_date' || key === 'warranty_until') {
+        const s = String(value).trim();
+        if (s) row[key] = toDatePayload(s);
+        continue;
+      }
       row[key] = typeof value === 'string' ? value : String(value);
     }
     out.push(row as Partial<MeResource>);
@@ -238,11 +253,6 @@ function rowsFromObjects(input: unknown[]): Partial<MeResource>[] {
   return out;
 }
 
-/**
- * parseImportText decodes a chosen file into import rows. A malformed file
- * returns an error string instead of throwing, so the panel can keep the raw
- * file name on screen and let the operator pick another file.
- */
 function parseImportText(text: string, fileName: string): { rows: Partial<MeResource>[]; error: string } {
   const body = text.replace(/^\uFEFF/, '');
   if (fileName.toLowerCase().endsWith('.json') || body.trim().startsWith('[') || body.trim().startsWith('{')) {
@@ -276,6 +286,10 @@ function parseImportText(text: string, fileName: string): { rows: Partial<MeReso
         if (n !== undefined) row[key] = n;
         continue;
       }
+      if (key === 'install_date' || key === 'warranty_until') {
+        row[key] = toDatePayload(value);
+        continue;
+      }
       row[key] = value;
     }
     rows.push(row as Partial<MeResource>);
@@ -288,36 +302,54 @@ function parseImportText(text: string, fileName: string): { rows: Partial<MeReso
 type ImportReceipt = { created: number; skipped: number; errors: { row: number; field: string; message: string }[] };
 
 // ---------------------------------------------------------------------------
-// 人工置态（PATCH /status/manual，权限 mechops:status:manual）
-//
-// 后端 ManualStatus（biz/mechops/status_uc.go）的真实语义，UI 必须如实反映：
-//   1. 它接受**任意**合法状态（online/degraded/offline/unknown/maintenance/
-//      retired），不是只收 maintenance —— 「人工校正」和「维护窗口」共用
-//      这一个端点。
-//   2. reason 必填，空字符串直接 400（invalid("reason is required")）。
-//   3. 置为 maintenance 之后**不会被采集覆盖**：ApplySample / ApplyFailure
-//      在 prev.Status==maintenance 时直接 return，EvaluateState 也把
-//      maintenance 当作优先于采样的状态。采集目标照跑，但状态冻结、不再产生
-//      「采集异常」告警（syncDegradedAlert 走不到），可用率分母也排除它
-//      （AvailabilityRate）。**没有自动过期**：必须人工解除。
-//   4. 解除维护传 'unknown'（而不是 'online'）：unknown 交还给采集重新判定，
-//      下一轮成功 → online、失败 → 按连续失败次数 degraded/offline。
-//      直接传 online 会在设备其实还坏着的时候谎报在线。
+// 列定义与列设置（D-3：必需列默认可见，其余进详情 / 列设置）
 // ---------------------------------------------------------------------------
 
-/** STATUS_MAINTENANCE mirrors mechops.StatusMaintenance. */
+type ColumnKey = 'code' | 'name' | 'type' | 'status' | 'lifecycle' | 'ip' | 'site' | 'subtype' | 'stake' | 'lastSeen';
+type SortField = 'resource_code' | 'name' | 'status' | 'last_seen_at';
+
+type ColumnDef = { key: ColumnKey; zh: string; en: string; sortable?: SortField };
+
+const COLUMN_DEFS: ColumnDef[] = [
+  { key: 'code', zh: '资产编号', en: 'Code', sortable: 'resource_code' },
+  { key: 'name', zh: '名称', en: 'Name', sortable: 'name' },
+  { key: 'type', zh: '类型', en: 'Type' },
+  { key: 'status', zh: '状态', en: 'Status', sortable: 'status' },
+  { key: 'lifecycle', zh: '生命周期', en: 'Lifecycle' },
+  { key: 'ip', zh: 'IP', en: 'IP' },
+  { key: 'site', zh: '点位', en: 'Site' },
+  { key: 'subtype', zh: '子类型', en: 'Subtype' },
+  { key: 'stake', zh: '桩号', en: 'Stake' },
+  { key: 'lastSeen', zh: '最近采集', en: 'Last seen', sortable: 'last_seen_at' },
+];
+
+// 默认可见：首屏必须能同时看到「是哪台、通不通、处在哪个生命周期、IP 是多少」，
+// 且 1440 下不出现横向滚动挤压状态列（r40 的 10 列在 1440 下 1375px > 1158px）。
+const DEFAULT_COLUMNS: ColumnKey[] = ['code', 'name', 'type', 'status', 'lifecycle', 'ip', 'site'];
+const COLUMN_STORAGE_KEY = 'ongrid-mechops-ledger-columns';
+
+function loadVisibleColumns(): ColumnKey[] {
+  try {
+    const raw = localStorage.getItem(COLUMN_STORAGE_KEY);
+    if (!raw) return DEFAULT_COLUMNS;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_COLUMNS;
+    const valid = parsed.filter((k): k is ColumnKey => COLUMN_DEFS.some((c) => c.key === k));
+    return valid.length > 0 ? valid : DEFAULT_COLUMNS;
+  } catch {
+    return DEFAULT_COLUMNS;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 人工置态（PATCH /status/manual）
+// ---------------------------------------------------------------------------
+
 const STATUS_MAINTENANCE = 'maintenance';
-/** STATUS_UNKNOWN mirrors mechops.StatusUnknown — the release target. */
 const STATUS_UNKNOWN = 'unknown';
 
-/** Translator signature: same shape as useI18n().tr. */
 type Translator = (zh: string, en: string) => string;
 
-/**
- * manualStatusErrorText classifies a failed 置态 the way the rest of the module
- * does: a 403 is a missing grant, a 400 is a deterministic refusal and keeps the
- * server's own sentence, a 409 means the snapshot moved under us.
- */
 function manualStatusErrorText(err: unknown, tr: Translator): string {
   if (isForbidden(err)) {
     return tr(
@@ -326,7 +358,6 @@ function manualStatusErrorText(err: unknown, tr: Translator): string {
     );
   }
   if (isInvalidArgument(err)) {
-    // 400 是确定性拒绝：原样给服务端那句话，不包装成「请稍后重试」。
     return errorText(err);
   }
   if (isConflict(err)) {
@@ -339,252 +370,9 @@ function manualStatusErrorText(err: unknown, tr: Translator): string {
 }
 
 /**
- * ResourceTimelinePanel is FR-303's 资源时间线: current status, the metric
- * trend of one dictionary metric over the last six hours, and a merged
- * newest-first list of status transitions and audit rows.
- *
- * The two halves fail independently. A dead metric backend leaves the timeline
- * readable (and says so); a dead audit query leaves the trend intact. Rendering
- * an empty list for either would read as "nothing ever happened to this asset",
- * which is the one thing an operator must never be told wrongly.
- */
-function ResourceTimelinePanel({
-  target,
-  timeline,
-  loading,
-  error,
-  metrics,
-  metricName,
-  setMetricName,
-  trend,
-  trendError,
-  onClose,
-}: {
-  target: MeResource;
-  timeline: ResourceTimeline | null;
-  loading: boolean;
-  error: unknown;
-  metrics: MetricDef[];
-  metricName: string;
-  setMetricName: (next: string) => void;
-  trend: number[];
-  trendError: string;
-  onClose: () => void;
-}) {
-  const { tr } = useI18n();
-  const [showQr, setShowQr] = useState(false);
-  const items = useMemo(() => mergeTimeline(timeline, tr), [timeline, tr]);
-
-  return (
-    <Card className="p-4">
-      <div className="mb-3 flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="truncate text-sm font-medium text-zinc-200">
-            {tr('资源时间线', 'Asset timeline')} · {target.name}
-          </h2>
-          <div className="mt-0.5 font-mono text-[11px] text-zinc-500">
-            {target.resource_code} · {target.site_code || '—'}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <Button variant="ghost" size="sm" onClick={() => setShowQr((v) => !v)}>
-            {tr('二维码', 'QR code')}
-          </Button>
-          <Button variant="ghost" size="sm" aria-label={tr('关闭时间线', 'Close the timeline')} onClick={onClose}>
-            <X size={14} />
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_240px]">
-        <div className="min-w-0">
-          <div className="mb-1 text-xs text-zinc-500">{tr('最近 6 小时趋势', 'Trend, last 6 hours')}</div>
-          {metrics.length === 0 ? (
-            <p className="text-[11px] text-zinc-600">
-              {tr('该类型尚未登记指标，趋势不可用（先到「类型与指标字典」补指标）。',
-                'No metric is registered for this type yet — add one under Types & metric dictionary.')}
-            </p>
-          ) : (
-            <div className="flex flex-wrap items-center gap-3">
-              <Select
-                value={metricName}
-                onValueChange={setMetricName}
-                className="w-56"
-                aria-label={tr('趋势指标', 'Trend metric')}
-                options={metrics.map((m) => ({ value: m.metric_name, label: m.metric_name }))}
-              />
-              {trendError ? (
-                <span className="text-[11px] text-amber-300">
-                  {tr(`趋势取数失败：${trendError}`, `Trend query failed: ${trendError}`)}
-                </span>
-              ) : trend.length < 2 ? (
-                <span className="text-[11px] text-zinc-600">
-                  {tr('该窗口内样本不足，画不出曲线', 'Not enough samples in this window to draw a line')}
-                </span>
-              ) : (
-                <Sparkline data={trend} width={180} height={36} ariaLabel={tr('指标趋势', 'Metric trend')} />
-              )}
-              <span className="text-[11px] text-zinc-600">
-                {tr(`样本 ${trend.length} 点`, `${trend.length} points`)}
-              </span>
-            </div>
-          )}
-
-          <div className="mb-1 mt-4 text-xs text-zinc-500">{tr('状态与变更', 'Status and changes')}</div>
-          {loading ? (
-            <p className="text-[11px] text-zinc-600">{tr('加载中…', 'Loading…')}</p>
-          ) : error ? (
-            <p className="text-[11px] text-red-300">{errorText(error)}</p>
-          ) : items.length === 0 ? (
-            <p className="text-[11px] text-zinc-600">
-              {tr('该资源还没有状态变迁或台账变更记录。', 'No status transition or ledger change recorded for this asset yet.')}
-            </p>
-          ) : (
-            <ul className="max-h-64 space-y-1 overflow-auto text-[11px]">
-              {items.map((it) => (
-                <li key={it.key} className="flex gap-2 text-zinc-400">
-                  <span className="w-28 shrink-0 text-zinc-500">{formatTime(it.at)}</span>
-                  <span className={`w-16 shrink-0 ${it.kind === 'status' ? 'text-sky-300' : 'text-zinc-300'}`}>
-                    {it.kind === 'status' ? tr('状态', 'Status') : tr('变更', 'Change')}
-                  </span>
-                  <span className="min-w-0 flex-1 break-words">
-                    <span className="text-zinc-300">{it.title}</span>
-                    {it.detail ? <span className="text-zinc-500"> · {it.detail}</span> : null}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div className="min-w-0 text-[11px] text-zinc-500">
-          <div className="text-xs text-zinc-500">{tr('当前状态', 'Current status')}</div>
-          <div className="mt-1"><StatusChip status={target.status} /></div>
-          <div className="mt-3 space-y-1">
-            <div>{tr('可达性', 'Reachability')}：{target.reachability || '—'}</div>
-            <div>{tr('健康', 'Health')}：{target.health || '—'}</div>
-            <div>{tr('可用率', 'Availability')}：{target.availability || '—'}</div>
-            <div>{tr('最近采集', 'Last seen')}：{formatTime(target.last_seen_at)}</div>
-          </div>
-        </div>
-      </div>
-
-      {showQr ? <QrPrintBlock resource={target} /> : null}
-    </Card>
-  );
-}
-
-/**
- * QrPrintBlock 是 T-28 的二维码打印块。
- *
- * 预览用列表行里已有的 resource_code（不调接口，预览不该留痕）；点打印才
- * 调 POST /resources/{id}/qrcode-print：那一次调用既取回服务端认可的码值，
- * 也记下一条审计。先留痕再开窗口，顺序不能反——窗口被拦截时至少要能说清
- * "这次没打成"，而不是记了一条从未发生的打印。
- */
-export function QrPrintBlock({ resource }: { resource: MeResource }) {
-  const { tr } = useI18n();
-  const [preview, setPreview] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [printed, setPrinted] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    void QRCode.toDataURL(resource.resource_code, { margin: 1, width: 240, errorCorrectionLevel: 'M' })
-      .then((url) => { if (alive) { setPreview(url); setError(''); } })
-      .catch(() => { if (alive) setError(tr('二维码生成失败', 'Failed to render the QR code')); });
-    return () => { alive = false; };
-  }, [resource.resource_code, tr]);
-
-  async function onPrint() {
-    setBusy(true);
-    setError('');
-    try {
-      const res = await printResourceQr(resource.id);
-      const url = await QRCode.toDataURL(res.content, { margin: 1, width: 480, errorCorrectionLevel: 'M' });
-      if (!printQrWindow(url, res.resource_code || res.content, resource.name)) {
-        setError(tr('浏览器拦截了新窗口，请允许弹窗后重试。',
-          'The browser blocked the print window — allow pop-ups for this site and retry.'));
-        return;
-      }
-      setPrinted(true);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="mt-4 rounded border border-zinc-800/70 p-3">
-      <div className="grid gap-4 sm:grid-cols-[160px_minmax(0,1fr)]">
-        <div className="flex flex-col items-center gap-1">
-          {preview ? (
-            <img src={preview} alt={tr(`设备 ${resource.resource_code} 的二维码`, `QR code for ${resource.resource_code}`)}
-              className="h-36 w-36 rounded bg-white p-1" />
-          ) : (
-            <div className="h-36 w-36 rounded border border-dashed border-zinc-700" />
-          )}
-          <div className="font-mono text-[11px] text-zinc-400">{resource.resource_code}</div>
-        </div>
-        <div className="min-w-0 text-[11px] text-zinc-500">
-          <div className="text-xs text-zinc-400">{tr('二维码标签', 'QR label')}</div>
-          <p className="mt-1">
-            {tr('内容恒为资产编号，不随站点或名称改变；现场用企微扫码即可打开设备卡。',
-              'The payload is always the asset code — it does not follow the site or name; scanning it in WeCom opens the device card.')}
-          </p>
-          <p className="mt-1">{tr('每次打印记一条审计（谁、何时、哪台设备）。',
-            'Every print writes one audit event: who, when, which asset.')}</p>
-          <div className="mt-2 flex items-center gap-2">
-            <Button size="sm" disabled={busy} onClick={() => void onPrint()}>
-              {busy ? tr('生成中…', 'Preparing…') : tr('打印', 'Print')}
-            </Button>
-            {printed ? <span className="text-emerald-300">{tr('已发送到打印机', 'Sent to the printer')}</span> : null}
-          </div>
-          {error ? <p className="mt-1 text-red-300">{error}</p> : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** TimelineItem is one merged row; kind drives the label and colour. */
-type TimelineItem = { key: string; at: string; kind: 'status' | 'audit'; title: string; detail: string };
-
-/** statusPair resolves a status code to its [zh, en] label pair. */
-function statusPair(code: string): [string, string] {
-  return STATUS_LABELS[code] ?? [code, code];
-}
-
-/** mergeTimeline interleaves audit rows and status transitions, newest first. */
-function mergeTimeline(timeline: ResourceTimeline | null, tr: Translator): TimelineItem[] {
-  if (!timeline) return [];
-  const out: TimelineItem[] = [];
-  for (const h of timeline.status_history ?? []) {
-    const from = h.from_status ? tr(...statusPair(h.from_status)) : '—';
-    const to = tr(...statusPair(h.to_status));
-    out.push({
-      key: `s-${h.id}`, at: h.observed_at, kind: 'status',
-      title: `${from} → ${to}`,
-      detail: [h.reason_code, h.source].filter(Boolean).join(' · '),
-    });
-  }
-  for (const a of timeline.audit ?? []) {
-    out.push({
-      key: `a-${a.id}`, at: a.occurred_at, kind: 'audit',
-      title: a.action,
-      detail: [a.status, a.user_email].filter(Boolean).join(' · '),
-    });
-  }
-  out.sort((x, y) => Date.parse(y.at) - Date.parse(x.at));
-  return out.slice(0, 40);
-}
-
-/**
- * ManualStatusPanel is the inline form for 标记维护 / 解除维护. It follows the
- * same card-in-page shape as ResourceForm and the import panel, so the ledger
- * keeps one interaction language instead of opening a second modal style.
+ * ManualStatusPanel is the inline form for 标记维护 / 解除维护. It scrolls
+ * itself into view on mount: opened from a row near the bottom of the page,
+ * an inline panel at the top of the list was previously off-screen.
  */
 function ManualStatusPanel({
   row,
@@ -606,59 +394,195 @@ function ManualStatusPanel({
   onCancel: () => void;
 }) {
   const { tr } = useI18n();
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (typeof rootRef.current?.scrollIntoView === 'function') {
+      rootRef.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, []);
   return (
-    <Card className="p-4">
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-sm font-medium text-zinc-300">
+    <div ref={rootRef}>
+      <Card className="p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-medium text-zinc-300">
+            {releasing
+              ? tr(`解除维护 ${row.resource_code}`, `End maintenance for ${row.resource_code}`)
+              : tr(`标记维护 ${row.resource_code}`, `Mark ${row.resource_code} under maintenance`)}
+          </h2>
+          <Button variant="ghost" size="sm" aria-label={tr('关闭置态面板', 'Close the status panel')} onClick={onCancel}>
+            <X size={14} />
+          </Button>
+        </div>
+        <p className="mb-3 max-w-3xl text-[11px] text-zinc-500">
           {releasing
-            ? tr(`解除维护 ${row.resource_code}`, `End maintenance for ${row.resource_code}`)
-            : tr(`标记维护 ${row.resource_code}`, `Mark ${row.resource_code} under maintenance`)}
-        </h2>
-        <Button variant="ghost" size="sm" aria-label={tr('关闭置态面板', 'Close the status panel')} onClick={onCancel}>
-          <X size={14} />
-        </Button>
-      </div>
-      {/* 语义说明是这一段的核心：标了维护既不会永久生效（要人工解除），解除后
-          也不是立刻变在线。说反了会误导值班判断。 */}
-      <p className="mb-3 max-w-3xl text-[11px] text-zinc-500">
-        {releasing
-          ? tr(
-            '解除后状态先置为「未知」，由采集重新判定：下一轮采集成功转为「在线」（受状态去抖窗口约束，可能先短暂显示「降级」），失败则按连续失败次数转为「降级」或「离线」。',
-            'The status becomes 「Unknown」 and collection judges it again: the next successful sample turns it Online (the debounce window may hold it at Degraded briefly); failed rounds move it to Degraded or Offline by consecutive-failure count.',
-          )
-          : tr(
-            '维护中会冻结该资产的状态：采集仍在跑，但不再改写状态、不再产生「采集异常」告警，可用率统计也不把它算进分母。没有自动过期，需要在这里人工「解除维护」才会恢复自动判定。',
-            'Maintenance freezes the state: collection keeps running but no longer rewrites it, no collection-degraded alert is raised, and availability excludes it from the denominator. It never expires on its own — end it here to hand judgement back to collection.',
+            ? tr(
+              '解除后状态先置为「未知」，由采集重新判定：下一轮采集成功转为「在线」（受状态去抖窗口约束，可能先短暂显示「降级」），失败则按连续失败次数转为「降级」或「离线」。',
+              'The status becomes 「Unknown」 and collection judges it again: the next successful sample turns it Online (the debounce window may hold it at Degraded briefly); failed rounds move it to Degraded or Offline by consecutive-failure count.',
+            )
+            : tr(
+              '维护中会冻结该资产的状态：采集仍在跑，但不再改写状态、不再产生「采集异常」告警，可用率统计也不把它算进分母。没有自动过期，需要在这里人工「解除维护」才会恢复自动判定。',
+              'Maintenance freezes the state: collection keeps running but no longer rewrites it, no collection-degraded alert is raised, and availability excludes it from the denominator. It never expires on its own — end it here to hand judgement back to collection.',
+            )}
+        </p>
+        <Label htmlFor="manual-status-reason">{tr('操作理由（必填）', 'Reason (required)')}</Label>
+        <Textarea
+          id="manual-status-reason"
+          className="mt-1 max-w-3xl"
+          rows={2}
+          placeholder={tr(
+            '例如：K12+300 情报板更换电源模块，预计 2 小时',
+            'e.g. replacing the PSU of the K12+300 VMS, about 2 hours',
           )}
-      </p>
-      <Label htmlFor="manual-status-reason">{tr('操作理由（必填）', 'Reason (required)')}</Label>
-      <Textarea
-        id="manual-status-reason"
-        className="mt-1 max-w-3xl"
-        rows={2}
-        placeholder={tr(
-          '例如：K12+300 情报板更换电源模块，预计 2 小时',
-          'e.g. replacing the PSU of the K12+300 VMS, about 2 hours',
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+        />
+        <p className="mt-1 text-[11px] text-zinc-600">
+          {tr(
+            '理由会写入该资产的状态历史与审计日志，事后可追溯；后端不接受空理由。',
+            'The reason goes into the status history and the audit log; the backend rejects an empty one.',
+          )}
+        </p>
+        {error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
+        <div className="mt-3 flex gap-2">
+          <Button disabled={busy} onClick={onSubmit}>
+            {releasing
+              ? tr('确认解除维护', 'End maintenance')
+              : tr('确认标记维护', 'Mark under maintenance')}
+          </Button>
+          <Button variant="ghost" onClick={onCancel}>{tr('取消', 'Cancel')}</Button>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 生命周期迁移（PATCH /resources/{id}/lifecycle，FR-102）
+//
+// 只列当前状态允许的下一步（LIFECYCLE_TRANSITIONS 镜像后端迁移表）；退役是
+// 不可逆终态，必须填写原因。提交后行仍留在台账里显示「已退役」，不再走
+// DELETE 软删（软删会让退役资产从台账消失且没有理由留痕）。
+// ---------------------------------------------------------------------------
+
+function LifecyclePanel({
+  row,
+  onDone,
+  onCancel,
+}: {
+  row: MeResource;
+  onDone: (message: string) => void;
+  onCancel: () => void;
+}) {
+  const { tr } = useI18n();
+  const current = row.lifecycle_state || 'in_service';
+  const options = LIFECYCLE_TRANSITIONS[current] ?? [];
+  const [next, setNext] = useState(options[0] ?? '');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (typeof rootRef.current?.scrollIntoView === 'function') {
+      rootRef.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, []);
+
+  async function submit() {
+    if (!next) return;
+    if (next === 'retired' && !reason.trim()) {
+      setError(tr('退役必须填写原因：没有理由的退役事后无法追溯', 'A reason is required to retire: an unexplained retirement cannot be traced'));
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const out = await setResourceLifecycle(row.id, { lifecycle_state: next, reason: reason.trim() });
+      const toPair = LIFECYCLE_LABELS[out.to] ?? [out.to, out.to];
+      const fromPair = LIFECYCLE_LABELS[out.from] ?? [out.from, out.from];
+      onDone(tr(
+        `已将 ${row.resource_code} 的生命周期从「${fromPair[0]}」改为「${toPair[0]}」`,
+        `Lifecycle of ${row.resource_code} changed from ${fromPair[1]} to ${toPair[1]}`,
+      ));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const currentPair = LIFECYCLE_LABELS[current] ?? [current, current];
+
+  return (
+    <div ref={rootRef}>
+      <Card className="p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-sm font-medium text-zinc-300">
+            {tr(`生命周期 · ${row.resource_code}`, `Lifecycle · ${row.resource_code}`)}
+          </h2>
+          <Button variant="ghost" size="sm" aria-label={tr('关闭生命周期面板', 'Close lifecycle panel')} onClick={onCancel}>
+            <X size={14} />
+          </Button>
+        </div>
+        <p className="mb-3 max-w-3xl text-[11px] text-zinc-500">
+          {tr(
+            '生命周期回答「这台设备处在采购到退役的哪一步」，与运行状态（在线/离线）是两个维度。只允许按状态机向后迁移；退役是终态，退役后资产仍保留在台账中可查，但退出可用率分母。',
+            'Lifecycle answers "where is this asset between purchase and retirement" — a different axis from runtime status. Only forward transitions of the state machine are allowed; retired is terminal, the asset stays in the ledger but leaves the availability denominator.',
+          )}
+        </p>
+        <div className="mb-3 flex items-center gap-2 text-xs text-zinc-400">
+          <span>{tr('当前生命周期', 'Current lifecycle')}：</span>
+          <LifecycleChip state={current} />
+          <span className="text-zinc-500">（{tr(currentPair[0], currentPair[1])}）</span>
+        </div>
+        {options.length === 0 ? (
+          <p className="mb-3 text-xs text-zinc-400">
+            {tr('该资产已处于退役终态，生命周期不可再迁移。', 'This asset is retired — the terminal state cannot move any further.')}
+          </p>
+        ) : (
+          <>
+            <Label htmlFor="lifecycle-next">{tr('目标生命周期', 'Target lifecycle')}</Label>
+            <Select
+              id="lifecycle-next"
+              className="mt-1 w-64"
+              value={next}
+              onValueChange={setNext}
+              options={options.map((key) => {
+                const pair = LIFECYCLE_LABELS[key] ?? [key, key];
+                return { value: key, label: tr(pair[0], pair[1]) };
+              })}
+              aria-label={tr('目标生命周期', 'Target lifecycle')}
+            />
+            <Label htmlFor="lifecycle-reason" className="mt-3 block">
+              {tr('变更原因', 'Reason')}{next === 'retired' ? tr('（退役必填）', ' (required to retire)') : tr('（选填）', ' (optional)')}
+            </Label>
+            <Textarea
+              id="lifecycle-reason"
+              className="mt-1 max-w-3xl"
+              rows={2}
+              placeholder={next === 'retired'
+                ? tr('例如：已拆除报废，资产编号由新设备替换', 'e.g. removed and scrapped, replaced by a new asset')
+                : tr('例如：年度检修窗口 2 小时', 'e.g. 2-hour scheduled maintenance window')}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+            />
+            {error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
+            <div className="mt-3 flex gap-2">
+              <Button disabled={busy} onClick={() => void submit()}>
+                {busy ? tr('提交中…', 'Submitting…') : tr('确认变更', 'Apply change')}
+              </Button>
+              <Button variant="ghost" onClick={onCancel}>{tr('取消', 'Cancel')}</Button>
+            </div>
+          </>
         )}
-        value={reason}
-        onChange={(e) => setReason(e.target.value)}
-      />
-      <p className="mt-1 text-[11px] text-zinc-600">
-        {tr(
-          '理由会写入该资产的状态历史与审计日志，事后可追溯；后端不接受空理由。',
-          'The reason goes into the status history and the audit log; the backend rejects an empty one.',
-        )}
-      </p>
-      {error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
-      <div className="mt-3 flex gap-2">
-        <Button disabled={busy} onClick={onSubmit}>
-          {releasing
-            ? tr('确认解除维护', 'End maintenance')
-            : tr('确认标记维护', 'Mark under maintenance')}
-        </Button>
-        <Button variant="ghost" onClick={onCancel}>{tr('取消', 'Cancel')}</Button>
-      </div>
-    </Card>
+        {options.length === 0 && error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
+        {options.length === 0 ? (
+          <div className="mt-2">
+            <Button variant="ghost" onClick={onCancel}>{tr('关闭', 'Close')}</Button>
+          </div>
+        ) : null}
+      </Card>
+    </div>
   );
 }
 
@@ -668,6 +592,7 @@ function ResourceForm({
   draft,
   setDraft,
   typeOptions,
+  subtypeOptions,
   siteOptions,
   error,
   busy,
@@ -678,6 +603,7 @@ function ResourceForm({
   draft: Draft;
   setDraft: (next: Draft) => void;
   typeOptions: { value: string; label: string }[];
+  subtypeOptions: { value: string; label: string }[];
   siteOptions: FlatSite[];
   error: string;
   busy: boolean;
@@ -731,6 +657,7 @@ function ResourceForm({
             onValueChange={(v) => setDraft({
               ...draft,
               resource_type: v,
+              subtype: '',
               protocol: (ALLOWED_PROTOCOLS[v] ?? PROTOCOL_ORDER).includes(draft.protocol) ? draft.protocol : '',
             })}
             options={typeOptions}
@@ -739,12 +666,23 @@ function ResourceForm({
         </div>
         <div>
           <Label htmlFor="res-subtype">{tr('子类型', 'subtype')}</Label>
-          <Input
-            id="res-subtype"
-            className="mt-1"
-            value={draft.subtype}
-            onChange={(e) => setDraft({ ...draft, subtype: e.target.value })}
-          />
+          {subtypeOptions.length > 0 ? (
+            <Select
+              id="res-subtype"
+              className="mt-1 w-full"
+              value={draft.subtype}
+              onValueChange={(v) => setDraft({ ...draft, subtype: v })}
+              options={[{ value: '', label: tr('未指定', 'Not set') }, ...subtypeOptions]}
+              aria-label={tr('子类型', 'subtype')}
+            />
+          ) : (
+            <Input
+              id="res-subtype"
+              className="mt-1"
+              value={draft.subtype}
+              onChange={(e) => setDraft({ ...draft, subtype: e.target.value })}
+            />
+          )}
         </div>
         <div>
           <Label htmlFor="res-site">{tr('点位', 'site')}</Label>
@@ -846,6 +784,44 @@ function ResourceForm({
             onChange={(e) => setDraft({ ...draft, stake_number: e.target.value })}
           />
         </div>
+        <div>
+          <Label htmlFor="res-install">{tr('安装日期', 'install_date')}</Label>
+          <Input
+            id="res-install"
+            type="date"
+            className="mt-1"
+            value={draft.install_date}
+            onChange={(e) => setDraft({ ...draft, install_date: e.target.value })}
+          />
+        </div>
+        <div>
+          <Label htmlFor="res-warranty">{tr('质保到期', 'warranty_until')}</Label>
+          <Input
+            id="res-warranty"
+            type="date"
+            className="mt-1"
+            value={draft.warranty_until}
+            onChange={(e) => setDraft({ ...draft, warranty_until: e.target.value })}
+          />
+        </div>
+        <div>
+          <Label htmlFor="res-mvendor">{tr('维保厂商', 'maintenance_vendor')}</Label>
+          <Input
+            id="res-mvendor"
+            className="mt-1"
+            value={draft.maintenance_vendor}
+            onChange={(e) => setDraft({ ...draft, maintenance_vendor: e.target.value })}
+          />
+        </div>
+        <div>
+          <Label htmlFor="res-manufacturer">{tr('制造商', 'manufacturer')}</Label>
+          <Input
+            id="res-manufacturer"
+            className="mt-1"
+            value={draft.manufacturer}
+            onChange={(e) => setDraft({ ...draft, manufacturer: e.target.value })}
+          />
+        </div>
         <div className="md:col-span-4">
           <Label htmlFor="res-props">{tr('规格 JSON（按类型 Schema 校验）', 'props_json (validated against the type schema)')}</Label>
           <Textarea
@@ -878,29 +854,32 @@ function ResourceForm({
   );
 }
 
-// Resources — 设备台账。列表为 .og-resource-table + sticky 操作列。
+// Resources — 设备台账。
 export default function MeChopsResources() {
   const { tr } = useI18n();
   const [rows, setRows] = useState<MeResource[]>([]);
   const [total, setTotal] = useState(0);
   const [types, setTypes] = useState<ResourceType[]>([]);
-  /** Raw site tree — one fetch feeds the form picker, the tunnel filter and the grouping. */
   const [tree, setTree] = useState<Site[]>([]);
   const [page, setPage] = useState(0);
-  const [pageSize] = useState(20);
+  const [pageSize, setPageSize] = useState(20);
   const [q, setQ] = useState('');
   const [type, setType] = useState('');
   const [status, setStatus] = useState('');
   const [subtype, setSubtype] = useState('');
   const [siteCode, setSiteCode] = useState('');
-  /** groupBy only affects rendering of the current page, never the request. */
+  const [lifecycle, setLifecycle] = useState('');
+  const [sortBy, setSortBy] = useState<'' | SortField>('');
+  const [order, setOrder] = useState<'asc' | 'desc'>('asc');
+  const [visibleCols, setVisibleCols] = useState<ColumnKey[]>(loadVisibleColumns);
+  const [columnDialogOpen, setColumnDialogOpen] = useState(false);
   const [groupBy, setGroupBy] = useState<'none' | 'tunnel'>('none');
-  /** collapsedTunnels holds the group keys the operator folded away. */
   const [collapsedTunnels, setCollapsedTunnels] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null);
   const [editId, setEditId] = useState<number | null>(null);
@@ -913,43 +892,40 @@ export default function MeChopsResources() {
   const [importError, setImportError] = useState('');
   const [importReceipt, setImportReceipt] = useState<ImportReceipt | null>(null);
 
-  // 人工置态：面板针对一行，reason 与错误都留在面板里（失败时输入不丢）。
+  // 人工置态面板
   const [statusTarget, setStatusTarget] = useState<MeResource | null>(null);
   const [statusReason, setStatusReason] = useState('');
   const [statusError, setStatusError] = useState('');
   const [statusBusy, setStatusBusy] = useState(false);
 
-  // FR-303 资源时间线：状态变迁 + 台账变更 + 指标趋势。面板由资源名打开，
-  // 不占操作列宽度（那一列 1280 下已经被量到 121px，再加一个图标会挤掉点位）。
-  const [timelineTarget, setTimelineTarget] = useState<MeResource | null>(null);
-  const [timeline, setTimeline] = useState<ResourceTimeline | null>(null);
-  const [timelineError, setTimelineError] = useState<unknown>(null);
-  const [timelineLoading, setTimelineLoading] = useState(false);
-  const [metrics, setMetrics] = useState<MetricDef[]>([]);
-  const [metricName, setMetricName] = useState('');
-  const [trend, setTrend] = useState<number[]>([]);
-  const [trendError, setTrendError] = useState('');
+  // 生命周期面板（FR-102）
+  const [lifecycleTarget, setLifecycleTarget] = useState<MeResource | null>(null);
 
-  // 权限：/permissions/me 的 objs 里有没有 mechops:status:manual。视图还没
-  // 取到或取失败时 hasObjAct 返回 true（fail-open）——「禁用」解释不了原因，
-  // 而后端的 403 会明确说清；真正的拦截永远在服务端。
+  // 详情抽屉（时间线 / 变更记录 / 资产信息）
+  const [detailTarget, setDetailTarget] = useState<MeResource | null>(null);
+
+  // 台账质量抽检（FR-107 内嵌入口）
+  const [qualityOpen, setQualityOpen] = useState(false);
+
   const { view: mechopsPermissions } = useMechopsPermissions();
   const canSetManualStatus = hasObjAct(mechopsPermissions, MECHOPS_MANUAL_STATUS_OBJ_ACT);
+  const canWrite = hasObjAct(mechopsPermissions, 'mechops:resources:write');
+  const canExport = hasObjAct(mechopsPermissions, 'mechops:resources:export');
+  const canLedgerWrite = hasObjAct(mechopsPermissions, 'mechops:ledger:write');
+  /** 只读视图：权限已加载且没有写键 —— 隐藏写按钮并给出说明。 */
+  const readOnly = mechopsPermissions !== null && !canWrite;
+  /** 操作列只给真正能做点什么的角色；V 只有 list 键，整列收起。 */
+  const showActions = canWrite || canSetManualStatus;
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const res = await listResources({
-        // q is trimmed here, in the export URL and in `narrowed` below: an
-        // untrimmed value made the list return 0 rows for " 风机" while the
-        // export returned matches, and the empty state then claimed
-        // 「筛选无结果」 for a filter the export silently applied.
         page: page + 1, page_size: pageSize, q: q.trim() || undefined,
         resource_type: type || undefined, status: status || undefined,
-        // The manager reads exactly `subtype` / `site_code` off the query
-        // string (server/mechops/handler_resource.go listResources), so the
-        // snake_case names here are the endpoint's contract, not a convention.
         subtype: subtype || undefined, site_code: siteCode || undefined,
+        lifecycle_state: lifecycle || undefined,
+        sort_by: sortBy || undefined, order: sortBy ? order : undefined,
       });
       setRows(res.items ?? []);
       setTotal(res.total ?? 0);
@@ -959,7 +935,7 @@ export default function MeChopsResources() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, q, type, status, subtype, siteCode]);
+  }, [page, pageSize, q, type, status, subtype, siteCode, lifecycle, sortBy, order]);
 
   useEffect(() => {
     void listResourceTypes({ page_size: 50 })
@@ -967,24 +943,26 @@ export default function MeChopsResources() {
       .catch(() => setTypes([]));
   }, []);
 
-  // 点位候选：新建/编辑表单要选点位，而 site_id 是后端必填项。取不到时表单
-  // 退化为手填 ID，不让一次失败把整页变成错误态。同一份树同时供隧道筛选与
-  // 分组使用 —— 三者共用一次 HTTP 请求，不为了多一个下拉再打一遍。
   useEffect(() => {
     void siteTree(false)
       .then((r) => setTree(r.items ?? []))
       .catch(() => setTree([]));
   }, []);
 
+  useEffect(() => {
+    try { localStorage.setItem(COLUMN_STORAGE_KEY, JSON.stringify(visibleCols)); } catch { /* ignore */ }
+  }, [visibleCols]);
+
   const sites = useMemo(() => flattenSites(tree), [tree]);
+  const siteLabels = useMemo(() => siteLabelsByCode(tree), [tree]);
   const tunnelOptions = useMemo(() => collectTunnels(tree), [tree]);
   const tunnelOfSite = useMemo(() => tunnelIndexBySite(tree), [tree]);
 
-  useEffect(() => { setPage(0); }, [q, type, status, subtype, siteCode]);
+  useEffect(() => { setPage(0); }, [q, type, status, subtype, siteCode, lifecycle, sortBy, order, pageSize]);
   useEffect(() => { void load(); }, [load]);
-  // 置态面板打开时暂停轮询：否则轮询把行状态换掉，面板会中途从「标记维护」
-  // 跳到「解除维护」，用户看到的按钮语义和他点开时不是同一件事。
-  const polling = formMode === null && !importOpen && statusTarget === null;
+  // 任何写入面板/抽屉打开时暂停轮询：否则列表刷新会把行状态换掉，或让
+  // 抽屉背后的资产在用户还在操作时被轮询覆盖。
+  const polling = formMode === null && !importOpen && statusTarget === null && lifecycleTarget === null && detailTarget === null;
   usePoll(load, 30000, polling);
 
   const typeOptions = useMemo(
@@ -992,8 +970,16 @@ export default function MeChopsResources() {
     [types, tr],
   );
 
-  // 子类型清单联动所选资源类型：catalog 里每个类型自带 subtype_defs_json，
-  // 取回来只换显示名，选项集合本身以后端 catalog 为准。
+  const typeLabels = useMemo(() => {
+    const m = new Map<string, [string, string]>();
+    for (const t of types) {
+      const zh = t.display_name_zh?.trim() || t.name;
+      const en = t.display_name_en?.trim() || t.name;
+      m.set(t.name, [zh, en]);
+    }
+    return m;
+  }, [types]);
+
   const subtypeKeys = useMemo(() => {
     const picked = types.find((t) => t.name === type);
     return parseSubtypeDefs(picked?.subtype_defs_json);
@@ -1007,38 +993,38 @@ export default function MeChopsResources() {
     [subtypeKeys, tr],
   );
 
+  // 表单子类型下拉：已缓存 catalog 且该类型声明了 subtype_defs 时给下拉，
+  // 否则退化为文本输入（与筛选「先选类型再有子类型」同源）。
+  const formSubtypeOptions = useMemo(() => {
+    const picked = types.find((t) => t.name === draft.resource_type);
+    return parseSubtypeDefs(picked?.subtype_defs_json).map((key) => {
+      const pair = SUBTYPE_LABELS[key];
+      return { value: key, label: pair ? tr(pair[0], pair[1]) : key };
+    });
+  }, [types, draft.resource_type, tr]);
+
   const tunnelFilterOptions = useMemo(
     () => tunnelOptions.map((t) => ({ value: t.code, label: `${t.label} (${t.code})` })),
     [tunnelOptions],
   );
 
-  /**
-   * changeType resets the subtype with the type. Keeping a stale `ventilation`
-   * while the type flips to `network_device` would query a pair the catalog
-   * never declared and silently return 0 rows.
-   */
   function changeType(next: string) {
     setType(next);
     setSubtype('');
   }
 
-  /** clearFilters resets all five filters the way the empty state promises. */
   function clearFilters() {
     setQ('');
     setType('');
     setStatus('');
     setSubtype('');
     setSiteCode('');
+    setLifecycle('');
   }
 
-  // 五个筛选变量（关键字 / 类型 / 状态 / 子类型 / 隧道）任一非空即视为"已
-  // 筛选"，空结果按 no-result 呈现，而不是谎称台账为空（那样会提示用户去
-  // 新增资产）。
-  const narrowed = q.trim() !== '' || type !== '' || status !== '' || subtype !== '' || siteCode !== '';
+  const narrowed = q.trim() !== '' || type !== '' || status !== '' || subtype !== '' || siteCode !== '' || lifecycle !== '';
   const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
 
-  // 分组只对**当前页**生效：后端分页、前端拿不到全量，所以说「本页按隧道
-  // 分组」。组的顺序按组内第一台设备的出现顺序，不重排后端给的顺序。
   const tunnelGroups = useMemo(() => {
     if (groupBy !== 'tunnel') return [];
     const groups: { key: string; label: string; rows: MeResource[] }[] = [];
@@ -1063,6 +1049,24 @@ export default function MeChopsResources() {
 
   function toggleTunnelGroup(key: string) {
     setCollapsedTunnels((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  function toggleColumn(key: ColumnKey) {
+    setVisibleCols((prev) => {
+      const has = prev.includes(key);
+      const next = has ? prev.filter((k) => k !== key) : [...prev, key];
+      // 至少保留一列：全不选会让表格只剩操作列，既无信息也无法恢复上下文。
+      return next.length > 0 ? next : prev;
+    });
+  }
+
+  function toggleSort(field: SortField) {
+    if (sortBy === field) {
+      setOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(field);
+      setOrder(field === 'last_seen_at' ? 'desc' : 'asc');
+    }
   }
 
   function openCreate() {
@@ -1101,6 +1105,10 @@ export default function MeChopsResources() {
     if (d.serial_no.trim()) body.serial_no = d.serial_no.trim();
     if (d.owner_team.trim()) body.owner_team = d.owner_team.trim();
     if (d.stake_number.trim()) body.stake_number = d.stake_number.trim();
+    if (d.install_date.trim()) body.install_date = toDatePayload(d.install_date);
+    if (d.warranty_until.trim()) body.warranty_until = toDatePayload(d.warranty_until);
+    if (d.maintenance_vendor.trim()) body.maintenance_vendor = d.maintenance_vendor.trim();
+    if (d.manufacturer.trim()) body.manufacturer = d.manufacturer.trim();
     if (d.props_json.trim()) body.props_json = d.props_json.trim();
     return body;
   }
@@ -1135,18 +1143,25 @@ export default function MeChopsResources() {
     }
   }
 
-  async function remove(row: MeResource) {
-    if (!window.confirm(tr('确认停用并退役该资产？', 'Retire this asset?'))) return;
+  async function onExport() {
+    setExporting(true);
+    setNotice(null);
     try {
-      await deleteResource(row.id);
-      setNotice({ tone: 'ok', text: tr('资产已退役', 'Asset retired') });
-      await load();
+      await exportResourcesCsv({
+        resource_type: type || undefined,
+        subtype: subtype || undefined,
+        status: status || undefined,
+        lifecycle_state: lifecycle || undefined,
+        site_code: siteCode || undefined,
+        q: q.trim() || undefined,
+      });
     } catch (err) {
       setNotice({ tone: 'warn', text: errorText(err) });
+    } finally {
+      setExporting(false);
     }
   }
 
-  /** openStatusPanel targets one row for 标记维护 / 解除维护. */
   function openStatusPanel(row: MeResource) {
     setStatusTarget(row);
     setStatusReason('');
@@ -1154,80 +1169,17 @@ export default function MeChopsResources() {
     setNotice(null);
   }
 
-  /**
-   * openTimeline loads the merged audit + status history of one asset (FR-303).
-   * The metric list comes from the type's dictionary: the trend can only plot a
-   * metric the catalog knows, and an empty dictionary is a normal state on a
-   * fresh type, not an error.
-   */
-  async function openTimeline(row: MeResource) {
-    setTimelineTarget(row);
-    setTimeline(null);
-    setTimelineError(null);
-    setTimelineLoading(true);
-    setMetrics([]);
-    setMetricName('');
-    setTrend([]);
-    setTrendError('');
-    setNotice(null);
-    try {
-      const [tl, defs] = await Promise.all([
-        auditByResource(row.id),
-        listMetricDefs({ resource_type: row.resource_type, page: 1, page_size: 100 })
-          .catch(() => null),
-      ]);
-      setTimeline(tl);
-      const list = defs?.items ?? [];
-      setMetrics(list);
-      if (list.length > 0) setMetricName(list[0].metric_name);
-    } catch (err) {
-      setTimelineError(err);
-    } finally {
-      setTimelineLoading(false);
-    }
-  }
-
-  // 趋势：选定指标后取最近 6 小时、60s 步长。失败只影响趋势区，时间线照常
-  // 可读 —— 指标后端（Prometheus）和台账/审计库是两条独立依赖。
-  useEffect(() => {
-    if (!timelineTarget || !metricName) return;
-    let alive = true;
-    const to = new Date();
-    const from = new Date(to.getTime() - 6 * 3600 * 1000);
-    queryMetrics({
-      resource_id: timelineTarget.id, metric_name: metricName,
-      from: from.toISOString(), to: to.toISOString(), step: 60,
-    })
-      .then((res) => {
-        if (!alive) return;
-        const values = res.series?.[0]?.values ?? [];
-        setTrend(values.map((v) => v.Value));
-        setTrendError('');
-      })
-      .catch((err) => { if (alive) setTrendError(errorText(err)); });
-    return () => { alive = false; };
-  }, [timelineTarget, metricName]);
-
   function closeStatusPanel() {
     setStatusTarget(null);
     setStatusReason('');
     setStatusError('');
   }
 
-  /**
-   * submitManualStatus sends the one field the backend actually branches on.
-   *
-   * The next state is derived from the row as it is *now* (polling is paused
-   * while the panel is open, but a manual refresh could still land): a row in
-   * maintenance releases to `unknown`, everything else is marked maintenance.
-   */
   async function submitManualStatus() {
     const target = statusTarget;
     if (!target) return;
     const reason = statusReason.trim();
     if (!reason) {
-      // 后端 reason 为空直接 400；在这里先拦一下，不为了多一次网络往返把
-      // 用户刚输入的内容丢掉。
       setStatusError(tr(
         '请填写操作理由：没有理由的置态事后无法追溯',
         'A reason is required; a change without one cannot be traced later',
@@ -1241,8 +1193,6 @@ export default function MeChopsResources() {
     setStatusError('');
     try {
       const out = await manualStatus(target.id, nextStatus, reason);
-      // 状态列立刻反映服务端返回的状态，不等下一轮轮询；随后 load() 拉全量
-      // 真值（reachability / health / last_seen 也会一起更新）。
       const applied = out?.status || nextStatus;
       setRows((prev) => prev.map((r) => (r.id === target.id ? { ...r, status: applied } : r)));
       setNotice({
@@ -1313,87 +1263,151 @@ export default function MeChopsResources() {
     }
   }
 
-  /**
-   * importFromCsv decides how a failed row is labelled: a CSV owns a header
-   * line, so its file line is the data index + 1; a JSON array has no header
-   * and keeps the raw index the manager reported.
-   */
   const importFromCsv = importName.toLowerCase().endsWith('.csv');
 
-  const resourceHead = [
-    tr('资产编号', 'Code'), tr('名称', 'Name'), tr('类型', 'Type'), tr('子类型', 'Subtype'),
-    tr('点位', 'Site'), tr('桩号', 'Stake'), tr('状态', 'Status'), tr('最近采集', 'Last seen'),
-    tr('操作', 'Actions'),
+  // ---------------- dynamic columns ----------------
+
+  const activeCols = useMemo(() => COLUMN_DEFS.filter((c) => visibleCols.includes(c.key)), [visibleCols]);
+
+  const head: ReactNode[] = [
+    ...activeCols.map((col) => {
+      if (!col.sortable) return tr(col.zh, col.en);
+      const active = sortBy === col.sortable;
+      const Icon = !active ? ArrowUpDown : order === 'asc' ? ArrowUp : ArrowDown;
+      const field = col.sortable;
+      return (
+        <button
+          key={col.key}
+          type="button"
+          onClick={() => toggleSort(field)}
+          aria-label={tr(`按${col.zh}排序`, `Sort by ${col.en}`)}
+          className="inline-flex items-center gap-1 hover:text-zinc-300"
+        >
+          {tr(col.zh, col.en)}
+          <Icon size={12} aria-hidden="true" className={active ? 'text-zinc-300' : 'text-zinc-600'} />
+        </button>
+      );
+    }),
+    ...(showActions ? [tr('操作', 'Actions')] : []),
   ];
 
-  // 置态面板锁定的行可能已被刷新改过状态，按钮/标题语义按「现在」判断。
   const statusTargetLive = statusTarget
     ? (rows.find((r) => r.id === statusTarget.id)?.status ?? statusTarget.status)
     : '';
   const statusTargetReleasing = statusTargetLive === STATUS_MAINTENANCE;
 
+  /** renderCell draws one cell of the ledger; returns null for unknown keys. */
+  function renderCell(r: MeResource, key: ColumnKey): ReactNode {
+    switch (key) {
+      case 'code':
+        return <td key={key} className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>;
+      case 'name':
+        return (
+          <td key={key} className="max-w-[220px] px-3 py-2 text-zinc-200">
+            <button
+              type="button"
+              onClick={() => setDetailTarget(r)}
+              title={tr('查看状态时间线、变更记录与资产信息', 'Open the status timeline, change history and asset info')}
+              className="block max-w-full truncate text-left hover:text-sky-300 hover:underline"
+            >
+              {r.name}
+            </button>
+          </td>
+        );
+      case 'type': {
+        const label = typeLabels.get(r.resource_type) ?? RESOURCE_TYPE_LABELS[r.resource_type] ?? [r.resource_type, r.resource_type];
+        const text = tr(label[0], label[1]);
+        return (
+          <td key={key} className="whitespace-nowrap px-3 py-2 text-zinc-300">
+            <span className="block max-w-[150px] truncate" title={text}>{text}</span>
+          </td>
+        );
+      }
+      case 'status':
+        return <td key={key} className="px-3 py-2"><StatusChip status={r.status} /></td>;
+      case 'lifecycle':
+        return <td key={key} className="px-3 py-2"><LifecycleChip state={r.lifecycle_state} /></td>;
+      case 'ip': {
+        const ipText = r.ip?.trim() ? `${r.ip.trim()}${r.port ? `:${r.port}` : ''}` : '';
+        return (
+          <td key={key} className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">
+            {ipText ? <span className="block max-w-[10rem] truncate" title={ipText}>{ipText}</span> : <span className="text-zinc-600">—</span>}
+          </td>
+        );
+      }
+      case 'site':
+        return (
+          <td key={key} className="px-3 py-2 text-zinc-400">
+            <span className="block max-w-[150px] truncate" title={r.site_code}>{r.site_code}</span>
+          </td>
+        );
+      case 'subtype': {
+        const pair = SUBTYPE_LABELS[r.subtype];
+        return (
+          <td key={key} className="whitespace-nowrap px-3 py-2 text-zinc-400">
+            {r.subtype ? (pair ? tr(pair[0], pair[1]) : r.subtype) : '—'}
+          </td>
+        );
+      }
+      case 'stake':
+        return <td key={key} className="px-3 py-2 text-zinc-400">{r.stake_number || '—'}</td>;
+      case 'lastSeen':
+        return <td key={key} className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(r.last_seen_at)}</td>;
+      default:
+        return null;
+    }
+  }
+
   /** renderResourceRow draws one asset row; grouping needs it for every group. */
   function renderResourceRow(r: MeResource) {
-    const label = RESOURCE_TYPE_LABELS[r.resource_type] ?? [r.resource_type, r.resource_type];
-    // 子类型显示成中文名；catalog 里新加的未登记子类型退回原始 key，不吞掉。
-    const subtypePair = SUBTYPE_LABELS[r.subtype];
     const inMaintenance = r.status === STATUS_MAINTENANCE;
     return (
       <tr key={r.id} className="border-b border-zinc-800/40 last:border-0">
-        <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>
-        <td className="max-w-[220px] px-3 py-2 text-zinc-200">
-          {/* 资源名就是「打开详情」的入口：操作列已经量到 121px，再加一个
-              图标按钮会在 1280 下把点位列挤成两行。 */}
-          <button
-            type="button"
-            onClick={() => void openTimeline(r)}
-            title={tr('查看状态时间线与指标趋势', 'Open the status timeline and metric trend')}
-            className="block max-w-full truncate text-left hover:text-sky-300 hover:underline"
-          >
-            {r.name}
-          </button>
-        </td>
-        <td className="whitespace-nowrap px-3 py-2 text-zinc-300">{tr(label[0], label[1])}</td>
-        <td className="whitespace-nowrap px-3 py-2 text-zinc-400">
-          {r.subtype ? (subtypePair ? tr(subtypePair[0], subtypePair[1]) : r.subtype) : '—'}
-        </td>
-        <td className="px-3 py-2 text-zinc-400">{r.site_code}</td>
-        <td className="px-3 py-2 text-zinc-400">{r.stake_number || '—'}</td>
-        <td className="px-3 py-2"><StatusChip status={r.status} /></td>
-        <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(r.last_seen_at)}</td>
-        <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
-          {/* 三个图标按钮比原来多一个，px-1.5 是量出来的：默认 px-2.5 时操作
-              列占 145px，1280 视口下浏览器从「点位」列拿走 22px，G3-YTS 被折
-              成「G3- / YTS」两行（行高 61→73）；收到 px-1.5 后操作列 121px、
-              点位列回到 84px 单行、表格仍然 boxOverflow=0。27×28px 的点击区域
-              仍高于 24×24 的下限。 */}
-          <div className="flex gap-1">
-            {/* 人工置态：维护中的行给「解除维护」，其余给「标记维护」。标签带
-                资产编号，否则一屏二十行会有二十个同名按钮，读屏和测试都无从
-                区分是哪台设备。 */}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="px-1.5"
-              disabled={!canSetManualStatus}
-              title={canSetManualStatus
-                ? undefined
-                : tr('当前账号没有 mechops:status:manual 权限', 'This account lacks the mechops:status:manual grant')}
-              aria-label={inMaintenance
-                ? tr(`解除维护 ${r.resource_code}`, `End maintenance for ${r.resource_code}`)
-                : tr(`标记维护 ${r.resource_code}`, `Mark ${r.resource_code} under maintenance`)}
-              onClick={() => openStatusPanel(r)}
-            >
-              {inMaintenance ? <RotateCcw size={13} /> : <Wrench size={13} />}
-            </Button>
-            <Button variant="ghost" size="sm" className="px-1.5" aria-label={tr('编辑资产', 'Edit asset')} onClick={() => openEdit(r)}>
-              <Pencil size={13} />
-            </Button>
-            <Button variant="ghost" size="sm" className="px-1.5" aria-label={tr('停用并退役', 'Retire')} onClick={() => void remove(r)}>
-              <Trash2 size={13} />
-            </Button>
-          </div>
-        </td>
+        {activeCols.map((col) => renderCell(r, col.key))}
+        {showActions ? (
+          <td className="sticky right-0 w-px whitespace-nowrap bg-zinc-950 px-3 py-2 text-left">
+            <div className="flex gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="px-1.5"
+                disabled={!canSetManualStatus}
+                title={canSetManualStatus
+                  ? undefined
+                  : tr('当前账号没有 mechops:status:manual 权限', 'This account lacks the mechops:status:manual grant')}
+                aria-label={inMaintenance
+                  ? tr(`解除维护 ${r.resource_code}`, `End maintenance for ${r.resource_code}`)
+                  : tr(`标记维护 ${r.resource_code}`, `Mark ${r.resource_code} under maintenance`)}
+                onClick={() => openStatusPanel(r)}
+              >
+                {inMaintenance ? <RotateCcw size={13} /> : <Wrench size={13} />}
+              </Button>
+              {canWrite ? (
+                <>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="px-1.5"
+                    aria-label={tr(`变更生命周期 ${r.resource_code}`, `Change lifecycle for ${r.resource_code}`)}
+                    title={tr('生命周期 / 退役（退役必填原因，资产保留可查）', 'Lifecycle / retire (reason required; the asset stays in the ledger)')}
+                    onClick={() => { setLifecycleTarget(r); setNotice(null); }}
+                  >
+                    <ArrowRightLeft size={13} />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="px-1.5"
+                    aria-label={tr('编辑资产', 'Edit asset')}
+                    onClick={() => openEdit(r)}
+                  >
+                    <Pencil size={13} />
+                  </Button>
+                </>
+              ) : null}
+            </div>
+          </td>
+        ) : null}
       </tr>
     );
   }
@@ -1405,34 +1419,33 @@ export default function MeChopsResources() {
         subtitle={tr('设备即监控对象：点位、厂商、质保、采集归属', 'Every asset is a monitored object: site, vendor, warranty, edge binding')}
         actions={
           <>
-            <Button variant="ghost" onClick={() => {
-              window.location.href = resourcesExportUrl({
-                resource_type: type || undefined,
-                subtype: subtype || undefined,
-                status: status || undefined,
-                site_code: siteCode || undefined,
-                q: q.trim() || undefined,
-              });
-            }}>
-              {tr('导出 CSV', 'Export CSV')}
+            <Button variant="ghost" onClick={() => setQualityOpen(true)}>
+              <ShieldCheck size={14} className="mr-1" />{tr('台账质量', 'Ledger quality')}
             </Button>
+            {canExport ? (
+              <Button variant="ghost" disabled={exporting} onClick={() => void onExport()}>
+                {exporting ? tr('导出中…', 'Exporting…') : tr('导出 CSV', 'Export CSV')}
+              </Button>
+            ) : null}
             <Button variant="ghost" onClick={() => void load()}>
               <RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}
             </Button>
-            <Button variant="ghost" onClick={() => { setImportOpen((v) => !v); setImportReceipt(null); setImportError(''); }}>
-              <Upload size={14} className="mr-1" />{tr('批量导入', 'Import')}
-            </Button>
-            <Button onClick={openCreate}>
-              <Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}
-            </Button>
+            {canWrite ? (
+              <Button variant="ghost" onClick={() => { setImportOpen((v) => !v); setImportReceipt(null); setImportError(''); }}>
+                <Upload size={14} className="mr-1" />{tr('批量导入', 'Import')}
+              </Button>
+            ) : null}
+            {canWrite ? (
+              <Button onClick={openCreate}>
+                <Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}
+              </Button>
+            ) : null}
           </>
         }
         extra={
           <div className="flex flex-wrap items-center gap-2">
-            <SearchInput value={q} onChange={setQ} label={tr('搜索名称 / 资产编号', 'Search name or code')} />
+            <SearchInput value={q} onChange={setQ} label={tr('搜索名称 / 编号 / IP / 序列号 / 型号 / 桩号', 'Search name, code, IP, serial, model or stake')} />
             <Select value={type} onValueChange={changeType} options={[{ value: '', label: tr('全部类型', 'All types') }, ...typeOptions]} className="w-40" aria-label={tr('类型', 'Type')} />
-            {/* 子类型选项跟着类型走：没有选类型时禁用，避免出现一张所有类型
-                子类型混在一起的下拉（后端也不接受跨类型的子类型过滤）。 */}
             <Select
               value={subtype}
               onValueChange={setSubtype}
@@ -1453,11 +1466,24 @@ export default function MeChopsResources() {
                 { value: 'offline', label: tr('离线', 'Offline') },
                 { value: 'unknown', label: tr('未知', 'Unknown') },
                 { value: 'maintenance', label: tr('维护中', 'Maintenance') },
+                { value: 'retired', label: tr('已退役', 'Retired') },
               ]}
               className="w-36"
               aria-label={tr('状态', 'Status')}
             />
-            {/* 隧道选项带层级路径：不同路段上的同名隧道靠前缀区分。 */}
+            <Select
+              value={lifecycle}
+              onValueChange={setLifecycle}
+              options={[
+                { value: '', label: tr('全部生命周期', 'All lifecycles') },
+                ...LIFECYCLE_ORDER.map((key) => {
+                  const pair = LIFECYCLE_LABELS[key] ?? [key, key];
+                  return { value: key, label: tr(pair[0], pair[1]) };
+                }),
+              ]}
+              className="w-36"
+              aria-label={tr('生命周期', 'Lifecycle')}
+            />
             <Select
               value={siteCode}
               onValueChange={setSiteCode}
@@ -1466,8 +1492,6 @@ export default function MeChopsResources() {
               className="w-56"
               aria-label={tr('隧道', 'Tunnel')}
             />
-            {/* 只在真的有结果时提供快捷清除；筛到 0 条时由空态卡片接手，
-                同屏不出现两个同名的「清除筛选」。 */}
             {narrowed && listState === 'ready' ? (
               <Button variant="ghost" size="sm" onClick={clearFilters}>
                 <X size={13} className="mr-1" />{tr('清除筛选', 'Clear filters')}
@@ -1479,6 +1503,13 @@ export default function MeChopsResources() {
 
       <div className="space-y-3 px-6 py-4">
         {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
+
+        {readOnly ? (
+          <p className="text-[11px] text-zinc-500">
+            {tr('只读视图：当前账号没有设备台账写权限（mechops:resources:write），新增、导入、编辑与生命周期操作已隐藏。',
+              'Read-only view: this account lacks mechops:resources:write, so create, import, edit and lifecycle actions are hidden.')}
+          </p>
+        ) : null}
 
         {notice ? (
           <div
@@ -1497,6 +1528,7 @@ export default function MeChopsResources() {
             draft={draft}
             setDraft={setDraft}
             typeOptions={typeOptions}
+            subtypeOptions={formSubtypeOptions}
             siteOptions={sites}
             error={formError}
             busy={busy}
@@ -1505,23 +1537,6 @@ export default function MeChopsResources() {
           />
         ) : null}
 
-        {/* 资源时间线（FR-303）：状态变迁 + 台账变更 + 指标趋势。 */}
-        {timelineTarget ? (
-          <ResourceTimelinePanel
-            target={timelineTarget}
-            timeline={timeline}
-            loading={timelineLoading}
-            error={timelineError}
-            metrics={metrics}
-            metricName={metricName}
-            setMetricName={setMetricName}
-            trend={trend}
-            trendError={trendError}
-            onClose={() => { setTimelineTarget(null); setTimeline(null); setTimelineError(null); }}
-          />
-        ) : null}
-
-        {/* 人工置态面板：与新增/编辑、导入面板同一位置、同一卡片形态。 */}
         {statusTarget ? (
           <ManualStatusPanel
             row={statusTarget}
@@ -1535,7 +1550,19 @@ export default function MeChopsResources() {
           />
         ) : null}
 
-        {importOpen ? (
+        {lifecycleTarget ? (
+          <LifecyclePanel
+            row={lifecycleTarget}
+            onDone={(message) => {
+              setLifecycleTarget(null);
+              setNotice({ tone: 'ok', text: message });
+              void load();
+            }}
+            onCancel={() => setLifecycleTarget(null)}
+          />
+        ) : null}
+
+        {importOpen && canWrite ? (
           <Card className="p-4">
             <div className="mb-3 flex items-center justify-between">
               <h2 className="text-sm font-medium text-zinc-300">{tr('从资产系统批量导入', 'Import from the asset system')}</h2>
@@ -1556,8 +1583,8 @@ export default function MeChopsResources() {
               </div>
               <div className="text-[11px] text-zinc-500">
                 {tr(
-                  `CSV 表头：${IMPORT_COLUMNS.join(', ')}；JSON 为行数组或 {rows:[...]}；单批上限 ${MAX_IMPORT_ROWS} 行。`,
-                  `CSV header: ${IMPORT_COLUMNS.join(', ')}; JSON is a row array or {rows:[...]}; a batch is capped at ${MAX_IMPORT_ROWS} rows.`,
+                  `CSV 表头：${IMPORT_COLUMNS.join(', ')}；JSON 为行数组或 {rows:[...]}；单批上限 ${MAX_IMPORT_ROWS} 行。站点可填 site_code（无需内部 site_id），日期填 yyyy-mm-dd。`,
+                  `CSV header: ${IMPORT_COLUMNS.join(', ')}; JSON is a row array or {rows:[...]}; a batch is capped at ${MAX_IMPORT_ROWS} rows. Use site_code (no internal site_id needed) and yyyy-mm-dd dates.`,
                 )}
               </div>
             </div>
@@ -1578,28 +1605,17 @@ export default function MeChopsResources() {
                 </p>
                 {importReceipt.errors.length > 0 ? (
                   <>
-                    {/* Stacked rows, not a dense table: a 3-column table gets the
-                        shared min-w-[720px] and the reason column then never fits
-                        a 390px screen. Wrapping text keeps every message readable
-                        at any width. */}
                     <ul className="space-y-1">
                       {importReceipt.errors.map((e, i) => (
                         <li
                           key={`${e.row}-${i}`}
                           className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded border border-red-500/20 bg-red-500/5 px-2 py-1"
                         >
-                          {/* The manager numbers rows inside the submitted array
-                              (resource_uc.go ImportResources: Row = i+1). A CSV
-                              header owns file line 1, so only for a CSV does the
-                              operator's line number sit one further down; a JSON
-                              array has no header and keeps the raw index. */}
                           <span className="tabular-nums text-xs text-zinc-300">
                             {importFromCsv
                               ? tr(`第 ${e.row + 1} 行`, `Row ${e.row + 1}`)
                               : tr(`第 ${e.row} 条`, `Entry ${e.row}`)}
                           </span>
-                          {/* ImportRowError.Field is a constant "row" today, so
-                              rendering it only adds noise next to the line number. */}
                           {e.field && e.field !== 'row' ? (
                             <span className="font-mono text-[11px] text-zinc-500">{e.field}</span>
                           ) : null}
@@ -1633,8 +1649,6 @@ export default function MeChopsResources() {
           </Card>
         ) : null}
 
-        {/* 分组只重排**当前页**：后端分页，前端手上没有全量，所以每种分组
-            样式都在同一行里写明「本页」，避免被当成全量已分组。 */}
         {listState === 'ready' ? (
           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <p className="min-w-0 flex-1 text-[11px] text-zinc-600">
@@ -1645,7 +1659,7 @@ export default function MeChopsResources() {
                 )
                 : tr('列表受路段域过滤，越权资源不会出现在结果中。', 'Rows are filtered by section domain; cross-section assets never appear.')}
             </p>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
               <span className="text-[11px] text-zinc-500">{tr('分组', 'Group')}</span>
               <Select
                 value={groupBy}
@@ -1657,22 +1671,30 @@ export default function MeChopsResources() {
                 className="w-32"
                 aria-label={tr('分组方式', 'Group by')}
               />
+              <span className="text-[11px] text-zinc-500">{tr('每页', 'Rows')}</span>
+              <Select
+                value={String(pageSize)}
+                onValueChange={(v) => setPageSize(Number(v) || 20)}
+                options={[{ value: '20', label: '20' }, { value: '50', label: '50' }, { value: '100', label: '100' }]}
+                className="w-20"
+                aria-label={tr('每页条数', 'Page size')}
+              />
+              <Button variant="ghost" size="sm" onClick={() => setColumnDialogOpen(true)}>
+                <Settings2 size={13} className="mr-1" />{tr('列设置', 'Columns')}
+              </Button>
             </div>
           </div>
         ) : null}
 
         {listState === 'ready' ? (
-          <MeTable stickyActions head={resourceHead}>
+          <MeTable stickyActions head={head}>
             {groupBy === 'tunnel'
               ? tunnelGroups.map((group) => {
                 const folded = collapsedTunnels[group.key] === true;
                 return (
                   <Fragment key={group.key === '' ? '__no-tunnel__' : group.key}>
                     <tr className="border-b border-zinc-800/60 bg-zinc-900/60">
-                      <td colSpan={resourceHead.length} className="px-3 py-2">
-                        {/* 名字和台数都靠左挤在一起：表格 min-w-[720px]，把台数
-                            推到行尾会让 390/1280 下都要横向滚动才看得到，
-                            分组标题就只剩半个信息。 */}
+                      <td colSpan={head.length} className="px-3 py-2">
                         <button
                           type="button"
                           aria-expanded={!folded}
@@ -1699,8 +1721,6 @@ export default function MeChopsResources() {
         ) : listState === 'loading' ? null : (
           <PageEmpty
             reason={listState}
-            // 让卡片能区分「确定性拒绝」（400，服务端已说明原因，重试无用）与
-            // 「暂时失败」；拒绝时卡片自己换成服务端原文并去掉重试按钮。
             error={error}
             title={listState === 'empty' ? tr('暂无资产', 'No assets yet') : undefined}
             hint={listState === 'empty'
@@ -1709,7 +1729,7 @@ export default function MeChopsResources() {
             action={listState === 'error' || listState === 'forbidden'
               ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
               : listState === 'empty'
-                ? <Button onClick={openCreate}><Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}</Button>
+                ? (canWrite ? <Button onClick={openCreate}><Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}</Button> : undefined)
                 : listState === 'no-result'
                   ? <Button onClick={clearFilters}>{tr('清除筛选', 'Clear filters')}</Button>
                   : undefined}
@@ -1722,9 +1742,61 @@ export default function MeChopsResources() {
           shown={rows.length}
           total={total}
           loading={loading}
+          className="pr-32"
           onPageChange={setPage}
         />
       </div>
+
+      {detailTarget ? (
+        <ResourceDetailDrawer
+          resource={detailTarget}
+          typeLabel={(() => {
+            const pair = typeLabels.get(detailTarget.resource_type) ?? RESOURCE_TYPE_LABELS[detailTarget.resource_type];
+            return pair ? tr(pair[0], pair[1]) : detailTarget.resource_type;
+          })()}
+          subtypeLabel={detailTarget.subtype
+            ? (SUBTYPE_LABELS[detailTarget.subtype] ? tr(SUBTYPE_LABELS[detailTarget.subtype][0], SUBTYPE_LABELS[detailTarget.subtype][1]) : detailTarget.subtype)
+            : ''}
+          siteLabel={siteLabels.get(detailTarget.site_code) ?? detailTarget.site_code}
+          canWrite={canWrite}
+          onClose={() => setDetailTarget(null)}
+          onChanged={() => { void load(); }}
+        />
+      ) : null}
+
+      {qualityOpen ? (
+        <LedgerQualityDialog canWrite={canLedgerWrite} onClose={() => setQualityOpen(false)} />
+      ) : null}
+
+      {columnDialogOpen ? (
+        <Dialog open onOpenChange={(open) => { if (!open) setColumnDialogOpen(false); }}>
+          <DialogContent className="p-5">
+            <DialogTitle className="text-sm font-semibold">{tr('列设置', 'Columns')}</DialogTitle>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              {tr('选择设备台账显示的列；「操作」列按权限自动显示。默认列在 1440 宽度下不需要横向滚动。',
+                'Pick the columns shown in the ledger; Actions follows your permissions. Defaults fit 1440 without horizontal scrolling.')}
+            </p>
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              {COLUMN_DEFS.map((col) => (
+                <Label key={col.key} className="flex items-center gap-2 text-xs text-zinc-300">
+                  <Checkbox
+                    checked={visibleCols.includes(col.key)}
+                    onCheckedChange={() => toggleColumn(col.key)}
+                    aria-label={tr(col.zh, col.en)}
+                  />
+                  {tr(col.zh, col.en)}
+                </Label>
+              ))}
+            </div>
+            <div className="mt-4 flex justify-between">
+              <Button variant="ghost" size="sm" onClick={() => setVisibleCols(DEFAULT_COLUMNS)}>
+                {tr('恢复默认', 'Reset to default')}
+              </Button>
+              <Button size="sm" onClick={() => setColumnDialogOpen(false)}>{tr('完成', 'Done')}</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

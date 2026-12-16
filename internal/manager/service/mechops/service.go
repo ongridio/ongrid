@@ -166,17 +166,26 @@ func (s *Service) ResourceExportCSV(ctx context.Context, sc biz.Scope, q biz.Res
 	out := make([][]string, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, []string{
-			r.ResourceCode, r.Name, r.ResourceType, r.Subtype, r.Status, r.SiteCode,
-			r.SectionCode, r.Dom, r.IP, r.Vendor, r.Model, r.SerialNo, r.CreatedAt,
+			r.ResourceCode, r.Name, r.ResourceType, r.Subtype, r.Status, r.LifecycleState,
+			r.SiteCode, r.SectionCode, r.Dom, r.IP, r.Port, r.Protocol, r.Vendor, r.Model,
+			r.SerialNo, r.OwnerTeam, r.StakeNumber, r.MaintenanceVendor, r.Manufacturer,
+			r.InstallDate, r.WarrantyUntil, r.LabelsJSON, r.PropsJSON, r.CreatedAt, r.LastSeenAt,
 		})
 	}
 	return out, nil
 }
 
-// ResourceExportHeader is the 13-column header of /resources/export.
+// ResourceExportHeader is the 25-column header of /resources/export.
+//
+// It is the same vocabulary as the import template (web IMPORT_COLUMNS plus the
+// read-only section/dom/created_at/last_seen_at columns): a ledger CSV can be
+// edited and imported back without hand-mapping site_id or dropping warranty /
+// lifecycle fields. Keep this list and the frontend IMPORT_COLUMNS in sync.
 var ResourceExportHeader = []string{
-	"resource_code", "name", "resource_type", "subtype", "status", "site_code",
-	"section_code", "dom", "ip", "vendor", "model", "serial_no", "created_at",
+	"resource_code", "name", "resource_type", "subtype", "status", "lifecycle_state",
+	"site_code", "section_code", "dom", "ip", "port", "protocol", "vendor", "model",
+	"serial_no", "owner_team", "stake_number", "maintenance_vendor", "manufacturer",
+	"install_date", "warranty_until", "labels_json", "props_json", "created_at", "last_seen_at",
 }
 
 // AuditExportHeader is the 9-column header of /audit/export.

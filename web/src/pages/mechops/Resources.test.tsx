@@ -1,6 +1,6 @@
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { server } from '@/test/msw-server';
 import { selectOption } from '@/test/select-option';
@@ -216,12 +216,60 @@ describe('mechops asset ledger tunnel split', () => {
     await renderPage();
     expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
 
-    const box = screen.getByRole('textbox', { name: '搜索名称 / 资产编号' });
+    const box = screen.getByRole('textbox', { name: '搜索名称 / 编号 / IP / 序列号 / 型号 / 桩号' });
     await act(async () => { await userEvent.type(box, '  风机  {Enter}'); });
 
     await waitFor(() => expect(calls.at(-1)?.get('q')).toBe('风机'));
     expect(screen.queryByText('筛选无结果')).not.toBeInTheDocument();
     expect(screen.getByText('射流风机 1#')).toBeInTheDocument();
+  });
+
+  it('renders the IP column and uses catalog display names for custom types', async () => {
+    const customType = {
+      ...TYPES[0],
+      id: 9,
+      name: 'acc_1216_type',
+      display_name_zh: '1216 复验自定义类型',
+      display_name_en: '1216 Custom Type',
+      subtype_defs_json: '[]',
+    };
+    const withIp = {
+      ...row(3, 'CD-001', '自定义设备', '', 'G3-YTS'),
+      resource_type: 'acc_1216_type',
+      ip: '10.6.54.253',
+      port: 8080,
+    };
+    const withoutIp = {
+      ...row(4, 'CD-002', '无地址设备', '', 'G3-YTS'),
+      resource_type: 'tunnel_device',
+      ip: '',
+    };
+    server.use(
+      http.get(TYPES_URL, () => HttpResponse.json({ items: [...TYPES, customType], total: TYPES.length + 1 })),
+      http.get(TREE_URL, () => HttpResponse.json({ items: TREE })),
+      http.get(RESOURCES_URL, () => HttpResponse.json({ items: [withIp, withoutIp], total: 2 })),
+    );
+
+    await renderPage();
+
+    // 默认列（D-3）：编号 / 名称 / 类型 / 状态 / 生命周期 / IP / 点位 + 操作。
+    // IP 列仍然存在，只是不再排在子类型之后；子类型 / 桩号 / 最近采集收进列设置。
+    const heads = screen.getAllByRole('columnheader').map((h) => h.textContent);
+    expect(heads.indexOf('IP')).toBe(5);
+    expect(heads).not.toContain('桩号');
+    expect(heads).toContain('生命周期');
+
+    // 有 IP 的行把端口拼在同一格（ip:port）。
+    const ipRow = screen.getByText('自定义设备').closest('tr') as HTMLElement;
+    expect(within(ipRow).getAllByRole('cell')[5]).toHaveTextContent('10.6.54.253:8080');
+
+    // 类型列优先显示 catalog 的中文名，不再把自定义类型打成机器码。
+    expect(screen.getByText('1216 复验自定义类型')).toBeInTheDocument();
+    expect(screen.queryByText('acc_1216_type')).not.toBeInTheDocument();
+
+    // 没有 IP 的行在 IP 列显示占位符，留空会让读屏以为是漏渲了一列。
+    const emptyRow = screen.getByText('无地址设备').closest('tr') as HTMLElement;
+    expect(within(emptyRow).getAllByRole('cell')[5]).toHaveTextContent('—');
   });
 
   it('shows a refusal in the server\'s own words and offers no retry', async () => {

@@ -2,6 +2,7 @@
 // All calls go through request<T> so the bearer token, Accept-Language and
 // 401-refresh behaviour stay identical to the rest of the SPA.
 import { request } from './client';
+import { downloadFile } from '@/lib/download';
 
 export type Page<T> = { items: T[]; total: number };
 
@@ -61,6 +62,7 @@ export type MeResource = {
   section_code: string;
   dom: string;
   edge_id?: number;
+  collect_target_id?: number;
   status: string;
   reachability: string;
   health: string;
@@ -74,12 +76,98 @@ export type MeResource = {
   serial_no: string;
   owner_team: string;
   stake_number: string;
+  maintenance_vendor?: string;
+  manufacturer?: string;
+  install_date?: string;
+  warranty_until?: string;
+  labels_json?: string;
+  last_scanned_at?: string;
+  last_scanned_by?: string;
+  lifecycle_state?: string;
   props_json: string;
   enabled: boolean;
   created_at: string;
   updated_at: string;
   status_detail?: StatusCurrent;
 };
+
+// ---------------------------------------------------------------------------
+// FR-102 生命周期与变更事件
+//
+// 六态与迁移表镜像 model/mechops/resource.go：前端只用它决定「面板里给哪些
+// 下一步可选项」，真正的裁决（非法迁移 409、退役无理由 400）永远在后端。
+// ---------------------------------------------------------------------------
+export const LIFECYCLE_LABELS: Record<string, [string, string]> = {
+  planning: ['规划中', 'Planning'],
+  purchased: ['已采购', 'Purchased'],
+  installed: ['已安装', 'Installed'],
+  in_service: ['在役', 'In service'],
+  maintenance: ['检修中', 'Maintenance'],
+  retired: ['已退役', 'Retired'],
+};
+
+export const LIFECYCLE_ORDER = ['planning', 'purchased', 'installed', 'in_service', 'maintenance', 'retired'] as const;
+
+export const LIFECYCLE_TRANSITIONS: Record<string, string[]> = {
+  planning: ['purchased', 'retired'],
+  purchased: ['installed', 'retired'],
+  installed: ['in_service', 'retired'],
+  in_service: ['maintenance', 'retired'],
+  maintenance: ['in_service', 'retired'],
+  retired: [],
+};
+
+export type ResourceLifecycleResult = {
+  resource: MeResource;
+  from: string;
+  to: string;
+};
+
+export const setResourceLifecycle = (id: number, body: { lifecycle_state: string; reason: string }) =>
+  request<ResourceLifecycleResult>('PATCH', `${base}/resources/${id}/lifecycle`, body);
+
+export type AssetChangeType = 'replace' | 'migrate' | 'upgrade' | 'reconfig' | 'retire';
+
+export const CHANGE_TYPE_LABELS: Record<string, [string, string]> = {
+  replace: ['换机', 'Replace'],
+  migrate: ['迁移', 'Migrate'],
+  upgrade: ['升级', 'Upgrade'],
+  reconfig: ['改配置', 'Reconfigure'],
+  retire: ['退役', 'Retire'],
+};
+
+export const VERIFY_STATE_LABELS: Record<string, [string, string]> = {
+  pending: ['验证中', 'Pending'],
+  passed: ['验证通过', 'Passed'],
+  failed: ['验证未通过', 'Failed'],
+};
+
+export type AssetChange = {
+  id: number;
+  change_code: string;
+  change_type: AssetChangeType;
+  old_resource_id?: number;
+  new_resource_id?: number;
+  reason: string;
+  downtime_minutes?: number;
+  verification_state: 'pending' | 'passed' | 'failed';
+  verification_json?: string;
+  occurred_at: string;
+  created_by?: number;
+  created_at?: string;
+};
+
+export type AssetChangeInput = {
+  change_type: AssetChangeType;
+  new_resource_id?: number;
+  reason?: string;
+  downtime_minutes?: number;
+};
+
+export const listResourceChanges = (id: number, p: Record<string, string | number | undefined> = {}) =>
+  request<Page<AssetChange>>('GET', `${base}/resources/${id}/changes${qs(p)}`);
+export const createResourceChange = (id: number, body: AssetChangeInput) =>
+  request<AssetChange>('POST', `${base}/resources/${id}/changes`, body);
 
 export type StatusCurrent = {
   resource_id: number;
@@ -495,6 +583,13 @@ export const importResources = (rows: Partial<MeResource>[]) =>
     'POST', `${base}/resources/import`, { rows });
 export const resourcesExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/resources/export${qs(p)}`;
+/**
+ * exportResourcesCsv downloads the filtered ledger with the same bearer token
+ * as every other API call. The old `window.location.href = resourcesExportUrl()`
+ * path navigated to the API without an Authorization header and landed on 401.
+ */
+export const exportResourcesCsv = (p: Record<string, string | number | undefined> = {}) =>
+  downloadFile(`${base}/resources/export${qs(p)}`, 'mechops-resources.csv');
 // 「发现候选转台账」（扫描候选清单 + 提升为资产）已随 PRD-001 代码对齐整条下线：
 // 说明书全文没有 discovery 概念，FR-102 只写"变更后自动验证可达性/点表 diff/冒烟"。
 // 平台域的设备发现候选仍在 web/src/api/devices.ts 里，那是设备域的能力，与本页无关。
@@ -566,6 +661,8 @@ export const availability = (p: Record<string, string | number | undefined> = {}
   request<Page<AvailabilityPoint>>('GET', `${base}/availability${qs(p)}`);
 export const availabilityExportUrl = (p: Record<string, string | number | undefined> = {}) =>
   `/api/v1${base}/availability/export${qs(p)}`;
+export const exportAvailabilityCsv = (p: Record<string, string | number | undefined> = {}) =>
+  downloadFile(`${base}/availability/export${qs(p)}`, 'mechops-availability.csv');
 export const manualStatus = (resource_id: number, status: string, reason: string) =>
   request<StatusCurrent>('PATCH', `${base}/status/manual`, { resource_id, status, reason });
 
@@ -2694,6 +2791,11 @@ export const lockPerformance = (body: { period: string; scope?: string; note?: s
  */
 export const performanceExportUrl = (p: PerformanceQuery = {}) =>
   `/api/v1${base}/performance/export${qs({ period: p.period, scope: p.scope, dims: p.dims })}`;
+export const exportPerformanceCsv = (p: PerformanceQuery = {}) =>
+  downloadFile(
+    `${base}/performance/export${qs({ period: p.period, scope: p.scope, dims: p.dims })}`,
+    'mechops-performance.csv',
+  );
 
 // --- 周期报表（FR-705） -----------------------------------------------------
 
