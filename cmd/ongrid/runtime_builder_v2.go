@@ -218,11 +218,7 @@ func buildV2AIOpsRuntime(
 		return nil, err
 	}
 	reviewSpawner.SetRuntime(managersvcaiops.V2Runtime{Runtime: rt})
-	// — hand the unredacted *ToolBag to the runtime so
-	// future introspection paths can query the full tool universe even
-	// when the LLM-facing slice is the deferred / redacted view.
-	// ToolSearch already holds its own bag handle (registered inside
-	// BuildBaseTools); SetToolBag here is for runtime-level callers.
+	// Bind full schemas to the same tool versions the graph executes.
 	rt.SetToolBag(bag)
 	log.Info("aiops toolbag",
 		slog.Bool("deferring", bag.IsDeferring()),

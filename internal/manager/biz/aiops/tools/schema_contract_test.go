@@ -172,9 +172,14 @@ func TestDeferredToolUsesExecutionContractAfterSearch(t *testing.T) {
 	if !strings.Contains(string(info.ExecutionParameters), `"kind"`) {
 		t.Fatal("execution contract lost")
 	}
-	search := NewToolSearchTool(bag, nil)
-	if _, err := search.InvokableRun(ctx, `{"query":"select:query_alert_rules"}`); err != nil {
+	search := NewToolSearchTool(nil)
+	ctx = basetool.WithFilteredTools(ctx, []basetool.BaseTool{tool})
+	raw, err := search.InvokableRun(ctx, `{"query":"select:query_alert_rules"}`)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if entries := decodeToolSearchResp(t, raw).Tools; len(entries) != 1 || !strings.Contains(string(entries[0].Parameters), `"kind"`) {
+		t.Fatalf("missing execution schema: %s", raw)
 	}
 	if _, err := tool.InvokableRun(ctx, `{"kind":"metric_threshold"}`); err != nil {
 		t.Fatalf("valid deferred call: %v", err)
