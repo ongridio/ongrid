@@ -209,6 +209,39 @@ func (r *Repo) CountItemsByResult(ctx context.Context, checkID uint64) (map[stri
 	return out, nil
 }
 
+// CountItemsByResultFor 是 CountItemsByResult 的批量形态（r44 / P1-05 / A10）。
+//
+// 抽检列表一次要 20 张单的判定率：逐条 COUNT 是 20 次往返，这条是一次。
+// 写法与 CountItemsByResult 同源（同表、同列、同 delete_marker 谓词），差别只有
+// `check_id IN ?` 与 `GROUP BY check_id, result` 两处。
+//
+// 返回的 map 里**缺 key = 这张单一条明细都没有**（不是"有 0 条"）：调用方据此
+// 得到 total=0、judged_rate=0，与逐条路径的结论逐字节相同（测试钉住了这一点）。
+func (r *Repo) CountItemsByResultFor(ctx context.Context, checkIDs []uint64) (map[uint64]map[string]int64, error) {
+	out := make(map[uint64]map[string]int64, len(checkIDs))
+	if len(checkIDs) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		CheckID uint64 `gorm:"column:check_id"`
+		Result  string `gorm:"column:result"`
+		N       int64  `gorm:"column:n"`
+	}
+	if err := r.ctx(ctx).Model(&mechops.LedgerCheckItem{}).
+		Select("check_id, result, COUNT(*) AS n").
+		Where("check_id IN ? AND delete_marker = 0", checkIDs).
+		Group("check_id, result").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if out[row.CheckID] == nil {
+			out[row.CheckID] = map[string]int64{}
+		}
+		out[row.CheckID][row.Result] = row.N
+	}
+	return out, nil
+}
+
 // CountItemsInDomains answers "how many of this check's rows belong to a
 // resource inside these domains" in one query. The use case needs it to refuse
 // a cross-section read without loading 300 rows one by one.

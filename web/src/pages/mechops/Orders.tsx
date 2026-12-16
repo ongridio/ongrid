@@ -9,7 +9,10 @@ import {
 } from '@/api/mechops';
 import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 import { CostPanel, CostSummaryStrip } from './CostPanel';
-import { InCardEmpty, LevelChip, MeTable, OrderStatusChip, PageEmpty, StaleBanner, blockState, formatTime } from './_shared';
+import {
+  InCardEmpty, LevelChip, MeTable, OrderStatusChip, PageEmpty, StaleBanner, blockState, formatTime,
+  orderDuplicateDetail, type OrderDuplicateDetail,
+} from './_shared';
 
 // 工单状态机的可选后继边（与 HLD 7.4 一致；reopened 是事件不是状态）。
 const nextStates: Record<string, { value: string; label: [string, string] }[]> = {
@@ -51,6 +54,12 @@ export default function MeChOpsOrders() {
   const [summary, setSummary] = useState<CostSummary | null>(null);
   const [summaryError, setSummaryError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
+  // r44 / P2-11：建单 409 `mechops.order_duplicate` 的在途单清单 + 「仍然建单」。
+  //
+  // 之前这个 409 只会走到 `setError(err)` —— 用户看到一行 `mechops.order_duplicate`
+  // 的红字，既看不到是哪张单在途，也没有出口（只能去列表里翻、或放弃建单）。
+  // 服务端早就把单号清单放在 `details.existing_orders` 里了。
+  const [duplicate, setDuplicate] = useState<OrderDuplicateDetail | null>(null);
   const [draft, setDraft] = useState<Partial<WorkOrder>>({ level_code: 'P3', title: '' });
   // R-03/R-07: /mechops/orders?resource_id=N deep link from the ledger drawer.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -61,6 +70,37 @@ export default function MeChOpsOrders() {
     next.delete('resource_id');
     setSearchParams(next, { replace: true });
     setPage(0);
+  }
+
+  /**
+   * submitCreate 建单（r44 / P2-11）。
+   *
+   * `force=true` 只在"用户看过在途单清单并点了仍然建单"时才走 —— 理由固定成
+   * 一句可读的话（服务端要求 ≥4 字，且它要进 created 事件 payload：半年后
+   * 有人问"为什么同故障有两张单"，答案就在那一条）。
+   */
+  async function submitCreate(force: boolean) {
+    try {
+      await createOrder(force
+        ? { ...draft, force: true, dedupe_bypass_reason: 'PC 端已核实在途单，确认为新故障' }
+        : draft);
+      setCreating(false);
+      setDuplicate(null);
+      setError(null);
+      setDraft({ level_code: 'P3', title: '' });
+      await load();
+    } catch (err) {
+      const detail = orderDuplicateDetail(err);
+      if (detail) {
+        // 判重 409：把在途单摆出来，并把"出口"给出来（不是一行红字）。
+        setDuplicate(detail);
+        setError(null);
+        return;
+      }
+      // 别的 409 / 4xx 保持原样（后端文案照抄）。
+      setDuplicate(null);
+      setError(err);
+    }
   }
 
   const load = useCallback(async () => {
@@ -200,12 +240,34 @@ export default function MeChOpsOrders() {
                 value={draft.incident_id ?? ''} onChange={(e) => setDraft({ ...draft, incident_id: Number(e.target.value) })} />
               <input placeholder={tr('标题', 'title')} className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-sm text-zinc-100"
                 value={draft.title ?? ''} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+              {duplicate ? (
+                <div
+                  data-testid="order-duplicate-panel"
+                  className="space-y-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
+                >
+                  <p>
+                    {tr(
+                      `同一故障已有 ${duplicate.related_count ?? 0} 张在途单，请先确认不是同一件事：`,
+                      `${duplicate.related_count ?? 0} order(s) are already in flight for this fault — confirm before creating another:`,
+                    )}
+                  </p>
+                  <ul className="space-y-0.5">
+                    {(duplicate.existing_orders ?? []).map((o) => (
+                      <li key={o.id} className="flex items-center gap-2">
+                        <span className="font-mono">{o.order_no}</span>
+                        <span className="text-amber-200/80">{o.title}</span>
+                        <span className="text-amber-200/60">{o.status}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <Button size="sm" onClick={() => void submitCreate(true)}>
+                    {tr('仍然建单', 'Create anyway')}
+                  </Button>
+                </div>
+              ) : null}
               <div className="flex gap-2">
-                <Button onClick={async () => {
-                  try { await createOrder(draft); setCreating(false); setDraft({ level_code: 'P3', title: '' }); await load(); }
-                  catch (err) { setError(err); }
-                }}>{tr('创建', 'Create')}</Button>
-                <Button variant="ghost" onClick={() => setCreating(false)}>{tr('取消', 'Cancel')}</Button>
+                <Button onClick={() => void submitCreate(false)}>{tr('创建', 'Create')}</Button>
+                <Button variant="ghost" onClick={() => { setCreating(false); setDuplicate(null); }}>{tr('取消', 'Cancel')}</Button>
               </div>
             </Card>
           )}

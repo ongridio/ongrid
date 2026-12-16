@@ -92,6 +92,17 @@ type FieldReportInput struct {
 	// data URL 不超过 1.5MB；写入工单 attachments_json（[{"type":"photo",...}]）。
 	// 离线队列同样携带该字段，补传时随 /h5/sync 一并落库。
 	Photos []ReportPhoto `json:"photos,omitempty"`
+	// Force / DedupeBypassReason 是 r44（P2-11 / A7）加的两个可选入参：
+	// 409 `mechops.order_duplicate` 的**唯一出口**。
+	//
+	// 现场流程：先提交 → 命中同设备同类型在途单 → 前端把在途单卡片摆出来 →
+	// 用户勾选"确认是新故障" → 带 `force=true` + ≥4 字理由重提。
+	//
+	// 与 PC 建单（orderCreateBody.Force）用的是**同一个** DedupeBypass 语义：
+	// 理由进 created 事件 payload（`force` / `bypass_reason` / `duplicate_of`），
+	// 关单门禁一律不放宽。缺省 false = 老客户端行为不变。
+	Force              bool   `json:"force,omitempty"`
+	DedupeBypassReason string `json:"dedupe_bypass_reason,omitempty"`
 }
 
 // ReportPhoto 是现场端上传的一张照片（压缩后的 data URL + 拍摄时刻）。
@@ -232,6 +243,28 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 		return nil, err
 	}
 
+	// r44 / P2-11 / D-8：同设备 + 同来源类型（field_report + fault_type）已有
+	// 在途单 → 409 mechops.order_duplicate（details.existing_orders[] 给单号
+	// 列表），出口是 force + ≥4 字理由。
+	//
+	// 位置在这里而不是更早：扫码授权（device_unbound 409）与幂等重放
+	// （client_op_id 命中直接返回既有单）都排在前面 —— 幂等重放是"这张单已经建
+	// 过了"，不该被自己的重复检查拦成 409。
+	//
+	// 这一条是**硬门禁**：`open`（软提示）只按 FA 分组、不看类型，前端用它渲染
+	// "同组设备的在途单"卡片；硬门禁按 (source, type) 精确判，只拦真正重复的
+	// 那一种。两者同源但**不同判据**，不要合并。
+	bypass := DedupeBypass{Force: in.Force, Reason: in.DedupeBypassReason}
+	duplicateOf, err := s.checkResourceOrderDedupe(ctx, res.ID,
+		OrderKind{Source: OrderSourceFieldReport, Type: faultType}, bypass)
+	if err != nil {
+		return nil, err
+	}
+	duplicateID := uint64(0)
+	if duplicateOf != nil {
+		duplicateID = duplicateOf.ID
+	}
+
 	level := strings.TrimSpace(in.LevelCode)
 	if level == "" {
 		level = mechops.LevelP3
@@ -309,7 +342,7 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 	ev := &mechops.WorkOrderEvent{
 		EventType: mechops.WOEventCreated, ToStatus: mechops.OrderPending,
 		ActorID: &sc.UserID, ActorName: sc.UserName, Source: mechops.EventSourceAPI,
-		PayloadJSON: createdEventPayload(faultType, reportedAt),
+		PayloadJSON: createdEventPayload(faultType, reportedAt, bypass, duplicateID),
 		Note:        "现场报修",
 	}
 	if err := s.dep.Orders.CreateOrder(ctx, order, ev); err != nil {
@@ -330,10 +363,17 @@ func (s *Service) ReportFaultFromField(ctx context.Context, sc Scope, in FieldRe
 //
 // reportedAt 非空时才写 client_reported_at —— 只有"补传带了合法原时间戳"这一
 // 种情况才有它，而 null/空串会让读侧分不清"没带"与"带了但值为空"。
-func createdEventPayload(faultType, reportedAt string) string {
+//
+// r44：bypass 非零时追加 `force` / `bypass_reason` / `duplicate_of`（复用
+// orderBypassPayload，与 PC 建单同一个写法）—— 半年后有人问"为什么同一台设备
+// 同一类故障有两张在途单"，答案就在这一条里。
+func createdEventPayload(faultType, reportedAt string, bypass DedupeBypass, duplicateOf uint64) string {
 	payload := map[string]any{"source": "field_report", "fault_type": faultType}
 	if reportedAt != "" {
 		payload["client_reported_at"] = reportedAt
+	}
+	for k, v := range orderBypassPayload(bypass, duplicateOf) {
+		payload[k] = v
 	}
 	return marshalJSON(payload)
 }

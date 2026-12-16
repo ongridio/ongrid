@@ -6,11 +6,14 @@ import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import { chartTooltipStyle, chartTooltipLabelStyle } from '@/lib/chartTheme';
 import {
-  availability, exportAvailabilityCsv, listAlerts, listOrders, listSites, statusOverview,
-  RESOURCE_TYPE_LABELS,
-  type AvailabilityPoint, type Incident, type Overview, type WorkOrder,
+  availability, exportAvailabilityCsv, listAlerts, listOrders, listResourceTypes, listSites, statusOverview,
+  resourceTypeLabelPair,
+  type AvailabilityPoint, type Incident, type Overview, type ResourceType, type WorkOrder,
 } from '@/api/mechops';
-import { KpiCard, LevelChip, MeTable, InTableEmpty, PageEmpty, StaleBanner, StatusChip, OrderStatusChip, blockState, relativeTime, formatTime } from './_shared';
+import {
+  KpiCard, LevelChip, MeTable, InTableEmpty, PageEmpty, StaleBanner, StatusChip, OrderStatusChip, blockState,
+  buildTypeLabelMap, relativeTime, formatTime,
+} from './_shared';
 
 // 曲线配色与 apm 页面共用同一组色值：同一个产品里两套图表配色，运维会以为是
 // 两种不同的度量。
@@ -34,6 +37,19 @@ export default function MeChopsOverview() {
   const [availabilityRows, setAvailabilityRows] = useState<AvailabilityPoint[]>([]);
   const [loading, setLoading] = useState(true);
   const [exportError, setExportError] = useState('');
+  // r44 / P2-02③：类型名以**目录**为准（与台账页同一份映射），否则总览会说
+  // "车道设备"、台账说"车道设备(自定义)"，同一个东西两个名字。目录拉不到时
+  // 退化成 resourceTypeLabelPair（内置表）—— 不让筛选/渲染因为一个目录请求挂掉。
+  const [types, setTypes] = useState<ResourceType[]>([]);
+  const typeLabels = useMemo(() => buildTypeLabelMap(types), [types]);
+
+  useEffect(() => {
+    let alive = true;
+    listResourceTypes({ page_size: 50 })
+      .then((r) => { if (alive) setTypes(r.items ?? []); })
+      .catch(() => { if (alive) setTypes([]); });
+    return () => { alive = false; };
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -106,9 +122,11 @@ export default function MeChopsOverview() {
     return { rows: buckets.map((b) => byBucket.get(b)!), keys };
   }, [availabilityRows]);
 
+  // 曲线图例的名称也要与表格同一套（目录 → 内置表），否则同一条曲线在图上叫
+  // "lane_device"、在表里叫"车道设备"。
   const seriesLabel = (key: string) =>
     groupBy === 'type'
-      ? tr(...(RESOURCE_TYPE_LABELS[key] ?? ([key, key] as [string, string])))
+      ? tr(...(typeLabels.get(key) ?? resourceTypeLabelPair(key)))
       : key || tr('全部', 'All');
 
   // KPI 卡在 data 为空时渲染 0，和 /mechops/screen 一样属于伪数据：首次拉取
@@ -119,7 +137,8 @@ export default function MeChopsOverview() {
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
       <PageHeader
         title={tr('机电运维总览', 'MechOps Overview')}
-        subtitle={tr('九类机电资源健康、告警与处置进度', 'Health, alerts and dispatch progress across 9 asset classes')}
+        // r44 / P2-02①：副标题里的"九类"是写死的（目录加了 4 类之后它就是在说谎）。
+        subtitle={tr('机电资源健康、告警与处置进度', 'Health, alerts and dispatch progress across asset classes')}
         actions={
           <>
             <Select value={section} onValueChange={setSection} className="w-40" aria-label={tr('路段筛选', 'Section filter')}>
@@ -164,7 +183,16 @@ export default function MeChopsOverview() {
         </div>
 
         <section className="min-w-0">
-          <h2 className="mb-2 text-sm font-medium text-zinc-300">{tr('九类资源健康', 'Health by asset class')}</h2>
+          {/* r44 / P2-02②：标题跟着"这一屏到底有几类"走（目录加类就跟着变，
+              不再写死"九类"）。
+              修复轮 D-6：**一行都没有时不写「0 类资源健康」** —— 汇总还没产出时
+              那句话读起来像"这台平台上没有任何资源"，而真相是"状态工人还没跑完
+              第一轮"。没数就不报数。 */}
+          <h2 className="mb-2 text-sm font-medium text-zinc-300">
+            {(data?.by_type ?? []).length > 0
+              ? tr(`${(data?.by_type ?? []).length} 类资源健康`, `Health by asset class (${(data?.by_type ?? []).length})`)
+              : tr('资源健康', 'Health by asset class')}
+          </h2>
           <MeTable head={[tr('资源类型', 'Type'), tr('合计', 'Total'), tr('在线', 'Online'), tr('降级', 'Degraded'), tr('离线', 'Offline'), tr('未知', 'Unknown'), tr('退役', 'Retired')]}>
             {(data?.by_type ?? []).length === 0 ? (
               <SubEmpty filtered={filtered}
@@ -172,7 +200,9 @@ export default function MeChopsOverview() {
                 hint={tr('状态判定 worker 完成首轮汇总后展示', 'Shown after the first summary pass')} />
             ) : (
               (data?.by_type ?? []).map((row) => {
-                const label = RESOURCE_TYPE_LABELS[row.resource_type] ?? [row.resource_type, row.resource_type];
+                // r44 / P2-02③：目录名（与台账页同名）→ 内置表（含 T-02 新增的
+                // 四类，lane_device / gantry_device 等不再显示成机器码）→ 原样。
+                const label = typeLabels.get(row.resource_type) ?? resourceTypeLabelPair(row.resource_type);
                 return (
                   <tr key={row.resource_type} className="border-b border-zinc-800/40 last:border-0">
                     <td className="px-3 py-2 text-zinc-200">{tr(label[0], label[1])}</td>

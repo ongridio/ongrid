@@ -508,7 +508,9 @@ describe('Application performance', () => {
     expect(screen.queryByRole('combobox', { name: '排序' })).not.toBeInTheDocument();
     const env = screen.getByRole('combobox', { name: '环境' });
     const namespace = screen.getByLabelText('业务命名空间');
-    const search = screen.getByRole('textbox', { name: '搜索服务名称…' });
+    // r44：`SearchInput` 加了 `type="search"`（UI-07①），隐式角色由 textbox 变
+    // searchbox。断言的对象没变（同一个搜索框），只是角色名跟着语义走。
+    const search = screen.getByRole('searchbox', { name: '搜索服务名称…' });
     expect(env.compareDocumentPosition(namespace) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
       namespace.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -575,7 +577,7 @@ describe('Application performance', () => {
       </MemoryRouter>,
     );
     await screen.findByRole('link', { name: 'orders' });
-    const search = screen.getByRole('textbox', { name: '搜索服务名称…' });
+    const search = screen.getByRole('searchbox', { name: '搜索服务名称…' });
     fireEvent.change(search, { target: { value: 'orde' } });
     fireEvent.change(search, { target: { value: 'orders' } });
     expect(urls).toHaveLength(1);
@@ -597,7 +599,7 @@ describe('Application performance', () => {
     fireEvent.click(back);
     await screen.findByRole('link', { name: 'orders' });
     await waitFor(() => expect(main.scrollTop).toBe(230));
-    expect(screen.getByRole('textbox', { name: '搜索服务名称…' })).toHaveValue('orders');
+    expect(screen.getByRole('searchbox', { name: '搜索服务名称…' })).toHaveValue('orders');
   });
   it('retains rows during a refresh failure and immediately clears them when the time scope changes', async () => {
     let resolve!: () => void;
@@ -673,7 +675,8 @@ describe('Application performance', () => {
     fireEvent.click(screen.getByRole('link', { name: '← 全部接口' }));
     const httpPanel = within(screen.getByRole('region', { name: 'HTTP' }));
     await httpPanel.findByRole('link', { name: 'POST /orders' });
-    expect(screen.getByRole('textbox', { name: '搜索接口…' })).toHaveValue('POST');
+    // r44：同上 —— `SearchInput` 的隐式角色变成 searchbox。
+    expect(screen.getByRole('searchbox', { name: '搜索接口…' })).toHaveValue('POST');
     expect(httpPanel.getByRole('columnheader', { name: 'P95 (ms)' })).toHaveAttribute(
       'aria-sort',
       'descending',

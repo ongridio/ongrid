@@ -66,8 +66,28 @@ type FAAvailability struct {
 	SectionCode string    `json:"section_code"`
 	WindowFrom  time.Time `json:"window_from"`
 	WindowTo    time.Time `json:"window_to"`
-	CountedSec  float64   `json:"counted_seconds"`
-	AvailSec    float64   `json:"available_seconds"`
+	// EffectiveFrom 是"真正参与计算的起点" = max(window_from, fa.created_at)
+	// （r44 / P2-09 / D-r44-5）。
+	//
+	// 为什么**不改** window_from 的语义：它是"用户要的窗口"，月报/大屏都在读它。
+	// 把 window_from 改成 created_at，"我查了 30 天，为什么只给我算了 1 天"
+	// 就没有解释了。多给一个字段 = 两者的差值自己会说话。
+	//
+	// 一台 12-15 16:09 才建档的功能体，在 12-16 16:54 的 30 天窗口里应知时长是
+	// ≈24.8h 而不是 720h —— 否则"新装设备 29 天没有数据"会把可信度拉到 3.44%，
+	// 而那不是"数据不可信"，是"这台设备还没出生"。
+	EffectiveFrom time.Time `json:"effective_from"`
+	// Accumulating：**这台设备建档不到 24 小时**（r44 修复轮 D-2 修正判据）。
+	// 前端据此渲染「数据积累中」占位（P2-09 ②），而不是把 availability_pct = 0
+	// 显示成一个坏掉的功能体。
+	//
+	// 判据是「to − created_at < 24h」（to 即调用窗口的右端，生产上就是 now），
+	// **不是**「to − effective_from < 24h」：后者会把"一台在役三个月、只是这次
+	// 查了 1 小时"的老设备也标成数据积累中 —— 那台设备的 1 小时窗口是完整的，
+	// 它的 0% 是真的不可用。
+	Accumulating bool    `json:"accumulating"`
+	CountedSec   float64 `json:"counted_seconds"`
+	AvailSec     float64 `json:"available_seconds"`
 	// AvailabilityPct 是 0~100 的百分数，保留两位小数。
 	// CountedSec == 0（整窗都在检修，或窗口为空）时返回 nil 而不是 0 ——
 	// "没有可算的时间"与"可用率为 0"是两件事，前端要能分别显示。
@@ -197,26 +217,72 @@ func RankFAAvailability(items []FAAvailability) []FAAvailability {
 	return out
 }
 
+// faAccumulatingWindow 是「数据积累中」的时长门槛（r44 / P2-09 / D-2）：
+// 建档不足 24h 的功能体，其可用率还不具备月度 / 排名意义。
+const faAccumulatingWindow = 24 * time.Hour
+
+// clampWindowStart 返回"可用率真正能算的起点"（r44 / P2-09 / D-r44-5）。
+//
+//	窗起点 = max(window_from, fa.created_at)
+//
+// 三条边界：
+//
+//	created_at 零值      → from（不裁剪）。测试替身与"迁移前的老行"构造的
+//	                       FunctionalAsset 没有 created_at，裁剪它们会把
+//	                       原本正确的数值改坏 —— 兼容优先。
+//	created_at 早于 from → from（长期在役的设备，数值与改动前**逐字节相同**，
+//	                       P2-09 ③ 就是这一条）
+//	created_at 晚于 to   → to（极端情况：窗口整个落在建档之前，有效时长为 0）
+//
+// 纯函数、无副作用，所以"取历史"和"算时间轴"能用**同一个起点"。
+func clampWindowStart(from, to, createdAt time.Time) time.Time {
+	if createdAt.IsZero() {
+		return from
+	}
+	if createdAt.Before(from) {
+		return from
+	}
+	if createdAt.After(to) {
+		return to
+	}
+	return createdAt
+}
+
 // ComputeFAAvailability replays the state timeline of one FA over [from, to].
 //
 // history 可以是 ListFAStateHistoryWindow 的返回（含窗口起点之前最后一条），
 // 也可以是乱序的 —— 函数内部自己排序，调用方不必保证顺序。**但必须包含**
-// from 之前最后一条迁移，否则窗口开头的状态会被当成 unknown。历史不完整时
-// 结果偏保守（偏低），不会偏高。
+// 窗口起点（effective_from）之前最后一条迁移，否则窗口开头的状态会被当成
+// unknown。历史不完整时结果偏保守（偏低），不会偏高。
+//
+// r44：重放的起点从 `from` 换成 `effective_from = clampWindowStart(from, to,
+// fa.created_at)`。WindowFrom 仍填调用方传的 from（那是"用户要的窗口"），
+// EffectiveFrom 填真正用的起点 —— 两个字段并排放在响应里，差值自己会说话。
 func ComputeFAAvailability(fa *mechops.FunctionalAsset, history []*mechops.FaStateHistory, from, to time.Time) FAAvailability {
 	out := FAAvailability{
 		WindowFrom:   from,
 		WindowTo:     to,
 		StateSeconds: FAStateSeconds{},
 	}
+	var createdAt time.Time
 	if fa != nil {
 		out.FAID = fa.ID
 		out.FaCode = fa.FaCode
 		out.FaType = fa.FaType
 		out.SiteCode = fa.SiteCode
 		out.SectionCode = fa.SectionCode
+		createdAt = fa.CreatedAt
 	}
-	if !to.After(from) {
+	// effective_from 在**返回前**就定下来（包括空窗这种退化情形）：响应里
+	// "我按哪个起点算的"必须永远有答案，哪怕答案是"这个窗是空的"。
+	out.EffectiveFrom = clampWindowStart(from, to, createdAt)
+	// D-2：判据 = "建档不到 24h"，且 created_at 必须真实存在并早于窗口右端
+	// （零值 = 老数据 / 测试替身 → 不当成新装；未来的 created_at 是脏数据 →
+	// 同样不标）。老设备查短窗口因此不再误判。
+	if !createdAt.IsZero() && createdAt.Before(to) {
+		out.Accumulating = to.Sub(createdAt) < faAccumulatingWindow
+	}
+	if !to.After(out.EffectiveFrom) {
 		return out
 	}
 
@@ -234,11 +300,12 @@ func ComputeFAAvailability(fa *mechops.FunctionalAsset, history []*mechops.FaSta
 		return rows[i].OccurredAt.Before(rows[j].OccurredAt)
 	})
 
-	// 先把 from 及之前的迁移全部吃掉，得到窗口起点时的状态。
+	// 先把 effective_from 及之前的迁移全部吃掉，得到窗口起点时的状态。
+	effFrom := out.EffectiveFrom
 	current := mechops.FaStateUnknown
-	cursor := from
+	cursor := effFrom
 	idx := 0
-	for idx < len(rows) && !rows[idx].OccurredAt.After(from) {
+	for idx < len(rows) && !rows[idx].OccurredAt.After(effFrom) {
 		if st := rows[idx].ToState; st != "" {
 			current = st
 		}
@@ -429,7 +496,11 @@ func (s *Service) FAAvailability(ctx context.Context, sc Scope, q FaSaQuery) (Fa
 	knownTotal, shouldTotal := 0.0, 0.0
 	impactTotal := 0.0
 	for _, fa := range fas {
-		history, err := s.dep.FAStateHistory.ListFAStateHistoryWindow(ctx, fa.ID, q.From, q.To)
+		// r44 / P2-09：**取历史**与**算时间轴**必须用同一个起点，否则会出现
+		// "重放从 created_at 开始，但历史从 window_from 取" —— 窗口开头那段会被
+		// 当成 unknown（可信度白白被拉低），而这正是本轮要消除的现象。
+		histFrom := clampWindowStart(q.From, q.To, fa.CreatedAt)
+		history, err := s.dep.FAStateHistory.ListFAStateHistoryWindow(ctx, fa.ID, histFrom, q.To)
 		if err != nil {
 			return rep, err
 		}

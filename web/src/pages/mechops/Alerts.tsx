@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
-import { Button, Card, Input, PageHeader, PaginationFooter, Select } from '@/components/ui';
+import { Autocomplete, Button, Card, Input, PageHeader, PaginationFooter, Select } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
-  ackAlert, escalateAlert, listAlertEvents, listAlertLevels, listAlerts, listDeliveries, listSites, resolveAlert, silenceAlert,
+  ackAlert, escalateAlert, listAlertEvents, listAlertLevels, listAlerts, listDeliveries, listResources, listSites,
+  resolveAlert, silenceAlert,
   RESOURCE_TYPE_LABELS,
   type AlertEvent, type AlertLevel, type Incident,
 } from '@/api/mechops';
@@ -27,10 +28,22 @@ const NEXT_LEVEL: Record<string, string> = { P4: 'P3', P3: 'P2', P2: 'P1' };
 // mechops: 前缀 incident 一律 403，VP-8）。
 export default function MeChopsAlerts() {
   const { tr } = useI18n();
+  // R-03: /mechops/alerts?resource_id=N deep link from the ledger drawer.
+  // ⚠️ 必须**先**拿到 URL 参数，`status` 的初值才读得到它（见下）：靠 effect 事后
+  //    翻转来不及 —— 首屏那次 load 已经带着 status=open 发出去了（PRD P1-04①
+  //    的验收是"首请求不含 status"）。
+  const [searchParams, setSearchParams] = useSearchParams();
+  const resourceFilter = searchParams.get('resource_id') || '';
   const [rows, setRows] = useState<Incident[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
-  const [status, setStatus] = useState('open');
+  // r44 / P1-04①：**带 `resource_id` 的深链默认看「全部状态」**。
+  //
+  // 为什么：`?resource_id=8` 是"台账里点这台设备的历史告警"。默认 `status=open`
+  // 会把已恢复的记录全藏起来 —— 于是"这台设备从来没告过警"＝ 其实 20 分钟前
+  // 刚恢复过一次（读者会据此判断"设备没问题"，那是错的）。
+  // 不带 `resource_id` 的默认视图仍然是 `open`（值班要看的就是还没处理的）。
+  const [status, setStatus] = useState(() => (resourceFilter ? '' : 'open'));
   const [level, setLevel] = useState('');
   // FR-404 要求按级别/类型/路段/状态/时间范围组合筛选；类型、路段、时间三
   // 维后端早已支持（IncidentQuery），缺的一直是前端入口。
@@ -44,14 +57,65 @@ export default function MeChopsAlerts() {
   const [selected, setSelected] = useState<Incident | null>(null);
   const [events, setEvents] = useState<AlertEvent[]>([]);
   const [deliveries, setDeliveries] = useState<{ id: number; channel_id: number; status: string; error_message: string }[]>([]);
-  // R-03: /mechops/alerts?resource_id=N deep link from the ledger drawer.
-  const [searchParams, setSearchParams] = useSearchParams();
-  const resourceFilter = searchParams.get('resource_id') || '';
+  // 站内跳转（不是整页加载）时 `resource_id` 是**后出现**的：惰性初值只覆盖
+  // 直接打开深链那一种，所以这里再翻一次。
+  const hadResourceFilter = useRef(false);
+  useEffect(() => {
+    if (resourceFilter && !hadResourceFilter.current) {
+      setStatus('');
+      setPage(0);
+    }
+    hadResourceFilter.current = Boolean(resourceFilter);
+  }, [resourceFilter]);
+
+  /** defaultStatus 是"这个视图的默认状态"，`narrowed` 与「清除筛选」都以它为准。 */
+  const defaultStatus = resourceFilter ? '' : 'open';
 
   function clearResourceFilter() {
     const next = new URLSearchParams(searchParams);
     next.delete('resource_id');
     setSearchParams(next, { replace: true });
+    setPage(0);
+    setResourceQuery('');
+  }
+
+  // ---- r44 / P1-04⑤：设备筛选器（与台账同源） ----------------------------
+  //
+  // 选 A 的最小可行实现（设计 §4.5）：300ms 防抖 → `listResources({q, page_size:20})`。
+  // 为什么复用 `listResources` 而不是自己开一个"告警设备目录"端点：**同源** ——
+  // 台账改了什么（改名 / 换点位 / 退役）这里立刻跟着变，不会出现两套设备字典。
+  // 权限也用 `mechops:resources:list`（凡有 alerts:list 的四个角色都有它）。
+  //
+  // 失败降级：403 / 网络错 → 选择器置灰（title 说明"无台账读权限"），chip 与列表
+  // 照常工作 —— 一个便利筛选器不能把整页拖下水。
+  const [resourceQuery, setResourceQuery] = useState('');
+  const [resourceOptions, setResourceOptions] = useState<{ value: string; label: string }[]>([]);
+  const [resourceLookupOff, setResourceLookupOff] = useState(false);
+
+  useEffect(() => {
+    const keyword = resourceQuery.trim();
+    if (!keyword || resourceLookupOff) {
+      setResourceOptions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      listResources({ q: keyword, page_size: 20 })
+        .then((res) => setResourceOptions((res.items ?? []).map((r) => ({
+          value: String(r.id), label: `${r.resource_code} · ${r.name}`,
+        }))))
+        .catch(() => { setResourceLookupOff(true); setResourceOptions([]); });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [resourceQuery, resourceLookupOff]);
+
+  /** pickResource 只在"命中某个建议项"时改 URL；否则当作继续检索（不猜 id）。 */
+  function pickResource(next: string) {
+    const hit = resourceOptions.find((o) => o.value === next || o.label === next);
+    if (!hit) return;
+    const params = new URLSearchParams(searchParams);
+    params.set('resource_id', hit.value);
+    setSearchParams(params, { replace: true });
+    setResourceQuery('');
     setPage(0);
   }
 
@@ -150,9 +214,18 @@ export default function MeChopsAlerts() {
     try { return (JSON.parse(inc.labels_json)?.mechops_level as string) || 'P3'; } catch { return 'P3'; }
   }
 
-  // status 的默认视图是 open，只有偏离默认才算"用户加了筛选"。
-  const narrowed = status !== 'open' || level !== '' || resourceType !== '' || section !== '' || from !== '' || to !== '' || resourceFilter !== '';
-  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters: narrowed });
+  // status 的默认视图随资源筛选变化（见 defaultStatus），只有偏离默认才算"用户加了筛选"。
+  // r44 修复轮 D-4：**两个谓词，别塞回一个**。
+  //
+  //	hasFilters：这一屏是不是被筛过（给 blockState 判 empty / no-result）。
+  //	  `resource_id` 也算 —— 否则"这台设备的告警一条都没有"会被判成"系统里
+  //	  从来没有告警"，空态的文案与出路都会走错分支。
+  //	canClear：有没有**能被「清除筛选」清掉**的东西。
+  //	  不含 `resource_id` —— 它有自己的 chip ×（清除筛选摘不掉它，只剩它的时候
+  //	  那颗按钮就是个点了没反应的死按钮，QA D-4 报的正是这个）。
+  const hasFilters = status !== defaultStatus || level !== '' || resourceType !== '' || section !== '' || from !== '' || to !== '' || resourceFilter !== '';
+  const canClear = status !== defaultStatus || level !== '' || resourceType !== '' || section !== '' || from !== '' || to !== '';
+  const listState = blockState({ error, rowCount: rows.length, loading, hasFilters });
 
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-col overflow-y-auto">
@@ -162,6 +235,17 @@ export default function MeChopsAlerts() {
         actions={<Button variant="ghost" onClick={() => void load()}><RefreshCw size={14} className="mr-1" />{tr('刷新', 'Refresh')}</Button>}
         extra={
           <div className="flex flex-wrap gap-2">
+            <div className="w-56" title={resourceLookupOff ? tr('无台账读权限', 'No ledger read permission') : undefined}>
+              <Autocomplete
+                value={resourceQuery}
+                options={resourceOptions}
+                onValueChange={(v) => { setResourceQuery(v); pickResource(v); }}
+                disabled={resourceLookupOff}
+                placeholder={tr('按设备筛选（编号 / 名称）', 'Filter by asset (code / name)')}
+                aria-label={tr('设备', 'Asset')}
+                className="w-full"
+              />
+            </div>
             <Select value={status} onValueChange={(v) => { setStatus(v); setPage(0); }}
               options={statusOptions.map((o) => ({ value: o.value, label: tr(o.label, o.value || 'All states') }))}
               className="w-36" aria-label={tr('状态', 'Status')} />
@@ -196,9 +280,12 @@ export default function MeChopsAlerts() {
                 <button type="button" aria-label={tr('清除设备筛选', 'Clear asset filter')} onClick={clearResourceFilter} className="hover:text-white">×</button>
               </span>
             ) : null}
-            {narrowed ? (
+            {canClear ? (
+              // r44 / P1-04②：「清除筛选」**不清 `resource_id`** —— 那是深链的
+              // 落点（"我在看这台设备的告警"），点"清除筛选"想清掉的是自己刚
+              // 加的状态/级别/时间。设备筛选有它自己的 chip ×（上面那颗）。
               <Button variant="ghost" onClick={() => {
-                setStatus('open'); setLevel(''); setResourceType(''); setSection(''); setFrom(''); setTo(''); setPage(0); clearResourceFilter();
+                setStatus(defaultStatus); setLevel(''); setResourceType(''); setSection(''); setFrom(''); setTo(''); setPage(0);
               }}>{tr('清除筛选', 'Clear filters')}</Button>
             ) : null}
           </div>
@@ -226,14 +313,24 @@ export default function MeChopsAlerts() {
               reason={listState}
               error={error}
               title={listState === 'no-result'
-                ? tr('筛选无结果', 'No matches')
+                ? (resourceFilter
+                  ? tr('该设备暂无告警记录', 'No alerts for this asset')
+                  : tr('筛选无结果', 'No matches'))
                 : listState === 'empty' ? tr('暂无告警', 'No alerts yet') : undefined}
               hint={listState === 'no-result'
-                ? tr('调整类型、路段、时间范围或状态后重试', 'Change the type, section, date range or status filter')
+                ? (resourceFilter
+                  ? tr('该设备当前没有任何告警（含历史）', 'This asset has no alerts at all, including history')
+                  : tr('调整类型、路段、时间范围或状态后重试', 'Change the type, section, date range or status filter'))
                 : listState === 'empty' ? tr('新告警触发后会自动出现在这里', 'Firing alerts show up here automatically') : undefined}
               action={listState === 'error' || listState === 'forbidden'
                 ? <Button onClick={() => void load()}>{tr('重试', 'Retry')}</Button>
-                : undefined}
+                : (listState === 'no-result' && resourceFilter)
+                  // r44 / P1-04④：空态给一条**出路**（回台账换台设备 / 看清这台设备的全貌）
+                  // —— 死胡同的空态会被当成"告警模块挂了"。
+                  ? <Link to={`/mechops/resources?resource=${resourceFilter}`} className="text-sky-300 hover:underline">
+                    {tr('返回台账', 'Back to the ledger')}
+                  </Link>
+                  : undefined}
             />
           )}
           <PaginationFooter page={page} pageSize={20} shown={rows.length} total={total} loading={loading} onPageChange={setPage} />

@@ -5,7 +5,7 @@ import { useDialogs } from '@/components/ui/useDialogs';
 import { useI18n } from '@/i18n/locale';
 import {
   createLedgerCheck, deleteLedgerCheck, getLedgerCheck, listLedgerChecks, submitLedgerCheck, updateLedgerItem,
-  LEDGER_ERROR_LABELS,
+  LEDGER_ERROR_LABELS, LEDGER_PROVISIONAL_JUDGED_RATE,
   type LedgerCheck, type LedgerCheckDetail, type LedgerCheckItemResult,
 } from '@/api/mechops';
 import { errorText, formatTime } from './_shared';
@@ -506,9 +506,39 @@ export function LedgerQualityDialog({
                         <span className="font-mono">{c.check_code}</span>
                         <span>{c.period}</span>
                         <span className={c.state === 'submitted' ? 'text-emerald-300' : 'text-amber-300'}>{tr(statePair[0], statePair[1])}</span>
-                        <span className="text-zinc-500">
-                          {tr('准确率', 'Accuracy')}：{c.accuracy !== undefined && c.accuracy !== null ? `${c.accuracy.toFixed(2)}%` : tr('未判定', 'n/a')}
-                        </span>
+                        {/* r44 / P1-05 / A10：列表行给出**判定率**（判定了几项 / 共几项），
+                            并在判定率不足 80% 时给准确率挂「暂定」徽标。
+                            为什么要单列判定率：2/111 张判成 50% 与 111/111 判成 50%
+                            是两个完全不同的事实，只看准确率会把前者当结论。
+                            `stats` 缺失（老后端）时回落旧的 `accuracy` 渲染。 */}
+                        {c.stats ? (
+                          <>
+                            <span className="text-zinc-500" title={tr('已判定 ÷ 明细总数', 'decided ÷ total items')}>
+                              {tr(
+                                `判定率 ${c.stats.decided}/${c.stats.total}（${(c.stats.judged_rate * 100).toFixed(1)}%）`,
+                                `Judged ${c.stats.decided}/${c.stats.total} (${(c.stats.judged_rate * 100).toFixed(1)}%)`,
+                              )}
+                            </span>
+                            <span className="text-zinc-500">
+                              {tr('准确率', 'Accuracy')}：{c.stats.accuracy_set ? `${c.stats.accuracy.toFixed(2)}%` : tr('未判定', 'n/a')}
+                            </span>
+                            {c.stats.provisional ? (
+                              <span
+                                className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200"
+                                title={tr(
+                                  `暂定：仅基于已判定的 ${c.stats.decided} 项（覆盖率 ${(c.stats.judged_rate * 100).toFixed(1)}%，低于 ${Math.round(LEDGER_PROVISIONAL_JUDGED_RATE * 100)}%）`,
+                                  `Provisional: based on ${c.stats.decided} judged item(s) only (coverage ${(c.stats.judged_rate * 100).toFixed(1)}%, below ${Math.round(LEDGER_PROVISIONAL_JUDGED_RATE * 100)}%)`,
+                                )}
+                              >
+                                {tr('暂定', 'Provisional')}
+                              </span>
+                            ) : null}
+                          </>
+                        ) : (
+                          <span className="text-zinc-500">
+                            {tr('准确率', 'Accuracy')}：{c.accuracy !== undefined && c.accuracy !== null ? `${c.accuracy.toFixed(2)}%` : tr('未判定', 'n/a')}
+                          </span>
+                        )}
                         <span className="ml-auto text-zinc-500">{formatTime(c.created_at)}</span>
                       </button>
                       {canWrite && c.state === 'draft' ? (

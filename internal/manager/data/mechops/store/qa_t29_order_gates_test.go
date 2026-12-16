@@ -367,8 +367,21 @@ func TestQACancelledNeverOccupies(t *testing.T) {
 	}
 }
 
-// TestQANoDedupeKeySkipsDedupe：fa_id 为 NULL 或 fault_family 为空串 → 不判重。
-func TestQANoDedupeKeySkipsDedupe(t *testing.T) {
+// TestQANoDedupeKeyFallsToDeviceGate：判重键残缺时，**老的** (fa_id, fault_family)
+// 门禁判不了 —— 这是 FR-401 的原文口径，r44 一个字没改它。
+//
+// r44 / P2-11（D-r44-1）补的正是这块"判不了的空间"：同设备 + 同来源类型
+// 已有在途单 → 409（出口是 force + ≥4 字理由）。所以本用例现在断言两件事：
+//
+//	① 拦住第二张单的是**设备级**门禁（错误文案写 device-level，不是 `fa 0 / …`）
+//	   —— 顺便证明老门禁仍然没在残缺键上乱判；
+//	② 带 force + 理由 → 第二张单建得出来（门禁有出口，不是死路）。
+//
+// 改这条断言的理由（R-6）：原来的期望是"fa_id 为 NULL / fault_family 为空串
+// 时第二张单直接放行"，而"放行"正是存量 28 张重复单攒出来的方式。P2-11 要的
+// 就是把这个口子收掉，因此这条期望被需求变更**刻意**取代，不是为了让测试变绿
+// 而弱化门禁。
+func TestQANoDedupeKeyFallsToDeviceGate(t *testing.T) {
 	t.Parallel()
 	t.Run("fa_id_null", func(t *testing.T) {
 		q := newQAStack(t)
@@ -379,8 +392,16 @@ func TestQANoDedupeKeySkipsDedupe(t *testing.T) {
 		if row := q.rawOrder(t, first.ID); row.FaID != nil {
 			t.Fatalf("落库 fa_id = %v, want NULL", *row.FaID)
 		}
-		if _, err := q.create(t, incID, mechops.LevelP3, biz.DedupeBypass{}); err != nil {
-			t.Fatalf("fa_id 为 NULL 的单参与了判重：err = %v", err)
+		_, err := q.create(t, incID, mechops.LevelP3, biz.DedupeBypass{})
+		if !errors.Is(err, biz.ErrOrderDuplicate) {
+			t.Fatalf("fa_id 为 NULL 时设备级门禁没有生效：err = %v, want ErrOrderDuplicate", err)
+		}
+		if !strings.Contains(err.Error(), "device-level") {
+			t.Fatalf("错误文案 = %q, want 含 device-level（说明是设备级门禁拦的，不是老门禁乱判）", err)
+		}
+		if _, ferr := q.create(t, incID, mechops.LevelP3,
+			biz.DedupeBypass{Force: true, Reason: "qa: fa_id 为 NULL 的合理双单"}); ferr != nil {
+			t.Fatalf("带 force + 理由仍然建不出来：%v（门禁必须留出口）", ferr)
 		}
 	})
 
@@ -390,8 +411,16 @@ func TestQANoDedupeKeySkipsDedupe(t *testing.T) {
 		q.seedIncident(t, incID, ptrU64(qaFaID), "", time.Now(), qaResID)
 
 		q.mustCreate(t, incID, mechops.LevelP3)
-		if _, err := q.create(t, incID, mechops.LevelP3, biz.DedupeBypass{}); err != nil {
-			t.Fatalf("fault_family 为空串的单参与了判重：err = %v", err)
+		_, err := q.create(t, incID, mechops.LevelP3, biz.DedupeBypass{})
+		if !errors.Is(err, biz.ErrOrderDuplicate) {
+			t.Fatalf("fault_family 为空串时设备级门禁没有生效：err = %v, want ErrOrderDuplicate", err)
+		}
+		if !strings.Contains(err.Error(), "device-level") {
+			t.Fatalf("错误文案 = %q, want 含 device-level", err)
+		}
+		if _, ferr := q.create(t, incID, mechops.LevelP3,
+			biz.DedupeBypass{Force: true, Reason: "qa: fault_family 为空的合理双单"}); ferr != nil {
+			t.Fatalf("带 force + 理由仍然建不出来：%v", ferr)
 		}
 	})
 }

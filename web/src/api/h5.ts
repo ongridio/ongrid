@@ -377,6 +377,15 @@ export type H5ReportInput = {
    *     所以「按原时间戳」的真正含义是：**补传不该把 MTTR 算成从联网那一刻起**。
    */
   client_reported_at?: string;
+  /**
+   * r44 / P2-11（A7）：409 `mechops.order_duplicate` 的出口。
+   *
+   * 流程：提交 → 命中「同设备 + 同来源类型」已有在途单 → 409 的
+   * `details.existing_orders` 摆出来 → 现场勾选"确认是新故障" → 本字段带 true
+   * 重提。理由 ≥4 个字（服务端校验），并进 created 事件 payload（留痕）。
+   */
+  force?: boolean;
+  dedupe_bypass_reason?: string;
 };
 
 export type H5ReportResult = {

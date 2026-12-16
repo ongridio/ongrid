@@ -351,6 +351,16 @@ export type WorkOrder = {
   resolution: string;
   review_json: string;
   created_at: string;
+  /**
+   * r44 / P2-11：建单 409 `mechops.order_duplicate` 的出口。
+   *
+   * 这两个键**只出现在请求体**里（服务端读 `orderCreateBody.Force` /
+   * `DedupeBypassReason`），不会出现在响应里 —— 放在这里是因为 `createOrder`
+   * 的入参类型就是 `Partial<WorkOrder>`，加可选键是零改动的透传。
+   * 理由必须 ≥4 个字，否则 400（"必须真的写点什么"）。
+   */
+  force?: boolean;
+  dedupe_bypass_reason?: string;
 };
 
 export type WorkOrderEvent = {
@@ -672,6 +682,39 @@ export type ResourceCompleteness = {
 };
 export const getResourceCompleteness = () =>
   request<ResourceCompleteness>('GET', `${base}/resources/completeness`);
+
+/**
+ * ResourceOpsSummary is GET /resources/ops-summary（r44 / P1-02 / D-7）——
+ * 台账健康条的**一次**聚合，取代此前并发发出的 3 个 `page_size=1` 请求
+ * （那 3 个请求天然不同时点，r43 上出现过"健康条 24、直接查 API 是 21"）。
+ *
+ * 12 个数字出自同一次快照，两条恒等式恒成立（后端 store 层单测钉住）：
+ *   collecting + collect_failed + collect_stopped + collect_unbound + retired == total
+ *   collect_bound == collecting + collect_failed + collect_stopped
+ *
+ * 口径（r44 §2.3）：`collect_*` 四个计数与 `not_in_fa` **默认在役**（排除
+ * retired）；`total` 与 `retired` 是全量（含退役）。所以"未纳采 122（退役 5）"
+ * 读作"在役未纳采 122，另有 5 台退役"。
+ */
+export type ResourceOpsSummary = {
+  total: number;
+  retired: number;
+  /** 退役但仍挂着采集目标（当前数据应为 0；非 0 时前端要多渲染一段）。 */
+  retired_bound: number;
+  collecting: number;
+  collect_failed: number;
+  collect_stopped: number;
+  /** 已纳采 = collecting + collect_failed + collect_stopped（派生值，只作说明）。 */
+  collect_bound: number;
+  collect_unbound: number;
+  not_in_fa: number;
+  has_open_order: number;
+  has_open_alert: number;
+  warranty_expired: number;
+};
+
+export const getResourceOpsSummary = () =>
+  request<ResourceOpsSummary>('GET', `${base}/resources/ops-summary`);
 export const importResources = (rows: Partial<MeResource>[]) =>
   request<{ created: number; skipped: number; errors: { row: number; field: string; message: string }[] }>(
     'POST', `${base}/resources/import`, { rows });
@@ -1490,6 +1533,24 @@ export type LedgerAccuracy = {
   accuracy_set: boolean;
 };
 
+/**
+ * LedgerCheckStats 是抽检列表项里的判定率汇总（r44 / P1-05 / A10），与
+ * `LedgerAccuracy` 同层展开后是 `correct/wrong/pending/decided/accuracy/
+ * accuracy_set` 六个键，再加三个。
+ *
+ * `judged_rate` 是 0~1 的小数（判定率 = decided / total）；低于
+ * `LEDGER_PROVISIONAL_JUDGED_RATE` 时 `provisional` 为真 —— 那意味着准确率只是
+ * "已判定那一部分"的结果，前端要挂「暂定」徽标并给出覆盖率。
+ */
+export type LedgerCheckStats = LedgerAccuracy & {
+  total: number;
+  judged_rate: number;
+  provisional: boolean;
+};
+
+/** 判定率低于它 → 准确率只能算暂定（后端 LedgerProvisionalJudgedRate）。 */
+export const LEDGER_PROVISIONAL_JUDGED_RATE = 0.8;
+
 export type LedgerCheck = {
   id: number;
   check_code: string;
@@ -1500,6 +1561,8 @@ export type LedgerCheck = {
   submitted_at?: string;
   created_by?: number;
   created_at?: string;
+  /** r44：列表项带同层 `stats`（现算值）；旧后端没有这个键时要能回落旧渲染。 */
+  stats?: LedgerCheckStats;
 };
 
 export type LedgerCheckDetail = {
@@ -1609,6 +1672,17 @@ export type FaMember = {
   weight: number;
   created_at?: string;
   updated_at?: string;
+  /**
+   * r44 / P1-03（A4/A5）：GET /fa/{id} 与 GET /fa/{id}/members 现在带上设备的
+   * 台账事实，省掉前端每台设备一次 `GET /resources/{id}`。
+   *
+   * `lifecycle_state` 为 `'retired'` = 这台设备已退役却还是功能体成员（该被
+   * `POST /fa/members/purge-retired` 修掉的那类行）；取不到设备时是空串 ——
+   * 前端在空串时**不渲染**芯片（不是当成在役）。
+   */
+  lifecycle_state?: string;
+  resource_code?: string;
+  resource_name?: string;
 };
 
 /** FaDetail is GET /fa/{id}: the asset plus its member rows (biz.FADetail). */
@@ -1847,6 +1921,14 @@ export type FAAvailability = {
   section_code: string;
   window_from: string;
   window_to: string;
+  /**
+   * r44 / P2-09（A9）：真正参与计算的起点 = max(window_from, fa.created_at)。
+   * `window_from` 仍是"用户要的窗口"（月报/大屏都在读它），**没改语义** ——
+   * 两个字段并排，差值自己解释"为什么这台只算了 1 天"。
+   */
+  effective_from?: string;
+  /** 有效窗口不足 24h（新装设备）→ 前端渲染「数据积累中」而不是 0% 坏设备。 */
+  accumulating?: boolean;
   /** 分母（应知秒）= 已知 + unknown；maintenance 与 retired 不进。 */
   counted_seconds: number;
   available_seconds: number;
@@ -1893,6 +1975,41 @@ export const faAvailability = (p: {
   site_code?: string;
   limit?: number;
 }) => request<FaSaReport>('GET', `${base}/fa/availability${qs(p)}`);
+
+/**
+ * FaRetiredPurgeResult is POST /fa/members/purge-retired（r44 / P1-03 / A6）——
+ * 一次性把"已退役却仍是活成员"的设备移出功能体。
+ *
+ * 运维动作用（dry-run 先核对再 apply），台账/FA 页面不放按钮。`reason` 必填
+ * （写生产数据必须留"为什么"），`dry_run` 缺省 false。
+ */
+export type FaRetiredPurgeCandidate = {
+  fa_id: number;
+  fa_code: string;
+  resource_id: number;
+  resource_code: string;
+  resource_name: string;
+  lifecycle_state: string;
+  member_count: number;
+  min_required: number;
+  will_detach: boolean;
+  state_before: string;
+  state_reason_before: string;
+  state_after: string;
+  state_reason_after: string;
+};
+
+export type FaRetiredPurgeResult = {
+  dry_run: boolean;
+  scanned: number;
+  detached: number;
+  skipped: number;
+  candidates: FaRetiredPurgeCandidate[];
+  warnings: string[];
+};
+
+export const purgeRetiredFAMembers = (body: { dry_run?: boolean; reason: string }) =>
+  request<FaRetiredPurgeResult>('POST', `${base}/fa/members/purge-retired`, body);
 
 export const listFaTemplates = (p: Record<string, string | number | undefined> = {}) =>
   request<Page<FaTemplateView>>('GET', `${base}/fa/templates${qs(p)}`);

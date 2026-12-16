@@ -710,6 +710,13 @@ function CollapsibleSection({
               />
               <Hint content={tr('从侧栏取消固定', 'Unpin from sidebar')}><Button variant="subtle" size="sm"
                 type="button"
+                // r44 / UI-08：这颗按钮只在 hover / focus-within 时可见（`opacity-0`）。
+                // 没有 `tabIndex={-1}` 的话，键盘用户每按一次 Tab 就会在一条导航项上
+                // 停两次 —— 第二次停在一个"看不见的按钮"上，读屏还会念"取消固定"。
+                // 它仍然可以从 hover 后的鼠标、以及屏幕外的程序化点击到达，所以
+                // 移除的只是**Tab 序列里的那一次空停**（它的能力在别处有等价入口：
+                // 侧栏设置面板里可以重新固定/取消）。
+                tabIndex={-1}
                 onClick={() => setItemVisible(item.key, false)}
                 aria-label={tr(`从侧栏取消固定${item.label}`, `Unpin ${item.label} from sidebar`)}
 

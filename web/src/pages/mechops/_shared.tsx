@@ -542,3 +542,68 @@ export function relativeTime(v?: string, tr: Translator = translate): string {
   if (hour < 24) return `${hour} ${tr('小时前', 'h ago')}`;
   return `${Math.floor(hour / 24)} ${tr('天前', 'd ago')}`;
 }
+
+/**
+ * buildTypeLabelMap 把资源类型目录折叠成 `name → [中文名, 英文名]`（r44 / §4.4）。
+ *
+ * 为什么提到 _shared：台账页与总览页都要按**目录**显示类型名（不是前端硬编码
+ * 的 RESOURCE_TYPE_LABELS），而两页各写一遍必然漂 —— P2-02③ 的验收原文就是
+ * 「总览与台账同名」。`RESOURCE_TYPE_LABELS` 仍作为目录拉不到时的兜底（见调用方）。
+ */
+export function buildTypeLabelMap(types: { name: string; display_name_zh?: string; display_name_en?: string }[]): Map<string, [string, string]> {
+  const m = new Map<string, [string, string]>();
+  for (const t of types) {
+    const zh = t.display_name_zh?.trim() || t.name;
+    const en = t.display_name_en?.trim() || t.name;
+    m.set(t.name, [zh, en]);
+  }
+  return m;
+}
+
+/**
+ * OrderDuplicateView / OrderDuplicateDetail 是 409 `mechops.order_duplicate`
+ * 的 `details` 段（r44 / P2-11 / A7+A8）。
+ *
+ * `existing_orders` 是**最新在前、最多 10 条**的命中清单，`related_count` 是
+ * 全量命中数 —— 所以 UI 必须两个都显示（"共 29 张，最新 5 张是这些"），
+ * 只列清单不报总数会把 29 张的现场说成 10 张。
+ */
+export type OrderDuplicateView = {
+  id: number;
+  order_no: string;
+  status: string;
+  level_code: string;
+  title: string;
+  created_at: string;
+};
+
+export type OrderDuplicateDetail = {
+  existing_order?: OrderDuplicateView;
+  existing_orders?: OrderDuplicateView[];
+  related_count?: number;
+  accept_force?: boolean;
+};
+
+/**
+ * orderDuplicateDetail 从任意错误里取出判重 details（PC 的 ApiError 与 H5 的
+ * H5ApiError 都带 `code`/`payload`，这里 duck typing 取，不 import 两个类）。
+ *
+ * 返回 `null` = 这不是判重 409（别的 409 原样展示后端文案，不许弹"仍然建单"）。
+ */
+export function orderDuplicateDetail(err: unknown): OrderDuplicateDetail | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as { code?: string; payload?: unknown };
+  if (e.code !== 'mechops.order_duplicate') return null;
+  const payload = e.payload as { details?: Record<string, unknown>; data?: Record<string, unknown> } | null | undefined;
+  const raw = (payload?.details ?? payload?.data) as Record<string, unknown> | undefined;
+  if (!raw) return null;
+  const list = Array.isArray(raw.existing_orders)
+    ? (raw.existing_orders as OrderDuplicateView[])
+    : raw.existing_order ? [raw.existing_order as OrderDuplicateView] : [];
+  return {
+    existing_order: raw.existing_order as OrderDuplicateView | undefined,
+    existing_orders: list,
+    related_count: typeof raw.related_count === 'number' ? raw.related_count : list.length,
+    accept_force: raw.accept_force === true,
+  };
+}

@@ -31,6 +31,11 @@ var (
 	_ biz.ResourceRepo = (*Repo)(nil)
 	_ biz.ContractRepo = (*Repo)(nil)
 	_ biz.FaRepo       = (*Repo)(nil)
+	// r44：两个**可选能力**接口（不在 ResourceRepo 上，见 ports.go 的说明）。
+	// 断言写在这里是因为"可选"只是对测试替身说的 —— 生产仓库必须实现它们，
+	// 否则健康条会静默回落到 501、抽检列表会静默回落成 N+1。
+	_ biz.ResourceOpsSummaryRepo = (*Repo)(nil)
+	_ biz.LedgerItemStatsRepo    = (*Repo)(nil)
 )
 
 // New builds the repository.
@@ -371,9 +376,27 @@ func (r *Repo) GetResourceByCode(ctx context.Context, code string) (*mechops.Res
 	return &out, nil
 }
 
-func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mechops.Resource, int64, error) {
-	db := r.ctx(ctx).Model(&mechops.Resource{}).Where("delete_marker = 0")
-	db = applyResourceScope(db, q)
+// resourceFilters applies the **vertical** (operator-facing) filters of the
+// ledger — everything except the scope predicates (applyResourceScope).
+//
+// r44 / P1-02 / D-7：抽出来是为了让列表与 `ResourceOpsSummary` 共用同一套谓词。
+// 健康条的 12 个计数与列表的 total 必须逐条相等（store 层单测
+// TestOpsSummaryMatchesListCounts 就是这条的机器证明）—— 谓词散在两处写，
+// 迟早会出现"健康条说 24、列表说 21"这类事故（r43 上真的发生过）。
+//
+// ⚠️ 两个调用方都是**同一个**函数，新增筛选条件只改这里，不要在别处再拼一次。
+//
+// 口径（r44 / §2.3，D-r44-2 / D-r44-3）：
+//
+//	collect_state 的**五个取值**都默认排除 retired（!q.IncludeRetired 时）
+//	in_fa=0（清理清单）排除 retired；in_fa=1 **保持含退役**（D-r44-3：
+//	  P1-03 的 COUNT=0 断言要靠 in_fa=1 看得见问题）
+//	不传 collect_state / in_fa → 不加在役谓词（total 仍是 161，含 5 台退役）
+//
+// HasOpenOrder / HasOpenAlert / WarrantyExpired / Missing **本轮不动**：它们
+// 属 Out of 本轮口径裁定（`has_open_order=1 → 8` 已含退役设备的单）。这不是
+// 漏改，下一位不要顺手"补齐"。
+func resourceFilters(db *gorm.DB, q biz.ResourceQuery) *gorm.DB {
 	if q.ResourceType != "" {
 		db = db.Where("resource_type = ?", q.ResourceType)
 	}
@@ -402,6 +425,12 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 	}
 	// ---- v1.1 operational filters (see biz.ResourceQuery) ----
 	if q.CollectState != "" {
+		// 在役谓词**先于**取值分支，且覆盖全部五个取值（D-r44-2）：只改
+		// unbound 的话，一台"退役但仍挂着 running 目标"的设备会让健康条四段
+		// 算式当场破（正常分支为空，退役时目标已停用，属防御）。
+		if !q.IncludeRetired {
+			db = db.Where("lifecycle_state <> ?", mechops.LifecycleRetired)
+		}
 		switch q.CollectState {
 		case "bound":
 			db = db.Where("collect_target_id IS NOT NULL")
@@ -415,6 +444,11 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 		sub := "id IN (SELECT resource_id FROM mechops_fa_members WHERE delete_marker = 0)"
 		if !*q.InFA {
 			sub = "id NOT IN (SELECT resource_id FROM mechops_fa_members WHERE delete_marker = 0)"
+			// D-r44-3：只有"未入功能体"（清理清单）排除退役。in_fa=1 保持含
+			// 退役成员，否则 P1-03 修复前后都看不到问题，COUNT=0 变成自证。
+			if !q.IncludeRetired {
+				db = db.Where("lifecycle_state <> ?", mechops.LifecycleRetired)
+			}
 		}
 		db = db.Where(sub)
 	}
@@ -442,6 +476,13 @@ func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mecho
 			like, like, like, like, like, like, like, like,
 		)
 	}
+	return db
+}
+
+func (r *Repo) ListResources(ctx context.Context, q biz.ResourceQuery) ([]*mechops.Resource, int64, error) {
+	db := r.ctx(ctx).Model(&mechops.Resource{}).Where("delete_marker = 0")
+	db = applyResourceScope(db, q)
+	db = resourceFilters(db, q)
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -557,6 +598,69 @@ func (r *Repo) ResourceCompleteness(ctx context.Context, domains []string) (*biz
 			"warranty_until":     out.WarrantyUntil,
 			"labels_json":        out.LabelsJSON,
 		},
+	}, nil
+}
+
+// ResourceOpsSummary is the ledger health bar in ONE round trip (r44 / P1-02 / D-7).
+//
+// 一次聚合取代前端原来并发发出的 3 个 `page_size=1` 请求：12 个数字出自同一次
+// SUM(CASE) 扫描、同一个快照，于是
+// `collecting + failed + stopped + unbound + retired == total` 与
+// `collect_bound == collecting + failed + stopped` 恒成立。
+//
+// 作用域用 applyResourceScope（dom + F 的行级可见），**不吃** q 的纵向筛选
+// （原因见 biz.ResourceOpsSummaryRepo 的注释：带上类型/点位筛选，四段算式就失效）。
+//
+// 方言中立（R-7）：整条 Select 里**只有一个 `?`**（warranty_until < ?），
+// 时间戳由 Go 传入；状态常量按闭集字面量内联，避免参数位置与 Where 的参数交错。
+// 不用 NOW()/CURRENT_TIMESTAMP —— store 层单测跑 SQLite，那里没有这些函数。
+func (r *Repo) ResourceOpsSummary(ctx context.Context, q biz.ResourceQuery) (*biz.ResourceOpsSummary, error) {
+	db := r.ctx(ctx).Table("mechops_resources").Where("delete_marker = 0")
+	db = applyResourceScope(db, q)
+	type row struct {
+		Total           int64 `gorm:"column:total"`
+		Retired         int64 `gorm:"column:retired"`
+		RetiredBound    int64 `gorm:"column:retired_bound"`
+		Collecting      int64 `gorm:"column:collecting"`
+		CollectFailed   int64 `gorm:"column:collect_failed"`
+		CollectStopped  int64 `gorm:"column:collect_stopped"`
+		CollectBound    int64 `gorm:"column:collect_bound"`
+		CollectUnbound  int64 `gorm:"column:collect_unbound"`
+		NotInFA         int64 `gorm:"column:not_in_fa"`
+		HasOpenOrder    int64 `gorm:"column:has_open_order"`
+		HasOpenAlert    int64 `gorm:"column:has_open_alert"`
+		WarrantyExpired int64 `gorm:"column:warranty_expired"`
+	}
+	var out row
+	err := db.Select(`COUNT(*) AS total,
+		COALESCE(SUM(CASE WHEN lifecycle_state = 'retired' THEN 1 ELSE 0 END), 0) AS retired,
+		COALESCE(SUM(CASE WHEN lifecycle_state = 'retired' AND collect_target_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS retired_bound,
+		COALESCE(SUM(CASE WHEN lifecycle_state <> 'retired' AND collect_target_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS collect_bound,
+		COALESCE(SUM(CASE WHEN lifecycle_state <> 'retired' AND collect_target_id IS NULL THEN 1 ELSE 0 END), 0) AS collect_unbound,
+		COALESCE(SUM(CASE WHEN lifecycle_state <> 'retired' AND id IN (SELECT resource_id FROM mechops_collect_targets WHERE delete_marker = 0 AND state = 'running') THEN 1 ELSE 0 END), 0) AS collecting,
+		COALESCE(SUM(CASE WHEN lifecycle_state <> 'retired' AND id IN (SELECT resource_id FROM mechops_collect_targets WHERE delete_marker = 0 AND state = 'failed') THEN 1 ELSE 0 END), 0) AS collect_failed,
+		COALESCE(SUM(CASE WHEN lifecycle_state <> 'retired' AND id IN (SELECT resource_id FROM mechops_collect_targets WHERE delete_marker = 0 AND state = 'stopped') THEN 1 ELSE 0 END), 0) AS collect_stopped,
+		COALESCE(SUM(CASE WHEN lifecycle_state <> 'retired' AND id NOT IN (SELECT resource_id FROM mechops_fa_members WHERE delete_marker = 0) THEN 1 ELSE 0 END), 0) AS not_in_fa,
+		COALESCE(SUM(CASE WHEN id IN (SELECT primary_resource_id FROM mechops_work_orders WHERE delete_marker = 0 AND status NOT IN ('closed', 'cancelled')) THEN 1 ELSE 0 END), 0) AS has_open_order,
+		COALESCE(SUM(CASE WHEN id IN (SELECT s.primary_resource_id FROM mechops_alert_scope s JOIN alert_incidents i ON i.id = s.incident_id WHERE i.status <> 'resolved') THEN 1 ELSE 0 END), 0) AS has_open_alert,
+		COALESCE(SUM(CASE WHEN warranty_until IS NOT NULL AND warranty_until < ? THEN 1 ELSE 0 END), 0) AS warranty_expired`,
+		time.Now()).Scan(&out).Error
+	if err != nil {
+		return nil, err
+	}
+	return &biz.ResourceOpsSummary{
+		Total:           out.Total,
+		Retired:         out.Retired,
+		RetiredBound:    out.RetiredBound,
+		Collecting:      out.Collecting,
+		CollectFailed:   out.CollectFailed,
+		CollectStopped:  out.CollectStopped,
+		CollectBound:    out.CollectBound,
+		CollectUnbound:  out.CollectUnbound,
+		NotInFA:         out.NotInFA,
+		HasOpenOrder:    out.HasOpenOrder,
+		HasOpenAlert:    out.HasOpenAlert,
+		WarrantyExpired: out.WarrantyExpired,
 	}, nil
 }
 

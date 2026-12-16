@@ -80,6 +80,15 @@ function baseHandlers(opts: {
       if (cs === 'unbound') return HttpResponse.json({ items: rows.filter((r) => !r.collect_target_id), total: 1 });
       return HttpResponse.json({ items: rows, total: rows.length });
     }),
+    // r44 / P1-02：健康条与六颗 chip 的计数改由**一个** ops-summary 提供
+    // （此前是 3 个 `page_size=1` 的列表请求）。数值与上面的 rows 对齐：
+    // 3 台里 2 台已纳采（CAM-002 在线 / CAM-003 降级）、1 台未纳采（CAM-001）。
+    http.get(`${RESOURCES_URL}/ops-summary`, () => HttpResponse.json({
+      total: rows.length, retired: 0, retired_bound: 0,
+      collecting: 0, collect_failed: 0, collect_stopped: 0,
+      collect_bound: 2, collect_unbound: 1, not_in_fa: 0,
+      has_open_order: 0, has_open_alert: 0, warranty_expired: 0,
+    })),
     http.get(`${RESOURCES_URL}/completeness`, () => HttpResponse.json({
       total: 161,
       fields: [
@@ -145,11 +154,20 @@ describe('device ledger v1.1: collection strip, quick filters, completeness, dra
     await renderPage();
 
     expect(await screen.findByText('纳采健康')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /已纳采 2/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /采集失败 0/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /未纳采 1/ })).toBeInTheDocument();
+    // r44 / P1-02：四段是「采集中 / 采集失败 / 未纳采（退役 N）」(+「已停用」仅 >0)。
+    // `已纳采 2` 不再是可见按钮 —— 它降级成条上的 title（"= 采集中 + 采集失败"），
+    // 因为它只是另两段的和，摆成并列第五段会让人以为它是同级分账。
+    expect(screen.getByRole('button', { name: /采集中 0/ })).toBeInTheDocument();
+    // 「采集失败 0」在健康条与 chip 上各一个（两处都要能一键筛）→ getAllBy。
+    expect(screen.getAllByRole('button', { name: '采集失败 0' }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: /未纳采 1（退役 0）/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /已纳采/ })).toBeNull();
+    expect(document.querySelector('[title*="已纳采 2"]')).not.toBeNull();
+    // 已停用 0 → 整段不渲染（四段里多一个"已停用 0"只会占位置）。
+    expect(screen.queryByRole('button', { name: /已停用/ })).toBeNull();
 
-    await act(async () => { await user.click(screen.getByRole('button', { name: '未纳采' })); });
+    // 点 chip（不是健康条里那段带括号的）→ 仍然落到 collect_state=unbound。
+    await act(async () => { await user.click(screen.getByRole('button', { name: '未纳采 1' })); });
     await waitFor(() => expect(wiring.calls.at(-1)?.get('collect_state')).toBe('unbound'));
   });
 

@@ -282,6 +282,88 @@ func (h *Handler) removeFAMember(w http.ResponseWriter, r *http.Request) {
 	writeOK(w)
 }
 
+// purgeRetiredFAMembers  POST /fa/members/purge-retired（r44 / P1-03 / A6）
+//
+// 一次性修复入口：把"已退役却仍是活成员"的设备从功能体里移出（§六）。
+// body `{"dry_run":true,"reason":"…"}`；reason 为空 → 400（写生产数据的动作必须
+// 留下"为什么"）；dry_run 缺省 **false**，所以无 body 就是真正的执行 ——
+// 这也是"没有 body → 400"那条验收能成立的原因（decode 失败）。
+//
+// 审计：**一次调用一条**，payload 里带 dataset=retired_member_purge。
+//
+// ⚠️ 为什么不"逐条写审计"（设计 §4.3 的字面写法）：`auditctx` 是**单槽**
+// （auditctx.SetAuditEvent 是覆盖写，中间件在请求末尾只 Emit 一次），循环里写
+// N 条只会留下最后一条 —— 那会让人以为只移出了 1 台。所以这里写**一条**含
+// `candidates` 全量数组的记录，并把唯一候选（47 上就是那 1 行）的 fa_id /
+// fa_code / resource_id / resource_code 提到顶层，`payload->>'$.fa_code'` 这类
+// 核对 SQL（§6.3 ④）照旧能查到。
+//
+// 不新增审计常量：复用 `mechops_fa_member_remove`（语义就是"移出成员"）+
+// payload.dataset 标记，与 `label_verify_test.go` 里"导出审计复用 action +
+// payload.dataset"同款做法，任何枚举断言都不受影响。
+func (h *Handler) purgeRetiredFAMembers(w http.ResponseWriter, r *http.Request) {
+	sc, err := h.svc.Scope(r.Context())
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	var in struct {
+		DryRun bool   `json:"dry_run"`
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	out, err := h.svc.Domain().PurgeRetiredFAMembers(r.Context(), sc, in.DryRun, in.Reason)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	// 审计行的"对象"槽位填的是**功能体**（fa_id / fa_code），不是被移出的设备 ——
+	// 与隔壁 removeFAMember 同款：那条路由的对象是 `/fa/{id}/members/{rid}`，它的
+	// auditSuccess 第三个参数同样是 fa id，被移出的 resource_id 只进 payload。
+	// 这里把变量叫 subjectID/subjectName 而不是 resourceID：后者会让人以为里面
+	// 是 resource id（QA 修复轮 D-7 就是这么读出来的）。被移出的设备在
+	// payload.resource_id / payload.candidates[] 里，一个不少。
+	subjectID, subjectName := "", ""
+	if len(out.Candidates) == 1 {
+		subjectID = strconv.FormatUint(out.Candidates[0].FaID, 10)
+		subjectName = out.Candidates[0].FaCode
+	}
+	payload := map[string]any{
+		"dataset":  "retired_member_purge",
+		"dry_run":  out.DryRun,
+		"reason":   in.Reason,
+		"scanned":  out.Scanned,
+		"detached": out.Detached,
+		"skipped":  out.Skipped,
+	}
+	if len(out.Candidates) == 1 {
+		c := out.Candidates[0]
+		payload["fa_id"] = c.FaID
+		payload["fa_code"] = c.FaCode
+		payload["resource_id"] = c.ResourceID
+		payload["resource_code"] = c.ResourceCode
+		payload["state_before"] = c.StateBefore
+		payload["state_reason_before"] = c.StateReasonBefore
+		payload["state_after"] = c.StateAfter
+		payload["state_reason_after"] = c.StateReasonAfter
+	}
+	cands := make([]map[string]any, 0, len(out.Candidates))
+	for _, c := range out.Candidates {
+		cands = append(cands, map[string]any{
+			"fa_id": c.FaID, "fa_code": c.FaCode, "resource_id": c.ResourceID,
+			"resource_code": c.ResourceCode, "member_count": c.MemberCount,
+			"min_required": c.MinRequired, "will_detach": c.WillDetach,
+			"state_before": c.StateBefore, "state_after": c.StateAfter,
+		})
+	}
+	payload["candidates"] = cands
+	auditSuccess(r, auditmodel.ActionMechopsFAMemberRemove, subjectID, subjectName, payload)
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (h *Handler) confirmFA(w http.ResponseWriter, r *http.Request) {
 	sc, err := h.svc.Scope(r.Context())
 	if err != nil {

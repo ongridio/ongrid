@@ -20,6 +20,12 @@ type Props = {
   required?: boolean;
   'aria-label'?: string;
   'aria-labelledby'?: string;
+  // r44 / UI-01：表单的字段级校验要能把「这个 Select 现在是 invalid」告诉读屏与
+  // 自动化断言（`[aria-invalid=true]` 计数）。两个 prop **都可选且缺省
+  // undefined** —— 不传时 Trigger 上的属性与改动前逐字节相同（R-10：共享组件
+  // 不能动到另外 4 个页面）。
+  'aria-invalid'?: boolean;
+  'aria-describedby'?: string;
   disabled?: boolean;
   searchable?: boolean;
   open?: boolean;
@@ -44,7 +50,7 @@ function collectOptions(children: ReactNode): Option[] {
   });
 }
 
-export function Select({ value: rawValue, onValueChange, options: suppliedOptions, children, label, disabled, searchable, className, variant = 'default', id, name, required, 'aria-label': ariaLabel, 'aria-labelledby': labelledBy, open, onOpenChange }: Props) {
+export function Select({ value: rawValue, onValueChange, options: suppliedOptions, children, label, disabled, searchable, className, variant = 'default', id, name, required, 'aria-label': ariaLabel, 'aria-labelledby': labelledBy, 'aria-invalid': ariaInvalid, 'aria-describedby': ariaDescribedBy, open, onOpenChange }: Props) {
   const value = String(rawValue);
   const options = suppliedOptions ?? collectOptions(children);
   const accessibleLabel = label ?? ariaLabel;
@@ -65,7 +71,7 @@ export function Select({ value: rawValue, onValueChange, options: suppliedOption
         disabled={disabled}
         autoHighlight
       >
-        <Combobox.Trigger aria-label={accessibleLabel} aria-labelledby={labelledBy} data-variant={variant} className={cn('og-select-trigger', className)}>
+        <Combobox.Trigger aria-label={accessibleLabel} aria-labelledby={labelledBy} aria-invalid={ariaInvalid} aria-describedby={ariaDescribedBy} data-variant={variant} className={cn('og-select-trigger', className)}>
           {selected?.icon}<span className="min-w-0 flex-1 truncate text-left">{selected?.label ?? value}</span>
           <ChevronDown size={14} className="shrink-0 text-text-faint" aria-hidden="true" />
         </Combobox.Trigger>
@@ -93,7 +99,7 @@ export function Select({ value: rawValue, onValueChange, options: suppliedOption
   }
   return (
     <SelectPrimitive.Root open={open} onOpenChange={onOpenChange} id={id} name={name} required={required} value={value} onValueChange={(next) => { if (next !== null) onValueChange(next); }} items={options} disabled={disabled}>
-      <SelectPrimitive.Trigger aria-label={accessibleLabel} aria-labelledby={labelledBy} data-variant={variant} className={cn('og-select-trigger', className)}>
+      <SelectPrimitive.Trigger aria-label={accessibleLabel} aria-labelledby={labelledBy} aria-invalid={ariaInvalid} aria-describedby={ariaDescribedBy} data-variant={variant} className={cn('og-select-trigger', className)}>
         {selected?.icon}<SelectPrimitive.Value className="min-w-0 flex-1 truncate text-left" />
         <SelectPrimitive.Icon><ChevronDown size={14} className="text-text-faint" aria-hidden="true" /></SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>

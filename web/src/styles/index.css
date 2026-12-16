@@ -89,7 +89,11 @@
   --border-soft: 40 40 50 / 0.6;
   --text: 244 244 245;      /* zinc-100 — unchanged for legibility */
   --text-muted: 161 161 170;
-  --text-faint: 113 113 122;
+  /* r44 / UI-06（W-1）：暗色的 faint 层从 113 113 122 提到 140 140 152。
+     113 与 --card 23 23 32 的对比度只有 2.57:1（Tailwind zinc-600 的字面量），
+     远低于 AA 的 4.5；140 140 152 对 --card 约 5.2:1、对 --bg 约 5.9:1。
+     注意这两个数字是**对 Token 算出来的**，改 --card / --bg 时要一起复算。 */
+  --text-faint: 140 140 152;
   /* Brand accent — middle stop of the logo's left pillar (#8C6DF0).
      Within RGB rounding of violet-500 but pinned to the design token. */
   --accent: 140 109 240;
@@ -285,6 +289,18 @@ html.light .text-zinc-300         { color: rgb(var(--text-muted)); }
 html.light .text-zinc-400         { color: rgb(var(--text-muted)); }
 html.light .text-zinc-500         { color: rgb(var(--text-faint)); }
 html.light .text-zinc-600         { color: rgb(var(--text-faint)); }
+
+/* r44 / UI-06（D-r44 补充裁定 W-1）：**暗色**也补上同样两行。
+   此前只有 html.light 有这两条重映射，暗色落回 Tailwind 字面量 zinc-600
+   (113 113 122) —— 对 --card 只有 2.57:1，是全站最差的对比度组（dark
+   contrastAudit 22 个节点低于阈值，绝大多数来自这里）。
+   只碰最差的两级：text-zinc-500/600 → --text-faint；text-zinc-300/400 与
+   text-zinc-700+ 不动（它们已经 ≥4.5）。light 侧的两行与 --text-faint 的
+   light 值一个字没改，所以浅色不会劣化。
+   特异性说明：`html.dark .x` 与 Tailwind 的 `.x` 同级但多一个元素+类前缀，
+   所以稳定胜出；与 light 的两行互斥（两个 html class 不会同时在）。 */
+html.dark .text-zinc-500          { color: rgb(var(--text-faint)); }
+html.dark .text-zinc-600          { color: rgb(var(--text-faint)); }
 
 html.light .border-zinc-600       { border-color: rgb(148 163 184); }  /* slate-400 */
 html.light .border-zinc-700       { border-color: rgb(203 213 225); }  /* slate-300 — accent border for buttons */
@@ -867,6 +883,10 @@ html.dark .og-dialog-content .text-zinc-600 { color: rgb(var(--text-muted)); }
     outline: none;
   }
   .og-input[aria-invalid="true"], .og-textarea[aria-invalid="true"] { @apply border-red-500; box-shadow: 0 0 0 3px rgb(239 68 68 / .1); }
+  /* r44 / UI-01：Select 的字段级校验要能与 Input 同一种红框（`Select` 新透传
+     aria-invalid / aria-describedby）。不命中 [aria-invalid=true] 时这条一个字
+     都不生效，所以另外 4 个页面的 Select 行为不变。 */
+  .og-select-trigger[aria-invalid="true"] { @apply border-red-500; box-shadow: 0 0 0 3px rgb(239 68 68 / .1); }
   .og-input[data-variant="inset"], .og-textarea[data-variant="inset"] { @apply min-h-0 rounded-none border-0 bg-transparent shadow-none; }
   .og-input[data-variant="inset"]:focus-visible, .og-textarea[data-variant="inset"]:focus-visible { box-shadow: none; }
   .og-input[type="file"] { @apply h-auto py-1.5; }

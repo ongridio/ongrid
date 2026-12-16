@@ -7,21 +7,23 @@ import {
   Button, Card, Checkbox, Dialog, DialogContent, DialogTitle, Input, Label, PageHeader,
   PaginationFooter, SearchInput, Select, Textarea,
 } from '@/components/ui';
+import { Modal } from '@/components/Modal';
 import { useSearchParams } from 'react-router-dom';
 import { useI18n } from '@/i18n/locale';
 import { usePoll } from '@/lib/usePoll';
 import {
-  exportResourcesCsv, getResource, getResourceLifecycleImpact, listResources, listResourceTypes,
+  exportResourcesCsv, getResource, getResourceLifecycleImpact, getResourceOpsSummary,
+  listResources, listResourceTypes,
   createResource, updateResource, importResources, siteTree, manualStatus, setResourceLifecycle,
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
   RESOURCE_TYPE_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, LIFECYCLE_TRANSITIONS,
   SUBTYPE_LABELS,
-  type LifecycleImpact, type MeResource, type ResourceType, type Site,
+  type LifecycleImpact, type MeResource, type ResourceOpsSummary, type ResourceType, type Site,
 } from '@/api/mechops';
 import { hasObjAct, MECHOPS_MANUAL_STATUS_OBJ_ACT, useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
-  LifecycleChip, MeTable, PageEmpty, StaleBanner, StatusChip, blockState, errorText, formatTime,
-  isConflict, isForbidden, isInvalidArgument,
+  LifecycleChip, MeTable, PageEmpty, StaleBanner, StatusChip, blockState, buildTypeLabelMap, errorText,
+  formatTime, isConflict, isForbidden, isInvalidArgument,
 } from './_shared';
 import { ResourceDetailDrawer } from './ResourceDetailDrawer';
 import { LedgerQualityDialog } from './LedgerQualityDialog';
@@ -90,6 +92,21 @@ const emptyDraft = (): Draft => ({
 
 function dateOnly(v?: string): string {
   return v ? v.slice(0, 10) : '';
+}
+
+/**
+ * isPastDate answers "这个日期已经过去了吗" for the 质保到期 column（r44 / P2-07）.
+ *
+ * 只比到"日"：`warranty_until` 在库里是 DATE，但服务端按 RFC3339 序列化
+ * （`2025-03-01T00:00:00+08:00`）—— 直接用 `new Date(v) < new Date()` 会把
+ * "今天到期"判成已过期（因为那是今天 00:00）。边界日算**未**过期：到期当天还能用。
+ */
+function isPastDate(v?: string): boolean {
+  const day = dateOnly(v);
+  if (!day) return false;
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  return day < todayStr;
 }
 
 /** toDatePayload turns a yyyy-mm-dd input value into RFC3339 for Go's time.Time. */
@@ -357,7 +374,7 @@ type ImportReceipt = { created: number; skipped: number; errors: { row: number; 
 // 列定义与列设置（D-3：必需列默认可见，其余进详情 / 列设置）
 // ---------------------------------------------------------------------------
 
-type ColumnKey = 'code' | 'name' | 'type' | 'status' | 'lifecycle' | 'ip' | 'site' | 'subtype' | 'stake' | 'lastSeen';
+type ColumnKey = 'code' | 'name' | 'type' | 'status' | 'lifecycle' | 'ip' | 'site' | 'subtype' | 'stake' | 'lastSeen' | 'vendor' | 'warranty';
 type SortField = 'resource_code' | 'name' | 'status' | 'last_seen_at';
 
 type ColumnDef = { key: ColumnKey; zh: string; en: string; sortable?: SortField };
@@ -373,6 +390,11 @@ const COLUMN_DEFS: ColumnDef[] = [
   { key: 'subtype', zh: '子类型', en: 'Subtype' },
   { key: 'stake', zh: '桩号', en: 'Stake' },
   { key: 'lastSeen', zh: '最近采集', en: 'Last seen', sortable: 'last_seen_at' },
+  // r44 / P2-07：「设备即监控对象：点位、厂商、质保、采集归属」这句副标题承诺了
+  // 厂商与质保，但台账此前无处可看（只能逐台点开抽屉）。两列**默认关**（进列设置），
+  // 因为 1440 下的列预算已经排满（R-4：只能是"可选列"，不能是默认列）。
+  { key: 'vendor', zh: '厂商', en: 'Vendor' },
+  { key: 'warranty', zh: '质保到期', en: 'Warranty until' },
 ];
 
 // 默认可见：首屏必须能同时看到「是哪台、通不通、处在哪个生命周期、IP 是多少」，
@@ -693,7 +715,11 @@ function LifecyclePanel({
   );
 }
 
-/** ResourceForm renders the create/edit form; both share the same fields. */
+/** ResourceForm renders the **body** of the create/edit form; both modes share
+ * the same fields. 外壳（标题 / 滚动区 / footer 按钮）由 `Modal` 提供 —— r44
+ * 起它不再是自己那张 Card（见调用点）。 */
+type FormFieldErrors = Partial<Record<'resource_code' | 'name' | 'site_id', string>>;
+
 function ResourceForm({
   mode,
   draft,
@@ -702,9 +728,7 @@ function ResourceForm({
   subtypeOptions,
   siteOptions,
   error,
-  busy,
-  onSubmit,
-  onCancel,
+  fieldErrors,
 }: {
   mode: 'create' | 'edit';
   draft: Draft;
@@ -713,9 +737,7 @@ function ResourceForm({
   subtypeOptions: { value: string; label: string }[];
   siteOptions: FlatSite[];
   error: string;
-  busy: boolean;
-  onSubmit: () => void;
-  onCancel: () => void;
+  fieldErrors: FormFieldErrors;
 }) {
   const { tr } = useI18n();
   const protocolOptions = (ALLOWED_PROTOCOLS[draft.resource_type] ?? PROTOCOL_ORDER).map((key) => {
@@ -723,36 +745,46 @@ function ResourceForm({
     return { value: key, label: tr(pair[0], pair[1]) };
   });
 
+  // r44 / UI-01 / UI-02：表单不再自渲染 Card 与标题行（外壳交给 `Modal`：
+  // 标题 / 可滚动正文 / 固定 footer 三段式由弹窗保证，19 字段在 1440×900 下
+  // 不会把保存按钮顶出首屏）。**字段、id、payload 全部不变** —— draft /
+  // bodyFromDraft / clearedFieldsFor 一行未改（R-3 的回归面就靠这一条）。
   return (
-    <Card className="p-4">
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-sm font-medium text-zinc-300">
-          {mode === 'create' ? tr('新增资产', 'New asset') : tr(`编辑资产 ${draft.resource_code}`, `Edit asset ${draft.resource_code}`)}
-        </h2>
-        <Button variant="ghost" size="sm" aria-label={tr('取消', 'Cancel')} onClick={onCancel}>
-          <X size={14} />
-        </Button>
-      </div>
+    <>
       <div className="grid gap-3 md:grid-cols-4">
         <div>
-          <Label htmlFor="res-code">{tr('资产编号', 'resource_code')}</Label>
+          <Label htmlFor="res-code">{tr('资产编号', 'resource_code')}<span aria-hidden="true" className="ml-0.5 text-red-400">*</span></Label>
           <Input
             id="res-code"
             className="mt-1"
+            required
+            aria-required="true"
+            aria-invalid={fieldErrors.resource_code ? true : undefined}
+            aria-describedby={fieldErrors.resource_code ? 'res-code-err' : undefined}
             value={draft.resource_code}
             readOnly={mode === 'edit'}
             placeholder={tr('业务唯一键，不可重复', 'Unique business key')}
             onChange={(e) => setDraft({ ...draft, resource_code: e.target.value })}
           />
+          {fieldErrors.resource_code ? (
+            <p id="res-code-err" className="mt-1 text-[11px] text-red-300">{fieldErrors.resource_code}</p>
+          ) : null}
         </div>
         <div>
-          <Label htmlFor="res-name">{tr('名称', 'name')}</Label>
+          <Label htmlFor="res-name">{tr('名称', 'name')}<span aria-hidden="true" className="ml-0.5 text-red-400">*</span></Label>
           <Input
             id="res-name"
             className="mt-1"
+            required
+            aria-required="true"
+            aria-invalid={fieldErrors.name ? true : undefined}
+            aria-describedby={fieldErrors.name ? 'res-name-err' : undefined}
             value={draft.name}
             onChange={(e) => setDraft({ ...draft, name: e.target.value })}
           />
+          {fieldErrors.name ? (
+            <p id="res-name-err" className="mt-1 text-[11px] text-red-300">{fieldErrors.name}</p>
+          ) : null}
         </div>
         <div>
           <Label htmlFor="res-type">{tr('类型', 'resource_type')}</Label>
@@ -792,12 +824,15 @@ function ResourceForm({
           )}
         </div>
         <div>
-          <Label htmlFor="res-site">{tr('点位', 'site')}</Label>
+          <Label htmlFor="res-site">{tr('点位', 'site')}<span aria-hidden="true" className="ml-0.5 text-red-400">*</span></Label>
           {siteOptions.length > 0 ? (
             <Select
               id="res-site"
               className="mt-1 w-full"
               value={draft.site_id}
+              required
+              aria-invalid={fieldErrors.site_id ? true : undefined}
+              aria-describedby={fieldErrors.site_id ? 'res-site-err' : undefined}
               onValueChange={(v) => setDraft({ ...draft, site_id: v })}
               options={siteOptions.map((s) => ({ value: String(s.id), label: s.label }))}
               aria-label={tr('点位', 'site')}
@@ -808,11 +843,18 @@ function ResourceForm({
               type="number"
               min={1}
               className="mt-1"
+              required
+              aria-required="true"
+              aria-invalid={fieldErrors.site_id ? true : undefined}
+              aria-describedby={fieldErrors.site_id ? 'res-site-err' : undefined}
               placeholder={tr('请填写点位 ID', 'Enter the site id')}
               value={draft.site_id}
               onChange={(e) => setDraft({ ...draft, site_id: e.target.value })}
             />
           )}
+          {fieldErrors.site_id ? (
+            <p id="res-site-err" className="mt-1 text-[11px] text-red-300">{fieldErrors.site_id}</p>
+          ) : null}
         </div>
         <div>
           <Label htmlFor="res-ip">{tr('IP', 'ip')}</Label>
@@ -964,11 +1006,7 @@ function ResourceForm({
         </p>
       )}
       {error ? <p className="mt-2 text-xs text-red-300">{error}</p> : null}
-      <div className="mt-3 flex gap-2">
-        <Button disabled={busy} onClick={onSubmit}>{tr('保存', 'Save')}</Button>
-        <Button variant="ghost" onClick={onCancel}>{tr('取消', 'Cancel')}</Button>
-      </div>
-    </Card>
+    </>
   );
 }
 
@@ -1003,6 +1041,11 @@ export default function MeChopsResources() {
   const [editId, setEditId] = useState<number | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft());
   const [formError, setFormError] = useState('');
+  // r44 / UI-01：三必填字段的**字段级**错误（空提交时三个一起亮，且焦点落到
+  // 第一个上）。`formError` 保留（底部一行红字，文案不变）。
+  const [fieldErrors, setFieldErrors] = useState<FormFieldErrors>({});
+  // 模态框关闭后把焦点还给「新增资产」按钮（UI-02④：键盘用户不该被扔回页首）。
+  const newBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [importOpen, setImportOpen] = useState(false);
   const [importName, setImportName] = useState('');
@@ -1033,7 +1076,11 @@ export default function MeChopsResources() {
   const [warrantyExpiredFilter, setWarrantyExpiredFilter] = useState(false);
   const [missingField, setMissingField] = useState('');
   const [completenessOpen, setCompletenessOpen] = useState(false);
-  const [collectSummary, setCollectSummary] = useState<{ bound: number; failed: number; unbound: number } | null>(null);
+  // r44 / P1-02 / D-7：健康条的**一次**聚合（取代此前并发发出的 3 个
+  // `page_size=1` 请求 —— 那 3 个请求天然不同时点，r43 上出现过"健康条 24、
+  // 直接查 API 是 21"）。`null` = 没取到（端口未装配 / 网络错）→ 整块不渲染，
+  // **不显示 0**：一份写着 0 的纳采数字比一个空条更误导。
+  const [opsSummary, setOpsSummary] = useState<ResourceOpsSummary | null>(null);
   const [bindTarget, setBindTarget] = useState<MeResource | null>(null);
   const [createdResource, setCreatedResource] = useState<MeResource | null>(null);
   const [editOriginal, setEditOriginal] = useState<MeResource | null>(null);
@@ -1084,24 +1131,18 @@ export default function MeChopsResources() {
   }, [page, pageSize, q, type, status, subtype, siteCode, lifecycle, sortBy, order,
     collectStateFilter, inFaFilter, openOrderFilter, openAlertFilter, warrantyExpiredFilter, missingField]);
 
-  // R-02: header "collection health" counts (bound / failed / unbound) respect
-  // the caller's domain filter, same as the list itself.
-  const loadCollectSummary = useCallback(async () => {
+  // r44 / P1-02：健康条 + 六个 chip 的计数都来自这**一个**请求（同一次快照，
+  // 所以四段算式 `采集中 + 采集失败 + 已停用 + 未纳采 + 退役 = 总数` 恒成立）。
+  const loadOpsSummary = useCallback(async () => {
     try {
-      const [bound, failed, unbound] = await Promise.all([
-        listResources({ page: 1, page_size: 1, collect_state: 'bound' }),
-        listResources({ page: 1, page_size: 1, collect_state: 'failed' }),
-        listResources({ page: 1, page_size: 1, collect_state: 'unbound' }),
-      ]);
-      setCollectSummary({
-        bound: bound.total ?? 0, failed: failed.total ?? 0, unbound: unbound.total ?? 0,
-      });
+      setOpsSummary(await getResourceOpsSummary());
     } catch {
-      /* advisory strip: ignore transient failures */
+      /* advisory strip: 端口未装配（501）或瞬时失败 → 不渲染健康条与计数 */
+      setOpsSummary(null);
     }
   }, []);
 
-  useEffect(() => { void loadCollectSummary(); }, [loadCollectSummary]);
+  useEffect(() => { void loadOpsSummary(); }, [loadOpsSummary]);
 
   // R-03: /mechops/resources?resource=ID opens the detail drawer directly (used
   // by FA members, alerts, orders and the ledger's own drawer cards).
@@ -1132,7 +1173,9 @@ export default function MeChopsResources() {
   }, []);
 
   useEffect(() => {
-    void siteTree(false)
+    // r44 / P2-04：`include_counts=1` —— 点位下拉要显示"这个点位有几台设备"
+    // 并把 0 台的选项置灰（否则 105 个点位里绝大多数点进去都是空表）。
+    void siteTree(true)
       .then((r) => setTree(r.items ?? []))
       .catch(() => setTree([]));
   }, []);
@@ -1157,15 +1200,9 @@ export default function MeChopsResources() {
     [types, tr],
   );
 
-  const typeLabels = useMemo(() => {
-    const m = new Map<string, [string, string]>();
-    for (const t of types) {
-      const zh = t.display_name_zh?.trim() || t.name;
-      const en = t.display_name_en?.trim() || t.name;
-      m.set(t.name, [zh, en]);
-    }
-    return m;
-  }, [types]);
+  // r44：类型名映射搬到 `_shared.buildTypeLabelMap`（总览页要同名，两页各写一份
+  // 必然漂 —— P2-02③）。
+  const typeLabels = useMemo(() => buildTypeLabelMap(types), [types]);
 
   const subtypeKeys = useMemo(() => {
     const picked = types.find((t) => t.name === type);
@@ -1193,9 +1230,30 @@ export default function MeChopsResources() {
   // R-06: site filter covers EVERY site level (section / station / tunnel /
   // lane / cabinet), not just tunnels — 105 of 161 assets hang off cabinet and
   // lane sites that the old "全部隧道" selector could never reach.
+  // r44 / P2-04：选项带 `(N)` 计数，0 台的点位置灰。
+  //
+  // 计数取站点自身的 `resource_count`（`siteTree(true)` 给的资源数，不含子树 —
+  // 子树点位的计数在各自的选项上）。**没有计数信息时**（老后端 / 计数缺失）
+  // 退化成"文档不变、不置灰"：宁可少提示，不能因为少一个字段就把选项全禁掉。
+  const siteCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    const walk = (nodes: Site[]) => {
+      for (const n of nodes) {
+        if (typeof n.resource_count === 'number') m.set(n.site_code, n.resource_count);
+        if (n.children?.length) walk(n.children);
+      }
+    };
+    walk(tree);
+    return m;
+  }, [tree]);
   const siteFilterOptions = useMemo(
-    () => sites.map((s) => ({ value: s.code, label: s.label })),
-    [sites],
+    () => sites.map((s) => {
+      const n = siteCounts.get(s.code);
+      return n === undefined
+        ? { value: s.code, label: s.label }
+        : { value: s.code, label: `${s.label} (${n})`, disabled: n === 0 };
+    }),
+    [sites, siteCounts],
   );
 
   function changeType(next: string) {
@@ -1272,6 +1330,7 @@ export default function MeChopsResources() {
     setEditId(null);
     setDraft(emptyDraft());
     setFormError('');
+    setFieldErrors({});
     setNotice(null);
     setCreatedResource(null);
     setEditOriginal(null);
@@ -1282,6 +1341,7 @@ export default function MeChopsResources() {
     setEditId(row.id);
     setDraft(draftFromResource(row));
     setFormError('');
+    setFieldErrors({});
     setNotice(null);
     setCreatedResource(null);
     setEditOriginal(row);
@@ -1291,6 +1351,11 @@ export default function MeChopsResources() {
     setFormMode(null);
     setEditId(null);
     setFormError('');
+    setFieldErrors({});
+    // r44 / UI-02④：Esc / 取消 / 保存之后，焦点回到触发它的「新增资产」按钮。
+    // requestAnimationFrame 而不是同步 focus：Modal 的 Portal 在本次渲染里还没
+    // 卸载，同步 focus 会被随后的 unmount 抢走焦点（表现是"回不去"）。
+    requestAnimationFrame(() => newBtnRef.current?.focus());
   }
 
   /** bodyFromDraft drops empty fields so PATCH never blanks an existing value
@@ -1332,10 +1397,22 @@ export default function MeChopsResources() {
   }
 
   async function submitForm() {
-    if (!draft.resource_code.trim() || !draft.name.trim() || !draft.site_id.trim()) {
+    // r44 / UI-01：三个必填字段**各自**报错并把焦点送到第一个（DOM 顺序 =
+    // 编号 → 名称 → 点位，PRD 认可"三者中第一个"）。空提交后
+    // `[aria-invalid=true]` 恰好 3 个、activeElement 是 res-code。
+    const errs: FormFieldErrors = {};
+    if (!draft.resource_code.trim()) errs.resource_code = tr('必填', 'Required');
+    if (!draft.name.trim()) errs.name = tr('必填', 'Required');
+    if (!draft.site_id.trim()) errs.site_id = tr('必填', 'Required');
+    if (Object.keys(errs).length > 0) {
+      setFieldErrors(errs);
       setFormError(tr('资产编号、名称、点位为必填项', 'resource_code, name and site_id are required'));
+      const first = (['resource_code', 'name', 'site_id'] as const).find((k) => errs[k]);
+      const id = first === 'resource_code' ? 'res-code' : first === 'name' ? 'res-name' : 'res-site';
+      requestAnimationFrame(() => document.getElementById(id)?.focus());
       return;
     }
+    setFieldErrors({});
     setBusy(true);
     setFormError('');
     try {
@@ -1351,8 +1428,10 @@ export default function MeChopsResources() {
           resource_code: draft.resource_code.trim(),
           resource_type: draft.resource_type,
         });
+        // r44 / UI-05：创建成功后**只留行动条**（它是 role=status 的唯一节点）。
+        // 原来这里还写一条"资产已创建"的 notice —— 同一屏上两条"成功"提示，
+        // 一条给编号、一条不给，纯噪音。
         setCreatedResource(saved && saved.id ? saved : null);
-        setNotice({ tone: 'ok', text: tr('资产已创建', 'Asset created') });
       }
       // Duplicate-IP advisory (R-09): same IP is legitimate for shared hosts
       // and NATed business apps, so it never blocks — it only surfaces it.
@@ -1376,7 +1455,7 @@ export default function MeChopsResources() {
       }
       closeForm();
       await load();
-      void loadCollectSummary();
+      void loadOpsSummary();
     } catch (err) {
       setFormError(isConflict(err)
         ? tr('该资产编号已存在，或点位与所选资源类型冲突', 'That resource code already exists, or the site conflicts with the type')
@@ -1567,7 +1646,17 @@ export default function MeChopsResources() {
    * and "采集中断" (bound but no snapshot), so grey no longer hides two very
    * different operational situations. */
   function ledgerStatusNode(r: MeResource): ReactNode {
-    if (r.lifecycle_state === 'retired' || r.status === 'retired') return <StatusChip status="retired" />;
+    // r44 / P2-06 + UI-09：退役设备的状态列显示「—」，不再渲染一个 retired 芯片。
+    //
+    // 为什么：一台已退役的设备"通不通"没有意义（它可能还通着，只是不该再算），
+    // 而 `已退役` 这件事紧邻的「生命周期」列已经在说。两列都写一遍，状态列会被
+    // 读成"这台设备当前的状态是退役" —— 那是把生命周期混进了可达性。
+    // （hint 保留 `title`，鼠标悬停仍能看到为什么是破折号。）
+    if (r.lifecycle_state === 'retired' || r.status === 'retired') {
+      return (
+        <span className="text-zinc-600" title={tr('已退役（见生命周期列）', 'Retired — see Lifecycle')}>—</span>
+      );
+    }
     if (r.status === 'unknown') {
       const bound = Boolean(r.collect_target_id || r.collect_state);
       if (!bound) {
@@ -1603,7 +1692,9 @@ export default function MeChopsResources() {
             <button
               type="button"
               onClick={() => setDetailTarget(r)}
-              title={tr('查看状态时间线、变更记录与资产信息', 'Open the status timeline, change history and asset info')}
+              // r44 / UI-03：title 从固定文案改成**设备全名** —— 被截断的那一行
+              // 以前悬停也只能看到"打开详情"，等于没有救。
+              title={r.name}
               className="block max-w-full truncate text-left hover:text-sky-300 hover:underline"
             >
               {r.name}
@@ -1615,7 +1706,7 @@ export default function MeChopsResources() {
         const text = tr(label[0], label[1]);
         return (
           <td key={key} className="whitespace-nowrap px-3 py-2 text-zinc-300">
-            <span className="block max-w-[140px] truncate" title={text}>{text}</span>
+            <span className="block max-w-[132px] truncate" title={text}>{text}</span>
           </td>
         );
       }
@@ -1634,7 +1725,7 @@ export default function MeChopsResources() {
       case 'site':
         return (
           <td key={key} className="px-3 py-2 text-zinc-400">
-            <span className="block max-w-[150px] truncate" title={r.site_code}>{r.site_code}</span>
+            <span className="block max-w-[142px] truncate" title={r.site_code}>{r.site_code}</span>
           </td>
         );
       case 'subtype': {
@@ -1649,6 +1740,37 @@ export default function MeChopsResources() {
         return <td key={key} className="px-3 py-2 text-zinc-400">{r.stake_number || '—'}</td>;
       case 'lastSeen':
         return <td key={key} className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{formatTime(r.last_seen_at)}</td>;
+      case 'vendor': {
+        // r44 / P2-07：厂商是"换机核对 / 责任归属"的第一列（与型号、序列号同组），
+        // 截断 + title，与 ip / site 的既有做法一致。
+        const vendor = (r.vendor || '').trim();
+        return (
+          <td key={key} className="px-3 py-2 text-zinc-300">
+            {vendor
+              ? <span className="block max-w-[120px] truncate" title={vendor}>{vendor}</span>
+              : <span className="text-zinc-600">—</span>}
+          </td>
+        );
+      }
+      case 'warranty': {
+        // r44 / P2-07：过期用琥珀色提示（不是红色：过保不是故障，是"该排采购
+        // 计划了"），`title` 说清是"已过保"还是"还有 N 天"。
+        const raw = dateOnly(r.warranty_until);
+        if (!raw) {
+          return <td key={key} className="px-3 py-2"><span className="text-zinc-600">—</span></td>;
+        }
+        const expired = isPastDate(r.warranty_until);
+        return (
+          <td key={key} className="whitespace-nowrap px-3 py-2 text-xs">
+            <span
+              className={expired ? 'text-amber-300' : 'text-zinc-400'}
+              title={expired ? tr(`已过保（${raw}）`, `Warranty expired (${raw})`) : tr(`质保至 ${raw}`, `Warranty until ${raw}`)}
+            >
+              {raw}
+            </span>
+          </td>
+        );
+      }
       default:
         return null;
     }
@@ -1748,7 +1870,8 @@ export default function MeChopsResources() {
               </Button>
             ) : null}
             {canWrite ? (
-              <Button onClick={openCreate}>
+              // ref：模态框关闭后焦点回到这个按钮（UI-02④）。
+              <Button ref={newBtnRef} onClick={openCreate}>
                 <Plus size={14} className="mr-1" />{tr('新增资产', 'New asset')}
               </Button>
             ) : null}
@@ -1756,7 +1879,15 @@ export default function MeChopsResources() {
         }
         extra={
           <div className="flex flex-wrap items-center gap-2">
-            <SearchInput value={q} onChange={setQ} label={tr('搜索名称 / 编号 / IP / 序列号 / 型号 / 桩号', 'Search name, code, IP, serial, model or stake')} />
+            {/* r44 / UI-07②：`aria-label` 保留 8 字段全量（读屏要用），可见的
+                placeholder 缩到"搜点什么"级别 —— 那条 30 多字的占位把输入框在
+                1440 下挤成了一条缝。完整说明在 title 上（SearchInput 已带）。 */}
+            <SearchInput
+              value={q}
+              onChange={setQ}
+              label={tr('搜索名称 / 编号 / IP / 序列号 / 型号 / 桩号 / 厂商 / 点位', 'Search name, code, IP, serial, model, stake, vendor or site')}
+              placeholder={tr('搜索设备…', 'Search assets…')}
+            />
             <Select value={type} onValueChange={changeType} options={[{ value: '', label: tr('全部类型', 'All types') }, ...typeOptions]} className="w-40" aria-label={tr('类型', 'Type')} />
             <Select
               value={subtype}
@@ -1816,55 +1947,113 @@ export default function MeChopsResources() {
       <div className="space-y-3 px-6 py-4">
         {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
 
-        {/* R-02: collection health strip (domain-scoped) with one-click filters. */}
-        {collectSummary ? (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-zinc-800/70 bg-zinc-900/30 px-3 py-2 text-xs">
+        {/* r44 / P1-02 / D-7：健康条四段 + 算式（一次 ops-summary，同一次快照）。
+            口径（§2.3）：`采集中 / 采集失败 / 已停用 / 未纳采 / 退役` **默认在役**
+            （`collect_*` 与 `未入功能体` 排除 retired），`总数` 与 `退役` 是全量 ——
+            所以"未纳采 122（退役 5）"读作"在役未纳采 122，另有 5 台退役"。
+            `已纳采 34` 不再是可见的四段之一：它只是"采集中 + 采集失败"的和，
+            摆成并列的第五段会让人以为它和另外三段是同级分账（R-1）。 */}
+        {opsSummary ? (
+          <div
+            className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-zinc-800/70 bg-zinc-900/30 px-3 py-2 text-xs"
+            title={tr(
+              `已纳采 ${opsSummary.collect_bound} = 采集中 + 采集失败\n` +
+              `采集中 ${opsSummary.collecting} + 采集失败 ${opsSummary.collect_failed} + ` +
+              `已停用 ${opsSummary.collect_stopped} + 未纳采 ${opsSummary.collect_unbound} + ` +
+              `退役 ${opsSummary.retired} = ${opsSummary.total}`,
+              `Bound ${opsSummary.collect_bound} = collecting + failed\n` +
+              `collecting ${opsSummary.collecting} + failed ${opsSummary.collect_failed} + ` +
+              `stopped ${opsSummary.collect_stopped} + not bound ${opsSummary.collect_unbound} + ` +
+              `retired ${opsSummary.retired} = ${opsSummary.total}`,
+            )}
+          >
             <span className="text-zinc-500">{tr('纳采健康', 'Collection health')}</span>
-            <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'bound' ? '' : 'bound')}
-              className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'bound' ? 'bg-emerald-500/15 text-emerald-200' : 'text-emerald-300'}`}>
-              {tr(`已纳采 ${collectSummary.bound}`, `Bound ${collectSummary.bound}`)}
+            <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'running' ? '' : 'running')}
+              className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'running' ? 'bg-emerald-500/15 text-emerald-200' : 'text-emerald-300'}`}>
+              {tr(`采集中 ${opsSummary.collecting}`, `Collecting ${opsSummary.collecting}`)}
             </button>
             <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'failed' ? '' : 'failed')}
-              className={`rounded px-1.5 py-0.5 hover:underline ${collectSummary.failed > 0 ? 'text-amber-300' : 'text-zinc-400'} ${collectStateFilter === 'failed' ? 'bg-amber-500/15' : ''}`}>
-              {tr(`采集失败 ${collectSummary.failed}`, `Failed ${collectSummary.failed}`)}
+              className={`rounded px-1.5 py-0.5 hover:underline ${opsSummary.collect_failed > 0 ? 'text-amber-300' : 'text-zinc-400'} ${collectStateFilter === 'failed' ? 'bg-amber-500/15' : ''}`}
+              title={tr('采集失败 = 已纳采但最近一轮失败（含超时 / 鉴权失败）', 'Bound, but the last round failed')}>
+              {tr(`采集失败 ${opsSummary.collect_failed}`, `Failed ${opsSummary.collect_failed}`)}
             </button>
+            {opsSummary.collect_stopped > 0 ? (
+              <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'stopped' ? '' : 'stopped')}
+                className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'stopped' ? 'bg-zinc-700/60 text-zinc-100' : 'text-zinc-300'}`}>
+                {tr(`已停用 ${opsSummary.collect_stopped}`, `Stopped ${opsSummary.collect_stopped}`)}
+              </button>
+            ) : null}
             <button type="button" onClick={() => setCollectStateFilter(collectStateFilter === 'unbound' ? '' : 'unbound')}
-              className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'unbound' ? 'bg-zinc-700/60 text-zinc-100' : 'text-zinc-300'}`}>
-              {tr(`未纳采 ${collectSummary.unbound}`, `Not bound ${collectSummary.unbound}`)}
+              className={`rounded px-1.5 py-0.5 hover:underline ${collectStateFilter === 'unbound' ? 'bg-zinc-700/60 text-zinc-100' : 'text-zinc-300'}`}
+              title={tr('未纳采默认只数在役设备（退役设备单独计数）', 'Not bound counts in-service assets only; retired are counted separately')}>
+              {tr(`未纳采 ${opsSummary.collect_unbound}（退役 ${opsSummary.retired}）`,
+                `Not bound ${opsSummary.collect_unbound} (retired ${opsSummary.retired})`)}
             </button>
+            {opsSummary.retired_bound > 0 ? (
+              <span className="text-zinc-500" title={tr('退役但仍挂着采集目标（数据异常，排查用）', 'Retired but still bound to a target')}>
+                {tr(`（已停用退役 ${opsSummary.retired_bound}）`, `(retired but bound ${opsSummary.retired_bound})`)}
+              </span>
+            ) : null}
+            <span className="text-zinc-500" title={tr('台账总台数（含退役）', 'Total assets in the ledger (retired included)')}>
+              {tr(`共 ${opsSummary.total} 台`, `${opsSummary.total} total`)}
+            </span>
             <span className="ml-auto flex items-center gap-2">
               <Button size="sm" variant="ghost" onClick={() => setCompletenessOpen(true)}>
                 {tr('台账完整度', 'Completeness')}
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => void loadCollectSummary()}>
+              <Button size="sm" variant="ghost" onClick={() => void loadOpsSummary()}>
                 {tr('刷新纳采', 'Refresh')}
               </Button>
             </span>
           </div>
         ) : null}
 
-        {/* R-06: one-click operational filters. */}
+        {/* R-06: one-click operational filters.
+            r44 / P1-02③④ + P2-01：六颗 chip 带计数后缀（与健康条同一个
+            ops-summary 快照）；`已过保` 计数为 0 时置灰 + aria-disabled ——
+            点了必然空结果，而"点了才知道是空"会被读成查询坏了（P2-01 的原文）：
+            0 台过保不是"没有筛选结果"，是"还没人录过质保到期"。 */}
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           {([
-            ['unbound', tr('未纳采', 'Not bound'), collectStateFilter === 'unbound', () => setCollectStateFilter(collectStateFilter === 'unbound' ? '' : 'unbound'), false],
-            ['failed', tr('采集失败', 'Collect failed'), collectStateFilter === 'failed', () => setCollectStateFilter(collectStateFilter === 'failed' ? '' : 'failed'), false],
-            ['nofa', tr('未入功能体', 'No FA'), inFaFilter === 'out', () => setInFaFilter(inFaFilter === 'out' ? '' : 'out'), false],
-            ['orders', tr('有在途工单', 'Open orders'), openOrderFilter, () => setOpenOrderFilter((v) => !v), false],
-            ['alerts', tr('有未关闭告警', 'Open alerts'), openAlertFilter, () => setOpenAlertFilter((v) => !v), false],
-            ['warranty', tr('已过保', 'Warranty expired'), warrantyExpiredFilter, () => setWarrantyExpiredFilter((v) => !v), false],
-          ] as [string, string, boolean, () => void, boolean][]).map(([key, label, active, onClick]) => (
-            <button
-              key={key}
-              type="button"
-              aria-pressed={active}
-              onClick={onClick}
-              className={`rounded-full border px-2 py-0.5 transition-colors ${active
-                ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
-                : 'border-zinc-700/70 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'}`}
-            >
-              {label}
-            </button>
-          ))}
+            ['unbound', tr('未纳采', 'Not bound'), opsSummary?.collect_unbound,
+              collectStateFilter === 'unbound', () => setCollectStateFilter(collectStateFilter === 'unbound' ? '' : 'unbound'), false],
+            ['failed', tr('采集失败', 'Collect failed'), opsSummary?.collect_failed,
+              collectStateFilter === 'failed', () => setCollectStateFilter(collectStateFilter === 'failed' ? '' : 'failed'), false],
+            ['nofa', tr('未入功能体', 'No FA'), opsSummary?.not_in_fa,
+              inFaFilter === 'out', () => setInFaFilter(inFaFilter === 'out' ? '' : 'out'), false],
+            ['orders', tr('有在途工单', 'Open orders'), opsSummary?.has_open_order,
+              openOrderFilter, () => setOpenOrderFilter((v) => !v), false],
+            ['alerts', tr('有未关闭告警', 'Open alerts'), opsSummary?.has_open_alert,
+              openAlertFilter, () => setOpenAlertFilter((v) => !v), false],
+            ['warranty', tr('已过保', 'Warranty expired'), opsSummary?.warranty_expired,
+              warrantyExpiredFilter, () => setWarrantyExpiredFilter((v) => !v), false],
+          ] as [string, string, number | undefined, boolean, () => void, boolean][]).map(([key, label, count, active, onClick]) => {
+            // 计数 0 的 chip：只有「已过保」会走到这里（其余 0 计数仍然可点 ——
+            // "0 台未纳采"本身就是要看的结论）；`warranty_expired === 0` 时点它
+            // 必然空结果且**无法解释**，所以置灰并在 title 里给出下一步。
+            const dead = key === 'warranty' && opsSummary !== null && count === 0;
+            const text = count === undefined ? label : `${label} ${count}`;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={active}
+                aria-disabled={dead ? 'true' : undefined}
+                disabled={dead}
+                title={dead
+                  ? tr('需先补录质保到期', 'Fill warranty_until first')
+                  : undefined}
+                onClick={dead ? undefined : onClick}
+                className={`rounded-full border px-2 py-0.5 transition-colors ${active
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
+                  : dead
+                    ? 'cursor-not-allowed border-zinc-800 text-zinc-600'
+                    : 'border-zinc-700/70 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'}`}
+              >
+                {text}
+              </button>
+            );
+          })}
           {missingField ? (
             <button
               type="button"
@@ -1877,7 +2066,12 @@ export default function MeChopsResources() {
         </div>
 
         {createdResource ? (
-          <div className="flex flex-wrap items-center gap-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+          // r44 / UI-05：行动条是创建成功后**唯一**的 `role=status` 节点（原来
+          // 上面还有一条"资产已创建"的 notice，同一屏两条成功提示）。
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200"
+          >
             <span>{tr(`已创建 ${createdResource.resource_code}（${createdResource.name}）`, `Created ${createdResource.resource_code} (${createdResource.name})`)}</span>
             <Button size="sm" variant="ghost" onClick={() => { setDetailTarget(createdResource); setCreatedResource(null); }}>
               {tr('查看详情', 'Open details')}
@@ -1911,20 +2105,37 @@ export default function MeChopsResources() {
           </div>
         ) : null}
 
-        {formMode ? (
-          <ResourceForm
-            mode={formMode}
-            draft={draft}
-            setDraft={setDraft}
-            typeOptions={typeOptions}
-            subtypeOptions={formSubtypeOptions}
-            siteOptions={sites}
-            error={formError}
-            busy={busy}
-            onSubmit={() => void submitForm()}
-            onCancel={closeForm}
-          />
-        ) : null}
+        {/* r44 / UI-02：新增/编辑改成 Modal（size=xl → max-w-4xl）。外壳由
+            `Modal` 提供三段式（标题 / 可滚动正文 / 固定 footer），所以 19 个
+            字段在 1440×900 下不再把「保存」顶出首屏。Esc 会走 onClose → closeForm
+            → 焦点回「新增资产」。 */}
+        <Modal
+          open={formMode !== null}
+          onClose={closeForm}
+          size="xl"
+          title={formMode === 'edit'
+            ? tr(`编辑资产 ${draft.resource_code}`, `Edit asset ${draft.resource_code}`)
+            : tr('新增资产', 'New asset')}
+          footer={(
+            <>
+              <Button variant="ghost" onClick={closeForm}>{tr('取消', 'Cancel')}</Button>
+              <Button disabled={busy} onClick={() => void submitForm()}>{tr('保存', 'Save')}</Button>
+            </>
+          )}
+        >
+          {formMode ? (
+            <ResourceForm
+              mode={formMode}
+              draft={draft}
+              setDraft={setDraft}
+              typeOptions={typeOptions}
+              subtypeOptions={formSubtypeOptions}
+              siteOptions={sites}
+              error={formError}
+              fieldErrors={fieldErrors}
+            />
+          ) : null}
+        </Modal>
 
         {statusTarget ? (
           <ManualStatusPanel
@@ -1946,7 +2157,7 @@ export default function MeChopsResources() {
               setLifecycleTarget(null);
               setNotice({ tone: message.includes('失败') || message.includes('未自动移出') ? 'warn' : 'ok', text: message });
               void load();
-              void loadCollectSummary();
+              void loadOpsSummary();
             }}
             onCancel={() => setLifecycleTarget(null)}
           />
@@ -2198,7 +2409,7 @@ export default function MeChopsResources() {
           canWrite={canWrite}
           canBindCollect={canBindCollect}
           onClose={closeDetailDrawer}
-          onChanged={() => { void load(); void loadCollectSummary(); }}
+          onChanged={() => { void load(); void loadOpsSummary(); }}
         />
       ) : null}
 
@@ -2223,7 +2434,7 @@ export default function MeChopsResources() {
             setNotice({ tone: 'ok', text: message });
             setCreatedResource(null);
             void load();
-            void loadCollectSummary();
+            void loadOpsSummary();
           }}
         />
       ) : null}

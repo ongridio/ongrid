@@ -124,6 +124,17 @@ func (s *Service) collectInfoFor(ctx context.Context, resourceID uint64) *Resour
 func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) ([]*mechops.Resource, int64, error) {
 	q.Page.Normalize()
 	q.Domains, _ = domFilter(sc)
+	// r44 / §1.3 口径自洽：F 的行级谓词（我名下工单的设备 ∪ 我扫过的设备）
+	// 必须与 `ResourceOpsSummary` **同一句、同一顺序**地下推。
+	//
+	// 为什么现在补：r44 的健康条走 `ResourceQueryForField`，而台账列表一直只带
+	// `domFilter` —— 于是 F 在同一个页面上会看到"健康条说 3 台、列表 40 行"。
+	// 这既是自洽问题，也是隔离问题：`F` 持有 `resources:list`，列表此前只被中心
+	// 维度挡住，行级谓词是单行判定（详情 / 扫码）与 H5 才有的。
+	//
+	// 非 F 原样返回（`FieldUserID`/`FieldDoms` 都留空 = SQL 与改动前逐字节相同），
+	// 所以这条只收紧 F，不动其它四个角色一个字节。
+	q = ResourceQueryForField(sc, q)
 	switch q.SortBy {
 	case "", "created_at", "name", "status", "resource_code", "last_seen_at", "updated_at":
 	default:
@@ -706,6 +717,23 @@ func (s *Service) ResourceCompleteness(ctx context.Context, sc Scope) (*Resource
 	return out, nil
 }
 
+// ResourceOpsSummary is GET /resources/ops-summary (r44 / P1-02 / D-7): one
+// aggregate for the ledger health bar, replacing the three `page_size=1`
+// requests the SPA used to fire in parallel.
+//
+// 形状照 ResourceCompleteness（同一个 domain scope：`domFilter` + F 的行级可见
+// 由 ResourceQueryForField 生成）。端口未装配 → **501**（errs.ErrNotWiredYet），
+// 绝不是"全 0 的健康条"：一份写着 0 的纳采数字比一个明确的未装配更危险。
+func (s *Service) ResourceOpsSummary(ctx context.Context, sc Scope) (*ResourceOpsSummary, error) {
+	repo, ok := s.dep.Resources.(ResourceOpsSummaryRepo)
+	if !ok {
+		return nil, fmt.Errorf("%w: resources ops summary is not wired", errs.ErrNotWiredYet)
+	}
+	domains, _ := domFilter(sc)
+	q := ResourceQueryForField(sc, ResourceQuery{Domains: domains})
+	return repo.ResourceOpsSummary(ctx, q)
+}
+
 // ImportResult is the per-row回执 of POST /resources/import (FR-104).
 type ImportResult struct {
 	Created int              `json:"created"`
@@ -822,6 +850,15 @@ func formatDateCell(t *time.Time) string {
 func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery) ([]ExportRow, error) {
 	q.Page = Page{Page: 1, PageSize: 200}
 	q.Domains, _ = domFilter(sc)
+	// r44 / D-1：**导出必须与列表同一个作用域** —— 与 ListResources 同句、同位置。
+	//
+	// 少了这一句，导出的可见集是列表的**超集**：F（现场技师）在页面上只看到
+	// 1 台，点导出却拿到 2 行；混合角色（A 中心 S + B 中心 F）更糟 —— 导出的
+	// 是整个中心的台账。r44 给 ListResources 补行级谓词时漏了这一处，QA 实测
+	// 抓出来了（"导出 2 行 / 列表 1 行"）。
+	//
+	// 非 F 原样返回（FieldUserID / FieldDoms 恒空），所以这条只收紧 F / 混合角色。
+	q = ResourceQueryForField(sc, q)
 	out := []ExportRow{}
 	// 与列表同一套口径：导出必须按同样的子树过滤，否则导出文件和列表内容
 	// 对不上（这个接口和 listResources 读的是同一批 query 参数）。

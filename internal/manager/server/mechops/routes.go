@@ -85,6 +85,10 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "DELETE", "/resources/{id}", "mechops:resources:write", h.deleteResource)
 	// v1.1: completeness roll-up, 360° drawer context and lifecycle impact preview.
 	h.r(r, "GET", "/resources/completeness", "mechops:resources:list", h.resourceCompleteness)
+	// r44 / P1-02 / D-7：健康条的一次性聚合（在役口径 + 未入功能体 + 在途单 /
+	// 未关闭告警 / 已过保）。**复用 resources:list**（只读台账口径），不新增
+	// 权限键 —— 45 键闭集被 routes_t51_gate_test.go 的 RouteKeys 计数钉死。
+	h.r(r, "GET", "/resources/ops-summary", "mechops:resources:list", h.resourceOpsSummary)
 	h.r(r, "GET", "/resources/{id}/context", "mechops:resources:list", h.resourceContext)
 	h.r(r, "GET", "/resources/{id}/lifecycle-impact", "mechops:resources:list", h.lifecycleImpact)
 	// T-28 二维码：打印留痕（写操作，但只记审计不改资产，因此用 write 键）。
@@ -134,6 +138,11 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "POST", "/fa/{id}/members", "mechops:fa:write", h.addFAMember)
 	h.r(r, "DELETE", "/fa/{id}/members/{resourceId}", "mechops:fa:write", h.removeFAMember)
 	h.r(r, "POST", "/fa/{id}/confirm", "mechops:fa:write", h.confirmFA)
+	// r44 / P1-03（§六）：一次性移出"已退役却仍是活成员"的设备（dry-run / apply）。
+	// 写的是 mechops_fa_members，因此复用 `mechops:fa:write`（与
+	// DELETE /fa/{id}/members/{resourceId} 同键），不新增权限键。
+	// 段数（2）与 `/fa/{id}/members` 同层但第二段字面不同，chi 不会互相吃掉。
+	h.r(r, "POST", "/fa/members/purge-retired", "mechops:fa:write", h.purgeRetiredFAMembers)
 	// FR-104 模板（PRD 附录 B 的 18 类），只读目录 + 实例化。
 	h.r(r, "GET", "/fa/templates", "mechops:fa:list", h.listFaTemplates)
 	h.r(r, "GET", "/fa/templates/{code}", "mechops:fa:list", h.getFaTemplate)

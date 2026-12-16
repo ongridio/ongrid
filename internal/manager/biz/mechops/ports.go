@@ -445,12 +445,86 @@ type ResourceQuery struct {
 	// Missing filters assets where the named field is empty; the key set is a
 	// whitelist in the store layer (unknown keys are ignored, never SQL).
 	Missing string
+	// IncludeRetired 关掉"默认在役"口径（r44 / P1-02 / D-r44-2）。
+	//
+	// 默认（false）= **在役**：`collect_state` 的五个取值与 `in_fa=0` 都只数
+	// 非退役设备。健康条的算式 `采集中 + 采集失败 + 已停用 + 未纳采 + 退役 = total`
+	// 只有在"默认在役"下才恒成立 —— 退役设备本该由「生命周期 = 已退役」这一维
+	// 单独回答，混进纳采口径会让四个数字与 total 对不上。
+	//
+	// true = 把退役设备也算进来（`?include_retired=1`）。**仅内部/运维用**：
+	// 台账 UI 不暴露这个开关，它只服务"对账 / 导出全量"这类离线动作。`in_fa=1`
+	// 不受影响（永远含退役成员，见 D-r44-3：P1-03 的 COUNT=0 断言要靠它看见问题）。
+	IncludeRetired bool
 }
 
 // ResourceCompleteness is the ledger field-completeness roll-up (R-09).
 type ResourceCompleteness struct {
 	Total   int64            `json:"total"`
 	Missing map[string]int64 `json:"missing"`
+}
+
+// ResourceOpsSummary is the ledger health-bar roll-up (r44 / P1-02 / D-7).
+//
+// 它取代的是前端原来并发发出的 3 个 `page_size=1` 请求 —— 那 3 个请求天然
+// 不同时点（r43 上健康条显示 24、直接查 API 是 21 就是这么来的）。这里的 12 个
+// 数字出自**同一条 SQL 的同一次快照**，并且与列表用同一套谓词（store 侧的
+// `resourceFilters`），因此不可能漂。
+//
+// 恒等式（store 层单测钉住）：
+//
+//	collecting + collect_failed + collect_stopped + collect_unbound + retired == total
+//	collect_bound == collecting + collect_failed + collect_stopped
+//
+// `retired_bound` 是当前数据的性质（退役时采集目标已被停用）而**不是**不变量：
+// 非 0 时前端要显式多渲染一段「已停用退役 N」。
+//
+// 与既有口径的分工（不重复造口径）：
+//
+//	`/resources?collect_state=…`  同一个谓词，逐条等价（含"默认在役"）
+//	`/resources/completeness`     不合并：那算的是 12 个字段的缺失数（数据完整度）
+//	`/status/overview`            不合并：那读 mechops_status_current 派生表
+//	                              （在线/离线分布），本结构读 mechops_resources
+//	                              （纳采与归属）。健康条只用后者，避免"状态分布
+//	                              刷新了、纳采数字没刷新"的错位。
+type ResourceOpsSummary struct {
+	Total           int64 `json:"total"`
+	Retired         int64 `json:"retired"`
+	RetiredBound    int64 `json:"retired_bound"`
+	Collecting      int64 `json:"collecting"`
+	CollectFailed   int64 `json:"collect_failed"`
+	CollectStopped  int64 `json:"collect_stopped"`
+	CollectBound    int64 `json:"collect_bound"`
+	CollectUnbound  int64 `json:"collect_unbound"`
+	NotInFA         int64 `json:"not_in_fa"`
+	HasOpenOrder    int64 `json:"has_open_order"`
+	HasOpenAlert    int64 `json:"has_open_alert"`
+	WarrantyExpired int64 `json:"warranty_expired"`
+}
+
+// ResourceOpsSummaryRepo is the health-bar aggregate (r44 / A1).
+//
+// 为什么单独一个接口而不是往 ResourceRepo 上加方法：`ResourceRepo` 已被 8 个
+// 测试替身实现（inspection / p1_centre / qa_h5 / quality_uc / root_cause_uc /
+// tier_uc / p1_centre_routes / routes_h5_spec62），加方法 = 8 处编译失败。
+// 独立接口 + **响亮的 501**（不是静默通过）是 FieldVisibilityRepo 的既有先例：
+// 端口没装好必须让调用方看见，而不是收到一份全 0 的健康条。
+//
+// 它只吃**作用域**（`Domains` / `FieldUserID` / `FieldDoms`，由
+// applyResourceScope 下推），**不吃** q 里的纵向筛选：健康条回答的是"我这个域
+// 里一共多少台"，带上类型/点位筛选会让 `13+21+122+5=161` 这条算式当场失效。
+type ResourceOpsSummaryRepo interface {
+	ResourceOpsSummary(ctx context.Context, q ResourceQuery) (*ResourceOpsSummary, error)
+}
+
+// LedgerItemStatsRepo is the batch form of LedgerRepo.CountItemsByResult
+// (r44 / P1-05 / A10).
+//
+// 抽检列表一次要 20 张单的判定率：逐条 COUNT 是 20 次往返。独立接口 + 没实现
+// 就**回落**到逐条路径，是 `CollectRepo.TargetsByResourceIDs` 的既有先例 ——
+// 列表补判定率是展示增强，不该让老替身编译失败、也不该让列表 501。
+type LedgerItemStatsRepo interface {
+	CountItemsByResultFor(ctx context.Context, checkIDs []uint64) (map[uint64]map[string]int64, error)
 }
 
 // CollectRepo owns mechops_collect_profiles / mechops_collect_targets.

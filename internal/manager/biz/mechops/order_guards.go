@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,17 @@ const OrderDedupeCooldown = 24 * time.Hour
 // 20 与列表页默认页大小一致。截断在这里**不影响结论**：判重只关心"有没有"，
 // 不看全部命中（多对一时 409 只带最新的一张 + related_count）。
 const dedupeCandidateLimit = 20
+
+// resourceDedupeCandidateLimit 是"同设备同来源类型"门禁的候选集上限（r44 / P2-11）。
+//
+// 50 而不是 20：这条门禁不只看"有没有"，还要把命中的在途单**列表**给前端
+// （`#8` 上就有 29 张），取 20 条会让 related_count 与列表对不上。仍然有上限：
+// 一台设备的全部在途单不该被无界地拉进内存。
+const resourceDedupeCandidateLimit = 50
+
+// conflictOrdersPreviewLimit 是 409 details 里 `existing_orders` 的条数上限
+// （r44 / W-3）。全量命中数由 `related_count` 表达。
+const conflictOrdersPreviewLimit = 10
 
 // MinDedupeBypassReasonRunes 是 force=true 时理由的最小长度（字符数）。
 //
@@ -352,6 +364,13 @@ type OrderConflictDetail struct {
 	ExistingOrder OrderConflictView `json:"existing_order"`
 	RelatedCount  int               `json:"related_count"`
 	AcceptForce   bool              `json:"accept_force"`
+	// ExistingOrders 是"命中的在途单"清单（r44 / P2-11 / W-3）：最新在前，
+	// 最多 conflictOrdersPreviewLimit（10）条，`related_count` 仍是**全量**命中数。
+	//
+	// 为什么不给全量：`#8` 那台设备上攒了 29 张在途单，29 个对象塞进 409 body 会
+	// 把响应从几百字节推到十几 KB，而前端要表达的信息只是"共 29 张，最新 10 张
+	// 是这些"。**永远不是 null**（空数组），旧客户端忽略这个键即可兼容。
+	ExistingOrders []OrderConflictView `json:"existing_orders"`
 }
 
 // CloseGateDetail 是关单门禁 409 的 `details` 段。
@@ -373,6 +392,11 @@ type OrderConflictError struct {
 	Existing *mechops.WorkOrder
 	// RelatedCount 是命中的既有单总数（响应只带最新一张 + 这个数）。
 	RelatedCount int
+	// RelatedOrders 是全部命中的在途单（r44 / P2-11），`ErrorDetail` 里按 id DESC
+	// 截前 conflictOrdersPreviewLimit 条给 `existing_orders`。留空 = 只有
+	// `Existing` 那一张（老的 `(fa_id, fault_family)` 门禁不填这个字段，
+	// 它的 details 里 existing_orders 就只有 1 条）。
+	RelatedOrders []*mechops.WorkOrder
 }
 
 // Error 把"哪张单、什么状态、谁在跟"写进文本 —— 日志里能定位，别让人去查库。
@@ -393,11 +417,18 @@ func (e *OrderConflictError) Error() string {
 			owner += " (" + e.Existing.AssigneeTeam + ")"
 		}
 	}
+	// r44：「同设备同来源类型」门禁不看 FA（Key.FaID 恒为 0）。写成
+	// `fa 0 / camera` 会让排障的人以为「0 号功能体」，所以这种情况显式写
+	// device-level —— 日志里必须能一眼看出是哪条门禁拦的。
+	scope := fmt.Sprintf("fa %d / %s", e.Key.FaID, e.Key.FaultFamily)
+	if e.Key.FaID == 0 {
+		scope = fmt.Sprintf("device-level / %s", e.Key.FaultFamily)
+	}
 	return fmt.Sprintf(
-		"%s: work order %d (%s, %s, %s) is already in flight for fa %d / %s; %d related order(s)",
+		"%s: work order %d (%s, %s, %s) is already in flight for %s; %d related order(s)",
 		ErrOrderDuplicate.Error(),
 		e.Existing.ID, e.Existing.OrderNo, e.Existing.Status, owner,
-		e.Key.FaID, e.Key.FaultFamily, e.RelatedCount)
+		scope, e.RelatedCount)
 }
 
 // Is 让 errors.Is 同时命中 ErrOrderDuplicate（给可区分的错误码）与
@@ -412,24 +443,52 @@ func (e *OrderConflictError) Is(target error) bool {
 
 // ErrorDetail 返回 409 body 的 `details` 段。
 func (e *OrderConflictError) ErrorDetail() any {
-	detail := OrderConflictDetail{RelatedCount: e.RelatedCount, AcceptForce: true}
+	detail := OrderConflictDetail{
+		RelatedCount:   e.RelatedCount,
+		AcceptForce:    true,
+		ExistingOrders: []OrderConflictView{},
+	}
 	if e.Existing != nil {
-		detail.ExistingOrder = OrderConflictView{
-			ID:        e.Existing.ID,
-			OrderNo:   e.Existing.OrderNo,
-			Status:    e.Existing.Status,
-			LevelCode: e.Existing.LevelCode,
-			Title:     e.Existing.Title,
-			CreatedAt: e.Existing.CreatedAt,
-		}
-		if e.Existing.AssigneeID != nil {
-			detail.ExistingOrder.Assignee = &OrderAssignerView{
-				ID:   *e.Existing.AssigneeID,
-				Team: e.Existing.AssigneeTeam,
+		detail.ExistingOrder = orderConflictView(e.Existing)
+	}
+	// 命中清单：RelatedOrders（按 id DESC，截 conflictOrdersPreviewLimit 条）。
+	// 没填 RelatedOrders 的老门禁（(fa_id, fault_family)）退化成"就一张"
+	// —— 那是它的事实，不是缺省。
+	if len(e.RelatedOrders) > 0 {
+		rows := make([]*mechops.WorkOrder, 0, len(e.RelatedOrders))
+		for _, o := range e.RelatedOrders {
+			if o != nil {
+				rows = append(rows, o)
 			}
 		}
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].ID > rows[j].ID })
+		if len(rows) > conflictOrdersPreviewLimit {
+			rows = rows[:conflictOrdersPreviewLimit]
+		}
+		for _, o := range rows {
+			detail.ExistingOrders = append(detail.ExistingOrders, orderConflictView(o))
+		}
+	} else if e.Existing != nil {
+		detail.ExistingOrders = append(detail.ExistingOrders, detail.ExistingOrder)
 	}
 	return detail
+}
+
+// orderConflictView 是"既有单 → 409 视图"的唯一投影（r44：两个字段复用同一
+// 份实现，免得 existing_order 与 existing_orders[] 有一天长得不一样）。
+func orderConflictView(o *mechops.WorkOrder) OrderConflictView {
+	view := OrderConflictView{
+		ID:        o.ID,
+		OrderNo:   o.OrderNo,
+		Status:    o.Status,
+		LevelCode: o.LevelCode,
+		Title:     o.Title,
+		CreatedAt: o.CreatedAt,
+	}
+	if o.AssigneeID != nil {
+		view.Assignee = &OrderAssignerView{ID: *o.AssigneeID, Team: o.AssigneeTeam}
+	}
+	return view
 }
 
 // CloseGateError 是关单门禁的 409（两种 blocker 共用）。
@@ -561,6 +620,137 @@ func (s *Service) checkOrderDedupe(ctx context.Context, sc Scope, faID uint64, f
 		Key:          OrderDedupeKey{FaID: faID, FaultFamily: family},
 		Existing:     latest,
 		RelatedCount: related,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// r44 / P2-11（D-8 / D-r44-1）：同设备 + 同来源类型在途单门禁
+// ---------------------------------------------------------------------------
+
+// OrderKind 是"同设备同来源类型"的判重键（r44 / P2-11 / Q-6）。
+//
+// 为什么"类型"不是 `fault_family`：存量 28 张重复单全部来自 **H5 现场报修**，
+// 那条路径的工单 `fault_family` 为空、类型写在 `props.fault_type`（闭集
+// FieldFaultTypes，空串是合法取值）。所以"类型"必须定义成**工单自身可读的**
+// `(source, type)` 二元组：
+//
+//	orderKind(o) = ( props.source ,  props.fault_type ≠ "" ? props.fault_type : o.fault_family )
+//
+// 于是同设备 + 同类型在 PC（alert / symptom / inspection）与 H5（field_report）
+// 两条入口是**同一个函数**，而"这台还有别的问题"（不同故障类型）不会被误判成
+// 重复 —— 那正是 PRD D-8 选项 B 的误伤，验收里有一条专门守它。
+type OrderKind struct {
+	Source string
+	Type   string
+}
+
+// orderKindOf 读出一张工单的 (source, type)。
+//
+// 解析方式与 isSuggestionOrder 逐字同源（解 props_json，**坏 JSON 不推断**）：
+// 坏 JSON 当成"没有 source / 没有 fault_type"的普通单 —— 反过来（当成可旁路）
+// 会让"删掉 props 里的 source"成为绕过判重的旁路。
+//
+// 两个字段都 TrimSpace：props 是自由 JSON，一个尾随空格不该让两台设备的单
+// 看起来"不是同一个类型"。
+func orderKindOf(o *mechops.WorkOrder) OrderKind {
+	if o == nil {
+		return OrderKind{}
+	}
+	kind := OrderKind{Type: strings.TrimSpace(o.FaultFamily)}
+	if strings.TrimSpace(o.PropsJSON) != "" {
+		var props map[string]any
+		if err := json.Unmarshal([]byte(o.PropsJSON), &props); err == nil {
+			if src, ok := props["source"].(string); ok {
+				kind.Source = strings.TrimSpace(src)
+			}
+			// fault_type 只认字符串；其它类型（数字/对象）当没写。
+			if ft, ok := props["fault_type"].(string); ok && strings.TrimSpace(ft) != "" {
+				kind.Type = strings.TrimSpace(ft)
+			}
+		}
+	}
+	return kind
+}
+
+// checkResourceOrderDedupe 是"同设备 + 同来源类型已有在途单"的硬门禁
+// （r44 / P2-11）。
+//
+// 与 checkOrderDedupe 的分工（D-r44-1）：那条的键是 `(fa_id, fault_family)` +
+// 24h，是 FR-401 的原文口径，**本轮一个字不动**。它在两种情况下**判不了**：
+// `fa_id == 0`（设备还没建模进功能体）或 `fault_family == ""`（现场报修就是
+// 这种，类型在 props.fault_type）；而 H5 现场报修更是根本没走那条门禁。这条补
+// 的就是那个空间。
+//
+// 该门禁**不设 24h 窗**：在途即在拦。24h 滑窗正是 `#8` 攒到 29 张的方式
+// （每天可再建一张），而"还在途"这件事与时间无关。
+//
+// 五条判据（与 checkOrderDedupe 同构，便于对照）：
+//
+//  1. force 必须带理由（无论是否命中，见 DedupeBypass.validate）；
+//  2. resourceID == 0 → 不参与判重；
+//  3. SQL 侧按 primary_resource_id 取候选（≤ resourceDedupeCandidateLimit 行）；
+//  4. Go 侧复判：未闭环（isOpenOrderStatus）+ 排除建议单 + orderKind 相等；
+//  5. 命中且未 force → OrderConflictError（RelatedOrders 给出清单）。
+//
+// 返回值语义与 checkOrderDedupe 一致：`(nil, nil)` 没命中；`(nil, err)` 被拦；
+// `(既有单, nil)` 命中但带 force（调用方据此把 duplicate_of 写进事件 payload）。
+func (s *Service) checkResourceOrderDedupe(ctx context.Context, resourceID uint64, kind OrderKind, bypass DedupeBypass) (*mechops.WorkOrder, error) {
+	if err := bypass.validate(); err != nil {
+		return nil, err
+	}
+	if resourceID == 0 {
+		return nil, nil
+	}
+	if s.dep.Orders == nil {
+		return nil, fmt.Errorf("%w: work orders are not wired", errs.ErrNotWiredYet)
+	}
+	candidates, total, err := s.dep.Orders.ListOrders(ctx, ListOrdersQuery{
+		Page:               Page{Page: 1, PageSize: resourceDedupeCandidateLimit},
+		PrimaryResourceIDs: []uint64{resourceID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	hits := make([]*mechops.WorkOrder, 0, len(candidates))
+	for _, o := range candidates {
+		if o == nil || !isOpenOrderStatus(o.Status) {
+			continue
+		}
+		if isSuggestionOrder(o) {
+			// 建议单不占判重位（与 checkOrderDedupe 同一口径）：机器猜出来的单
+			// 不该把"人真正要建的单"挡在 409 外面。
+			continue
+		}
+		if orderKindOf(o) != kind {
+			// 不同来源 / 不同类型 = "这台还有别的问题"（D-8 选项 A）。
+			continue
+		}
+		hits = append(hits, o)
+	}
+	if len(hits) == 0 {
+		return nil, nil
+	}
+	latest := hits[0]
+	for _, o := range hits[1:] {
+		if o.ID > latest.ID {
+			latest = o
+		}
+	}
+	if bypass.Force {
+		return latest, nil
+	}
+	// related_count 是"命中数"，不是"这台设备上的单总数"：候选集被截断时
+	// （取满 50 条）我们只知道下界，用仓库给的总数兜一个更保守的上界。
+	related := len(hits)
+	if len(candidates) >= resourceDedupeCandidateLimit && total > int64(related) {
+		related = int(total)
+	}
+	return nil, &OrderConflictError{
+		// Key.FaID 保持 0：这条门禁不看 FA，填一个猜出来的 fa_id 会让日志说谎。
+		Key:           OrderDedupeKey{FaultFamily: kind.Type},
+		Existing:      latest,
+		RelatedCount:  related,
+		RelatedOrders: hits,
 	}
 }
 

@@ -863,7 +863,9 @@ describe("EdgesPage", () => {
     );
 
     await screen.findByText("bare-metal-1");
-    const search = screen.getByRole("textbox", { name: "搜索名称 / IP / 主机名…" });
+    // r44：`SearchInput` 加了 `type="search"`（UI-07①），隐式角色由 textbox 变
+    // searchbox；断言对象仍是同一个搜索框。
+    const search = screen.getByRole("searchbox", { name: "搜索名称 / IP / 主机名…" });
 
     // 名称命中：只剩 bare-metal-1
     await userEvent.type(search, "bare-metal");

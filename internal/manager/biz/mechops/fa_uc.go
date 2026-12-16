@@ -36,10 +36,95 @@ func (s *Service) requireFA() error {
 	return nil
 }
 
+// FAMemberView is one FA member row **plus the ledger facts the FA page needs
+// about the device** (r44 / P1-03 ①).
+//
+// 为什么在 biz 层拼而不是让前端自己查：FA 详情页原来只有 resource_id，要显示
+// 设备名/编号/生命周期得再发 N 次 GET /resources/{id}（一屏 6 个成员 6 次往返），
+// 而"这个成员已经退役了"恰恰是本轮 P1-03 要一眼看见的那件事。
+//
+// 嵌入指针 → JSON 展平（与 ResourceDetail / FADetail 同写法），所以旧客户端读
+// 到的键一个不少，只是多了三个。
+type FAMemberView struct {
+	*mechops.FaMember
+	// LifecycleState 是台账的生命周期六态（planning…retired）。取不到设备时是
+	// 空串 —— "不知道"不猜成 in_service（猜成在役会让退役成员看起来正常）。
+	LifecycleState string `json:"lifecycle_state"`
+	ResourceCode   string `json:"resource_code,omitempty"`
+	ResourceName   string `json:"resource_name,omitempty"`
+}
+
 // FADetail is GET /fa/{id}: the functional asset plus its member rows.
 type FADetail struct {
 	*mechops.FunctionalAsset
-	Members []*mechops.FaMember `json:"members"`
+	Members []*FAMemberView `json:"members"`
+}
+
+// memberViews 把成员行投影成带台账事实的视图（r44 / P1-03 ①）。
+//
+// 一次批量 ListResources 取 lifecycle_state / resource_code / name（成员数 ≤ 50，
+// 一页装得下；仍按 150 分块，与 enrichLedgerItems 同款，防的是将来放宽上限）。
+//
+// 退化策略（故意）：Resources 端口为 nil 或查询报错 → **不带生命周期**返回，
+// 不让 FA 详情整页 500。FA 页的核心信息是"这台功能体由哪些设备组成"，
+// 台账读不到时它仍然可读，只是少了"已退役"这一层标注（前端在生命周期为空
+// 串时不渲染芯片）。
+func (s *Service) memberViews(ctx context.Context, members []*mechops.FaMember) []*FAMemberView {
+	out := make([]*FAMemberView, 0, len(members))
+	if len(members) == 0 {
+		return out
+	}
+	facts := s.memberResourceFacts(ctx, members)
+	for _, m := range members {
+		if m == nil {
+			continue
+		}
+		view := &FAMemberView{FaMember: m}
+		if r := facts[m.ResourceID]; r != nil {
+			view.LifecycleState = r.LifecycleState
+			view.ResourceCode = r.ResourceCode
+			view.ResourceName = r.Name
+		}
+		out = append(out, view)
+	}
+	return out
+}
+
+// memberResourceFacts 批量取成员的台账行（id → Resource）。任何失败都返回空
+// map：调用方按"取不到就没有生命周期"处理，见 memberViews 的退化策略。
+func (s *Service) memberResourceFacts(ctx context.Context, members []*mechops.FaMember) map[uint64]*mechops.Resource {
+	out := make(map[uint64]*mechops.Resource, len(members))
+	if s.dep.Resources == nil || len(members) == 0 {
+		return out
+	}
+	const chunkSize = 150 // Page.Normalize caps PageSize at 200
+	for start := 0; start < len(members); start += chunkSize {
+		end := start + chunkSize
+		if end > len(members) {
+			end = len(members)
+		}
+		ids := make([]uint64, 0, end-start)
+		for _, m := range members[start:end] {
+			if m != nil && m.ResourceID != 0 {
+				ids = append(ids, m.ResourceID)
+			}
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		rows, _, err := s.dep.Resources.ListResources(ctx, ResourceQuery{
+			IDs: ids, Page: Page{Page: 1, PageSize: len(ids)},
+		})
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if r != nil {
+				out[r.ID] = r
+			}
+		}
+	}
+	return out
 }
 
 // ListFAs returns the functional-asset page.
@@ -98,7 +183,7 @@ func (s *Service) GetFA(ctx context.Context, sc Scope, id uint64) (*FADetail, er
 	if members == nil {
 		members = []*mechops.FaMember{}
 	}
-	return &FADetail{FunctionalAsset: fa, Members: members}, nil
+	return &FADetail{FunctionalAsset: fa, Members: s.memberViews(ctx, members)}, nil
 }
 
 // ListFAStateHistory returns the state-transition timeline of one functional
@@ -401,8 +486,10 @@ func (s *Service) DeleteFA(ctx context.Context, sc Scope, id uint64) error {
 	return s.dep.FA.DeleteFA(ctx, id)
 }
 
-// ListFAMembers returns the member rows of one FA.
-func (s *Service) ListFAMembers(ctx context.Context, sc Scope, faID uint64) ([]*mechops.FaMember, error) {
+// ListFAMembers returns the member rows of one FA, with the ledger facts
+// (lifecycle_state / resource_code / resource_name) the FA page renders
+// (r44 / P1-03 ① / A5 — 与 GET /fa/{id} 同一个投影，两处不会说不一样的话)。
+func (s *Service) ListFAMembers(ctx context.Context, sc Scope, faID uint64) ([]*FAMemberView, error) {
 	if err := s.requireFA(); err != nil {
 		return nil, err
 	}
@@ -413,7 +500,11 @@ func (s *Service) ListFAMembers(ctx context.Context, sc Scope, faID uint64) ([]*
 	if err := requireDomain(sc, fa.Dom); err != nil {
 		return nil, err
 	}
-	return s.dep.FA.ListMembers(ctx, faID)
+	members, err := s.dep.FA.ListMembers(ctx, faID)
+	if err != nil {
+		return nil, err
+	}
+	return s.memberViews(ctx, members), nil
 }
 
 // AddFAMember binds one ledger resource to a functional asset.
@@ -467,6 +558,20 @@ func (s *Service) AddFAMember(ctx context.Context, sc Scope, faID uint64, in *me
 	if res.Dom != fa.Dom {
 		return nil, invalid("resource %s belongs to %q, not to the functional asset's domain %q",
 			res.ResourceCode, res.Dom, fa.Dom)
+	}
+	// r44 / P1-03 / D-r44-4：退役设备不得再成为功能体成员。
+	//
+	// 这一条是"状态计算不含退役"的**第二道口子**（第一道是退役那一刻的
+	// releaseResourceBindings，第三道是存量的一次性修复
+	// POST /fa/members/purge-retired）。三条合起来让
+	// `COUNT(retired ∧ live member) = 0` 由**数据**保证，于是 fa_state.go 的
+	// DeriveFAState 不需要在成员筛选里读台账表（那会把两个聚合根的耦合写进
+	// 10s 一拍的最热循环）。
+	//
+	// 400 而不是 409：这不是"已经存在了"，而是请求本身不该被接受 —— 前端沿用
+	// 现有错误提示即可（§2.2 错误语义表最后一行）。
+	if res.LifecycleState == mechops.LifecycleRetired {
+		return nil, invalid("resource %s is retired and cannot join a functional asset", res.ResourceCode)
 	}
 	if in.MemberRole == "" {
 		in.MemberRole = mechops.FaMemberRequired

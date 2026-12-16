@@ -220,7 +220,10 @@ describe('mechops asset ledger tunnel split', () => {
     await renderPage();
     expect(await screen.findByText('射流风机 1#')).toBeInTheDocument();
 
-    const box = screen.getByRole('textbox', { name: '搜索名称 / 编号 / IP / 序列号 / 型号 / 桩号' });
+    // r44 / UI-07：搜索框加了 `type="search"`（隐式角色 searchbox），
+    // `aria-label` 扩到 8 个字段（新增 厂商 / 点位）。断言对象仍是同一个搜索框。
+    const box = screen.getByRole('searchbox', { name: '搜索名称 / 编号 / IP / 序列号 / 型号 / 桩号 / 厂商 / 点位' });
+    expect(box).toHaveAttribute('type', 'search');
     await act(async () => { await userEvent.type(box, '  风机  {Enter}'); });
 
     await waitFor(() => expect(calls.at(-1)?.get('q')).toBe('风机'));

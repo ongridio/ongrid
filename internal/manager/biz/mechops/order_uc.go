@@ -249,9 +249,28 @@ func (s *Service) CreateOrder(ctx context.Context, sc Scope, in *mechops.WorkOrd
 	in.SectionCode = res.SectionCode
 	in.SiteCode = res.SiteCode
 	// 判重放在域校验之后：跨域的单不应该因为"命中判重"而暴露既有单的信息。
-	duplicateOf, err := s.checkOrderDedupe(ctx, sc, derefUint64(in.FaID), in.FaultFamily, bypass)
+	faID := derefUint64(in.FaID)
+	duplicateOf, err := s.checkOrderDedupe(ctx, sc, faID, in.FaultFamily, bypass)
 	if err != nil {
 		return nil, err
+	}
+	// r44 / P2-11（D-r44-1）：既有的 `(fa_id, fault_family)` 门禁**判不了**的
+	// 空间才落到设备级门禁 —— `fa_id == 0`（设备不在任何功能体里）或
+	// `fault_family == ""`（告警行上没有故障族）。
+	//
+	// 判据用"输入能不能判"而不是"checkOrderDedupe 有没有返回错误"：后者把
+	// "判过、没命中"和"没判"混成同一个 nil，用它来分岔会让
+	// `fa_id != 0 && family != ""` 的老路径也跑一遍新门禁 —— 那就是**改变**
+	// FR-401 的原文口径（老语义必须一字不变）。
+	if faID == 0 || strings.TrimSpace(in.FaultFamily) == "" {
+		deviceDuplicate, derr := s.checkResourceOrderDedupe(ctx, in.PrimaryResourceID,
+			OrderKind{Source: OrderSourceAlert, Type: in.FaultFamily}, bypass)
+		if derr != nil {
+			return nil, derr
+		}
+		if duplicateOf == nil {
+			duplicateOf = deviceDuplicate
+		}
 	}
 	if in.ResourceIDsJSON == "" || in.ResourceIDsJSON == "[]" {
 		in.ResourceIDsJSON = marshalJSON([]uint64{in.PrimaryResourceID})

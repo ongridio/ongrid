@@ -29,6 +29,7 @@ import {
 } from '@/lib/offlineQueue';
 import type { QueuedReport, SyncConflict } from '@/lib/offlineQueue';
 import { flushReportQueue } from './h5OfflineSync';
+import { orderDuplicateDetail } from '../_shared';
 
 /**
  * offlineReportPayload 把队列里的一条离线报修变成 POST /h5/reports 的请求体。
@@ -132,6 +133,10 @@ export default function H5Report() {
   const [phase, setPhase] = useState<Phase>('loading');
   const [deviceName, setDeviceName] = useState('');
   const [existing, setExisting] = useState<H5OrderBrief[]>([]);
+  // r44 / W-6：H5 只摆**最新 5 条** + 总数（现场在手机上看，29 条会盖住整个表单）。
+  // `existingTotal` 是"一共多少张"——预览给的是数组长度，409 的 details 给的是
+  // `related_count`（可能大于我们拿到的 10 条）。
+  const [existingTotal, setExistingTotal] = useState(0);
   // R-07: when this device group already has open orders, the technician must
   // explicitly confirm this is a new fault before a second order can be filed.
   const [confirmedNew, setConfirmedNew] = useState(false);
@@ -200,6 +205,7 @@ export default function H5Report() {
         if (!alive) return;
         setDeviceName(p.device_name);
         setExisting(p.existing_orders ?? []);
+        setExistingTotal((p.existing_orders ?? []).length);
         setConfirmedNew(false);
         setPhase('form');
       })
@@ -304,9 +310,15 @@ export default function H5Report() {
         description: description.trim(),
         client_op_id: opIdRef.current,
         ...(photos.length > 0 ? { photos } : {}),
+        // r44 / P2-11：只有"现场勾了确认是新故障"才带 force（+ 理由）。
+        // 理由进 created 事件 payload，半年后有人问"为什么这台有两张在途单"。
+        ...(confirmedNew
+          ? { force: true, dedupe_bypass_reason: '现场已核实在途单，确认为新故障' }
+          : {}),
       });
       setOrderNo(out.order.order_no);
       setExisting(out.existing_orders ?? []);
+      setExistingTotal((out.existing_orders ?? []).length);
       setPhase('done');
     } catch (err: unknown) {
       // 网络层失败（status 0）= 现场没信号：先落队列，别让人在隧道里干等。
@@ -321,6 +333,21 @@ export default function H5Report() {
         if (res.accepted) {
           setPendingCount((await loadQueue()).length);
           setPhase('queued');
+          return;
+        }
+      }
+      // r44 / P2-11 ③：命中「同设备同来源类型在途单」→ 把 details 里的在途单
+      // 摆到表单上方（复用既有的 h5-existing-orders 区块），回到表单让现场核对后
+      // 勾选确认再提。**不是**一行红字了事：现场看不到"是哪张单在途"就只能放弃。
+      if (err instanceof H5ApiError && err.status === 409 && err.code === 'mechops.order_duplicate') {
+        const detail = orderDuplicateDetail(err);
+        if (detail) {
+          setExisting(detail.existing_orders ?? []);
+          setExistingTotal(detail.related_count ?? (detail.existing_orders ?? []).length);
+          setConfirmedNew(false);
+          setPhase('form');
+          setMessage(tr('该设备已有同类型在途工单：请核对上方在途单，确认是新故障后勾选确认再提交。',
+            'An open order of the same type already exists: review it above, then confirm if this really is a new fault.'));
           return;
         }
       }
@@ -449,10 +476,12 @@ export default function H5Report() {
         <div className="space-y-2 rounded border border-amber-500/40 bg-amber-500/10 p-3" data-testid="h5-existing-orders">
           <div className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
             <AlertTriangle className="h-3.5 w-3.5" aria-hidden />
-            {tr(`同组设备 24 小时内已有 ${existing.length} 条在途单`, `${existing.length} open order(s) already exist on this device group in the last 24h`)}
+            {/* r44 / W-6：文案用**总数**（`related_count` 可能大于我们拿到的条数），
+                列表只摆最新 5 条 —— 手机上 29 条会把整个表单挤到屏幕外。 */}
+            {tr(`同组设备已有 ${existingTotal || existing.length} 条在途单`, `${existingTotal || existing.length} open order(s) already exist on this device group`)}
           </div>
           <ul className="space-y-1">
-            {existing.map((o) => {
+            {existing.slice(0, 5).map((o) => {
               const st = STATUS_LABELS[o.status] ?? [o.status, o.status];
               return (
                 <li key={o.id} className="flex items-baseline justify-between gap-2 text-[11px] text-amber-100/90">
@@ -462,6 +491,12 @@ export default function H5Report() {
               );
             })}
           </ul>
+          {existing.length > 5 ? (
+            <p className="text-[11px] text-amber-200/70">
+              {tr(`另有 ${(existingTotal || existing.length) - 5} 条未列出（共 ${existingTotal || existing.length} 条）`,
+                `+${(existingTotal || existing.length) - 5} more not listed (${existingTotal || existing.length} in total)`)}
+            </p>
+          ) : null}
           <p className="text-[11px] leading-relaxed text-amber-200/70">
             {tr('如果是同一件事，可以返回设备卡等调度处理；确实是新故障再提交。',
               'If it is the same issue, wait for the dispatcher; submit only for a new fault.')}

@@ -31,7 +31,7 @@ import {
 } from '@/api/mechops';
 import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
-  InTableEmpty, KpiCard, MeTable, PageEmpty, StaleBanner, blockState, errorText, formatTime,
+  InTableEmpty, KpiCard, LifecycleChip, MeTable, PageEmpty, StaleBanner, blockState, errorText, formatTime,
 } from './_shared';
 import { FaTemplateApply } from './FaTemplateApply';
 
@@ -205,7 +205,15 @@ export default function MeChopsFaDetail() {
     [templates, detail?.template_code],
   );
 
-  const resourceLabel = useCallback((resourceID: number): string => {
+  /**
+   * r44 / P1-03 ②：成员行现在自带 `resource_code` / `resource_name`（后端
+   * `FAMemberView`），所以标签优先用它 —— 少一次 `resources` 列表的映射查找，
+   * 而且成员设备不在当前页的 resources 里时（列表只拉了 200 条）也**不会**退化成
+   * `#13` 这种读不出是哪台的编号。`resources` 兜底保留（老后端没这两个字段）。
+   */
+  const resourceLabel = useCallback((resourceID: number, member?: { resource_code?: string; resource_name?: string }): string => {
+    const fromMember = `${member?.resource_code ?? ''} ${member?.resource_name ?? ''}`.trim();
+    if (fromMember) return fromMember;
     const hit = resources.find((r) => r.id === resourceID);
     return hit ? `${hit.resource_code} ${hit.name}`.trim() : `#${resourceID}`;
   }, [resources]);
@@ -690,6 +698,25 @@ export default function MeChopsFaDetail() {
           ) : (
             (() => {
               const item = saReport.items[0];
+              // r44 / P2-09②（修复轮 D-2）：建档不到 24h 的功能体，可用率还不具备
+              // 意义 —— 渲染「数据积累中」占位，而不是把 0.00% 摆出来（那会被读成
+              // "这台设备坏了一整天"）。`accumulating` 缺省/false 时行为不变。
+              if (item.accumulating) {
+                return (
+                  <div
+                    data-testid="fa-accumulating"
+                    className="rounded border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200"
+                    title={tr(
+                      '该功能体建档不足 24 小时，可用率需要至少一天的状态历史才有意义。',
+                      'This asset was created less than 24h ago; availability needs at least a day of state history to mean anything.')}
+                  >
+                    {tr('数据积累中', 'Accumulating data')}
+                    {item.effective_from
+                      ? tr(`（自 ${formatTime(item.effective_from)} 起）`, ` (since ${formatTime(item.effective_from)})`)
+                      : null}
+                  </div>
+                );
+              }
               const pctText = (v: number | null | undefined): string =>
                 (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(2)}%` : '—');
               const minText = (v: number | undefined): string =>
@@ -775,8 +802,19 @@ export default function MeChopsFaDetail() {
                       className="hover:text-sky-300 hover:underline"
                       title={tr('在设备台账中打开', 'Open in the ledger')}
                     >
-                      {resourceLabel(m.resource_id)}
+                      {resourceLabel(m.resource_id, m)}
                     </Link>
+                    {/* r44 / P1-03：退役设备还挂在功能体上是**数据异常**（它会让活成员
+                        数与 state 由一台已经不存在的设备决定）。在成员行上直接标出来，
+                        使用者才知道该把它移出去，而不是去猜"为什么这台不报数"。 */}
+                    {m.lifecycle_state === 'retired' ? (
+                      <span
+                        className="ml-1.5 inline-flex items-center align-middle"
+                        title={tr('该设备已退役却仍是本功能体成员（建议移出）', 'This asset is retired but still a member — consider removing it')}
+                      >
+                        <LifecycleChip state="retired" />
+                      </span>
+                    ) : null}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2 text-zinc-400">{tr(rolePair[0], rolePair[1])}</td>
                   <td className="whitespace-nowrap px-3 py-2 text-zinc-400">{m.redundancy_group || '—'}</td>
@@ -785,8 +823,16 @@ export default function MeChopsFaDetail() {
                   <td className="whitespace-nowrap px-3 py-2">
                     <Button
                       size="sm"
-                      variant="dangerGhost"
-                      aria-label={tr(`移除成员 ${resourceLabel(m.resource_id)}`, `Remove member ${resourceLabel(m.resource_id)}`)}
+                      // r44 / P1-03 ⑥：**退役成员用实心 `danger`**（比 ghost 更明确的
+                      // "这一行该清掉了"），在役成员保持 `dangerGhost`（常态操作不该是
+                      // 一个红色实心按钮 —— 那会让每一行都在喊"删我"）。
+                      // 能否移出仍由后端的 min_required 门禁判定（409）：前端**不**自己
+                      // 算 —— 两处算式一旦漂，"能不能移"就会有两个答案。
+                      variant={m.lifecycle_state === 'retired' ? 'danger' : 'dangerGhost'}
+                      aria-label={tr(`移除成员 ${resourceLabel(m.resource_id, m)}`, `Remove member ${resourceLabel(m.resource_id, m)}`)}
+                      title={m.lifecycle_state === 'retired'
+                        ? tr('退役设备可安全移出（仍受最少可用数约束）', 'A retired member can be removed safely (still bound by min_required)')
+                        : undefined}
                       disabled={readOnly || busy}
                       onClick={() => void dropMember(m)}
                     >

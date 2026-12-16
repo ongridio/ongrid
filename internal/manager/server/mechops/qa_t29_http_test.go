@@ -389,20 +389,39 @@ func TestQAHTTPDuplicateAssigneeExactlyTwoKeys(t *testing.T) {
 	if body.Code != "mechops.order_duplicate" {
 		t.Fatalf("code = %q, want mechops.order_duplicate", body.Code)
 	}
-	// details 的键集合：只允许 existing_order / related_count / accept_force。
+	// details 的键集合：**恰好四个** —— 三个旧键 + r44 的 existing_orders。
+	//
+	// r44 / P2-11：`existing_orders` 是 `details` 的**唯一**新增键（前端要拿它
+	// 渲染"共 N 张在途单，最新 10 张是这些"）。这条断言原来是"恰好 3 个"，现在
+	// 改成 4：**反向断言的意义不变**（多出第五个键就会红），只是把已拍板的新键
+	// 记进契约。
 	detailKeys := make([]string, 0, len(body.Details))
 	for k := range body.Details {
 		detailKeys = append(detailKeys, k)
 	}
-	if len(detailKeys) != 3 {
-		t.Fatalf("details 键 = %v, want 恰好 3 个", detailKeys)
+	if len(detailKeys) != 4 {
+		t.Fatalf("details 键 = %v, want 恰好 4 个（existing_order / related_count / "+
+			"accept_force / existing_orders）", detailKeys)
 	}
-	for _, want := range []string{"existing_order", "related_count", "accept_force"} {
+	for _, want := range []string{"existing_order", "related_count", "accept_force", "existing_orders"} {
 		if _, ok := body.Details[want]; !ok {
 			t.Fatalf("details 缺 %q（拿到 %v）", want, detailKeys)
 		}
 	}
 	existing := qaDecodeMap(t, body.Details["existing_order"])
+	// 本用例走的是既有 (fa_id, fault_family) 门禁：它不填 RelatedOrders，于是
+	// existing_orders 退化成"就这一张"（是数组，不是 null、也不是空数组）。
+	var related []map[string]any
+	if err := json.Unmarshal(body.Details["existing_orders"], &related); err != nil {
+		t.Fatalf("existing_orders 不是数组：%v（raw=%s）", err, body.Details["existing_orders"])
+	}
+	if len(related) != 1 {
+		t.Fatalf("existing_orders 长度 = %d, want 1", len(related))
+	}
+	if related[0]["order_no"] != existing["order_no"] {
+		t.Fatalf("existing_orders[0].order_no = %v, want %v（与 existing_order 同一张单）",
+			related[0]["order_no"], existing["order_no"])
+	}
 	if len(existing) != 7 {
 		t.Fatalf("existing_order 键 = %v, want 恰好 7 个（id/order_no/status/level_code/title/created_at/assignee）",
 			existing)

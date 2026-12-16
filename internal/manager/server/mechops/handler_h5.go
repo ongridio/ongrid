@@ -688,6 +688,13 @@ func (h *Handler) syncReport(
 		ClientOpID:       item.ClientOpID,
 		ClientReportedAt: item.QueuedAt,
 		Photos:           item.Photos,
+		// r44 / A11：离线队列回放**恒定 force**。
+		//
+		// 能进队列的报修要么在设备侧没有在途单、要么用户已在现场勾选确认；回放
+		// 阶段被 409 拦下等于把现场那趟活静默丢掉（与 handler_inspection.go 的
+		// 「断网补传被拒等于把现场已经提交的工作白干」同一裁定）。
+		Force:              true,
+		DedupeBypassReason: "offline queue replay",
 	})
 	if err != nil {
 		receipt.State, receipt.Code, receipt.Reason = syncFailure(err)

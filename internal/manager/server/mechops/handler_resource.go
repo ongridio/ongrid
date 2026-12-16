@@ -254,6 +254,7 @@ func (h *Handler) listResources(w http.ResponseWriter, r *http.Request) {
 		HasOpenAlert:    svc.Bool(q.Get("has_open_alert")) != nil && *svc.Bool(q.Get("has_open_alert")),
 		WarrantyExpired: svc.Bool(q.Get("warranty_expired")) != nil && *svc.Bool(q.Get("warranty_expired")),
 		Missing:         q.Get("missing"),
+		IncludeRetired:  svc.Bool(q.Get("include_retired")) != nil && *svc.Bool(q.Get("include_retired")),
 	})
 	if err != nil {
 		writeErr(w, r, err)
@@ -384,6 +385,21 @@ func (h *Handler) resourceCompleteness(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// resourceOpsSummary GET /v1/mechops/resources/ops-summary — the ledger health
+// bar in one round trip (r44 / P1-02 / D-7).
+//
+// 三行照 resourceCompleteness：scope 由 svc 解析，未装配的端口会得到 501
+// mechops.not_wired（前端据 `opsSummary == null` 整块不渲染，而不是显示 0）。
+func (h *Handler) resourceOpsSummary(w http.ResponseWriter, r *http.Request) {
+	sc, _ := h.svc.Scope(r.Context())
+	out, err := h.svc.Domain().ResourceOpsSummary(r.Context(), sc)
+	if err != nil {
+		writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (h *Handler) updateResource(w http.ResponseWriter, r *http.Request) {
 	sc, _ := h.svc.Scope(r.Context())
 	id, err := pathID(r, "id")
@@ -460,6 +476,9 @@ func (h *Handler) exportResources(w http.ResponseWriter, r *http.Request) {
 		HasOpenAlert:    svc.Bool(q.Get("has_open_alert")) != nil && *svc.Bool(q.Get("has_open_alert")),
 		WarrantyExpired: svc.Bool(q.Get("warranty_expired")) != nil && *svc.Bool(q.Get("warranty_expired")),
 		Missing:         q.Get("missing"),
+		// r44 / A3：导出口径必须与列表逐行相等（同一个 resourceFilters），
+		// 否则"页面 122 行、导出 127 行"会被当成导出 bug 报上来。
+		IncludeRetired: svc.Bool(q.Get("include_retired")) != nil && *svc.Bool(q.Get("include_retired")),
 	})
 	if err != nil {
 		writeErr(w, r, err)

@@ -574,8 +574,14 @@ func TestQAPRD001H5SyncClientReportedAtWindow(t *testing.T) {
 	// 在线首提（POST /h5/reports）走的是 `client_reported_at` 这个字段名 ——
 	// 两条入口的字段名不同（sync 用队列里的 queued_at），都要认，否则前端按
 	// api/h5.ts 传 client_reported_at 时服务端会静默当成"没带"。
+	//
+	// r44 / P2-11：上面 4 条补传已经在 RSU-QA-1 上留下了同类型（rsu_link）的
+	// 在途单，这条在线首提会被「同设备同来源类型」门禁拦成 409。本用例要证的是
+	// 「字段名认不认」，与判重无关 —— 按 D-r44-1 的出口带 `force` + 理由（测试里
+	// 也留痕），而不是弱化门禁（R-6 的裁定）。
 	rec := s.do(t, s.h5, http.MethodPost, "/v1/mechops/h5/reports", fmt.Sprintf(
-		`{"client_op_id":"qa-online-at","resource_code":"RSU-QA-1","fault_type":"rsu_link","client_reported_at":%q}`, inWindow))
+		`{"client_op_id":"qa-online-at","resource_code":"RSU-QA-1","fault_type":"rsu_link","client_reported_at":%q,`+
+			`"force":true,"dedupe_bypass_reason":"qa: 校验 client_reported_at 窗口字段名"}`, inWindow))
 	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
 		t.Fatalf("在线报修 = %d，want 201（body=%.240s）", rec.Code, rec.Body.String())
 	}

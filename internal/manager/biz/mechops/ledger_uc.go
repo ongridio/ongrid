@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -40,6 +41,39 @@ type LedgerAccuracy struct {
 	AccuracySet bool `json:"accuracy_set"`
 }
 
+// LedgerProvisionalJudgedRate 是"准确率只能算暂定"的判定率阈值（r44 / P1-05 / A10）。
+//
+// 判定率 = decided / total（0~1）。低于 80% 时准确率只是"已判定那部分"的结果，
+// 前端要挂「暂定」徽标并说明"基于已判定 N 项 / 覆盖率 x%"。
+//
+// 阈值放 biz 而不是让前端自己写 0.8：一个数字两处写，改一处就漂（这就是
+// `orderDedupeWindowStart` 那份注释在防的事）。
+const LedgerProvisionalJudgedRate = 0.80
+
+// LedgerCheckStats 是列表项里的判定率汇总（r44 / A10 / §2.1.4）。
+//
+// 与顶层的 `accuracy` 同名不同层，**故意如此**：顶层是**存储列**（旧字段，
+// 草稿为 null），这里是**现算值**（由明细重算）。旧客户端继续读原来的数，
+// 新前端读 `stats`。
+type LedgerCheckStats struct {
+	LedgerAccuracy
+	// Total 是明细总数（correct + wrong + pending）。
+	Total int64 `json:"total"`
+	// JudgedRate = decided / total（0~1，total==0 时 0）。
+	JudgedRate float64 `json:"judged_rate"`
+	// Provisional = JudgedRate < LedgerProvisionalJudgedRate。
+	Provisional bool `json:"provisional"`
+}
+
+// LedgerCheckListItem 是 GET /ledger-checks 的列表项：抽检单本身 + 同层 stats。
+//
+// 嵌入指针 → JSON 展平（id / check_code / period / state / accuracy 一个不少），
+// 新增的只有 `stats` 这一个键。
+type LedgerCheckListItem struct {
+	*mechops.LedgerCheck
+	Stats LedgerCheckStats `json:"stats"`
+}
+
 // LedgerDetail is GET /ledger-checks/{id}: the check, its items and the live
 // accuracy (recomputed from the items, never read from the stored column).
 type LedgerDetail struct {
@@ -58,7 +92,14 @@ type CreateLedgerCheckInput struct {
 }
 
 // ListLedgerChecks returns the check page.
-func (s *Service) ListLedgerChecks(ctx context.Context, sc Scope, p Page, period, state string) ([]*mechops.LedgerCheck, int64, error) {
+//
+// r44 / P1-05 / A10：每个列表项多一个同层的 `stats`（判定率 / 暂定），于是
+// 抽检列表**一次请求给全**（前端 0 次详情请求）。
+//
+// 计数走可选的 LedgerItemStatsRepo 批量接口（1 次往返）；没有它则回落到逐条
+// CountItemsByResult —— 与 CollectRepo.TargetsByResourceIDs 同款回落，老替身
+// 不会因为"多了一个展示增强"而编译失败。
+func (s *Service) ListLedgerChecks(ctx context.Context, sc Scope, p Page, period, state string) ([]*LedgerCheckListItem, int64, error) {
 	if err := s.requireLedger(); err != nil {
 		return nil, 0, err
 	}
@@ -67,7 +108,90 @@ func (s *Service) ListLedgerChecks(ctx context.Context, sc Scope, p Page, period
 		return nil, 0, invalid("state must be one of draft / submitted")
 	}
 	domains, _ := domFilter(sc)
-	return s.dep.Ledger.ListChecks(ctx, p, period, state, domains)
+	checks, total, err := s.dep.Ledger.ListChecks(ctx, p, period, state, domains)
+	if err != nil {
+		return nil, 0, err
+	}
+	stats, err := s.ledgerStatsFor(ctx, checks)
+	if err != nil {
+		return nil, 0, err
+	}
+	items := make([]*LedgerCheckListItem, 0, len(checks))
+	for _, c := range checks {
+		if c == nil {
+			continue
+		}
+		items = append(items, &LedgerCheckListItem{LedgerCheck: c, Stats: stats[c.ID]})
+	}
+	return items, total, nil
+}
+
+// ledgerStatsFor 批量算一批抽检单的判定率（checkID → stats）。
+//
+// 空输入直接返回空 map：不为了零行去发一次 `IN ()` 的查询。
+func (s *Service) ledgerStatsFor(ctx context.Context, checks []*mechops.LedgerCheck) (map[uint64]LedgerCheckStats, error) {
+	out := make(map[uint64]LedgerCheckStats, len(checks))
+	if len(checks) == 0 {
+		return out, nil
+	}
+	ids := make([]uint64, 0, len(checks))
+	for _, c := range checks {
+		if c != nil && c.ID != 0 {
+			ids = append(ids, c.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if batch, ok := s.dep.Ledger.(LedgerItemStatsRepo); ok {
+		raw, err := batch.CountItemsByResultFor(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			out[id] = ledgerStatsFromCounts(raw[id])
+		}
+		return out, nil
+	}
+	// 回落：逐条 CountItemsByResult（老替身 / 老实现）。结论与批量路径逐字相同。
+	for _, id := range ids {
+		counts, err := s.dep.Ledger.CountItemsByResult(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out[id] = ledgerStatsFromCounts(counts)
+	}
+	return out, nil
+}
+
+// ledgerStatsFromCounts 是"result → count"到判定率汇总的唯一换算。
+//
+// 准确率那一半与 ledgerAccuracy 同一个公式（同一份实现：ledgerAccuracy 也调它），
+// 所以**列表与详情不会给出两个准确率** —— 那是 P1-05 报的原始缺陷。
+func ledgerStatsFromCounts(counts map[string]int64) LedgerCheckStats {
+	acc := LedgerAccuracy{
+		Correct: counts[mechops.LedgerItemCorrect],
+		Wrong:   counts[mechops.LedgerItemWrong],
+		Pending: counts[mechops.LedgerItemPending],
+	}
+	acc.Decided = acc.Correct + acc.Wrong
+	if acc.Decided > 0 {
+		acc.AccuracySet = true
+		acc.Accuracy = round2(float64(acc.Correct) / float64(acc.Decided) * 100)
+	}
+	total := acc.Correct + acc.Wrong + acc.Pending
+	rate := 0.0
+	if total > 0 {
+		// 保留 4 位：0.018018… 显示成 0.018 就够了，而再多一位只会让 JSON
+		// 里出现 18 位小数（前端还要自己 toFixed）。
+		rate = math.Round(float64(acc.Decided)/float64(total)*10000) / 10000
+	}
+	return LedgerCheckStats{
+		LedgerAccuracy: acc,
+		Total:          total,
+		JudgedRate:     rate,
+		Provisional:    rate < LedgerProvisionalJudgedRate,
+	}
 }
 
 // GetLedgerCheck returns one check with its items and live accuracy.
@@ -518,22 +642,15 @@ func (s *Service) createRemediationOrder(ctx context.Context, sc Scope, check *m
 }
 
 // ledgerAccuracy computes 正确 ÷ 已判定 from the stored items.
+//
+// r44：换算搬到 ledgerStatsFromCounts（列表项也要同一份），这里只留"取数 +
+// 转一次"。**不是**新写一遍公式 —— 列表与详情的准确率必须是同一个数。
 func (s *Service) ledgerAccuracy(ctx context.Context, checkID uint64) (LedgerAccuracy, error) {
 	counts, err := s.dep.Ledger.CountItemsByResult(ctx, checkID)
 	if err != nil {
 		return LedgerAccuracy{}, err
 	}
-	acc := LedgerAccuracy{
-		Correct: counts[mechops.LedgerItemCorrect],
-		Wrong:   counts[mechops.LedgerItemWrong],
-		Pending: counts[mechops.LedgerItemPending],
-	}
-	acc.Decided = acc.Correct + acc.Wrong
-	if acc.Decided > 0 {
-		acc.AccuracySet = true
-		acc.Accuracy = round2(float64(acc.Correct) / float64(acc.Decided) * 100)
-	}
-	return acc, nil
+	return ledgerStatsFromCounts(counts).LedgerAccuracy, nil
 }
 
 // requireCheckScope rejects a cross-domain read of one check: at least one
