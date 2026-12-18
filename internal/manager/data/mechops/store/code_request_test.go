@@ -18,6 +18,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 func codeRequestTestDB(t *testing.T) *gorm.DB {
@@ -598,4 +601,166 @@ func TestQueryResourcesByCode(t *testing.T) {
 	if rows, _ := repo.QueryResourcesByCode(ctx, nil, "  ", false, 50); len(rows) != 0 {
 		t.Errorf("空关键字应返回 0 行，got %d", len(rows))
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 并发重试的存储层两件事（docs/15 §5.5）
+// ---------------------------------------------------------------------------
+
+// TestAssignCodesAndApproveSeqConflictOnDraftUpdate 断言"撞 uk_res_code"这件事
+// 被说清楚了：草稿更新的唯一键冲突 → `biz.ErrCodeSeqConflict`（同时命中
+// errs.ErrConflict，故 HTTP 仍是 409 mechops.conflict），且**事务已回滚**。
+//
+// 为什么这条必须是真库：唯一的判据是 SQLite / MySQL 的驱动原文
+// （"UNIQUE constraint failed" / "Duplicate entry"），内存替身测不到它。
+func TestAssignCodesAndApproveSeqConflictOnDraftUpdate(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261217-0010", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 1, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	// 另一个活行先占了这张单想要的号（模拟"并发的另一张单先落了库"）。
+	if err := db.Create(&mechops.Resource{
+		ResourceCode: "XT5-SB020-ST-T01-0001", Name: "另一张单的草稿",
+		ResourceType: "tunnel_device", SiteCode: "ST-T01", SectionCode: "SEC-1", Dom: "dom:1",
+		Status: mechops.StatusUnknown, LifecycleState: mechops.LifecycleInService,
+		CodeState: "approved",
+	}).Error; err != nil {
+		t.Fatalf("occupy target code: %v", err)
+	}
+
+	approver := uint64(99)
+	now := time.Now()
+	approved := *req
+	approved.Status = biz.CodeRequestApproved
+	approved.ApproverID = &approver
+	approved.Approver = "管理员"
+	approved.ApprovedAt = &now
+	approved.AssignedCodesJSON = `["XT5-SB020-ST-T01-0001"]`
+	err = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{{
+		ResourceID: ids[0], Code: "XT5-SB020-ST-T01-0001",
+		EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道",
+	}})
+	if err == nil {
+		t.Fatal("AssignCodesAndApprove 应该撞 uk_res_code 失败")
+	}
+	// ① 撞键哨兵：biz 的重试谓词靠它。
+	if !errors.Is(err, biz.ErrCodeSeqConflict) {
+		t.Errorf("err = %v, want 命中 biz.ErrCodeSeqConflict（biz 的重试谓词）", err)
+	}
+	// ② 仍然落 409（mapError 走 errs.ErrConflict → mechops.conflict）。
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want 命中 errs.ErrConflict", err)
+	}
+	// ③ 事务已整单回滚：单还是 submitted、草稿还是 pending 且挂着占位码。
+	fresh, gerr := repo.GetCodeRequest(ctx, req.ID)
+	if gerr != nil {
+		t.Fatalf("re-read request: %v", gerr)
+	}
+	if fresh.Status != biz.CodeRequestSubmitted {
+		t.Errorf("回滚后申请单状态 = %q, want submitted", fresh.Status)
+	}
+	var d mechops.Resource
+	if err := db.First(&d, ids[0]).Error; err != nil {
+		t.Fatalf("read draft: %v", err)
+	}
+	if d.CodeState != biz.CodeStatePending {
+		t.Errorf("回滚后草稿 code_state = %q, want pending（重试才安全）", d.CodeState)
+	}
+	if d.ResourceCode != biz.PendingCodeOf(req.RequestNo, 1) {
+		t.Errorf("回滚后草稿 resource_code = %q, want 占位码", d.ResourceCode)
+	}
+	// ④ "撞键以外的冲突"（草稿不再是 pending）**不能**被标成撞键哨兵，否则 biz 会
+	//    白白重试三轮。用一条已 approved 的草稿证明两者的区别。
+	ids2, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts(2): %v", err)
+	}
+	if err := db.Model(&mechops.Resource{}).Where("id = ?", ids2[0]).
+		Update("code_state", biz.CodeStateApproved).Error; err != nil {
+		t.Fatalf("tamper draft: %v", err)
+	}
+	err = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{{
+		ResourceID: ids2[0], Code: "XT5-SB020-ST-T01-0002",
+	}})
+	if err == nil {
+		t.Fatal("非 pending 草稿应失败")
+	}
+	if errors.Is(err, biz.ErrCodeSeqConflict) {
+		t.Errorf("err = %v, 不该被标成撞键哨兵（会触发无意义的三轮重取号）", err)
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want 命中 errs.ErrConflict", err)
+	}
+}
+
+// TestIsDuplicateKey 断言判重谓词本身：认驱动原文，**不认**已经包装好的业务哨兵。
+//
+// 后者是关键：`errors.Is(err, errs.ErrConflict)` 为真不代表"数据库刚报了一次
+// 唯一键"。把它算进去，AssignCodesAndApprove 的"撞键以外冲突"会被当成可重试
+// 的撞键，biz 就会对着同一个已决状态重试三轮。
+func TestIsDuplicateKey(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"sqlite 真唯一冲突", recodeRealUniqueViolation(t, db), true},
+		{"mysql 1062 原文", errors.New("Error 1062 (23000): Duplicate entry 'X-0' for key 'mechops_resources.uk_res_code'"), true},
+		{"postgres 唯一冲突原文", errors.New("pq: duplicate key value violates unique constraint \"uk_res_code\""), true},
+		{"sqlite 唯一约束原文", errors.New("UNIQUE constraint failed: mechops_resources.resource_code"), true},
+		{"普通错误", errors.New("database is locked"), false},
+		{"已是业务哨兵（包装过的 ErrConflict）", fmt.Errorf("%w: draft is not pending", errs.ErrConflict), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isDuplicateKey(c.err); got != c.want {
+				t.Errorf("isDuplicateKey(%v) = %v, want %v", c.err, got, c.want)
+			}
+		})
+	}
+	// uniqueViolation 的行为一字不变：撞键 → 409 哨兵；非撞键 → 原样返回。
+	if err := uniqueViolation(errors.New("Error 1062 (23000): Duplicate entry 'X' for key 'uk'")); !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("uniqueViolation(1062) = %v, want 命中 errs.ErrConflict", err)
+	}
+	if err := uniqueViolation(errors.New("database is locked")); err == nil || errors.Is(err, errs.ErrConflict) {
+		t.Errorf("uniqueViolation(非撞键) = %v, want 原样返回", err)
+	}
+}
+
+// recodeRealUniqueViolation 用真 SQLite 造一次唯一键冲突（不走驱动字符串猜测）。
+//
+// 任何一次 Create 撞唯一索引的插入都行 —— 这里用 sites 表的 uk_sites_code：
+// 它只有两列（code + delete_marker），不依赖业务夹具。
+func recodeRealUniqueViolation(t *testing.T, db *gorm.DB) error {
+	t.Helper()
+	mk := func() *mechops.Site {
+		return &mechops.Site{
+			SiteCode: "UK-PROBE-1", NameZh: "唯一性测试点", SiteType: "tunnel",
+			SectionCode: "SEC-1", Dom: "dom:1",
+		}
+	}
+	if err := db.Create(mk()).Error; err != nil {
+		t.Fatalf("seed site for unique probe: %v", err)
+	}
+	err := db.Create(mk()).Error
+	if err == nil {
+		t.Fatal("第二次 Create 应该撞 uk_sites_code")
+	}
+	return err
 }

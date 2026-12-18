@@ -30,6 +30,13 @@ func main() {
 		}
 		return
 	}
+	// T-66b 主码全量重赋（维护子命令）。拦截点与 resultanalysis.WorkerArg 同形：
+	// 复用现有二进制、不起 HTTP / worker / tracing、不开 bootstrapStorage（它会跑
+	// migration）。退出码 0 = 完成且无冲突；2 = 完成但有冲突 / 回滚 cas_miss /
+	// 审计失败；1 = 参数、DB 或取数失败（见 recode_province_codes.go 文件头）。
+	if len(os.Args) >= 2 && os.Args[1] == recodeSubcommand {
+		os.Exit(runRecodeProvinceCodes(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}

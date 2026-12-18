@@ -52,6 +52,15 @@ type codeRequestFakeRepo struct {
 	// lastAssignments 留最后一次赋码的入参（断言"赋了什么码"）。
 	lastAssignments []CodeAssignment
 	ensureCalls     int
+	// assignErrQueue 是按调用顺序**依次**注入的失败（并发重试用例）：非空时先看
+	// 队首，nil 表示这一轮放行。空队列时退回 assignErr 的老口径。
+	assignErrQueue []error
+	// assignCalls 是 AssignCodesAndApprove 被调用的次数（断言"只调了一次"）。
+	assignCalls int
+	// onAssign 在每次 AssignCodesAndApprove 的**开头**被调用（call 从 1 起）。
+	// 重试用例用它模拟"另一个请求在这期间抢了号 / 把这张单批了" —— 替身是单
+	// 线程的，靠回调注入竞态比开 goroutine 更能钉住"第几轮发生了什么"。
+	onAssign func(call int)
 }
 
 func newCodeRequestFakeRepo() *codeRequestFakeRepo {
@@ -161,6 +170,17 @@ func (f *codeRequestFakeRepo) SetResourceProvinceFields(_ context.Context, id ui
 }
 
 func (f *codeRequestFakeRepo) AssignCodesAndApprove(_ context.Context, req *mechops.CodeRequest, assignments []CodeAssignment) error {
+	f.assignCalls++
+	if f.onAssign != nil {
+		f.onAssign(f.assignCalls)
+	}
+	if len(f.assignErrQueue) > 0 {
+		err := f.assignErrQueue[0]
+		f.assignErrQueue = f.assignErrQueue[1:]
+		if err != nil {
+			return err
+		}
+	}
 	if f.assignErr != nil {
 		return f.assignErr
 	}
@@ -822,7 +842,6 @@ func TestCreateCodeRequestDomResolution(t *testing.T) {
 			sc:   sectionTwoCentres, reqDom: crDomA,
 			wantErr: errs.ErrForbidden, wantText: "没有机电运维写角色",
 		},
-
 		{
 			name: "S 显式传越权中心 → 403（不因为没有别的中心就放行）",
 			sc:   sectionTwoCentres, reqDom: "dom:404", wantErr: errs.ErrForbidden,
@@ -1481,5 +1500,187 @@ func TestCreateCodeRequestDeniesViewerCentre(t *testing.T) {
 		EquPositionCode: "ST-T01", Qty: &q, Purpose: "隧道通风扩容",
 	}); err != nil {
 		t.Fatalf("B 中心（S）建单失败：%v", err)
+	}
+}
+
+// --- 并发重试：取号撞唯一键 → 重取号重试（docs/15 §5.5） ---------------------
+
+// crPrefixOf 是这三张单共用的主码前缀（XT5 / SB010 / ST-T01）。
+const crPrefix = "XT5-SB010-ST-T01-"
+
+// TestApproveRetriesOnCodeSeqConflict：撞键一次后成功 —— 重取号，最终码是新一轮的号。
+func TestApproveRetriesOnCodeSeqConflict(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 2) // 两条草稿
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	// 第一轮取号前：同前缀已有 0003 → 这一轮会拿 0004/0005。
+	h.repo.maxSeq[crPrefix] = 3
+	// 第一轮赋值撞键（并发的那张单先落了 0004）。onAssign 模拟"别人抢到号"：
+	// 把 maxSeq 推到 7 —— 第二轮必须重新读号拿到 0008/0009，而不是拿旧的 0004。
+	h.repo.assignErrQueue = []error{fmt.Errorf("%w: resource code already taken", ErrCodeSeqConflict)}
+	h.repo.onAssign = func(call int) {
+		if call == 1 {
+			h.repo.maxSeq[crPrefix] = 7
+		}
+	}
+
+	out, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err != nil {
+		t.Fatalf("ApproveCodeRequest: %v（撞键一次后应重取号成功）", err)
+	}
+	if h.repo.assignCalls != 2 {
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want 2（第一轮撞键 + 第二轮成功）", h.repo.assignCalls)
+	}
+	want := []string{crPrefix + "0008", crPrefix + "0009"}
+	if len(out.AssignedCodes) != 2 || out.AssignedCodes[0] != want[0] || out.AssignedCodes[1] != want[1] {
+		t.Errorf("assigned_codes = %v, want %v（必须重取号，不能拿旧号再撞一次）", out.AssignedCodes, want)
+	}
+	if out.Status != CodeRequestApproved {
+		t.Errorf("status = %q, want approved", out.Status)
+	}
+	// 最后一次落库的入参就是最终那批码（替身的 lastAssignments 只在成功轮被覆盖）。
+	if len(h.repo.lastAssignments) != 2 || h.repo.lastAssignments[0].Code != want[0] {
+		t.Errorf("lastAssignments = %+v, want 第二轮的两个码", h.repo.lastAssignments)
+	}
+}
+
+// TestApproveGivesUpAfterThreeConflicts：连续 3 次撞键 → 返回 ErrCodeSeqConflict（409）。
+func TestApproveGivesUpAfterThreeConflicts(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	// 每一轮都撞键（替身一直返回同一个哨兵）。
+	h.repo.assignErr = fmt.Errorf("%w: resource code already taken", ErrCodeSeqConflict)
+
+	out, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err == nil {
+		t.Fatalf("ApproveCodeRequest = %v, want 重试耗尽后返回错误", out)
+	}
+	if h.repo.assignCalls != approveAssignAttempts {
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want %d（首次 + 2 次重试）",
+			h.repo.assignCalls, approveAssignAttempts)
+	}
+	// 客户端语义：落到既有的 409 mechops.conflict（不新造错误码）。
+	if !errors.Is(err, ErrCodeSeqConflict) {
+		t.Errorf("err = %v, want ErrCodeSeqConflict", err)
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want 命中 errs.ErrConflict（→ 409 mechops.conflict）", err)
+	}
+	// 重试耗尽后单还是 submitted、草稿还是 pending（重跑能续上）。
+	stored := h.repo.requests[draft.ID]
+	if stored.Status != CodeRequestSubmitted {
+		t.Errorf("单状态 = %q, want submitted（失败必须留成可重跑的样子）", stored.Status)
+	}
+	if drafts, _ := h.repo.ListCodeDrafts(ctx, draft.ID); len(drafts) != 1 {
+		t.Errorf("草稿剩 %d 条, want 1（重试不消耗草稿）", len(drafts))
+	}
+}
+
+// TestApproveDoesNotRetryOnLostRace：非撞键的 ErrConflict + 单已被别人批过 →
+// **只调一次**，返回 409 code_request_state_invalid（不是 mechops.conflict）。
+func TestApproveDoesNotRetryOnLostRace(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	// 第一轮落库时别人已经批过（替身返回"我不是 submitted 了"的 ErrConflict），
+	// 同时把那行改成 approved —— 复查就该看到这个状态。
+	h.repo.assignErrQueue = []error{fmt.Errorf("%w: code request is no longer submitted", errs.ErrConflict)}
+	h.repo.onAssign = func(call int) {
+		if call == 1 {
+			h.repo.requests[draft.ID].Status = CodeRequestApproved
+		}
+	}
+
+	_, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err == nil {
+		t.Fatal("ApproveCodeRequest = nil, want 409 状态错")
+	}
+	if h.repo.assignCalls != 1 {
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want 1（输掉竞争不重试）", h.repo.assignCalls)
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Errorf("err = %v, want ErrCodeRequestState（准确的 409 状态错）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v, want *codeRequestStateError", err)
+	}
+	if se.To != CodeRequestApproved {
+		t.Errorf("to = %q, want %q", se.To, CodeRequestApproved)
+	}
+}
+
+// TestApproveRetryRespectsContext：ctx 已取消 → 立即返回 ctx.Err()，不再重试。
+func TestApproveRetryRespectsContext(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	h.repo.assignErr = fmt.Errorf("%w: resource code already taken", ErrCodeSeqConflict)
+	// 建单/提交都用正常 ctx；退避前把 ctx 取消（模拟客户端断开 / 跑批超时）。
+	cancel()
+
+	start := time.Now()
+	_, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if h.repo.assignCalls != 1 {
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want 1（ctx 取消后不该再打库）", h.repo.assignCalls)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("退避等了 %v：ctx 已取消时必须立刻返回（select 要选 ctx.Done）", elapsed)
+	}
+}
+
+// TestApproveConcurrentOnlyOneWins：两张同前缀的单"并发"审批 —— 只有一张成功落库，
+// 另一张在撞键重读后看到自己被批过 → 409 状态错，且**没有重复码**。
+func TestApproveConcurrentOnlyOneWins(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	first := h.newDraft(t, h.section, 1)
+	second := h.newDraft(t, h.section, 1)
+	for _, id := range []uint64{first.ID, second.ID} {
+		if _, err := h.svc.SubmitCodeRequest(ctx, h.section, id); err != nil {
+			t.Fatalf("SubmitCodeRequest(%d): %v", id, err)
+		}
+	}
+	// 第一张正常批过 → 拿到 0001。
+	if _, err := h.svc.ApproveCodeRequest(ctx, h.admin, first.ID); err != nil {
+		t.Fatalf("第一张审批失败：%v", err)
+	}
+	// 第二张：落库时撞键（第一张已经占了 0001），而重读发现"这张单也被批过了"
+	// —— 替身里模拟的是"另一个并发请求先把这张单批成 approved"。
+	h.repo.assignErrQueue = []error{fmt.Errorf("%w: resource code already taken", ErrCodeSeqConflict)}
+	h.repo.onAssign = func(call int) { h.repo.requests[second.ID].Status = CodeRequestApproved }
+
+	if _, err := h.svc.ApproveCodeRequest(ctx, h.admin, second.ID); !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("第二张 err = %v, want ErrCodeRequestState（输了竞争）", err)
+	}
+	// 无重复码：两张单的落库码集合并起来没有交集。
+	seen := map[string]bool{}
+	for _, id := range []uint64{first.ID, second.ID} {
+		req := h.repo.requests[id]
+		for _, code := range ParseStringList(req.AssignedCodesJSON) {
+			if seen[code] {
+				t.Errorf("主码 %q 被分配了两次", code)
+			}
+			seen[code] = true
+		}
+	}
+	if len(seen) != 1 {
+		t.Errorf("两张单总共落了 %d 个码, want 1（并发下只有一张成功）", len(seen))
 	}
 }

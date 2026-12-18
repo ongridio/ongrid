@@ -228,4 +228,7 @@ const (
 	ActionMechopsCodeRequestReject  = auditctx.ActionMechopsCodeRequestReject
 	ActionMechopsCodeDictAddVersion = auditctx.ActionMechopsCodeDictAddVersion
 	ActionMechopsCodeExport         = auditctx.ActionMechopsCodeExport
+	// T-66b 主码全量重赋（`recode-province-codes` 子命令）。计数 8 → 9 是本轮
+	// 唯一有意的变化（设计 §0 / §6.4 步骤 6）。
+	ActionMechopsCodeReassign = auditctx.ActionMechopsCodeReassign
 )

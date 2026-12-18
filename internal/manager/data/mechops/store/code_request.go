@@ -362,6 +362,17 @@ func (r *Repo) AssignCodesAndApprove(ctx context.Context, req *mechops.CodeReque
 					"legacy_code": "",
 				})
 			if res.Error != nil {
+				// 撞 `uk_res_code`：同前缀的号被并发的另一张单先落了库。事务已经
+				// 整单回滚，调用方（biz）**重取号再来一次**才有意义 —— 所以这里
+				// 给的是一个可识别的哨兵，而不是笼统的 errs.ErrConflict。
+				//
+				// 判据只用 isDuplicateKey（驱动原文），不用 errors.Is(err,
+				// errs.ErrConflict)：那个分支在 uniqueViolation 里已经早退了，
+				// 它区分不出"撞键"与"撞键以外的冲突"。
+				if isDuplicateKey(res.Error) {
+					return fmt.Errorf("%w: resource code already taken (request %s)",
+						biz.ErrCodeSeqConflict, req.RequestNo)
+				}
 				return uniqueViolation(res.Error)
 			}
 			if res.RowsAffected == 0 {

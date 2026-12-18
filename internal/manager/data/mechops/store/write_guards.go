@@ -70,14 +70,33 @@ func uniqueViolation(err error) error {
 	if errors.Is(err, errs.ErrConflict) {
 		return err
 	}
+	if !isDuplicateKey(err) {
+		return err
+	}
+	return fmt.Errorf("%w: duplicate key", errs.ErrConflict)
+}
+
+// isDuplicateKey 是"这个错误是不是唯一键冲突"的**唯一**判据（从
+// uniqueViolation 里抽出来，行为一字不改）。
+//
+// 为什么要单独提出来：赋码撞 `uk_res_code` 是一个**可重试**的条件（同前缀的号
+// 被别人先落了库），而其它任何数据库错误都不可重试。调用方要能分辨这两者 ——
+// 只拿 `uniqueViolation` 的话，它把撞键与撞键以外的 ErrConflict 都映成同一个
+// 哨兵，重试谓词就只能靠猜。
+//
+// 只认**驱动原文**：`errors.Is(err, errs.ErrConflict)` 不在此列 —— 那是"已经是
+// 业务哨兵了"，不是"数据库刚报了一次唯一键"。
+func isDuplicateKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errs.ErrConflict) {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
-	isDup := strings.Contains(msg, "unique constraint") ||
+	return strings.Contains(msg, "unique constraint") ||
 		strings.Contains(msg, "duplicate entry") ||
 		strings.Contains(msg, "duplicate key value") ||
 		strings.Contains(msg, "duplicate") ||
 		strings.Contains(msg, "err 1062")
-	if !isDup {
-		return err
-	}
-	return fmt.Errorf("%w: duplicate key", errs.ErrConflict)
 }

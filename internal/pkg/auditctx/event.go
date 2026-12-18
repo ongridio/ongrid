@@ -422,6 +422,16 @@ const (
 	// ActionMechopsCodeExport 是导出编码查询（FR-109 验收原文「导出留痕」）。
 	// 与其它 export 同待遇：它是把台账编码带走的一次性取数。
 	ActionMechopsCodeExport = "mechops_code_export"
+	// ActionMechopsCodeReassign 是 T-66b 的主码全量重赋（`ongrid
+	// recode-province-codes` 子命令落库时每批写 1 行）。
+	//
+	// 为什么重赋必须留痕：它**改的是印在标签上的那串码**，事后唯一能回答
+	// "这台设备的号什么时候变的、从什么变成什么"的就是这一行（payload 里带
+	// batch / dom / 计数 / out 路径，逐行的 old→new 在 CSV 里）。`--rollback`
+	// 也写同一个 action，payload 带 {"direction":"rollback"}。
+	//
+	// 这是本轮**唯一有意的计数变化**（mechops 审计 action 8 → 9，设计 §0）。
+	ActionMechopsCodeReassign = "mechops_code_reassign"
 )
 
 // 已下线但仍被保留的 mechops 审计动作（PRD-001 §2.3，裁决③）。

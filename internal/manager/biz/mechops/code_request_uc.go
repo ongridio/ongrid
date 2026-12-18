@@ -28,6 +28,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/rand/v2"
 	"sort"
 	"strings"
 	"time"
@@ -68,6 +70,31 @@ var (
 	// ErrCodeExportForbidden 无导出权调导出（403，路由守卫 resources:export 的双保险）。
 	ErrCodeExportForbidden = errors.New("mechops.code_export_forbidden")
 )
+
+// ErrCodeSeqConflict 是"赋码取号撞了唯一键"的**内部**哨兵（并发重试的谓词）。
+//
+// 它不是客户端错误码：mapError 不认识它，于是落到通用的 errs.ErrConflict →
+// 409 `mechops.conflict`（"不新造错误码"这条纪律：并发失败方拿到的仍是既有的
+// 那一个码）。`Is` 同时命中 errs.ErrConflict，所以不管谁拿它去判 409 都判得中。
+//
+// 为什么需要它：撞 `uk_res_code` 意味着"同前缀的号被并发的另一张单先落了库"，
+// 事务已整单回滚 → 重取号再来一次就能成功。而其它 ErrConflict（草稿已不是
+// pending、申请单已不是 submitted）是"我输了竞争"，重试没有意义（重试只会
+// 反复看到同一个已决状态）。两者必须能分辨，所以 store 侧用 isDuplicateKey 把
+// 撞键单独标出来（设计 §5.2）。
+type codeSeqConflictError struct{}
+
+func (codeSeqConflictError) Error() string {
+	return "mechops.code_seq_conflict: 省标主码的同前缀号段被并发占用（重取号后可重试）"
+}
+
+// Is 命中通用 409 哨兵与本哨兵自身。
+func (codeSeqConflictError) Is(target error) bool {
+	return target == errs.ErrConflict || target == ErrCodeSeqConflict
+}
+
+// ErrCodeSeqConflict 见 codeSeqConflictError。
+var ErrCodeSeqConflict error = codeSeqConflictError{}
 
 // codeRequestStateError 是"这张单现在不能做这个动作"的 409。
 type codeRequestStateError struct {
@@ -877,6 +904,34 @@ func (s *Service) CancelCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 // §六、用例：审批 / 驳回
 // ---------------------------------------------------------------------------
 
+// 赋码重试的三个常量（设计 §5.2）。
+//
+// approveAssignAttempts = 3（首次 + 2 次重试）：压测 ①（同一单 8 并发）唯一能
+// 走到"撞键重试"的那一个是输掉竞争的单，绝大多数在第二轮就重读成 approved 收敛
+// 了。3 → 5 是**一处改动**，等 47 压测数据再定（设计 §8-3）。
+//
+// 退避 = approveRetryMinDelay + rand(0..approveRetryJitterMillis) 毫秒：抖动是
+// 为了让"同时撞键的两方"下一轮错开（都退避同一个固定值等于换了个时刻再撞一次）。
+const (
+	approveAssignAttempts    = 3
+	approveRetryMinDelay     = 10 * time.Millisecond
+	approveRetryJitterMillis = 40
+)
+
+// waitApproveRetry 睡一段带抖动的退避，**尊重 ctx**：ctx 取消了就没必要再等
+// 这一次重试（也绝不会把"已经被取消的请求"再往库里打一轮）。
+func (s *Service) waitApproveRetry(ctx context.Context) error {
+	jitter := time.Duration(rand.IntN(approveRetryJitterMillis+1)) * time.Millisecond
+	timer := time.NewTimer(approveRetryMinDelay + jitter)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // ApproveCodeRequest 通过并赋码（R-109-2 / R-109-3）。
 //
 // 判定顺序（刻意如此，见文件头 §3）：
@@ -914,54 +969,111 @@ func (s *Service) ApproveCodeRequest(ctx context.Context, sc Scope, id uint64) (
 		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestApproved}
 	}
 	now := time.Now()
-	// 草稿对齐（幂等）：提交后草稿可能被删掉，或字典/数量改过。少补多删，
-	// 免得"批了 3 个号但只有 2 条草稿"。
-	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
-		return nil, err
-	}
-	drafts, err := repo.ListCodeDrafts(ctx, req.ID)
-	if err != nil {
-		return nil, err
-	}
-	if len(drafts) == 0 {
-		return nil, invalid("code request %s has no pending draft to assign", req.RequestNo)
-	}
-	prefix := req.SystemCode + "-" + req.EquCode + "-" + req.EquPositionCode + "-"
-	maxSeq, err := repo.MaxResourceCodeSeq(ctx, prefix)
-	if err != nil {
-		return nil, err
-	}
-	base, err := NextSeq4(maxSeq)
-	if err != nil {
-		return nil, err
-	}
-	posName := s.codeDictName(ctx, repo, DictTypeEquPosition, req.EquPositionCode)
-	assignments := make([]CodeAssignment, 0, len(drafts))
-	codes := make([]string, 0, len(drafts))
-	resourceIDs := make([]uint64, 0, len(drafts))
-	for i, d := range drafts {
-		seq := base + i
-		if seq > MaxCodeSeq {
-			return nil, invalid("省标主码号段 %s 已用尽（上限 %d），无法为 %d 条草稿全部分配序号",
-				prefix, MaxCodeSeq, len(drafts))
+	// 取号在**事务外**（MaxResourceCodeSeq 读的是库里的现状），所以两个并发审批
+	// 可以算出同一批号 —— 输的一方撞 `uk_res_code`、事务整单回滚。回滚后草稿仍是
+	// pending、单仍是 submitted，**重取号重试是安全的**，而且重试必须重新读号
+	// （拿同一个号再撞一次只是白跑）。这就是这一层循环的全部内容：
+	//
+	//	重试谓词只有 ErrCodeSeqConflict（撞键）；输掉竞争（别的 ErrConflict）
+	//	不重试 —— 那种情况下重试只会反复看到一个已决状态。
+	for attempt := 1; attempt <= approveAssignAttempts; attempt++ {
+		// ① 重读：三重作用 —— 读最新状态（别人赢了就是 approved，准确收敛成
+		//    409 code_request_state_invalid）、给 EnsureCodeDrafts 最新的 qty、
+		//    避免把"我已经被批过了"当成撞键再去重试。
+		cur, err := repo.GetCodeRequest(ctx, id)
+		if err != nil {
+			return nil, err
 		}
-		code := fmt.Sprintf("%s%04d", prefix, seq)
-		codes = append(codes, code)
-		resourceIDs = append(resourceIDs, d.ID)
-		assignments = append(assignments, CodeAssignment{
-			ResourceID: d.ID, Code: code,
-			EquipNameCode: req.EquCode, EquipPositionCode: req.EquPositionCode,
-			EquipPosition: posName,
-		})
-	}
-	approverID := sc.UserID
-	req.Status = CodeRequestApproved
-	req.ApproverID = &approverID
-	req.Approver = sc.UserName
-	req.ApprovedAt = &now
-	req.AssignedCodesJSON = mechops.MarshalStringList(codes)
-	req.AssignedResourceIDsJSON = MarshalUintList(resourceIDs)
-	if err := repo.AssignCodesAndApprove(ctx, req, assignments); err != nil {
+		req = cur
+		// ② 状态已不是 submitted：别人批过/取消/驳回了。直接给准确的 409，
+		//    不再多跑一轮。
+		if req.Status != CodeRequestSubmitted {
+			return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestApproved}
+		}
+		// ③ 草稿对齐（幂等）：提交后草稿可能被删掉，或字典/数量改过。少补多删，
+		//    免得"批了 3 个号但只有 2 条草稿"。
+		//    它自己撞 `uk_res_code`（PENDING- 占位码）同样按"并发占了同一个号"
+		//    计入重试：下一轮就地复用既有草稿，不会重复建。
+		if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+			if !errors.Is(err, errs.ErrConflict) || attempt == approveAssignAttempts {
+				return nil, err
+			}
+			s.log.Warn("mechops: code drafts collided, retrying",
+				slog.String("request_no", req.RequestNo), slog.Int("attempt", attempt))
+			if werr := s.waitApproveRetry(ctx); werr != nil {
+				return nil, werr
+			}
+			continue
+		}
+		drafts, err := repo.ListCodeDrafts(ctx, req.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(drafts) == 0 {
+			return nil, invalid("code request %s has no pending draft to assign", req.RequestNo)
+		}
+		prefix := req.SystemCode + "-" + req.EquCode + "-" + req.EquPositionCode + "-"
+		maxSeq, err := repo.MaxResourceCodeSeq(ctx, prefix)
+		if err != nil {
+			return nil, err
+		}
+		base, err := NextSeq4(maxSeq)
+		if err != nil {
+			return nil, err
+		}
+		posName := s.codeDictName(ctx, repo, DictTypeEquPosition, req.EquPositionCode)
+		assignments := make([]CodeAssignment, 0, len(drafts))
+		codes := make([]string, 0, len(drafts))
+		resourceIDs := make([]uint64, 0, len(drafts))
+		for i, d := range drafts {
+			seq := base + i
+			if seq > MaxCodeSeq {
+				return nil, invalid("省标主码号段 %s 已用尽（上限 %d），无法为 %d 条草稿全部分配序号",
+					prefix, MaxCodeSeq, len(drafts))
+			}
+			code := fmt.Sprintf("%s%04d", prefix, seq)
+			codes = append(codes, code)
+			resourceIDs = append(resourceIDs, d.ID)
+			assignments = append(assignments, CodeAssignment{
+				ResourceID: d.ID, Code: code,
+				EquipNameCode: req.EquCode, EquipPositionCode: req.EquPositionCode,
+				EquipPosition: posName,
+			})
+		}
+		approverID := sc.UserID
+		req.Status = CodeRequestApproved
+		req.ApproverID = &approverID
+		req.Approver = sc.UserName
+		req.ApprovedAt = &now
+		req.AssignedCodesJSON = mechops.MarshalStringList(codes)
+		req.AssignedResourceIDsJSON = MarshalUintList(resourceIDs)
+		// ④ 单事务落库（草稿 CAS + 申请单 CAS）。
+		err = repo.AssignCodesAndApprove(ctx, req, assignments)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, ErrCodeSeqConflict) {
+			if attempt == approveAssignAttempts {
+				// 重试耗尽：409 mechops.conflict（不新造错误码）。
+				return nil, err
+			}
+			s.log.Warn("mechops: code seq collided, retrying",
+				slog.String("request_no", req.RequestNo),
+				slog.Int("attempt", attempt),
+				slog.String("prefix", prefix))
+			if werr := s.waitApproveRetry(ctx); werr != nil {
+				return nil, werr
+			}
+			continue
+		}
+		if errors.Is(err, errs.ErrConflict) {
+			// 撞键以外的冲突 = 我输了竞争。先复查单状态：已被批过 → 报准确的
+			// 409 状态错（code_request_state_invalid）；否则原样返回。
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil && again.Status != CodeRequestSubmitted {
+				return nil, &codeRequestStateError{RequestID: again.ID, From: again.Status, To: CodeRequestApproved}
+			}
+			return nil, err
+		}
 		return nil, err
 	}
 	fresh, err := repo.GetCodeRequest(ctx, id)
