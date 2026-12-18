@@ -307,17 +307,17 @@ func TestQAR3CancelVsApproveRaceLeavesConsistentRow(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		locked := func(err error) bool {
-			return err != nil && strings.Contains(strings.ToLower(err.Error()), "lock")
-		}
-		if locked(cancelErr) || locked(approveErr) {
-			// SQLite（共享缓存、表级锁，没有行锁）下这条并发会报 table locked / deadlocked：
-			// 取消先锁 code_requests 表再锁 resources 表，而审批（AssignCodesAndApprove）
-			// 先锁 resources 再锁 code_requests —— 顺序相反，SQLite 判定为死锁并回滚一方。
-			// 这是**锁序**的产物（已另报），本轮只在测试环境跳过该轮，不变式由其余轮次给出。
-			lockSkips++
-			t.Logf("round %d: sqlite 表级锁序冲突（cancel=%v approve=%v）", round, cancelErr, approveErr)
-			continue
+		// r56（lockContention 兜底）之后：SQLite 的表级死锁与 MySQL 的 1213/1205 都已经是
+		// `errs.ErrConflict`（→ 409），**不再有"跳过该轮"**：任何非 nil 且非 ErrConflict
+		// 的错误都是会冒到 HTTP 层变 500 的东西，直接红。
+		for what, err := range map[string]error{"cancel": cancelErr, "approve": approveErr} {
+			if err == nil || errors.Is(err, errs.ErrConflict) {
+				if err != nil && strings.Contains(err.Error(), "lock contention") {
+					lockSkips++
+				}
+				continue
+			}
+			t.Fatalf("round %d: %s 返回了既非成功也非 errs.ErrConflict 的错误（会变成 500）：%v", round, what, err)
 		}
 
 		fresh, gerr := r.GetCodeRequest(ctx, reqID)
@@ -363,7 +363,7 @@ func TestQAR3CancelVsApproveRaceLeavesConsistentRow(t *testing.T) {
 	if approvedRounds+cancelledRounds == 0 {
 		t.Error("12 轮全被 lock 竞争跳过了 —— 用例没压到并发")
 	}
-	t.Logf("12 轮：approved %d 轮 / cancelled %d 轮 / 锁序冲突跳过 %d 轮；互斥二分不变式全成立",
+	t.Logf("12 轮：approved %d / cancelled %d；其中 lockContention 映射而来 %d 次；互斥二分不变式全成立",
 		approvedRounds, cancelledRounds, lockSkips)
 }
 
@@ -421,12 +421,12 @@ func TestQAR3CancelVsResubmitRaceNoOrphan(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		locked := func(err error) bool {
-			return err != nil && strings.Contains(strings.ToLower(err.Error()), "lock")
-		}
-		if locked(cancelErr) || locked(submitErr) {
-			t.Logf("round %d: sqlite lock contention (cancel=%v submit=%v)", round, cancelErr, submitErr)
-			continue
+		// 同上：只允许 nil 或 errs.ErrConflict（锁竞争已被映射成 409）。
+		for what, err := range map[string]error{"cancel": cancelErr, "submit": submitErr} {
+			if err == nil || errors.Is(err, errs.ErrConflict) {
+				continue
+			}
+			t.Fatalf("round %d: %s 返回了既非成功也非 errs.ErrConflict 的错误（会变成 500）：%v", round, what, err)
 		}
 		fresh, gerr := r.GetCodeRequest(ctx, reqID)
 		if gerr != nil {

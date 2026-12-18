@@ -97,22 +97,6 @@ func qaR3ApproveArgs(req *mechops.CodeRequest, drafts []mechops.Resource, tag in
 	return &approved, assignments
 }
 
-// qaR3SQLiteLockArtifact 识别"只是 SQLite 这个测试引擎的锁竞争"的三种原文。
-//
-// 窄到只认这些字符串：任何别的错误（约束冲突、字段错、驱动异常…）都会让用例红 ——
-// 那些才是会冒到 HTTP 层变 500 的东西。生产是 MySQL（有行锁 + 现在三处同序加锁），
-// 1213 是否真的消失由 47 的复测给结论，本地 SQLite 只能给"逻辑那一半"的证据。
-func qaR3SQLiteLockArtifact(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "database table is locked") ||
-		strings.Contains(msg, "sqlite_busy") ||
-		strings.Contains(msg, "deadlocked")
-}
-
 // ① 非 submitted 的单：AssignCodesAndApprove 必须给 ErrConflict 且一个字节都不写。
 func TestQAR3AssignRefusesNonSubmittedRequest(t *testing.T) {
 	r, ctx := qaR3WALRepo(t)
@@ -215,7 +199,7 @@ func TestQAR3CancelVsApproveRaceOnlyConflictOrSuccess(t *testing.T) {
 	r, ctx := qaR3WALRepo(t)
 
 	const rounds = 16
-	var approvedRounds, cancelledRounds, conflictRounds, lockArtifactRounds int
+	var approvedRounds, cancelledRounds, conflictRounds, lockMappedRounds int
 	for round := 0; round < rounds; round++ {
 		req := qaR3OrphanReqWithDrafts(t, r, biz.CodeRequestSubmitted, 2)
 		drafts := qaR3Drafts(t, r, req.ID)
@@ -249,18 +233,20 @@ func TestQAR3CancelVsApproveRaceOnlyConflictOrSuccess(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		// 唯一允许的失败语义是 ErrConflict（→ 409 可重试）。**外加一个窄到只认 SQLite
-		// 锁竞争原文的例外**（测试环境产物：SQLite 没有行锁、`FOR UPDATE` 被方言跳过，
-		// 这里的并发只能退化成库级锁；MySQL 行锁下的 1213 只能在 47 上验）。除这两类
-		// 之外的任何错误都算失败 —— 那是会冒到 HTTP 层变 500 的东西。
+		// **只允许 nil 或 errs.ErrConflict**（→ 409 可重试）。r56 的 lockContention 兜底
+		// 落地之后，SQLite 的 `database is locked / deadlocked` 与 MySQL 的 1213/1205 都
+		// 已经是 errs.ErrConflict，所以这里**不再有例外名单**：任何别的错误都算失败 ——
+		// 那是会冒到 HTTP 层变 500 的东西（`mapError` 的 default）。
 		for what, err := range map[string]error{"cancel": cancelErr, "approve": approveErr} {
-			if qaR3SQLiteLockArtifact(err) {
-				lockArtifactRounds++
-			}
-			if err == nil || errors.Is(err, errs.ErrConflict) || qaR3SQLiteLockArtifact(err) {
+			if err == nil || errors.Is(err, errs.ErrConflict) {
+				// 顺带记账：哪几次是"锁竞争被判 409"（message 带 lock contention），
+				// 这证明映射真的在真库路径上生效过（而不是只被测了纯函数）。
+				if err != nil && strings.Contains(err.Error(), "lock contention") {
+					lockMappedRounds++
+				}
 				continue
 			}
-			t.Fatalf("round %d: %s 返回了既非成功也非 ErrConflict 的错误（会变成 500）：%v", round, what, err)
+			t.Fatalf("round %d: %s 返回了既非成功也非 errs.ErrConflict 的错误（会变成 500）：%v", round, what, err)
 		}
 		if cancelErr != nil {
 			conflictRounds++
@@ -299,6 +285,185 @@ func TestQAR3CancelVsApproveRaceOnlyConflictOrSuccess(t *testing.T) {
 	if approvedRounds == 0 || cancelledRounds == 0 {
 		t.Errorf("16 轮里只出现了 approved=%d / cancelled=%d —— 没压到两种结局", approvedRounds, cancelledRounds)
 	}
-	t.Logf("16 轮（WAL 文件库）：approved %d / cancelled %d；失败全为 ErrConflict（%d 次）；"+
-		"SQLite 锁竞争产物 %d 次；无其它错误", approvedRounds, cancelledRounds, conflictRounds, lockArtifactRounds)
+	t.Logf("16 轮（WAL 文件库）：approved %d / cancelled %d；失败全为 errs.ErrConflict（%d 次），"+
+		"其中由 lockContention 映射而来 %d 次；无其它错误",
+		approvedRounds, cancelledRounds, conflictRounds, lockMappedRounds)
+}
+
+// ---------------------------------------------------------------------------
+// r56（61aeb215）的「锁竞争 → 409」兜底：自己的表驱动 + 真库注入
+// ---------------------------------------------------------------------------
+
+// TestQAR3LockContentionMapsTo409NotSeqConflict 钉兜底的**语义边界**（纯函数）。
+//
+// 三条不能错的边界：
+//  1. 1213/1205/SQLite 锁竞争原文 → `errs.ErrConflict`（→ 409），**并保留驱动原文**
+//     （4xx 不打服务端日志，审计行是唯一能把原始原因带回去的通道）；
+//  2. **不能**命中 `biz.ErrCodeSeqConflict` —— 那是"撞键→重取号重试"的谓词，锁竞争
+//     若也去重试只会放大争用；
+//  3. `isDuplicateKey` 优先、且两者互斥：1062 仍是撞键（走重取号），1213 不是撞键。
+func TestQAR3LockContentionMapsTo409NotSeqConflict(t *testing.T) {
+	lockMsgs := []string{
+		"Error 1213 (40001): Deadlock found when trying to get lock; try restarting transaction",
+		"Error 1205 (HY000): Lock wait timeout exceeded; try restarting transaction",
+		"database is locked (5) (SQLITE_BUSY)",
+		"database table is locked: database is deadlocked (6)",
+		"err 1213",
+	}
+	for _, msg := range lockMsgs {
+		label := msg
+		if len(label) > 24 {
+			label = label[:24]
+		}
+		t.Run("锁竞争 → ErrConflict："+label, func(t *testing.T) {
+			raw := errors.New(msg)
+			if !isLockContention(raw) {
+				t.Fatalf("isLockContention(%q) = false, want true", msg)
+			}
+			mapped := lockContention(raw)
+			if !errors.Is(mapped, errs.ErrConflict) {
+				t.Errorf("mapped = %v, want errors.Is errs.ErrConflict（→ 409，不是 500）", mapped)
+			}
+			// ② 重试谓词不能吃它。
+			if errors.Is(mapped, biz.ErrCodeSeqConflict) {
+				t.Errorf("mapped = %v 命中了 ErrCodeSeqConflict（锁竞争会去重取号重试 → 放大争用）", mapped)
+			}
+			// ① 驱动原文保留。
+			if !strings.Contains(mapped.Error(), msg) {
+				t.Errorf("mapped = %q 丢了驱动原文 %q（审计要能区分「锁竞争」与「真冲突」）", mapped.Error(), msg)
+			}
+			// 不是 400。
+			if errors.Is(mapped, errs.ErrInvalid) {
+				t.Errorf("mapped = %v 落到了 400（锁竞争是 409）", mapped)
+			}
+			// ③ 1213/1205 也不能被 isDuplicateKey 误判成撞键。
+			if isDuplicateKey(raw) {
+				t.Errorf("isDuplicateKey(%q) = true（1213/1205 不该被判成唯一键冲突）", msg)
+			}
+		})
+	}
+
+	// 1062（真撞键）仍走撞键那条：uniqueViolation 不回声、且不是锁竞争。
+	dupErr := errors.New("Error 1062 (23000): Duplicate entry 'XT5-SB010-ST-T01-0001' for key 'uk_res_code'")
+	if isLockContention(dupErr) {
+		t.Error("isLockContention(1062) = true（撞键不是锁竞争）")
+	}
+	wrapped := lockContention(uniqueViolation(dupErr))
+	if !errors.Is(wrapped, errs.ErrConflict) {
+		t.Errorf("lockContention(uniqueViolation(1062)) = %v, want errors.Is errs.ErrConflict", wrapped)
+	}
+	if strings.Contains(wrapped.Error(), "lock contention") {
+		t.Errorf("1062 被包成了锁竞争：%v", wrapped)
+	}
+	if !strings.Contains(wrapped.Error(), "duplicate key") {
+		t.Errorf("1062 的 uniqueViolation 形状变了：%v", wrapped)
+	}
+
+	// 已经是业务哨兵的（ErrConflict / ErrCodeSeqConflict）原样返回，不重复包。
+	for _, already := range []error{
+		errs.ErrConflict,
+		fmt.Errorf("%w: some conflict", errs.ErrConflict),
+		fmt.Errorf("%w: resource code already taken", biz.ErrCodeSeqConflict),
+	} {
+		got := lockContention(already)
+		if got != already {
+			t.Errorf("lockContention(%v) = %v, want 原样返回（已包装的哨兵不重复包）", already, got)
+		}
+	}
+	if errors.Is(lockContention(errs.ErrConflict), biz.ErrCodeSeqConflict) {
+		t.Error("普通 ErrConflict 不该被说成撞键哨兵")
+	}
+
+	// nil 安全 + 非锁竞争错误原样返回（不能把 400/404 变成 409）。
+	if lockContention(nil) != nil {
+		t.Error("lockContention(nil) != nil")
+	}
+	other := errors.New("no such table: mechops_resources")
+	if got := lockContention(other); got != other {
+		t.Errorf("lockContention(非锁竞争) = %v, want 原样返回", got)
+	}
+	if isLockContention(other) {
+		t.Error("isLockContention(no such table) = true")
+	}
+}
+
+// TestQAR3WriteUnderRealLockBecomesConflict 是"接对了线"的证据（真库注入，不是纯函数）。
+//
+// 手法：`busy_timeout` 调短到 60ms，用**另一条连接** `BEGIN IMMEDIATE` 抢住写锁，
+// 再让 repo 去写 → SQLite 报 `database is locked (5) (SQLITE_BUSY)` → store 必须把它
+// 变成 `errs.ErrConflict`（不是原文冒上去、也不是 500）。释放锁之后再写一次要成功
+// （兜底不能把正常路径弄坏）。
+func TestQAR3WriteUnderRealLockBecomesConflict(t *testing.T) {
+	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "qa_r3_inject.db")) +
+		"?_pragma=busy_timeout(60)&_pragma=journal_mode(WAL)"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, cerr := db.DB(); cerr == nil {
+			_ = sqlDB.Close() // 必须先关连接池，否则 t.TempDir 清不掉（Windows 会占着文件）
+		}
+	})
+	if err := Migrate(db, true); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	r := New(db)
+	ctx := context.Background()
+	req := qaR3OrphanReq(t, r, biz.CodeRequestDraft, 1)
+	allowed := biz.CodeRequestStatusesLeadingTo(biz.CodeRequestSubmitted)
+
+	sqlDB, derr := db.DB()
+	if derr != nil {
+		t.Fatalf("db.DB: %v", derr)
+	}
+	conn, cerr := sqlDB.Conn(ctx)
+	if cerr != nil {
+		t.Fatalf("Conn: %v", cerr)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("BEGIN IMMEDIATE: %v", err)
+	}
+
+	req.Status = biz.CodeRequestSubmitted
+	werr := r.UpdateCodeRequestIfStatus(ctx, req, allowed)
+	if werr == nil {
+		t.Fatal("写锁被占着却写成功了 —— 注入没生效")
+	}
+	if !errors.Is(werr, errs.ErrConflict) {
+		t.Errorf("err = %v, want errors.Is errs.ErrConflict（200 个并发下的 1213/BUSY 都要落 409）", werr)
+	}
+	if errors.Is(werr, biz.ErrCodeSeqConflict) {
+		t.Errorf("err = %v 命中了 ErrCodeSeqConflict（锁竞争不该进重取号重试）", werr)
+	}
+	if !strings.Contains(werr.Error(), "lock contention") {
+		t.Errorf("err = %q 不是由 lockContention 映射来的（说明这条写没接上兜底）", werr.Error())
+	}
+	if !strings.Contains(strings.ToLower(werr.Error()), "database is locked") {
+		t.Errorf("err = %q 丢了驱动原文", werr.Error())
+	}
+	// 被拒的写不该落任何字段。
+	fresh, gerr := r.GetCodeRequest(ctx, req.ID)
+	if gerr != nil {
+		t.Fatalf("GetCodeRequest: %v", gerr)
+	}
+	if fresh.Status != biz.CodeRequestDraft {
+		t.Errorf("status = %q, want draft（被锁拒绝的写一个字都不该落）", fresh.Status)
+	}
+
+	// 放锁后同样的写必须成功（兜底不能把正常路径弄坏）。
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("ROLLBACK: %v", err)
+	}
+	req.Status = biz.CodeRequestSubmitted
+	if err := r.UpdateCodeRequestIfStatus(ctx, req, allowed); err != nil {
+		t.Fatalf("放锁后写失败：%v", err)
+	}
+	after, _ := r.GetCodeRequest(ctx, req.ID)
+	if after.Status != biz.CodeRequestSubmitted {
+		t.Errorf("status = %q, want submitted", after.Status)
+	}
 }
