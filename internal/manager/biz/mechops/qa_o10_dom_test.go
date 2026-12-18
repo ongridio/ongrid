@@ -15,6 +15,14 @@ package mechops
 //	① 显式传越权中心 → 403 且**不被兜底掩盖**（校验的是 DenyError 而不只是 err != nil）；
 //	② resolveWriteDom / singleCentre 本体一字未改（库位 / 巡检计划的写路径）；
 //	③ UpdateCodeRequest 不移动中心（PATCH 的 dom 被忽略，不是"改单即搬家"）。
+//
+// r3 收紧（docs/15 §2.4 / QA-1，2026-12-18）：requireCodeCentre 从"只判 Domains"
+// 收紧为「domAllowed 且（超管 或 该中心 RoleIn ∈ {A, S}）」。本文件的两条现状
+// 记录用例随之反转/换码：
+//
+//	· 「S 显式传 Domains 内但无角色的中心」→ 从放行改为 403 code_dom_forbidden；
+//	· 「显式 dom 两端带空白」→ 钉子换成有角色的中心，并补一条"去空白后仍 403"；
+//	· 另补「该中心是 A / S → 通过」与「该中心只有 V → 403」，使文件自洽。
 // ---------------------------------------------------------------------------
 
 import (
@@ -96,18 +104,48 @@ func TestQAO10CodeRequestDomDerivation(t *testing.T) {
 		}
 	})
 
-	t.Run("S 显式传 Domains 内但无角色的中心 → 现状记录：放行（requireCodeCentre 只看 Domains）", func(t *testing.T) {
+	// r3 收紧（docs/15 §2.4 / QA-1）：显式 dom 走 requireDomain → domAllowed，
+	// **然后**还要过"该中心里的写角色"（RoleIn(dom) ∈ {A, S}）。本用例原先钉的
+	// 是"只看 Domains"的现状放行，按新口径反转成 403 —— 那条注释当时就写明了
+	// "若将来收紧成按角色中心，这里会红 → 应同步设计而不是静默改"。
+	t.Run("S 显式传 Domains 内但无角色的中心 → 403 code_dom_forbidden（r3 收紧）", func(t *testing.T) {
 		h := newCodeRequestHarness(t)
 		sc := qaO10SectionScope()
-		v, err := h.svc.CreateCodeRequest(ctx, sc, qaO10Input(qaO10DomA))
-		if err != nil {
-			// 这条断言记录的是**既有**语义（未改动）：显式 dom 走 requireDomain
-			// → domAllowed，判据是 Domains 而不是 MechopsRoles。若将来收紧成
-			// "按角色中心"，这里会红 —— 那时应该同步 PRD / 设计，而不是静默改。
-			t.Fatalf("显式 dom=本组织中心被拒：%v（若有意收紧，请更新本用例与设计）", err)
+		err := qaO10Fail(t, h, sc, qaO10DomA)
+		if errors.Is(err, errs.ErrInvalid) {
+			t.Fatalf("无角色中心被报成 400 invalid：%v（这是权限事实，不是入参问题）", err)
 		}
-		if v.Dom != qaO10DomA {
-			t.Errorf("dom = %q, want %q（显式给的必须原样采用）", v.Dom, qaO10DomA)
+		if !errors.Is(err, errs.ErrForbidden) {
+			t.Fatalf("err = %v, want errs.ErrForbidden（403）", err)
+		}
+		// 业务码与 deny_code 都不新增：同一个 ErrCodeDomForbidden、同一个闭集值
+		// out_of_center（deny.go 的 5 值闭集是 T-51 契约）。
+		if !errors.Is(err, ErrCodeDomForbidden) {
+			t.Errorf("err = %v, want ErrCodeDomForbidden", err)
+		}
+		var fe *codeForbiddenError
+		if !errors.As(err, &fe) {
+			t.Fatalf("err = %v, want *codeForbiddenError", err)
+		}
+		if fe.Sentinel != ErrCodeDomForbidden {
+			t.Errorf("Sentinel = %v, want ErrCodeDomForbidden", fe.Sentinel)
+		}
+		if fe.Code != DenyOutOfCenter {
+			t.Errorf("deny_code = %q, want %q（闭集不扩第 6 值）", fe.Code, DenyOutOfCenter)
+		}
+		if fe.Center != qaO10DomA {
+			t.Errorf("deny center = %q, want %q", fe.Center, qaO10DomA)
+		}
+		if fe.TargetType != TargetCodeRequest {
+			t.Errorf("target_type = %q, want %q", fe.TargetType, TargetCodeRequest)
+		}
+		// 文案必须是"无角色"那条，不是"越界"那条：两条的下一步动作不同
+		// （换中心 vs 找该中心管理员要角色）。
+		if !strings.Contains(fe.Message, "没有机电运维写角色") {
+			t.Errorf("message = %q, want 含「没有机电运维写角色」", fe.Message)
+		}
+		if strings.Contains(fe.Message, "只能操作本中心") {
+			t.Errorf("message = %q 与越界文案混了（两句的下一步动作不同，必须能分辨）", fe.Message)
 		}
 	})
 
@@ -129,14 +167,85 @@ func TestQAO10CodeRequestDomDerivation(t *testing.T) {
 		}
 	})
 
+	// "显式 dom 两端带空白 → 去空白后按显式中心处理"：钉子换成**有角色**的中心
+	// （qaO10DomB，见 docs/15 §2.4 第 3 行）—— 否则 r3 收紧后这里会因为"无角色"
+	// 而 403，"去空白"这条就没人钉了。
 	t.Run("显式 dom 两端带空白 → 去空白后按显式中心处理", func(t *testing.T) {
 		h := newCodeRequestHarness(t)
-		v, err := h.svc.CreateCodeRequest(ctx, qaO10SectionScope(), qaO10Input("  "+qaO10DomA+" "))
+		v, err := h.svc.CreateCodeRequest(ctx, qaO10SectionScope(), qaO10Input("  "+qaO10DomB+" "))
 		if err != nil {
-			t.Fatalf("带空白的显式 dom 被拒：%v", err)
+			t.Fatalf("带空白的显式 dom（有角色的中心）被拒：%v", err)
 		}
-		if v.Dom != qaO10DomA {
-			t.Errorf("dom = %q, want %q", v.Dom, qaO10DomA)
+		if v.Dom != qaO10DomB {
+			t.Errorf("dom = %q, want %q（去空白后按显式中心处理）", v.Dom, qaO10DomB)
+		}
+	})
+
+	t.Run("带空白的显式 dom 落在无角色中心 → 403 且 deny 里是去空白后的中心", func(t *testing.T) {
+		// 去空白发生在 requireDomain/requireCodeCentre **之前**：所以 deny 的
+		// center 必须是不带空格的那个值（否则审计里按中心分组会多出一批脏 key）。
+		h := newCodeRequestHarness(t)
+		err := qaO10Fail(t, h, qaO10SectionScope(), "  "+qaO10DomA+" ")
+		if !errors.Is(err, ErrCodeDomForbidden) {
+			t.Fatalf("err = %v, want ErrCodeDomForbidden", err)
+		}
+		var fe *codeForbiddenError
+		if !errors.As(err, &fe) {
+			t.Fatalf("err = %v, want *codeForbiddenError", err)
+		}
+		if fe.Center != qaO10DomA {
+			t.Errorf("deny center = %q, want %q（去空白后的值）", fe.Center, qaO10DomA)
+		}
+		if fe.Code != DenyOutOfCenter {
+			t.Errorf("deny_code = %q, want %q", fe.Code, DenyOutOfCenter)
+		}
+	})
+
+	// 反向的一半：同一形状的 S，把 mechops 角色放到显式传的那个中心上 → 通过。
+	// 与上面两条一起才构成"403 是因为没角色，不是因为显式传了 dom"。
+	t.Run("该中心持有 A 或 S → 通过（显式 dom 仍原样采用）", func(t *testing.T) {
+		roleScopes := map[string]Scope{
+			"该中心是 S": {
+				UserID: 7011, UserName: "验收 S（显式中心有角色）", Role: "member",
+				Domains:      []string{qaO10DomA, qaO10DomB},
+				MechopsRoles: map[string]string{qaO10DomA: RoleSection},
+			},
+			"该中心是 A": {
+				UserID: 7012, UserName: "验收 A（显式中心有角色）", Role: "member",
+				Domains:      []string{qaO10DomA, qaO10DomB},
+				MechopsRoles: map[string]string{qaO10DomA: RoleAdmin},
+			},
+		}
+		for name, sc := range roleScopes {
+			t.Run(name, func(t *testing.T) {
+				h := newCodeRequestHarness(t)
+				v, err := h.svc.CreateCodeRequest(ctx, sc, qaO10Input(qaO10DomA))
+				if err != nil {
+					t.Fatalf("该中心有写角色却被拒：%v", err)
+				}
+				if v.Dom != qaO10DomA {
+					t.Errorf("dom = %q, want %q（显式给的必须原样采用）", v.Dom, qaO10DomA)
+				}
+			})
+		}
+	})
+
+	// 该中心是 V（只读）：有角色但拿不到写面 → 同样 403（r3 口径是 {A, S}，
+	// 不是 `RoleIn(dom) != ""`）。
+	t.Run("该中心只有 V（只读）→ 403（判据是 {A, S}，不是「有角色」）", func(t *testing.T) {
+		h := newCodeRequestHarness(t)
+		sc := Scope{
+			UserID: 7013, UserName: "混角色（该中心 V）", Role: "member",
+			Domains:      []string{qaO10DomA, qaO10DomB},
+			MechopsRoles: map[string]string{qaO10DomA: RoleViewer, qaO10DomB: RoleSection},
+		}
+		err := qaO10Fail(t, h, sc, qaO10DomA)
+		if !errors.Is(err, ErrCodeDomForbidden) {
+			t.Fatalf("err = %v, want ErrCodeDomForbidden（V 在该中心也算「有角色」，但拿不到写面）", err)
+		}
+		var fe *codeForbiddenError
+		if !errors.As(err, &fe) || fe.Code != DenyOutOfCenter || fe.Center != qaO10DomA {
+			t.Errorf("err = %v, want *codeForbiddenError{out_of_center, %s}", err, qaO10DomA)
 		}
 	})
 
