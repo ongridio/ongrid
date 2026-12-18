@@ -60,6 +60,16 @@ type qaR3RetryRepo struct {
 	// onEnsure 在 EnsureCodeDrafts **返回之后**被调用：用来模拟"别人在这两次
 	// 调用之间把这张单批完了"（草稿全部 approved、单 approved）。
 	onEnsure func(r *qaR3RetryRepo, call int)
+	// ensureBefore 在 EnsureCodeDrafts 的**开头**被调用（store 的"已结束的单不造
+	// 草稿"守卫之前）：模拟竞争方正好在业务层读到 submitted 之后、Ensure 之前把单
+	// 批完 / 取消（r52 孤儿草稿 QA-R3-02 的窗口）。
+	ensureBefore func(r *qaR3RetryRepo, call int)
+	// updateCalls 是 UpdateCodeRequest 被调用的次数（断言"没有盲写状态"）。
+	updateCalls int
+	// nextDraftID 是 EnsureCodeDrafts 补造草稿时分配的新 id。
+	nextDraftID uint64
+	// getCalls 是 GetCodeRequest 的调用次数（断言"当轮收敛"而不是"再转一轮"）。
+	getCalls int
 
 	// assignedPerCall 留每次 AssignCodesAndApprove 收到的赋码入参（断言"取号变了"）。
 	assignedPerCall [][]CodeAssignment
@@ -76,6 +86,7 @@ func qaR3NewRetryRepo(qty int) *qaR3RetryRepo {
 			AssignedCodesJSON: "[]", AssignedResourceIDsJSON: "[]",
 		},
 	}
+	r.nextDraftID = uint64(qty) + 1
 	for i := 0; i < qty; i++ {
 		id := uint64(i + 1)
 		reqID := r.req.ID
@@ -91,6 +102,7 @@ func qaR3NewRetryRepo(qty int) *qaR3RetryRepo {
 func (r *qaR3RetryRepo) GetCodeRequest(_ context.Context, id uint64) (*mechops.CodeRequest, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.getCalls++
 	if r.req == nil || r.req.ID != id {
 		return nil, fmt.Errorf("%w: code request %d", errs.ErrNotFound, id)
 	}
@@ -102,10 +114,40 @@ func (r *qaR3RetryRepo) EnsureCodeDrafts(_ context.Context, req *mechops.CodeReq
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ensureCalls++
-	if n := len(r.ensureScript); n > r.ensureCalls-1 {
-		if err := r.ensureScript[r.ensureCalls-1]; err != nil {
+	call := r.ensureCalls
+	if r.ensureBefore != nil {
+		r.ensureBefore(r, call)
+	}
+	// store 的新守卫（a6cf8027 / QA-R3-02）：**已结束的单不造也不删草稿**。
+	// 事务里先读一次申请单状态，approved / cancelled 直接返回 ErrConflict。
+	if r.req != nil && (r.req.Status == CodeRequestApproved || r.req.Status == CodeRequestCancelled) {
+		return nil, nil, fmt.Errorf(
+			"%w: code request %s is already %s (no draft is created or removed)",
+			errs.ErrConflict, req.RequestNo, r.req.Status)
+	}
+	if n := len(r.ensureScript); n > call-1 {
+		if err := r.ensureScript[call-1]; err != nil {
 			return nil, nil, err
 		}
+	}
+	// 对齐（少补多删）——复刻 store 的幂等语义，这样"孤儿"才是真的可观察：
+	// 已结束的单被挡住了，但仍然是 pending 的单会被补齐。
+	qty := req.Qty
+	if qty < 0 {
+		qty = 0
+	}
+	if len(r.drafts) > qty {
+		r.drafts = r.drafts[:qty]
+	}
+	for i := len(r.drafts); i < qty; i++ {
+		id := r.nextDraftID
+		r.nextDraftID++
+		reqID := req.ID
+		r.drafts = append(r.drafts, &mechops.Resource{
+			ID: id, ResourceCode: fmt.Sprintf("PENDING-%s-%02d", req.RequestNo, i+1),
+			CodeState: CodeStatePending, CodeRequestID: &reqID, Dom: req.Dom,
+			Name: "待赋码草稿", ResourceType: "tunnel_device",
+		})
 	}
 	ids := make([]uint64, 0, len(r.drafts))
 	codes := make([]string, 0, len(r.drafts))
@@ -118,6 +160,16 @@ func (r *qaR3RetryRepo) EnsureCodeDrafts(_ context.Context, req *mechops.CodeReq
 		r.onEnsure(r, r.ensureCalls)
 	}
 	return ids, codes, nil
+}
+
+// UpdateCodeRequest 只是记账 + 覆盖（断言"没有盲写状态"用）。
+func (r *qaR3RetryRepo) UpdateCodeRequest(_ context.Context, req *mechops.CodeRequest) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updateCalls++
+	cp := *req
+	r.req = &cp
+	return nil
 }
 
 func (r *qaR3RetryRepo) ListCodeDrafts(_ context.Context, _ uint64) ([]*mechops.Resource, error) {
