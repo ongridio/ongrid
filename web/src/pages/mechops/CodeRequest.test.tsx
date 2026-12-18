@@ -25,6 +25,7 @@ import MeChopsResources from './Resources';
 
 const TYPES_URL = '/api/v1/mechops/resource-types';
 const TREE_URL = '/api/v1/mechops/sites/tree';
+const SITES_URL = '/api/v1/mechops/sites';
 const RESOURCES_URL = '/api/v1/mechops/resources';
 const PERMISSIONS_URL = '/api/v1/mechops/permissions/me';
 const CODE_REQUESTS_URL = '/api/v1/mechops/code-requests';
@@ -106,6 +107,8 @@ type Wiring = {
   requests?: Req[];
   objs?: string[];
   centres?: Centres;
+  /** sites：超管回落路径（权限面问不出中心时，表单从站点 dom 列取候选）。 */
+  sites?: { dom: string }[];
   email?: string;
   onPost?: (url: string, body: Record<string, unknown>) => Response | undefined;
   onPatch?: (url: string, body: Record<string, unknown>) => Response | undefined;
@@ -114,6 +117,8 @@ type Wiring = {
 function wiring(opts: Wiring = {}) {
   const rows = opts.rows ?? [resourceRow()];
   const requests = opts.requests ?? [reqRow()];
+  const sites = opts.sites ?? [];
+  const siteCalls: URLSearchParams[] = [];
   const posts: { url: string; body: Record<string, unknown> }[] = [];
   const patches: { url: string; body: Record<string, unknown> }[] = [];
   const codeCalls: URLSearchParams[] = [];
@@ -122,6 +127,10 @@ function wiring(opts: Wiring = {}) {
   server.use(
     http.get(TYPES_URL, () => HttpResponse.json({ items: [], total: 0 })),
     http.get(TREE_URL, () => HttpResponse.json({ items: [] })),
+    http.get(SITES_URL, ({ request }) => {
+      siteCalls.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ items: sites, total: sites.length });
+    }),
     http.get(PERMISSIONS_URL, () => HttpResponse.json(permissions(opts.objs ?? S_OBJS, opts.centres))),
     http.get(RESOURCES_URL, () => HttpResponse.json({ items: rows, total: rows.length })),
     http.get(`${RESOURCES_URL}/:id/changes`, () => HttpResponse.json({ items: [], total: 0 })),
@@ -239,7 +248,7 @@ function wiring(opts: Wiring = {}) {
       }, { status: 201 });
     }),
   );
-  return { rows, requests, posts, patches, codeCalls, exportCalls };
+  return { rows, requests, posts, patches, codeCalls, exportCalls, siteCalls };
 }
 
 async function renderPage() {
@@ -491,7 +500,7 @@ describe('FR-109 申请单全链路（S 建单 → 提交 → A 审批赋码）'
 describe('FR-109 所属中心（O-10）', () => {
   it('auto-carries the single mechops-role centre and hides the picker', async () => {
     // 生产形状：平台组织在 dom:G3 / dom:G5 两个中心，mechops 角色只在 dom:G3。
-    const { posts } = wiring({ centres: { roles: { 'dom:G3': 'mechops_section' }, doms: ['dom:G3', 'dom:G5'] } });
+    const { posts, siteCalls } = wiring({ centres: { roles: { 'dom:G3': 'mechops_section' }, doms: ['dom:G3', 'dom:G5'] } });
     const user = userEvent.setup();
     await renderPage();
     await openCodeTab(user);
@@ -501,6 +510,8 @@ describe('FR-109 所属中心（O-10）', () => {
     // 单中心：不显示选择器（S 不需要懂 dom），但有一行只读说明。
     expect(within(form).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
     expect(within(form).getByTestId('code-request-field-dom-fixed')).toHaveTextContent('dom:G3');
+    // 权限面已经问得出中心 → 不去打站点接口（S 路径不许多一次请求）。
+    expect(siteCalls).toHaveLength(0);
 
     await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -531,8 +542,8 @@ describe('FR-109 所属中心（O-10）', () => {
     expect(posts[0].body).toMatchObject({ dom: 'dom:G4' });
   });
 
-  it('omits the centre when the permission view carries none (server infers it)', async () => {
-    const { posts } = wiring({ centres: { doms: [] } });
+  it('omits the centre when neither the permission view nor the sites list names one', async () => {
+    const { posts } = wiring({ centres: { doms: [] }, sites: [] });
     const user = userEvent.setup();
     await renderPage();
     await openCodeTab(user);
@@ -545,6 +556,42 @@ describe('FR-109 所属中心（O-10）', () => {
     await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0].body.dom).toBeUndefined();
+  });
+
+  it('falls back to the site list when the permission view carries no centre (superuser, r46)', async () => {
+    // 47 r46 实测的 A 形态：/permissions/me 回 doms:null, roles:{} —— 一个中心都
+    // 问不出来，于是既不渲染选择器也不带 dom、保存必被后端 400（超管没有唯一
+    // 角色中心可派生）。admin 能读全量站点，站点自带 dom → 拿它当候选。
+    const { posts, siteCalls } = wiring({
+      centres: { doms: [], roles: {} },
+      sites: [{ dom: 'dom:2' }, { dom: 'dom:3' }, { dom: 'dom:2' }, { dom: '  ' }],
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+    // 候选来自站点（dom 去重、去空、排序）→ 两个中心 → 必填选择器。
+    const field = await within(form).findByTestId('code-request-field-dom');
+    const combo = within(field).getByRole('combobox', { name: '所属中心' });
+    expect(siteCalls).toHaveLength(1);
+    expect(siteCalls[0].get('page')).toBe('1');
+
+    // 未选就保存：本地拦下，一个请求都不发（不替人默默挑第一个中心）。
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('请选择所属中心');
+    expect(posts).toHaveLength(0);
+
+    // 选项 = 站点里的中心（去重、去空、排序），不是"站点行"。
+    await act(async () => { await user.click(combo); });
+    const labels = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '');
+    expect(labels).toEqual(['请选择所属中心', 'dom:2', 'dom:3']);
+    await act(async () => { await user.click(screen.getByRole('option', { name: 'dom:3' })); });
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toMatchObject({ dom: 'dom:3' });
   });
 });
 

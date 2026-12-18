@@ -1,12 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button, Input, Label, Select, Textarea } from '@/components/ui';
 import { Modal } from '@/components/Modal';
 import { useI18n } from '@/i18n/locale';
 import { useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
   CODE_DICT_TYPE_LABELS, MAX_REQUEST_QTY, SYSTEM_CODES, SYSTEM_CODE_LABELS,
-  createCodeRequest, parseDictEntries, updateCodeRequest,
-  type CodeDictVersion, type CodeRequestPayload, type CodeRequestView,
+  createCodeRequest, listSites, parseDictEntries, updateCodeRequest,
+  type CodeDictVersion, type CodeRequestPayload, type CodeRequestView, type Site,
 } from '@/api/mechops';
 import { errorText } from './_shared';
 import { codeRequestErrorText } from './codeRequestText';
@@ -31,6 +31,17 @@ import { codeRequestErrorText } from './codeRequestText';
 //	多于 1 个          显示必填 Select，未选时本地拦下（不替人选第一个）
 //	0 个 / 权限未加载   不显示也不带 —— 后端唯一角色中心派生兜底
 //	编辑               保留原单的 dom（中心是建单时定的事实，不随编辑改）
+//
+// 可选中心的来源有两条，优先级不能反（r46 在 47 上实测出来的第二条）：
+//
+//	① `/permissions/me` 的 roles（权威）/ doms（可见中心）—— S 走这条；
+//	② 两者都为空时回落到站点接口的 `dom` 列 —— **A 超管的真实形态**：
+//	   `/permissions/me` 回 `doms:null, roles:{}`（`iamDomainAdapter.Domains()`
+//	   是 bootstrap 桩），一个中心都问不出来，于是页面既不渲染选择器也不带
+//	   dom，保存必被后端 400（超管没有"唯一角色中心"可派生）。而 admin 能读到
+//	   全量站点，站点自带 `dom` —— 用**数据里真实存在的中心**当候选，既不猜
+//	   也不新增接口，A 就能自建申请了。
+//	仅当 ① 为空且是新建模式才发这个请求（S 的 roles 有值 → 不发，不变慢）。
 // ---------------------------------------------------------------------------
 
 /**
@@ -44,12 +55,28 @@ import { codeRequestErrorText } from './codeRequestText';
  */
 export function centreOptionsOf(view: {
   roles?: Record<string, string>;
-  doms?: string[];
+  doms?: string[] | null;
 } | null): string[] {
   if (!view) return [];
   const roleCentres = Object.keys(view.roles ?? {}).filter((d) => d.trim() !== '');
   const source = roleCentres.length > 0 ? roleCentres : (view.doms ?? []);
-  return Array.from(new Set(source.filter((d) => d.trim() !== ''))).sort((a, b) => a.localeCompare(b));
+  return normalizeCentres(source);
+}
+
+/**
+ * centreOptionsOfSites 从站点列表的 `dom` 列摊出可选中心（超管回落路径）。
+ *
+ * 只认**已经在数据里的**中心：站点属于哪个中心是既成事实，拿它当候选不会
+ * 造出一个库里根本没有的 dom（那会建出一张对谁都不可见的单子）。
+ */
+export function centreOptionsOfSites(sites: Pick<Site, 'dom'>[]): string[] {
+  return normalizeCentres(sites.map((s) => s.dom ?? ''));
+}
+
+/** normalizeCentres 去空、去重、排序（候选中心的唯一形状）。 */
+function normalizeCentres(raw: string[]): string[] {
+  return Array.from(new Set(raw.map((d) => d.trim()).filter((d) => d !== '')))
+    .sort((a, b) => a.localeCompare(b));
 }
 
 /** dictOptions 把版本里的条目摊成下拉选项（同码去重，保留先出现的名称）。 */
@@ -88,7 +115,7 @@ export function CodeRequestForm({
   const { view: permsView } = useMechopsPermissions();
   const equOptions = useMemo(() => dictOptions(versions, 'equ_name'), [versions]);
   const positionOptions = useMemo(() => dictOptions(versions, 'equ_position'), [versions]);
-  const centreOptions = useMemo(() => centreOptionsOf(permsView), [permsView]);
+  const permCentres = useMemo(() => centreOptionsOf(permsView), [permsView]);
 
   const [systemCode, setSystemCode] = useState(request?.system_code ?? SYSTEM_CODES[0]);
   const [equCode, setEquCode] = useState(request?.equ_code ?? equOptions[0]?.value ?? '');
@@ -99,6 +126,25 @@ export function CodeRequestForm({
   const [pickedDom, setPickedDom] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  // 站点推导出来的中心（只在权限面一个中心都问不出来时才去取，见文件头）。
+  const [siteCentres, setSiteCentres] = useState<string[]>([]);
+
+  const permHasCentres = permCentres.length > 0;
+
+  // 回落路径：`/permissions/me` 给不出任何中心（超管的 doms:null / roles:{}），
+  // 就从站点接口的 dom 列取候选。只在**新建**且权限面为空时发，S 的 roles
+  // 有值 → 一个请求都不多发；失败/为空就保持"不带 dom、交给后端"的现状，
+  // 不阻塞表单（表单打开期间站点接口挂掉不该让人连单都建不了）。
+  useEffect(() => {
+    if (mode !== 'create' || permHasCentres) return;
+    let alive = true;
+    listSites({ page: 1, page_size: 200 })
+      .then((res) => { if (alive) setSiteCentres(centreOptionsOfSites(res.items ?? [])); })
+      .catch(() => { if (alive) setSiteCentres([]); });
+    return () => { alive = false; };
+  }, [mode, permHasCentres]);
+
+  const centreOptions = permHasCentres ? permCentres : siteCentres;
 
   // 编辑：中心在建单那一刻就定了（PATCH 也不接受改 dom），原样保留。
   const centreLocked = mode === 'edit' && Boolean(request?.dom);
