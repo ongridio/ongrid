@@ -416,9 +416,10 @@ export function DeviceShell() {
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        const tunnelDropped = shellReadyRef.current && ev.code === 1011;
         shellReadyRef.current = false;
         inputs.password = '';
-        if (!closedSentRef.current && ev.code === 1006) {
+        if (!closedSentRef.current && (ev.code === 1006 || tunnelDropped)) {
           const message = tr('连接异常断开', 'Connection dropped unexpectedly');
           writeBanner(ansiRed(message));
           setConnectionError(message);

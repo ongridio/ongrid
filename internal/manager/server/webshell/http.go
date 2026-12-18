@@ -558,6 +558,11 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 
 	cause := <-pumpDone
 	exitCode := br.exitCode()
+	if cause == wsmodel.TerminatedByDisconnect {
+		// A pipe failure may win the race with Wait. No confirmed exit
+		// code is available in either case.
+		exitCode = -1
+	}
 
 	// Closing session triggers the surviving pumps to exit on EOF.
 	_ = sess.Close()
@@ -584,6 +589,10 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h.closeAudit(sid, br, exitCode, string(cause))
+	if cause == wsmodel.TerminatedByDisconnect {
+		br.closeWith(websocket.CloseInternalServerErr, "SSH connection interrupted")
+		return
+	}
 	if cause == wsmodel.TerminatedBySSHExit {
 		br.OnExit(exitCode, "")
 	}
@@ -613,14 +622,21 @@ func pumpReaderToBridge(br *bridge, r io.Reader, router *bizwebshell.Router, sid
 }
 
 func waitSSH(sess *ssh.Session, br *bridge, done chan<- terminationCause) {
-	exitErr := sess.Wait()
+	cause := terminationCause(wsmodel.TerminatedBySSHExit)
 	code := 0
-	if ee := (*ssh.ExitError)(nil); errors.As(exitErr, &ee) {
-		code = ee.ExitStatus()
+	if err := sess.Wait(); err != nil {
+		var exit *ssh.ExitError
+		if errors.As(err, &exit) {
+			code = exit.ExitStatus()
+		} else {
+			// ExitMissingError and transport errors give no remote status.
+			// An exit frame would close the browser as if the shell exited.
+			cause = wsmodel.TerminatedByDisconnect
+		}
 	}
 	atomic.StoreInt32(&br.exitC, int32(code))
 	select {
-	case done <- terminationCause(wsmodel.TerminatedBySSHExit):
+	case done <- cause:
 	default:
 	}
 }

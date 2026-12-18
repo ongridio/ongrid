@@ -459,7 +459,7 @@ function SessionTable({
               : tr(`设备 #${s.device_id}`, `Device #${s.device_id}`);
             const duration = formatDuration(s.started_at, s.ended_at);
             const exitInfo =
-              !s.is_active && s.exit_code !== 0
+              !s.is_active && s.exit_code > 0
                 ? ` · exit ${s.exit_code}`
                 : '';
             return (

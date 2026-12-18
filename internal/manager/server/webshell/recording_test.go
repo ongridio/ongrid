@@ -226,6 +226,116 @@ func TestDrainAfterSocketFailure(t *testing.T) {
 	}
 }
 
+// Keep the transport separate from the browser socket so a tunnel drop
+// exercises Session.Wait without a simultaneous WebSocket read failure.
+type observedSSH struct {
+	localSSH
+	opened chan io.ReadWriteCloser
+}
+
+func (s observedSSH) OpenStream(ctx context.Context, edgeID uint64) (io.ReadWriteCloser, error) {
+	stream, err := s.localSSH.OpenStream(ctx, edgeID)
+	if err == nil {
+		s.opened <- stream
+	}
+	return stream, err
+}
+
+func TestSSHExitClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, audit string
+		code                int
+	}{
+		{"success", model.TerminatedBySSHExit, "bash", 0},
+		{"nonzero", model.TerminatedBySSHExit, "bash", 7},
+		{"missing-status", model.TerminatedByDisconnect, "partial", -1},
+		{"tunnel-drop", model.TerminatedByDisconnect, "partial", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, fp := sessionSSH(t, "test", "exec", func(ch ssh.Channel, _ <-chan *ssh.Request, payload []byte) {
+				var req struct{ Command string }
+				if err := ssh.Unmarshal(payload, &req); err != nil {
+					t.Error(err)
+					return
+				}
+				_, rest, _ := strings.Cut(req.Command, "]777;ongrid;")
+				nonce, _, _ := strings.Cut(rest, ";")
+				prefix := "\x1b]777;ongrid;" + nonce + ";"
+				if _, err := io.WriteString(ch, prefix+"R\a"+prefix+"Cpwd\a"+"ready"); err != nil {
+					t.Error(err)
+					return
+				}
+				switch tc.name {
+				case "tunnel-drop":
+					_, _ = io.Copy(io.Discard, ch)
+				case "nonzero":
+					if _, err := ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{7})); err != nil {
+						t.Error(err)
+					}
+					_ = ch.Close()
+				case "missing-status":
+					_ = ch.Close()
+				}
+			})
+			h := recordingHandler(t, t.TempDir(), addr)
+			transport := observedSSH{addr, make(chan io.ReadWriteCloser, 1)}
+			h.streamer = transport
+			_, ws := openRecordingShell(t, h, "test", fp, true)
+			stream := <-transport.opened
+			var exit *int
+			wantClose := websocket.CloseNormalClosure
+			if tc.reason == model.TerminatedByDisconnect {
+				wantClose = websocket.CloseInternalServerErr
+			}
+			for {
+				kind, data, err := ws.ReadMessage()
+				if err != nil {
+					if !websocket.IsCloseError(err, wantClose) {
+						t.Errorf("WebSocket close: %v, want %d", err, wantClose)
+					}
+					break
+				}
+				if kind == websocket.BinaryMessage {
+					if tc.name == "tunnel-drop" {
+						if err := stream.Close(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					continue
+				}
+				var frame struct {
+					Type string
+					Code *int `json:"exit_code"`
+				}
+				if err := json.Unmarshal(data, &frame); err != nil {
+					t.Fatal(err)
+				}
+				if frame.Type == "exit" {
+					if frame.Code == nil || exit != nil {
+						t.Fatal("missing exit code or duplicate exit frame")
+					}
+					exit = frame.Code
+				}
+			}
+			if (exit != nil) != (tc.reason == model.TerminatedBySSHExit) || (exit != nil && *exit != tc.code) {
+				t.Errorf("incorrect exit frame for %s", tc.name)
+			}
+			hist, err := h.audit.List(t.Context(), 1, "")
+			if err != nil || len(hist) != 1 {
+				t.Fatal("missing session", err)
+			}
+			row := hist[0]
+			if row.TerminatedBy != tc.reason || row.ExitCode != tc.code || row.CommandAudit != tc.audit {
+				t.Errorf("reason=%q code=%d audit=%q", row.TerminatedBy, row.ExitCode, row.CommandAudit)
+			}
+			page, err := h.commands.Search(t.Context(), row.ID, "", 0)
+			if err != nil || len(page.Items) != 1 || page.Items[0].Command != "pwd" || !h.recordings.Available(row.ID) {
+				t.Fatal("lost buffered command or recording", err)
+			}
+		})
+	}
+}
+
 func TestBrowserDisconnectMarksPartial(t *testing.T) {
 	addr, fp := sessionSSH(t, "test", "exec", func(ch ssh.Channel, _ <-chan *ssh.Request, payload []byte) {
 		var req struct{ Command string }
@@ -265,8 +375,8 @@ func TestBrowserDisconnectMarksPartial(t *testing.T) {
 		t.Fatal("missing audit session", err)
 	}
 	row := hist[0]
-	if row.TerminatedBy != model.TerminatedByDisconnect || row.CommandAudit != "partial" || !h.recordings.Available(row.ID) {
-		t.Fatalf("unexpected disconnect audit: cause=%q state=%q", row.TerminatedBy, row.CommandAudit)
+	if row.TerminatedBy != model.TerminatedByDisconnect || row.ExitCode != -1 || row.CommandAudit != "partial" || !h.recordings.Available(row.ID) {
+		t.Fatalf("unexpected disconnect audit: cause=%q code=%d state=%q", row.TerminatedBy, row.ExitCode, row.CommandAudit)
 	}
 }
 

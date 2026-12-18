@@ -246,6 +246,22 @@ describe('ConnectModal', () => {
     expect(tickets[1]).toMatchObject({ ssh_pass: 'secret', accept_host_key: 'SHA256:test' });
   });
 
+  it('SSH 隧道异常断开时保留终端页并提示重新连接', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    const socket = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    openShellSocket.mockReturnValue(socket);
+    renderShell();
+    fireEvent.change(await screen.findByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledOnce());
+    await act(async () => { await socket.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    act(() => { socket.onclose?.({ code: 1011 } as CloseEvent); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('连接异常断开');
+    expect(screen.getByRole('button', { name: '连接' })).toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.queryByText('设备列表页')).not.toBeInTheDocument();
+  });
+
   it('最外层 SSH 会话退出后离开终端页', async () => {
     const close = vi.spyOn(window, 'close').mockImplementation(() => {});
     const socket = {
