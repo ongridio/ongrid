@@ -105,6 +105,10 @@ var (
 	genericDictRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 	codeSeqTailRe   = regexp.MustCompile(`^\d{4}$`)
 	equPositionMaxL = 16
+	// EquPositionMaxLen 是 equ_position 码的长度上限（导出给 biz/store 的校验与
+	// 测试共用；原来只在 equ_position 那条正则里出现，T-66c 的 bad_site_code
+	// 判定要报"几个字符超了几个"，所以留一个名字）。
+	EquPositionMaxLen = equPositionMaxL
 )
 
 // SystemCodes 返回系统码闭集（XT1~XT5 为业务系统，XT9 为"其他"）。

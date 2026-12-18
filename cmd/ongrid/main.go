@@ -37,6 +37,12 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == recodeSubcommand {
 		os.Exit(runRecodeProvinceCodes(os.Args[2:]))
 	}
+	// T-66c 存量设备补码（维护子命令，与 recodeSubcommand 并列）。同样不开
+	// bootstrapStorage；退出码口径一致（0 完成无冲突 / 2 有冲突或审计失败 /
+	// 1 参数、DB 或取数失败，见 backfill_code_meta.go 文件头）。
+	if len(os.Args) >= 2 && os.Args[1] == codeMetaSubcommand {
+		os.Exit(runBackfillCodeMeta(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}

@@ -432,6 +432,21 @@ const (
 	//
 	// 这是本轮**唯一有意的计数变化**（mechops 审计 action 8 → 9，设计 §0）。
 	ActionMechopsCodeReassign = "mechops_code_reassign"
+	// ActionMechopsCodeMetaBackfill 是 T-66c 的存量补码（`ongrid
+	// backfill-code-meta` 子命令落库时每批写 1 行）。
+	//
+	// 为什么**不复用** mechops_code_reassign：审计 action 是筛选维度（前端
+	// 时间线、导出、判缺陷都按它过滤）。混名之后 `action=mechops_code_reassign`
+	// 查出来的行里有一半根本没换过主码 —— 那比多一个常量贵得多。复用只在
+	// payload 里加 `phase=meta` 的代价是永久的口径污染。
+	//
+	// 它改的是**印在标签上的两列登记信息**（equip_name_code /
+	// equip_position_code），payload 带 {direction, batch, dom, 计数, out}，
+	// 逐行 old→new 在 CSV 里；`--rollback` 也写同一个 action、payload 带
+	// {"direction":"rollback"}。
+	//
+	// mechops 审计 action 常量 9 → 10（设计 §E，本轮唯一有意的计数变化）。
+	ActionMechopsCodeMetaBackfill = "mechops_code_meta_backfill"
 )
 
 // 已下线但仍被保留的 mechops 审计动作（PRD-001 §2.3，裁决③）。

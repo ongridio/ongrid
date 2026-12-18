@@ -231,4 +231,6 @@ const (
 	// T-66b 主码全量重赋（`recode-province-codes` 子命令）。计数 8 → 9 是本轮
 	// 唯一有意的变化（设计 §0 / §6.4 步骤 6）。
 	ActionMechopsCodeReassign = auditctx.ActionMechopsCodeReassign
+	// T-66c 存量补码（`backfill-code-meta` 子命令）。计数 9 → 10（设计 §E）。
+	ActionMechopsCodeMetaBackfill = auditctx.ActionMechopsCodeMetaBackfill
 )
