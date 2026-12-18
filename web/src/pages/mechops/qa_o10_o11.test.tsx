@@ -135,6 +135,7 @@ function wiring(opts: WiringOpts = {}) {
   const sites = opts.sites ?? [];
   const auditCalls: string[] = [];
   const metricDefsCalls: number[] = [];
+  const siteCalls: URLSearchParams[] = [];
   const posts: { url: string; body: Record<string, unknown> }[] = [];
   const patches: { url: string; body: Record<string, unknown> }[] = [];
 
@@ -151,7 +152,10 @@ function wiring(opts: WiringOpts = {}) {
   server.use(
     http.get(TYPES_URL, () => HttpResponse.json({ items: [], total: 0 })),
     http.get(TREE_URL, () => HttpResponse.json({ items: [] })),
-    http.get('/api/v1/mechops/sites', () => HttpResponse.json({ items: sites, total: sites.length })),
+    http.get('/api/v1/mechops/sites', ({ request }) => {
+      siteCalls.push(new URL(request.url).searchParams);
+      return HttpResponse.json({ items: sites, total: sites.length });
+    }),
     http.get(PERMISSIONS_URL, () => (opts.permsFails
       ? HttpResponse.json({ error: 'qa_permissions_unavailable' }, { status: 500 })
       : HttpResponse.json(permsBody))),
@@ -195,7 +199,7 @@ function wiring(opts: WiringOpts = {}) {
       return HttpResponse.json({ ...base, ...body } as Req);
     }),
   );
-  return { auditCalls, metricDefsCalls, posts, patches };
+  return { auditCalls, metricDefsCalls, siteCalls, posts, patches };
 }
 
 async function renderPage() {
@@ -283,7 +287,7 @@ describe('O-11 资源详情的时间线按 mechops:audit:list 裁剪（QA 独立
 
 describe('O-10 编码申请表单的所属中心（QA 独立）', () => {
   it('S 真实形态（roles 1 个 / doms 2 个）：自动带角色中心，不出现选择器', async () => {
-    const { posts } = wiring({
+    const { posts, siteCalls } = wiring({
       objs: S_OBJS,
       roles: { [DOM_Q7]: 'mechops_section' },
       doms: [DOM_Q7, DOM_Q9],
@@ -298,6 +302,8 @@ describe('O-10 编码申请表单的所属中心（QA 独立）', () => {
     // 只读行（不是选择器）：S 不该被要求懂 dom。
     expect(within(form).getByTestId('code-request-field-dom-fixed')).toHaveTextContent(DOM_Q7);
     expect(within(form).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
+    // 权限面已经问得出中心 → 不许多打一次站点接口（S 路径不变慢）。
+    expect(siteCalls).toHaveLength(0);
 
     await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
     await waitFor(() => expect(posts).toHaveLength(1));
@@ -359,8 +365,8 @@ describe('O-10 编码申请表单的所属中心（QA 独立）', () => {
     expect(patches[0].body.dom).toBe(DOM_Q7);
   });
 
-  it('权限视图里一个中心都没有：不显示也不带 dom（交给后端的唯一角色中心派生）', async () => {
-    const { posts } = wiring({ objs: S_OBJS, doms: [] });
+  it('权限视图与站点都给不出中心：不显示也不带 dom（交给后端兜底）', async () => {
+    const { posts } = wiring({ objs: S_OBJS, doms: [], sites: [] });
     const user = userEvent.setup();
     await renderPage();
     await openCodeTab(user);
@@ -374,6 +380,48 @@ describe('O-10 编码申请表单的所属中心（QA 独立）', () => {
     await waitFor(() => expect(posts).toHaveLength(1));
     // 关键：字段不存在（不是 dom: ''）—— 空串会让后端把它当"显式传了空 dom"。
     expect('dom' in posts[0].body).toBe(false);
+  });
+
+  it('A 超管（roles/doms 都问不出中心）→ 用站点 dom 列当候选：必填 Select、未选被拦、选中后 payload 跟选择走', async () => {
+    // 7f28f0b8：47 r46 上 admin 的 /permissions/me 是 doms:null, roles:{} —— 一个
+    // 中心都问不出来，于是页面既不渲染选择器也不带 dom，保存必被后端 400（超管没有
+    // "唯一角色中心"可派生）。回落用数据里真实存在的中心（站点 dom 列）当候选。
+    // 前端这条路的前提是 admin 能读 /sites（守卫 mechops:sites:list，
+    // allowedByCentre 对 IsSuperuser 直接放行 —— 我另外核过，见 QA 报告）。
+    const { posts, siteCalls } = wiring({
+      objs: S_OBJS,
+      roles: {},
+      doms: [],
+      // 站点里的中心：重复 + 纯空白都要被清掉，剩下的就是两个候选。
+      sites: [{ dom: DOM_Q9 }, { dom: DOM_Q7 }, { dom: DOM_Q7 }, { dom: '   ' }],
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+
+    const field = await within(form).findByTestId('code-request-field-dom');
+    const combo = within(field).getByRole('combobox', { name: '所属中心' });
+    expect(siteCalls).toHaveLength(1);
+    expect(siteCalls[0].get('page')).toBe('1');
+
+    // 候选来自站点：去重、去空、排序（不是"站点行"）。
+    await act(async () => { await user.click(combo); });
+    const labels = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '');
+    expect(labels).toEqual(['请选择所属中心', DOM_Q7, DOM_Q9]);
+    await act(async () => { await user.keyboard('{Escape}'); });
+
+    // 未选就保存：本地拦下，一个请求都不发（不替人默默挑第一个中心）。
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('请选择所属中心');
+    expect(posts).toHaveLength(0);
+
+    await selectOption(combo, DOM_Q9);
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body.dom).toBe(DOM_Q9);
   });
 });
 
