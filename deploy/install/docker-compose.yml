@@ -68,6 +68,10 @@ services:
       ONGRID_DB_MAX_OPEN_CONNS: ${ONGRID_DB_MAX_OPEN_CONNS:-50}
       ONGRID_DB_MAX_IDLE_CONNS: ${ONGRID_DB_MAX_IDLE_CONNS:-10}
       ONGRID_TOOL_RESULTS_MAX_BYTES: ${ONGRID_TOOL_RESULTS_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS: ${ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS:-180}
+      ONGRID_WEBSHELL_RECORDING_MAX_BYTES: ${ONGRID_WEBSHELL_RECORDING_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND: ${ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND:-8192}
+      ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS: ${ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS:-30}
       ONGRID_JWT_SECRET: ${ONGRID_JWT_SECRET:?ONGRID_JWT_SECRET is required in .env}
       # HLD-017 credential vault at-rest key (AES-256-GCM). Lives in .env
       # (outside the DB) so a DB dump alone yields no plaintext credentials.
@@ -274,6 +278,7 @@ services:
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/packet-captures:/var/lib/ongrid/packet-captures
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/chat-attachments:/var/lib/ongrid/chat-attachments
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/tool-results:/var/lib/ongrid/tool-results
+      - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/webshell-recordings:/var/lib/ongrid/webshell-recordings
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/pcap-parser/manager:/var/lib/ongrid/pcap-parser:ro
     logging:
       driver: json-file

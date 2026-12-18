@@ -19,6 +19,7 @@ const (
 
 // Session is one audit row for an opened WebSSH session.
 type Session struct {
+	CommandAudit    string     `gorm:"size:16"` // empty for historical sessions or when disabled
 	ID              string     `gorm:"primaryKey;size:64"`
 	OngridUserID    uint64     `gorm:"not null;column:ongrid_user_id;index"`
 	SSHUser         string     `gorm:"size:64;not null;column:ssh_user"`
@@ -68,3 +69,16 @@ type KnownHost struct {
 }
 
 func (KnownHost) TableName() string { return "webshell_known_hosts" }
+
+// Command events have their own retention period, independent of the cast.
+type Command struct {
+	// A nullable key permits adding the unique index to existing histories.
+	EventKey    *string   `gorm:"size:36;uniqueIndex:uk_webshell_command_event" json:"-"`
+	Occurrences uint64    `gorm:"not null;default:1"`
+	ID          uint64    `gorm:"primaryKey;autoIncrement"`
+	SessionID   string    `gorm:"size:64;not null;index:idx_webshell_commands_session"`
+	OccurredAt  time.Time `gorm:"not null;index"`
+	Ciphertext  string    `gorm:"type:text;not null" json:"-"`
+}
+
+func (Command) TableName() string { return "webshell_commands" }

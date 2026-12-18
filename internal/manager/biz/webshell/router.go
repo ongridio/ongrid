@@ -209,5 +209,5 @@ type Recorder interface {
 	Open(ctx context.Context, s *wsmodel.Session) error
 	SetHostFingerprint(ctx context.Context, sessionID, fingerprint string) error
 	Close(ctx context.Context, sessionID string, endedAt time.Time, bytesIn, bytesOut uint64, exitCode int, terminatedBy string) error
-	List(ctx context.Context, limit int) ([]*wsmodel.Session, error)
+	List(ctx context.Context, limit int, before string) ([]*wsmodel.Session, error)
 }

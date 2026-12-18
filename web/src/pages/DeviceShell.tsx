@@ -66,7 +66,7 @@ type ConnectInputs = {
 type ConnState =
   | { kind: 'idle' }
   | { kind: 'connecting' }
-  | { kind: 'open' }
+  | { kind: 'open'; recording?: boolean; commandAudit?: boolean }
   | { kind: 'closed'; reason?: string };
 
 // ANSI red wrapper for inline error messages. xterm renders the escape
@@ -339,10 +339,13 @@ export function DeviceShell() {
             inputs.password = '';
             shellReadyRef.current = true;
             termRef.current?.fit();
-            setConn({ kind: 'open' });
+            setConn({ kind: 'open', recording: frame.recording });
             writeBanner(ansiDim(tr(`-- SSH 已连接 (${inputs.user}@${edge?.name ?? deviceId}) --`, `-- SSH connected (${inputs.user}@${edge?.name ?? deviceId}) --`)));
             break;
           }
+          case 'command_audit':
+            setConn(current => current.kind === 'open' ? { ...current, commandAudit: frame.enabled } : current);
+            break;
           case 'credential_save_error':
             writeBanner(ansiRed(tr(
               `SSH 已连接，但保存账户失败：${frame.message}`,
@@ -413,9 +416,10 @@ export function DeviceShell() {
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        const tunnelDropped = shellReadyRef.current && ev.code === 1011;
         shellReadyRef.current = false;
         inputs.password = '';
-        if (!closedSentRef.current && ev.code === 1006) {
+        if (!closedSentRef.current && (ev.code === 1006 || tunnelDropped)) {
           const message = tr('连接异常断开', 'Connection dropped unexpectedly');
           writeBanner(ansiRed(message));
           setConnectionError(message);
@@ -502,7 +506,7 @@ export function DeviceShell() {
   return (
     <>{dialog}<main ref={workspaceRef} className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-hidden bg-bg p-3 sm:p-6">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2 text-xs text-zinc-300">
+        <div className="flex min-w-0 max-w-full items-center gap-2 text-xs text-zinc-300">
           <TerminalIcon size={14} className="text-zinc-500" />
           <span className="truncate font-medium text-zinc-100">{hostname}</span>
           <span className="text-zinc-600">·</span>
@@ -517,6 +521,14 @@ export function DeviceShell() {
           >
             {statusLabel}
           </span>
+          {conn.kind === 'open' && (conn.recording || conn.commandAudit) && (
+            <span className="inline-flex max-w-full flex-wrap items-center gap-x-1 text-text-muted">
+              <span className="size-1.5 rounded-full bg-rose-500" aria-hidden="true" />
+              {conn.recording && <span>{tr('已开启输出录制', 'Output recording enabled')}</span>}
+              {conn.recording && conn.commandAudit && <span aria-hidden="true">·</span>}
+              {conn.commandAudit && <span>{tr('已启用命令审计', 'Command audit enabled')}</span>}
+            </span>
+          )}
           {edgeError && (
             <span className="ml-2 text-red-400">· {edgeError}</span>
           )}

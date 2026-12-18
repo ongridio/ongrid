@@ -340,6 +340,8 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   auth_login: ['登录成功', 'Signed in'],
   auth_logout: ['退出登录', 'Signed out'],
   session_revoke: ['强制下线', 'Session revoked'],
+  webshell_commands: ['查看终端命令记录', 'Viewed terminal command history'],
+  webshell_replay: ['查看终端录像', 'Viewed terminal recording'],
   user_create: ['新建用户', 'Create user'],
   user_update: ['修改用户', 'Update user'],
   user_delete: ['删除用户', 'Delete user'],

@@ -48,14 +48,16 @@ const (
 // underlying verb + a payload that carries the specifics.
 const (
 	// Record interactive sign-ins and revocations, never routine refreshes.
-	ActionAuthLogin       = "auth_login"
-	ActionAuthLogout      = "auth_logout"
-	ActionSessionRevoke   = "session_revoke"
-	ActionAuthLoginFailed = "auth_login_failed"
-	ActionMCPCall         = "mcp_call"
-	ActionMCPTokenCreate  = "mcp_token_create"
-	ActionMCPTokenUpdate  = "mcp_token_update"
-	ActionMCPTokenDelete  = "mcp_token_delete"
+	ActionAuthLogin        = "auth_login"
+	ActionAuthLogout       = "auth_logout"
+	ActionSessionRevoke    = "session_revoke"
+	ActionWebshellReplay   = "webshell_replay"
+	ActionWebshellCommands = "webshell_commands"
+	ActionAuthLoginFailed  = "auth_login_failed"
+	ActionMCPCall          = "mcp_call"
+	ActionMCPTokenCreate   = "mcp_token_create"
+	ActionMCPTokenUpdate   = "mcp_token_update"
+	ActionMCPTokenDelete   = "mcp_token_delete"
 
 	// User CRUD. role / password / profile field changes all surface as
 	// user_update — the payload field carries which field flipped.
