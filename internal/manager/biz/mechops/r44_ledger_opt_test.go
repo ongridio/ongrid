@@ -599,11 +599,10 @@ func (f *r44OrderRepo) ListOrders(_ context.Context, q ListOrdersQuery) ([]*mech
 		if q.FaultFamily != "" && o.FaultFamily != q.FaultFamily {
 			continue
 		}
+		// LiveSince：与 store/order.go 同口径 `status NOT IN (cancelled, closed)`
+		// （S-01 / S-02b：closed 永不占位，不再冷却 24h）。
 		if q.LiveSince != nil {
-			if o.Status == mechops.OrderCancelled {
-				continue
-			}
-			if o.Status == mechops.OrderClosed && (o.ClosedAt == nil || !o.ClosedAt.After(*q.LiveSince)) {
+			if o.Status == mechops.OrderCancelled || o.Status == mechops.OrderClosed {
 				continue
 			}
 		}
