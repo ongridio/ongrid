@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"testing"
 
+	iambizauthz "github.com/ongridio/ongrid/internal/iam/biz/authz"
 	iambizorg "github.com/ongridio/ongrid/internal/iam/biz/org"
 	iammodel "github.com/ongridio/ongrid/internal/iam/model"
 )
@@ -110,25 +111,14 @@ func TestIAMDomainAdapterDomainsEmptyTable(t *testing.T) {
 	}
 }
 
-// fakeDomainEnf 是 iamAuthzEnforcer 的空实现（这个文件只测 Domains()，
-// 其余四个方法的存在只为让构造器愿意返回对象）。
-type fakeDomainEnf struct{}
-
-func (fakeDomainEnf) Allow(context.Context, uint64, uint64, string, string) bool { return false }
-
-func (fakeDomainEnf) UserOrgs(context.Context, uint64) ([]uint64, error) { return nil, nil }
-
-func (fakeDomainEnf) MechopsRolesOf(context.Context, uint64) (map[string]string, error) {
-	return nil, nil
-}
-
-func (fakeDomainEnf) MechopsGrantsOf(context.Context, string) (map[string]struct{}, error) {
-	return nil, nil
-}
-
 // TestNewIAMDomainAdapterWiresOrgSvc 确认装配：iam.orgSvc 被注进来（O-14 的根因
 // 就是那个字段不存在 —— orgSvc 是 bootstrapIAM 的局部变量、带不出来，于是
 // adapter 只能给一个 return nil, nil 的桩）。
+//
+// authzEnf 用**真实类型的零值** `&iambizauthz.Enforcer{}`，不造替身：`iamModule`
+// 的字段声明就是 `*iambizauthz.Enforcer`（具体类型，不是 iamAuthzEnforcer 接口），
+// 而构造器对这个指针只判 nil（判完赋给接口字段），所以零值足够 —— 本文件只测
+// Domains()，它一次都不碰 enf。造一个实现四个方法的替身反而塞不进 iamModule。
 func TestNewIAMDomainAdapterWiresOrgSvc(t *testing.T) {
 	// 没有 authzEnforcer 时构造器返回 nil（装配不完整的显式失败，不是半个对象）。
 	if a := newIAMDomainAdapter(&iamModule{orgSvc: &iambizorg.Service{}}); a != nil {
@@ -137,7 +127,9 @@ func TestNewIAMDomainAdapterWiresOrgSvc(t *testing.T) {
 	if a := newIAMDomainAdapter(nil); a != nil {
 		t.Errorf("iam == nil 时 newIAMDomainAdapter = %v, want nil", a)
 	}
-	a := newIAMDomainAdapter(&iamModule{authzEnf: fakeDomainEnf{}, orgSvc: &iambizorg.Service{}})
+	a := newIAMDomainAdapter(&iamModule{
+		authzEnf: &iambizauthz.Enforcer{}, orgSvc: &iambizorg.Service{},
+	})
 	if a == nil {
 		t.Fatal("newIAMDomainAdapter 返回 nil（authzEnf 与 orgSvc 都在）")
 	}
@@ -145,7 +137,7 @@ func TestNewIAMDomainAdapterWiresOrgSvc(t *testing.T) {
 		t.Error("orgSvc 没有被注入 adapter：Domains() 会退回桩行为，超管 doms 恒为 null（O-14 复发）")
 	}
 	// orgSvc 为 nil 时不能把 (*Service)(nil) 装进接口（否则 a.orgs != nil 却一调就 panic）。
-	bare := newIAMDomainAdapter(&iamModule{authzEnf: fakeDomainEnf{}})
+	bare := newIAMDomainAdapter(&iamModule{authzEnf: &iambizauthz.Enforcer{}})
 	if bare == nil {
 		t.Fatal("orgSvc 缺失时 newIAMDomainAdapter 不该返回 nil（authzEnf 还在）")
 	}
