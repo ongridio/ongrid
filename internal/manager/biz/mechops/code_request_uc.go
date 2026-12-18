@@ -1010,6 +1010,18 @@ func (s *Service) ApproveCodeRequest(ctx context.Context, sc Scope, id uint64) (
 			return nil, err
 		}
 		if len(drafts) == 0 {
+			// 草稿清零不一定是数据问题：③ 与 ④ 之间是一个窗口，竞争的另一个请求
+			// 正好在这一瞬把这张单批完了（草稿随单一起从 pending 变 approved）。
+			// 那种情况下"没有 pending 草稿"是**结果**而不是**原因** —— 报 400
+			// 「没有草稿」会同时把两件事说错：状态码（并发失败方该收敛成 409）与
+			// 文案（单不是没草稿，是已经被别人批完了）。所以先复查单状态：
+			// 已批/已取消 → 准确的 409 状态错；仍是 submitted 才是真数据问题。
+			//
+			// 这同一形状在下面"撞键以外的 ErrConflict"分支已经用过一次。
+			// （QA-R3-01：`TestQAR3ApproveDraftGoneRaceConvergesToStateError` 钉这条。）
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil && again.Status != CodeRequestSubmitted {
+				return nil, &codeRequestStateError{RequestID: again.ID, From: again.Status, To: CodeRequestApproved}
+			}
 			return nil, invalid("code request %s has no pending draft to assign", req.RequestNo)
 		}
 		prefix := req.SystemCode + "-" + req.EquCode + "-" + req.EquPositionCode + "-"

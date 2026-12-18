@@ -61,6 +61,10 @@ type codeRequestFakeRepo struct {
 	// 重试用例用它模拟"另一个请求在这期间抢了号 / 把这张单批了" —— 替身是单
 	// 线程的，靠回调注入竞态比开 goroutine 更能钉住"第几轮发生了什么"。
 	onAssign func(call int)
+	// onEnsure 在每次 EnsureCodeDrafts **返回之前**被调用（call 从 1 起）。
+	// 它钉的是 ③（草稿对齐）与 ④（ListCodeDrafts）之间那个窗口：竞争的另一个
+	// 请求正好在这一瞬把这张单批完（草稿随单一起 approved）—— 见 QA-R3-01。
+	onEnsure func(call int)
 }
 
 func newCodeRequestFakeRepo() *codeRequestFakeRepo {
@@ -236,6 +240,9 @@ func (f *codeRequestFakeRepo) EnsureCodeDrafts(_ context.Context, req *mechops.C
 		}
 		ids = append(ids, id)
 		codes = append(codes, f.resources[id].ResourceCode)
+	}
+	if f.onEnsure != nil {
+		f.onEnsure(f.ensureCalls)
 	}
 	return ids, codes, nil
 }
@@ -1682,5 +1689,90 @@ func TestApproveConcurrentOnlyOneWins(t *testing.T) {
 	}
 	if len(seen) != 1 {
 		t.Errorf("两张单总共落了 %d 个码, want 1（并发下只有一张成功）", len(seen))
+	}
+}
+
+// --- QA-R3-01：草稿清零的两种成因必须收敛到不同的错误码 -----------------------
+
+// TestApproveDraftGoneRaceConvergesToStateError 钉住 ③`EnsureCodeDrafts` 与
+// ④`ListCodeDrafts` 之间的那个窗口：竞争的另一个请求正好在这一瞬把这张单批完了
+// （草稿随单一起从 pending 变 approved）→ 本请求看到"没有 pending 草稿"。
+//
+// 那是**结果**不是**原因**：并发失败方必须收敛成 409 `code_request_state_invalid`
+// （docs/15 §5.2 / 压测矩阵 ① 的「其余 7 个 409」）。报 400「没有草稿」会同时说错
+// 状态码与文案（单不是没草稿，是已经被别人批完了）。
+func TestApproveDraftGoneRaceConvergesToStateError(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	// 竞争方在 EnsureCodeDrafts 返回之前把单批完：单 → approved、草稿 → approved。
+	// 钩子**在提交之后**才挂上：建单与提交也会走 EnsureCodeDrafts，那时改单会
+	// 把"提交"这一步本身弄坏（替身是单线程的，靠挂载时机而不是 call 序号来控场）。
+	h.repo.onEnsure = func(int) {
+		h.repo.requests[draft.ID].Status = CodeRequestApproved
+		for _, r := range h.repo.resources {
+			if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID {
+				r.CodeState = CodeStateApproved
+			}
+		}
+	}
+
+	out, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err == nil {
+		t.Fatalf("ApproveCodeRequest = %v, want 409 状态错", out)
+	}
+	if errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("err = %v：并发失败方被报成 400（invalid_argument），必须收敛成 409", err)
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState（409 mechops.code_request_state_invalid）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v, want *codeRequestStateError", err)
+	}
+	if se.From != CodeRequestApproved {
+		t.Errorf("from = %q, want %q（复查到的实际状态）", se.From, CodeRequestApproved)
+	}
+	if se.To != CodeRequestApproved {
+		t.Errorf("to = %q, want %q", se.To, CodeRequestApproved)
+	}
+	// 没走到赋码：一次都没调 AssignCodesAndApprove（输了就不该再写库）。
+	if h.repo.assignCalls != 0 {
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want 0", h.repo.assignCalls)
+	}
+}
+
+// TestApproveNoDraftsIsStillInvalid 是上面那条的对照组：单**仍**是 submitted 而
+// 草稿确实只有 0 条 —— 那才是真数据问题，必须仍是 400（不能为了让并发分支收敛
+// 而把真正的数据缺陷也说成 409）。
+func TestApproveNoDraftsIsStillInvalid(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	// 草稿被清成 approved，但单还是 submitted（例如运维手改过库）。
+	h.repo.onEnsure = func(int) {
+		for _, r := range h.repo.resources {
+			if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID {
+				r.CodeState = CodeStateApproved
+			}
+		}
+	}
+
+	_, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("err = %v, want errs.ErrInvalid（单还是 submitted 且 0 条草稿 = 真数据问题）", err)
+	}
+	if errors.Is(err, ErrCodeRequestState) {
+		t.Errorf("err = %v, 不该被当成状态错（会让排障的人去查状态而不是查草稿）", err)
+	}
+	if !strings.Contains(err.Error(), "no pending draft") {
+		t.Errorf("err = %q, want 含 no pending draft", err.Error())
 	}
 }
