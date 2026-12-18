@@ -184,7 +184,7 @@ func (r *Repo) UpdateCodeRequest(ctx context.Context, req *mechops.CodeRequest) 
 		Where("id = ? AND delete_marker = 0", req.ID).
 		Select(codeRequestMutableColumns).
 		Updates(req).Error; err != nil {
-		return uniqueViolation(err)
+		return lockContention(uniqueViolation(err))
 	}
 	return nil
 }
@@ -223,7 +223,8 @@ func (r *Repo) UpdateCodeRequestIfStatus(ctx context.Context, req *mechops.CodeR
 		Select(codeRequestMutableColumns).
 		Updates(req)
 	if res.Error != nil {
-		return uniqueViolation(res.Error)
+		// 单条 UPDATE 也可能被 InnoDB 判死锁/锁等待超时（1213/1205）→ 409 而不是 500。
+		return lockContention(uniqueViolation(res.Error))
 	}
 	if res.RowsAffected == 0 {
 		return fmt.Errorf("%w: code request %s is no longer in %v", errs.ErrConflict, req.RequestNo, allowedFrom)
@@ -257,7 +258,7 @@ func (r *Repo) CancelCodeRequestAtomic(ctx context.Context, id uint64, allowedFr
 		return fmt.Errorf("%w: allowedFrom is required", errs.ErrInvalid)
 	}
 	now := time.Now()
-	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
 		// ① 锁（MySQL）/ 读（SQLite）这张单 —— 与 EnsureCodeDrafts 同顺序。
 		var cur struct{ Status string }
 		q := tx.Model(&mechops.CodeRequest{}).Select("status").
@@ -288,6 +289,8 @@ func (r *Repo) CancelCodeRequestAtomic(ctx context.Context, id uint64, allowedFr
 		}
 		return nil
 	})
+	// 锁竞争 → 409（不是 500）：并发审批同时跑时 InnoDB 可能判 1213。
+	return lockContention(err)
 }
 
 // stringInSlice 是"在不在这个集合里"的小工具（本文件只用于状态白名单）。
@@ -465,7 +468,7 @@ func (r *Repo) AssignCodesAndApprove(ctx context.Context, req *mechops.CodeReque
 	if len(assignments) == 0 {
 		return fmt.Errorf("%w: no code assignment supplied", errs.ErrInvalid)
 	}
-	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
 		// ⓪ **先锁申请单行**，把全仓库的加锁顺序统一成「申请单行 → 草稿行」。
 		//
 		// 为什么必须在任何资源 UPDATE 之前（r54 在 47 上的 500，Error 1213 死锁）：
@@ -543,6 +546,13 @@ func (r *Repo) AssignCodesAndApprove(ctx context.Context, req *mechops.CodeReque
 		}
 		return nil
 	})
+	// 锁竞争（与 cancel 并发时 InnoDB 的 1213 / SQLite 的 database is locked）→ 409。
+	//
+	// 顺序上这一步在事务**之外**：里面的撞键（ErrCodeSeqConflict）与两道 CAS 落空
+	// （errs.ErrConflict）都已经是业务哨兵，lockContention 对它们原样返回（不会把
+	// 撞键吃成普通冲突 —— 撞键要继续走 biz 的"重取号重试"）。只有驱动原文才是
+	// 锁竞争时才会被包一层。
+	return lockContention(err)
 }
 
 // EnsureCodeDrafts 幂等对齐本单的 qty 条 pending 草稿，返回草稿 id 与占位码。
@@ -684,7 +694,10 @@ func (r *Repo) EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) (
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		// 锁竞争（InnoDB 1213/1205、SQLite database is locked）→ 409 而不是 500；
+		// 撞键 / 已结束守卫的 ErrConflict 原样透传（lockContention 只包"驱动原文
+		// 是锁竞争"的那一类）。
+		return nil, nil, lockContention(err)
 	}
 	return ids, codes, nil
 }

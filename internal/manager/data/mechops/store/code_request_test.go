@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1279,14 +1280,17 @@ func TestCancelVsApproveRaceLeavesNoInconsistentRow(t *testing.T) {
 		}
 
 		var wg sync.WaitGroup
+		// 两个 goroutine 各自只写自己的那个变量：wg.Wait() 之后读它们是有同步保证的。
+		var cancelErr, approveErr error
 		wg.Add(2)
 		go func() { // 取消方：偶数回合晚 0~3ms（让审批先跑），奇数回合立刻跑（让取消先赢）
 			defer wg.Done()
 			if round%2 == 0 {
 				time.Sleep(time.Duration(rand.IntN(4)) * time.Millisecond)
 			}
-			if err := repo.CancelCodeRequestAtomic(ctx, req.ID, crCancellableStatuses()); err != nil {
-				t.Logf("round %d cancel: %v（容忍：审批赢了/忙）", round, err)
+			cancelErr = repo.CancelCodeRequestAtomic(ctx, req.ID, crCancellableStatuses())
+			if cancelErr != nil {
+				t.Logf("round %d cancel: %v（容忍：审批赢了/忙）", round, cancelErr)
 			}
 		}()
 		go func() { // 审批方：奇数回合晚 0~3ms（对称地让取消先赢）
@@ -1306,14 +1310,25 @@ func TestCancelVsApproveRaceLeavesNoInconsistentRow(t *testing.T) {
 				fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+2),
 			})
 			approved.AssignedResourceIDsJSON = biz.MarshalUintList(ids)
-			if err := repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+			approveErr = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
 				{ResourceID: ids[0], Code: fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+1), EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
 				{ResourceID: ids[1], Code: fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+2), EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
-			}); err != nil {
-				t.Logf("round %d approve: %v（容忍：取消赢了/忙）", round, err)
+			})
+			if approveErr != nil {
+				t.Logf("round %d approve: %v（容忍：取消赢了/忙）", round, approveErr)
 			}
 		}()
 		wg.Wait()
+
+		// 失败方的错误**只能是 409 语义**（errs.ErrConflict）：这正是 r54 的 1213 兜底
+		// 要保证的 —— 锁竞争 / 输掉竞争都不能变成 500。SQLite 上的
+		// `database table is locked: database is deadlocked (6)` 现在也走这条映射。
+		if cancelErr != nil && !errors.Is(cancelErr, errs.ErrConflict) {
+			t.Fatalf("round %d：cancel 返回了非 409 语义的错误：%v", round, cancelErr)
+		}
+		if approveErr != nil && !errors.Is(approveErr, errs.ErrConflict) {
+			t.Fatalf("round %d：approve 返回了非 409 语义的错误：%v", round, approveErr)
+		}
 
 		var status string
 		if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).Pluck("status", &status).Error; err != nil {
@@ -1475,5 +1490,97 @@ func TestAssignCodesAndApproveKeepsLockOrderOnHappyPath(t *testing.T) {
 	db.First(&d0, ids[0])
 	if d0.CodeState != biz.CodeStateApproved || d0.ResourceCode != "XT5-SB010-ST-T01-0001" {
 		t.Errorf("草稿 0 = (%q, %q), want (approved, XT5-SB010-ST-T01-0001)", d0.CodeState, d0.ResourceCode)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 锁竞争 → 409（r54 的 1213 兜底）
+// ---------------------------------------------------------------------------
+
+// TestLockContentionMapping 钉住「锁竞争失败 → 409 而不是 500」这条兜底的四件事：
+//
+//	① isLockContention 认 InnoDB 1213/1205 与 SQLite 的 locked/busy 原文；
+//	② 1213 **不是** 撞键（isDuplicateKey 必须为 false）—— 否则会被 biz 的
+//	   "重取号重试"吃掉，锁竞争重试只会放大争用；
+//	③ lockContention 包出来的错误：命中 errs.ErrConflict（→ 409 mechops.conflict）、
+//	   **不**命中 biz.ErrCodeSeqConflict，且**保留驱动原文**（4xx 不打服务端日志，
+//	   审计行里的 ErrorMessage 是唯一能把原始原因带回去的通道）；
+//	④ 已经是业务哨兵的错误原样返回（不重复包、不改写）。
+func TestLockContentionMapping(t *testing.T) {
+	t.Parallel()
+
+	lockErrs := []struct {
+		name string
+		err  error
+	}{
+		{"InnoDB 1213 死锁", errors.New("Error 1213 (40001): Deadlock found when trying to get lock; try restarting transaction")},
+		{"InnoDB 1205 锁等待超时", errors.New("Error 1205 (HY000): Lock wait timeout exceeded; try restarting transaction")},
+		{"SQLite 表锁死锁", errors.New("database table is locked: database is deadlocked (6)")},
+		{"SQLite busy", errors.New("database is locked")},
+		{"SQLite SQLITE_BUSY", errors.New("sqlite3: SQLITE_BUSY")},
+	}
+	for _, c := range lockErrs {
+		t.Run(c.name, func(t *testing.T) {
+			if !isLockContention(c.err) {
+				t.Errorf("isLockContention(%v) = false, want true", c.err)
+			}
+			// ② 1213 绝不能被当成撞键。
+			if isDuplicateKey(c.err) {
+				t.Errorf("isDuplicateKey(%v) = true —— 锁竞争被误判成撞键，会被 biz 重试放大争用", c.err)
+			}
+			wrapped := lockContention(c.err)
+			if !errors.Is(wrapped, errs.ErrConflict) {
+				t.Errorf("lockContention(%v) = %v, want 命中 errs.ErrConflict（→ 409）", c.err, wrapped)
+			}
+			if errors.Is(wrapped, biz.ErrCodeSeqConflict) {
+				t.Errorf("lockContention(%v) 命中了 ErrCodeSeqConflict —— 锁竞争不该进「重取号重试」", c.err)
+			}
+			// ③ 原文保留（运维要能区分"锁竞争"与"真冲突"）。
+			if !strings.Contains(wrapped.Error(), c.err.Error()) {
+				t.Errorf("包装后的错误丢了驱动原文：%q", wrapped.Error())
+			}
+		})
+	}
+
+	// 非锁竞争的错误：判据必须为 false，且 lockContention 原样返回（不误包）。
+	otherErrs := []error{
+		errors.New("database is locked up: schema mismatch"), // 只是含 locked 但不是那句 —— 见下断言
+		errors.New("no such table: mechops_resources"),
+		errors.New("context deadline exceeded"),
+	}
+	for _, err := range otherErrs {
+		if err.Error() == "database is locked up: schema mismatch" {
+			// 这条其实含 "database is locked" 前缀 → 会被判成锁竞争。留着确认判据是
+			// 子串匹配（宁可多认也不要把真 1213 漏成 500）。这里明确断言它的行为。
+			if !isLockContention(err) {
+				t.Errorf("含 database is locked 子串的错误应判成锁竞争：%v", err)
+			}
+			continue
+		}
+		if isLockContention(err) {
+			t.Errorf("isLockContention(%v) = true, want false", err)
+		}
+		if got := lockContention(err); got != err {
+			t.Errorf("lockContention(%v) = %v, want 原样返回", err, got)
+		}
+	}
+
+	// ④ 已经是业务哨兵：原样返回，不重复包（否则消息会一层层套下去）。
+	already := fmt.Errorf("%w: duplicate key", errs.ErrConflict)
+	if got := lockContention(already); got != already {
+		t.Errorf("lockContention(已包过的 ErrConflict) = %v, want 原样返回", got)
+	}
+	if isLockContention(already) {
+		t.Error("errors.Is(err, errs.ErrConflict) 为真的错误不该再被判成锁竞争")
+	}
+	// uniqueViolation 与 lockContention 的合成：真撞键仍然是撞键（不是锁竞争）。
+	dupErr := errors.New("Error 1062 (23000): Duplicate entry 'A-0' for key 'uk_res_code'")
+	if got := lockContention(uniqueViolation(dupErr)); errors.Is(got, biz.ErrCodeSeqConflict) {
+		t.Errorf("撞键被包成了锁竞争：%v", got)
+	} else if !errors.Is(got, errs.ErrConflict) || got.Error() != "conflict: duplicate key" {
+		t.Errorf("撞键在 lockContention 之后变了形状：%v", got)
+	}
+	if nil != lockContention(nil) {
+		t.Error("lockContention(nil) 必须是 nil")
 	}
 }
