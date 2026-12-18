@@ -831,7 +831,16 @@ func (s *Service) UpdateCodeRequest(ctx context.Context, sc Scope, id uint64, in
 	if equName != "" {
 		req.EquName = equName
 	}
-	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+	// 编辑也走带谓词的写入：PATCH 只允许 draft/rejected 的单，而上面的判定读的是
+	// 快照 —— 并发取消/审批把单改成 cancelled/approved 之后，盲写会把它**写回**
+	// draft（把已批准的挂起、把已取消的复活）。谓词不成立 → 重读 → 409 状态错。
+	if err := s.writeCodeRequestIfStatus(ctx, repo, req,
+		[]string{CodeRequestDraft, CodeRequestRejected}); err != nil {
+		if errors.Is(err, errs.ErrConflict) {
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
+				return nil, &codeRequestStateError{RequestID: again.ID, From: again.Status}
+			}
+		}
 		return nil, err
 	}
 	fresh, err := repo.GetCodeRequest(ctx, id)
@@ -899,7 +908,21 @@ func (s *Service) SubmitCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 	}
 	req.Status = CodeRequestSubmitted
 	req.SubmittedAt = &now
-	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+	// 状态写入带谓词（CAS）：`draft/rejected → submitted` 必须由数据库裁决。
+	//
+	// 盲写（UpdateCodeRequest）会在这两个窗口里出错：并发取消已经把单改成
+	// cancelled（并删掉了草稿）之后，盲写把它**复活**成 submitted 而那张单没有
+	// 草稿；并发审批已经批完（approved）之后，盲写把 approved 覆盖成 submitted。
+	// 谓词不成立 → 重读状态 → 准确的 409 状态错（不新造错误码）。
+	if err := s.writeCodeRequestIfStatus(ctx, repo, req,
+		CodeRequestStatusesLeadingTo(CodeRequestSubmitted)); err != nil {
+		if errors.Is(err, errs.ErrConflict) {
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
+				return nil, &codeRequestStateError{
+					RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+				}
+			}
+		}
 		return nil, err
 	}
 	fresh, err := repo.GetCodeRequest(ctx, id)
@@ -907,6 +930,37 @@ func (s *Service) SubmitCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 		return nil, err
 	}
 	return s.codeRequestView(ctx, repo, fresh, now, true), nil
+}
+
+// cancelCodeRequestAtomic 走"单事务 CAS 取消"（store 的 CancelCodeRequestAtomic）。
+//
+// 走的是 CodeRequestStatusWriter 这个**可选**能力（见 ports.go 的说明）：生产仓库
+// 实现它且由编译期断言钉住；只有替身可能不实现，那时退回旧的两步走并记一行 warn
+// （= QA-R3-03 里那个有窗口的行为，替身上无所谓，但真仓库若被换掉日志里看得见）。
+func (s *Service) cancelCodeRequestAtomic(ctx context.Context, repo CodeRequestRepo, req *mechops.CodeRequest) error {
+	allowedFrom := CodeRequestStatusesLeadingTo(CodeRequestCancelled)
+	if w, ok := repo.(CodeRequestStatusWriter); ok {
+		return w.CancelCodeRequestAtomic(ctx, req.ID, allowedFrom)
+	}
+	s.log.Warn("mechops: code request repo lacks CodeRequestStatusWriter; cancelling in two steps (dev only)",
+		slog.String("request_no", req.RequestNo))
+	if _, err := repo.RemovePendingDrafts(ctx, req.ID); err != nil {
+		return err
+	}
+	req.Status = CodeRequestCancelled
+	return repo.UpdateCodeRequest(ctx, req)
+}
+
+// writeCodeRequestIfStatus 走"带状态谓词的可变列写入"（store 的
+// UpdateCodeRequestIfStatus）。降级口径同 cancelCodeRequestAtomic。
+func (s *Service) writeCodeRequestIfStatus(ctx context.Context, repo CodeRequestRepo,
+	req *mechops.CodeRequest, allowedFrom []string) error {
+	if w, ok := repo.(CodeRequestStatusWriter); ok {
+		return w.UpdateCodeRequestIfStatus(ctx, req, allowedFrom)
+	}
+	s.log.Warn("mechops: code request repo lacks CodeRequestStatusWriter; writing status without a predicate (dev only)",
+		slog.String("request_no", req.RequestNo))
+	return repo.UpdateCodeRequest(ctx, req)
 }
 
 // codeDictMissing 校验三码是否都在可用字典里（空切片 = 通过）。
@@ -960,11 +1014,25 @@ func (s *Service) CancelCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 	if !CanTransitionCodeRequest(req.Status, CodeRequestCancelled) {
 		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestCancelled}
 	}
-	if _, err := repo.RemovePendingDrafts(ctx, req.ID); err != nil {
-		return nil, err
-	}
-	req.Status = CodeRequestCancelled
-	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+	// 取消**一步**做完：CAS 改状态 + 同一事务软删 pending 草稿（store 的
+	// CancelCodeRequestAtomic）。旧实现是「先删草稿、再盲写 status」两步，中间
+	// 那一瞬既没有草稿也没有终态，于是（QA-R3-03）：
+	//   · 并发的 EnsureCodeDrafts 看到 status ∈ open → 补回一批草稿 →
+	//     cancelled + pending 的孤儿；
+	//   · 并发的审批把单批成 approved 之后被盲写**覆盖成 cancelled**（数据丢失）。
+	//
+	// 谓词由状态机算出来（CodeRequestStatusesLeadingTo），store 不写第二份：
+	// draft / submitted / rejected 三个"还活着"的状态可取消，approved / cancelled 不行。
+	if err := s.cancelCodeRequestAtomic(ctx, repo, req); err != nil {
+		// CAS 落空 = 这张单在读完之后被别人改成了 approved / cancelled（或硬删）。
+		// 重读一次状态，回准确的 409 状态错（不新造错误码）。
+		if errors.Is(err, errs.ErrConflict) {
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
+				return nil, &codeRequestStateError{
+					RequestID: again.ID, From: again.Status, To: CodeRequestCancelled,
+				}
+			}
+		}
 		return nil, err
 	}
 	fresh, err := repo.GetCodeRequest(ctx, id)
@@ -1223,7 +1291,17 @@ func (s *Service) RejectCodeRequest(ctx context.Context, sc Scope, id uint64, re
 	req.ApproverID = &approverID
 	req.Approver = sc.UserName
 	req.RejectReason = reason
-	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+	// 状态写入带谓词（submitted → rejected）：并发审批刚批完时，盲写会把 approved
+	// 覆盖成 rejected（与取消的 QA-R3-03 形态 B 同一类：**盲写覆盖已决状态**）。
+	if err := s.writeCodeRequestIfStatus(ctx, repo, req,
+		CodeRequestStatusesLeadingTo(CodeRequestRejected)); err != nil {
+		if errors.Is(err, errs.ErrConflict) {
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
+				return nil, &codeRequestStateError{
+					RequestID: again.ID, From: again.Status, To: CodeRequestRejected,
+				}
+			}
+		}
 		return nil, err
 	}
 	fresh, err := repo.GetCodeRequest(ctx, id)

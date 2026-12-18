@@ -77,6 +77,39 @@ func (f *crHTTPRepo) UpdateCodeRequest(_ context.Context, r *mechops.CodeRequest
 	return nil
 }
 
+// UpdateCodeRequestIfStatus / CancelCodeRequestAtomic 是 CodeRequestStatusWriter
+// （可选能力，QA-R3-03）。替身也实现它们：不实现的话 biz 会走降级路径，HTTP 层的
+// 取消/提交用例就测不到真正的 CAS 语义。
+func (f *crHTTPRepo) UpdateCodeRequestIfStatus(_ context.Context, r *mechops.CodeRequest, allowedFrom []string) error {
+	cur, ok := f.requests[r.ID]
+	if !ok {
+		return fmt.Errorf("%w: code request %d", errs.ErrNotFound, r.ID)
+	}
+	if !containsStr(allowedFrom, cur.Status) {
+		return fmt.Errorf("%w: code request is %s（不在 %v 里）", errs.ErrConflict, cur.Status, allowedFrom)
+	}
+	cp := *r
+	f.requests[r.ID] = &cp
+	return nil
+}
+
+func (f *crHTTPRepo) CancelCodeRequestAtomic(_ context.Context, id uint64, allowedFrom []string) error {
+	cur, ok := f.requests[id]
+	if !ok {
+		return fmt.Errorf("%w: code request %d", errs.ErrNotFound, id)
+	}
+	if !containsStr(allowedFrom, cur.Status) {
+		return fmt.Errorf("%w: code request is %s（不在 %v 里）", errs.ErrConflict, cur.Status, allowedFrom)
+	}
+	cur.Status = biz.CodeRequestCancelled
+	for did, d := range f.drafts {
+		if d.CodeRequestID != nil && *d.CodeRequestID == id && d.CodeState == biz.CodeStatePending {
+			delete(f.drafts, did)
+		}
+	}
+	return nil
+}
+
 func (f *crHTTPRepo) GetCodeRequest(_ context.Context, id uint64) (*mechops.CodeRequest, error) {
 	r, ok := f.requests[id]
 	if !ok {

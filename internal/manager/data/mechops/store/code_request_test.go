@@ -1030,3 +1030,327 @@ func TestEnsureCodeDraftsRaceWithApproveLeavesNoOrphan(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// QA-R3-03：取消必须是**一步**（CAS 改状态 + 同一事务删草稿），提交要带状态谓词
+// ---------------------------------------------------------------------------
+
+// crCancellableStatuses 是"可取消"的状态集合 —— 与 biz 的状态机同口径（这里手写
+// 一份是因为 store 包看不到 biz 的私有迁移表；biz 侧传进来的就是这三态）。
+func crCancellableStatuses() []string {
+	return []string{biz.CodeRequestDraft, biz.CodeRequestSubmitted, biz.CodeRequestRejected}
+}
+
+// TestCancelCodeRequestAtomicIsOneStep 钉住 QA-R3-03 的两个形态：
+//
+//	形态 A：取消**之后**再对齐草稿 → 撞 Ensure 守卫（不会补出孤儿）
+//	形态 B：取消**之后**再审批 → 申请单 CAS 失败（不会把 cancelled 批成 approved）
+//
+// 关键在"取消是原子的"：旧实现先删草稿、再盲写状态，中间那一瞬两者都不成立。
+func TestCancelCodeRequestAtomicIsOneStep(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+
+	// 形态 A 的前置：rejected + 2 条 pending 草稿。
+	rej := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-4001", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestRejected, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, rej); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	if _, _, err := repo.EnsureCodeDrafts(ctx, rej); err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+
+	if err := repo.CancelCodeRequestAtomic(ctx, rej.ID, crCancellableStatuses()); err != nil {
+		t.Fatalf("CancelCodeRequestAtomic: %v", err)
+	}
+	// 状态与草稿必须**同时**生效。
+	var status string
+	db.Model(&mechops.CodeRequest{}).Where("id = ?", rej.ID).Pluck("status", &status)
+	if status != biz.CodeRequestCancelled {
+		t.Errorf("status = %q, want cancelled", status)
+	}
+	var pending int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		rej.ID, biz.CodeStatePending).Count(&pending)
+	if pending != 0 {
+		t.Errorf("取消后仍挂着 %d 条 pending 草稿", pending)
+	}
+	// 形态 A 的后半：失败方现在再来对齐草稿 → 撞守卫（不补孤儿）。
+	if _, _, err := repo.EnsureCodeDrafts(ctx, rej); !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("已 cancelled 的单对齐草稿 err = %v, want errs.ErrConflict", err)
+	}
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		rej.ID, biz.CodeStatePending).Count(&pending)
+	if pending != 0 {
+		t.Errorf("已 cancelled 的单名下又冒出 %d 条 pending 草稿（形态 A 的孤儿）", pending)
+	}
+
+	// 形态 B：submitted + 2 条 pending → 取消之后审批必须失败（approved 不被覆盖）。
+	sub := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-4002", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, sub); err != nil {
+		t.Fatalf("create request 2: %v", err)
+	}
+	ids, _, err := repo.EnsureCodeDrafts(ctx, sub)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts 2: %v", err)
+	}
+	if err := repo.CancelCodeRequestAtomic(ctx, sub.ID, crCancellableStatuses()); err != nil {
+		t.Fatalf("CancelCodeRequestAtomic 2: %v", err)
+	}
+	approver := uint64(99)
+	now := time.Now()
+	approved := *sub
+	approved.Status = biz.CodeRequestApproved
+	approved.ApproverID = &approver
+	approved.Approver = "管理员"
+	approved.ApprovedAt = &now
+	approved.AssignedCodesJSON = `["XT5-SB010-ST-T01-0001","XT5-SB010-ST-T01-0002"]`
+	approved.AssignedResourceIDsJSON = biz.MarshalUintList(ids)
+	err = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+		{ResourceID: ids[0], Code: "XT5-SB010-ST-T01-0001", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+		{ResourceID: ids[1], Code: "XT5-SB010-ST-T01-0002", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+	})
+	if err == nil {
+		t.Fatal("已 cancelled 的单居然被批成了 approved（cancel 被覆盖）")
+	}
+	db.Model(&mechops.CodeRequest{}).Where("id = ?", sub.ID).Pluck("status", &status)
+	if status != biz.CodeRequestCancelled {
+		t.Errorf("取消后状态 = %q, want 保持 cancelled（不能被审批覆盖）", status)
+	}
+	var approvedDrafts int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		sub.ID, biz.CodeStateApproved).Count(&approvedDrafts)
+	if approvedDrafts != 0 {
+		t.Errorf("已 cancelled 的单名下出现了 %d 条 approved 草稿", approvedDrafts)
+	}
+}
+
+// TestCancelCodeRequestAtomicRejectsFinishedAndRepeat：已结束的单不能再取消；
+// 取消两次第二次落空（CAS），且不重复删。
+func TestCancelCodeRequestAtomicRejectsFinishedAndRepeat(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+
+	// 不可取消的状态：approved / cancelled。
+	for i, st := range []string{biz.CodeRequestApproved, biz.CodeRequestCancelled} {
+		req := &mechops.CodeRequest{
+			RequestNo: fmt.Sprintf("CR-20261218-41%02d", i), ApplicantID: 1, Dom: "dom:1",
+			SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+			Qty: 1, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+		}
+		if err := repo.CreateCodeRequest(ctx, req); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).Update("status", st).Error; err != nil {
+			t.Fatalf("seed status %s: %v", st, err)
+		}
+		err := repo.CancelCodeRequestAtomic(ctx, req.ID, crCancellableStatuses())
+		if !errors.Is(err, errs.ErrConflict) {
+			t.Errorf("状态 %s 的取消 err = %v, want errs.ErrConflict", st, err)
+		}
+		var got string
+		db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).Pluck("status", &got)
+		if got != st {
+			t.Errorf("状态 %s 被改成了 %q", st, got)
+		}
+	}
+
+	// 取消两次：第二次 409（CAS 落空），终态仍是 cancelled。
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-4109", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestDraft, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	if err := repo.CancelCodeRequestAtomic(ctx, req.ID, crCancellableStatuses()); err != nil {
+		t.Fatalf("第一次取消: %v", err)
+	}
+	if err := repo.CancelCodeRequestAtomic(ctx, req.ID, crCancellableStatuses()); !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("第二次取消 err = %v, want errs.ErrConflict", err)
+	}
+	var status string
+	db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).Pluck("status", &status)
+	if status != biz.CodeRequestCancelled {
+		t.Errorf("终态 = %q, want cancelled", status)
+	}
+	// 空 id / 空白名单是参数错误。
+	if err := repo.CancelCodeRequestAtomic(ctx, 0, crCancellableStatuses()); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("id=0 err = %v, want errs.ErrInvalid", err)
+	}
+	if err := repo.CancelCodeRequestAtomic(ctx, req.ID, nil); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("allowedFrom 为空 err = %v, want errs.ErrInvalid", err)
+	}
+}
+
+// TestUpdateCodeRequestIfStatusCas：提交用的带谓词写入 —— 谓词不成立就 409，
+// 而且**一个字段都不写**（否则 cancelled 的单会被"复活"成 submitted）。
+func TestUpdateCodeRequestIfStatusCas(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-4201", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestDraft, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	// 正路径：draft → submitted。
+	now := time.Now()
+	req.Status = biz.CodeRequestSubmitted
+	req.SubmittedAt = &now
+	if err := repo.UpdateCodeRequestIfStatus(ctx, req, []string{biz.CodeRequestDraft, biz.CodeRequestRejected}); err != nil {
+		t.Fatalf("UpdateCodeRequestIfStatus(draft→submitted): %v", err)
+	}
+	var got mechops.CodeRequest
+	db.First(&got, req.ID)
+	if got.Status != biz.CodeRequestSubmitted || got.SubmittedAt == nil {
+		t.Errorf("提交后 = (%q, %v), want (submitted, 非 nil submitted_at)", got.Status, got.SubmittedAt)
+	}
+
+	// 谓词不成立：把单改成 cancelled 之后再"提交" → 409 且状态不变（不复活）。
+	if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).
+		Update("status", biz.CodeRequestCancelled).Error; err != nil {
+		t.Fatalf("seed cancelled: %v", err)
+	}
+	req.Status = biz.CodeRequestSubmitted
+	if err := repo.UpdateCodeRequestIfStatus(ctx, req, []string{biz.CodeRequestDraft, biz.CodeRequestRejected}); !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("对 cancelled 的单提交 err = %v, want errs.ErrConflict", err)
+	}
+	db.First(&got, req.ID)
+	if got.Status != biz.CodeRequestCancelled {
+		t.Errorf("状态被盲写成了 %q（应保持 cancelled）", got.Status)
+	}
+	// 参数校验。
+	if err := repo.UpdateCodeRequestIfStatus(ctx, req, nil); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("allowedFrom 为空 err = %v, want errs.ErrInvalid", err)
+	}
+	if err := repo.UpdateCodeRequestIfStatus(ctx, &mechops.CodeRequest{}, []string{"draft"}); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("id=0 err = %v, want errs.ErrInvalid", err)
+	}
+}
+
+// TestCancelVsApproveRaceLeavesNoInconsistentRow 是真库上的并发回归（QA-R3-03
+// 形态 B 的并发版）：两个 goroutine 同时「取消」和「审批」同一张单，多轮之后断言
+// 终局只会是两种自洽形态之一 ——
+//
+//	① 取消失败、审批成功：status=approved、2 条 approved 草稿、pending=0
+//	② 取消成功、审批失败：status=cancelled、pending=0、approved 草稿=0
+//
+// 绝不允许出现「approved 被覆盖成 cancelled 但草稿已赋码」或「cancelled + pending」。
+// 断言只看不变式；SQLite 的 busy/locked 之类只打日志（那是"没成"不是"坏了"）。
+func TestCancelVsApproveRaceLeavesNoInconsistentRow(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+
+	for round := 0; round < 8; round++ {
+		req := &mechops.CodeRequest{
+			RequestNo: fmt.Sprintf("CR-20261218-82%02d", round), ApplicantID: 1, Dom: "dom:1",
+			SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+			Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+		}
+		if err := repo.CreateCodeRequest(ctx, req); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+		if err != nil {
+			t.Fatalf("EnsureCodeDrafts: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { // 取消方：偶数回合晚 0~3ms（让审批先跑），奇数回合立刻跑（让取消先赢）
+			defer wg.Done()
+			if round%2 == 0 {
+				time.Sleep(time.Duration(rand.IntN(4)) * time.Millisecond)
+			}
+			if err := repo.CancelCodeRequestAtomic(ctx, req.ID, crCancellableStatuses()); err != nil {
+				t.Logf("round %d cancel: %v（容忍：审批赢了/忙）", round, err)
+			}
+		}()
+		go func() { // 审批方：奇数回合晚 0~3ms（对称地让取消先赢）
+			defer wg.Done()
+			if round%2 == 1 {
+				time.Sleep(time.Duration(rand.IntN(4)) * time.Millisecond)
+			}
+			approver := uint64(99)
+			now := time.Now()
+			approved := *req
+			approved.Status = biz.CodeRequestApproved
+			approved.ApproverID = &approver
+			approved.Approver = "管理员"
+			approved.ApprovedAt = &now
+			approved.AssignedCodesJSON = mechops.MarshalStringList([]string{
+				fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+1),
+				fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+2),
+			})
+			approved.AssignedResourceIDsJSON = biz.MarshalUintList(ids)
+			if err := repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+				{ResourceID: ids[0], Code: fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+1), EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+				{ResourceID: ids[1], Code: fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*2+2), EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+			}); err != nil {
+				t.Logf("round %d approve: %v（容忍：取消赢了/忙）", round, err)
+			}
+		}()
+		wg.Wait()
+
+		var status string
+		if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).Pluck("status", &status).Error; err != nil {
+			t.Fatalf("round %d: read status: %v", round, err)
+		}
+		var pending, approvedDrafts int64
+		db.Model(&mechops.Resource{}).
+			Where("code_request_id = ? AND code_state = ? AND delete_marker = 0", req.ID, biz.CodeStatePending).
+			Count(&pending)
+		db.Model(&mechops.Resource{}).
+			Where("code_request_id = ? AND code_state = ? AND delete_marker = 0", req.ID, biz.CodeStateApproved).
+			Count(&approvedDrafts)
+
+		switch status {
+		case biz.CodeRequestApproved:
+			if pending != 0 || approvedDrafts != 2 {
+				t.Fatalf("round %d：status=approved 但 pending=%d approved=%d（want 0/2）",
+					round, pending, approvedDrafts)
+			}
+		case biz.CodeRequestCancelled:
+			if pending != 0 || approvedDrafts != 0 {
+				t.Fatalf("round %d：status=cancelled 但 pending=%d approved=%d（want 0/0）",
+					round, pending, approvedDrafts)
+			}
+		default:
+			// 两边都没成（SQLite 共享内存库偶发的 database is locked / deadlocked）——
+			// 那不是"不一致"，只是这一轮没分出胜负。这时断言**谁也没写坏**：
+			// 单还是 submitted，2 条 pending 草稿原样在，一个 approved 都没有。
+			// （若哪天真出现「状态没变但草稿被删了」，就是旧的两步走版本，这里会红。）
+			t.Logf("round %d：未分胜负（status=%s, pending=%d, approved=%d）", round, status, pending, approvedDrafts)
+			if status != biz.CodeRequestSubmitted {
+				t.Fatalf("round %d：意外的终态 %q", round, status)
+			}
+			if pending != 2 || approvedDrafts != 0 {
+				t.Fatalf("round %d：单仍是 submitted 但 pending=%d approved=%d（want 2/0）—— 半途的写入",
+					round, pending, approvedDrafts)
+			}
+		}
+	}
+}

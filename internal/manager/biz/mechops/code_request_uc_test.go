@@ -77,6 +77,15 @@ type codeRequestFakeRepo struct {
 	ensureBefore func(call int)
 	// ensureErrQueue 按调用顺序依次注入 EnsureCodeDrafts 的失败（占位码撞键）。
 	ensureErrQueue []error
+	// cancelAtomicCalls / updateIfStatusCalls / blindUpdateCalls 断言 biz 走的是
+	// **带状态谓词**的那条路（CodeRequestStatusWriter），而不是盲写。
+	cancelAtomicCalls   int
+	updateIfStatusCalls int
+	blindUpdateCalls    int
+	// beforeCasWrite 在每次带谓词的写入（UpdateCodeRequestIfStatus /
+	// CancelCodeRequestAtomic）**判定之前**被调用：模拟"对方在 Get 之后、CAS 之前
+	// 把这张单改成了别的状态"。一次性使用（调用方自己决定要不要继续改）。
+	beforeCasWrite func()
 }
 
 func newCodeRequestFakeRepo() *codeRequestFakeRepo {
@@ -115,12 +124,65 @@ func (f *codeRequestFakeRepo) CreateCodeRequest(_ context.Context, r *mechops.Co
 }
 
 func (f *codeRequestFakeRepo) UpdateCodeRequest(_ context.Context, r *mechops.CodeRequest) error {
+	f.blindUpdateCalls++
 	if _, ok := f.requests[r.ID]; !ok {
 		return fmt.Errorf("%w: code request", errs.ErrNotFound)
 	}
 	cp := *r
 	f.requests[r.ID] = &cp
 	return nil
+}
+
+// UpdateCodeRequestIfStatus 是带状态谓词的那一版（替身同样照抄 CAS 语义：
+// 谓词不成立就返回 ErrConflict，绝不盲写）。
+func (f *codeRequestFakeRepo) UpdateCodeRequestIfStatus(_ context.Context, r *mechops.CodeRequest, allowedFrom []string) error {
+	f.updateIfStatusCalls++
+	if f.beforeCasWrite != nil {
+		f.beforeCasWrite()
+	}
+	cur, ok := f.requests[r.ID]
+	if !ok {
+		return fmt.Errorf("%w: code request", errs.ErrNotFound)
+	}
+	if !qaFakeInSlice(cur.Status, allowedFrom) {
+		return fmt.Errorf("%w: code request %s is %s（不在 %v 里）", errs.ErrConflict, r.RequestNo, cur.Status, allowedFrom)
+	}
+	cp := *r
+	f.requests[r.ID] = &cp
+	return nil
+}
+
+// CancelCodeRequestAtomic 照抄 store 的语义：**一个"事务"里** CAS 改状态 +
+// 软删 pending 草稿；谓词不成立则一律不动（状态不改、草稿不删）。
+func (f *codeRequestFakeRepo) CancelCodeRequestAtomic(_ context.Context, id uint64, allowedFrom []string) error {
+	f.cancelAtomicCalls++
+	if f.beforeCasWrite != nil {
+		f.beforeCasWrite()
+	}
+	cur, ok := f.requests[id]
+	if !ok {
+		return fmt.Errorf("%w: code request %d", errs.ErrNotFound, id)
+	}
+	if !qaFakeInSlice(cur.Status, allowedFrom) {
+		return fmt.Errorf("%w: code request %s is %s（不在 %v 里）", errs.ErrConflict, cur.RequestNo, cur.Status, allowedFrom)
+	}
+	cur.Status = CodeRequestCancelled
+	for rid, r := range f.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == id && r.CodeState == CodeStatePending {
+			delete(f.resources, rid)
+		}
+	}
+	return nil
+}
+
+// qaFakeInSlice 是替身里的"在不在白名单里"。
+func qaFakeInSlice(s string, list []string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *codeRequestFakeRepo) GetCodeRequest(_ context.Context, id uint64) (*mechops.CodeRequest, error) {
@@ -2146,5 +2208,213 @@ func TestSubmitEnsureRefusedForCancelledRequestConvergesToStateError(t *testing.
 		if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
 			t.Errorf("已 cancelled 的单名下冒出了 pending 草稿 %q", r.ResourceCode)
 		}
+	}
+}
+
+// --- QA-R3-03：取消是一步（CAS 状态 + 删草稿），提交的状态写入带谓词 -------------
+
+// TestCancelCodeRequestIsAtomicViaCapability：取消走的是 CodeRequestStatusWriter
+// 的原子方法（不是"先删草稿、再盲写"），而且三个可取消状态都能取消。
+func TestCancelCodeRequestIsAtomicViaCapability(t *testing.T) {
+	ctx := context.Background()
+	for _, from := range []string{CodeRequestDraft, CodeRequestSubmitted, CodeRequestRejected} {
+		t.Run(from, func(t *testing.T) {
+			h := newCodeRequestHarness(t)
+			draft := h.newDraft(t, h.section, 2)
+			if from != CodeRequestDraft {
+				// 走到 submitted（提交会造/对齐草稿），再按需要驳回到 rejected。
+				if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+					t.Fatalf("SubmitCodeRequest: %v", err)
+				}
+				if from == CodeRequestRejected {
+					if _, err := h.svc.RejectCodeRequest(ctx, h.admin, draft.ID, "位置码待核"); err != nil {
+						t.Fatalf("RejectCodeRequest: %v", err)
+					}
+				}
+			}
+			if got := h.repo.requests[draft.ID].Status; got != from {
+				t.Fatalf("夹具状态 = %q, want %q", got, from)
+			}
+			blindBefore := h.repo.blindUpdateCalls
+
+			out, err := h.svc.CancelCodeRequest(ctx, h.section, draft.ID)
+			if err != nil {
+				t.Fatalf("CancelCodeRequest(%s): %v", from, err)
+			}
+			if out.Status != CodeRequestCancelled {
+				t.Errorf("status = %q, want cancelled", out.Status)
+			}
+			if h.repo.cancelAtomicCalls != 1 {
+				t.Errorf("CancelCodeRequestAtomic 被调 %d 次, want 1（取消必须走原子方法）", h.repo.cancelAtomicCalls)
+			}
+			if h.repo.blindUpdateCalls != blindBefore {
+				t.Errorf("取消路径出现 %d 次盲写（盲写会把并发取消/审批的结果覆盖掉）",
+					h.repo.blindUpdateCalls-blindBefore)
+			}
+			// 草稿随状态在同一"事务"里删掉了。
+			pending := 0
+			for _, r := range h.repo.resources {
+				if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
+					pending++
+				}
+			}
+			if pending != 0 {
+				t.Errorf("取消后仍挂着 %d 条 pending 草稿", pending)
+			}
+		})
+	}
+}
+
+// TestCancelAlreadyFinishedIs409：approved / cancelled 的单不能取消（409 状态错），
+// 且一次原子方法都不该调（CanTransition 先挡住）。
+func TestCancelAlreadyFinishedIs409(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		status string
+	}{
+		{"已批准", CodeRequestApproved},
+		{"已取消", CodeRequestCancelled},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newCodeRequestHarness(t)
+			draft := h.newDraft(t, h.section, 1)
+			h.repo.requests[draft.ID].Status = c.status
+			callsBefore := h.repo.cancelAtomicCalls
+
+			_, err := h.svc.CancelCodeRequest(ctx, h.section, draft.ID)
+			if !errors.Is(err, ErrCodeRequestState) {
+				t.Fatalf("err = %v, want ErrCodeRequestState（409）", err)
+			}
+			var se *codeRequestStateError
+			if !errors.As(err, &se) || se.From != c.status || se.To != CodeRequestCancelled {
+				t.Errorf("err = %v, want %s → cancelled", err, c.status)
+			}
+			if h.repo.cancelAtomicCalls != callsBefore {
+				t.Errorf("已结束的单还去调了原子取消（%d 次）", h.repo.cancelAtomicCalls-callsBefore)
+			}
+			if got := h.repo.requests[draft.ID].Status; got != c.status {
+				t.Errorf("状态被改成了 %q（应保持 %q）", got, c.status)
+			}
+		})
+	}
+}
+
+// TestCancelLosesRaceToApproveConverges：取消读完之后、CAS 之前被别人批完 →
+// 409 状态错（From=approved），不是笼统 mechops.conflict，也没有把 approved 覆盖。
+func TestCancelLosesRaceToApproveConverges(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	h.repo.requests[draft.ID].Status = CodeRequestApproved // 竞争方已经批完
+
+	// CanTransition(approved, cancelled) 是 false —— 入口就会挡住（这条是"更快的那条
+	// 路"）。为了打到 CAS 落空那一支，直接把状态机允许的名单交给原子方法测（见下）。
+	_, err := h.svc.CancelCodeRequest(ctx, h.section, draft.ID)
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState", err)
+	}
+	// CAS 落空的那一支（状态在 Get 之后、CancelCodeRequestAtomic 之前被改）：
+	// 直接调原子方法，模拟"读的时候还是 draft、写的时候已经 approved"。
+	err = h.repo.CancelCodeRequestAtomic(ctx, draft.ID,
+		CodeRequestStatusesLeadingTo(CodeRequestCancelled))
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Fatalf("CAS 落空 err = %v, want errs.ErrConflict", err)
+	}
+	if got := h.repo.requests[draft.ID].Status; got != CodeRequestApproved {
+		t.Errorf("状态 = %q, want 保持 approved（原子方法碰不得非可取消状态）", got)
+	}
+}
+
+// TestSubmitNotResurrectedAfterConcurrentCancel：提交的**状态写入**带谓词 ——
+// EnsureCodeDrafts 通过之后、写状态之前单被别人取消，提交不能把 cancelled 复活成
+// submitted，而是 409 状态错（cancelled → submitted）。
+func TestSubmitNotResurrectedAfterConcurrentCancel(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 2)
+	// 在 Ensure 返回之前（对齐已完成、状态还没写）把单取消掉。
+	h.repo.onEnsure = func(int) {
+		h.repo.requests[draft.ID].Status = CodeRequestCancelled
+	}
+
+	_, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID)
+	if err == nil {
+		t.Fatal("SubmitCodeRequest = nil, want 409 状态错")
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState（cancelled → submitted）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) || se.From != CodeRequestCancelled || se.To != CodeRequestSubmitted {
+		t.Errorf("err = %v, want cancelled → submitted", err)
+	}
+	if got := h.repo.requests[draft.ID].Status; got != CodeRequestCancelled {
+		t.Errorf("状态 = %q, want 保持 cancelled（提交不能把取消掉的单复活）", got)
+	}
+	// 带谓词的写入确实被调过（证明走的是 CAS，不是盲写）。
+	if h.repo.updateIfStatusCalls == 0 {
+		t.Error("提交的状态写入没有走 UpdateCodeRequestIfStatus（CAS）")
+	}
+}
+
+// TestEditNotResurrectAfterConcurrentCancel：PATCH 的状态写入也带谓词 ——
+// 读完快照之后单被取消，编辑不能把它写回 draft（把已取消的单复活）。
+func TestEditNotResurrectAfterConcurrentCancel(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	h.repo.beforeCasWrite = func() {
+		h.repo.requests[draft.ID].Status = CodeRequestCancelled
+		h.repo.beforeCasWrite = nil
+	}
+
+	_, err := h.svc.UpdateCodeRequest(ctx, h.section, draft.ID, CodeRequestInput{Purpose: "改用途"})
+	if err == nil {
+		t.Fatal("UpdateCodeRequest = nil, want 409 状态错")
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState（409）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) || se.From != CodeRequestCancelled {
+		t.Errorf("err = %v, want From=cancelled", err)
+	}
+	if got := h.repo.requests[draft.ID].Status; got != CodeRequestCancelled {
+		t.Errorf("状态 = %q, want 保持 cancelled（编辑不能把取消掉的单写回 draft）", got)
+	}
+	if got := h.repo.requests[draft.ID].Purpose; got == "改用途" {
+		t.Error("CAS 落空却把 purpose 写进去了（谓词不成立时一个字段都不该写）")
+	}
+}
+
+// TestRejectLosesRaceToApproveConverges：驳回的状态写入带谓词（submitted → rejected）
+// —— 并发审批刚批完时不能把 approved 覆盖成 rejected。
+func TestRejectLosesRaceToApproveConverges(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	h.repo.beforeCasWrite = func() {
+		h.repo.requests[draft.ID].Status = CodeRequestApproved
+		h.repo.beforeCasWrite = nil
+	}
+
+	_, err := h.svc.RejectCodeRequest(ctx, h.admin, draft.ID, "位置码待核")
+	if err == nil {
+		t.Fatal("RejectCodeRequest = nil, want 409 状态错")
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState（409）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) || se.From != CodeRequestApproved || se.To != CodeRequestRejected {
+		t.Errorf("err = %v, want approved → rejected", err)
+	}
+	if got := h.repo.requests[draft.ID].Status; got != CodeRequestApproved {
+		t.Errorf("状态 = %q, want 保持 approved（驳回不能覆盖已批准）", got)
 	}
 }

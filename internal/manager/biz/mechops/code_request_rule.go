@@ -200,6 +200,23 @@ func CodeRequestNextStates(from string) []string {
 	return out
 }
 
+// CodeRequestStatusesLeadingTo 返回"能迁移到 to 的全部状态"（按 AllCodeRequestStatuses
+// 的固定顺序，方便断言与日志）。
+//
+// 它是状态机的**反向投影**：store 侧的 CAS 谓词要一份"允许从哪些状态出发"的
+// 名单，而那份名单不能手写第二份 —— 手写迟早与上面这张表漂开，症状是某个状态
+// 忽然不能取消了。所以 biz 算出来传给 store（`CancelCodeRequestAtomic` /
+// `UpdateCodeRequestIfStatus` 的 allowedFrom）。
+func CodeRequestStatusesLeadingTo(to string) []string {
+	out := make([]string, 0, len(codeRequestTransitions))
+	for _, from := range AllCodeRequestStatuses() {
+		if CanTransitionCodeRequest(from, to) {
+			out = append(out, from)
+		}
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // 三、主码 / 占位码
 // ---------------------------------------------------------------------------

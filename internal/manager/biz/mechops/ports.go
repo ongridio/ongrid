@@ -4992,7 +4992,11 @@ type CodeRequestRepo interface {
 	EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) (ids []uint64, codes []string, err error)
 	// ListCodeDrafts 返回本单的 pending 草稿（id 升序 = 赋码顺序）。
 	ListCodeDrafts(ctx context.Context, reqID uint64) ([]*mechops.Resource, error)
-	// RemovePendingDrafts 移除本单的 pending 草稿（取消时用），返回删除条数。
+	// RemovePendingDrafts 移除本单的 pending 草稿，返回删除条数。
+	//
+	// ⚠️ 取消**不再**用它 + UpdateCodeRequest 两步走（QA-R3-03：两步之间是一个
+	// 窗口，会造出 cancelled+pending 的孤儿、或把 approved 覆盖成 cancelled）。
+	// 取消一律走 CodeRequestStatusWriter.CancelCodeRequestAtomic（见下）。
 	RemovePendingDrafts(ctx context.Context, reqID uint64) (int, error)
 	// MaxResourceCodeSeq 扫描同前缀既有主码，返回最大 seq4（无命中返回 0）。
 	MaxResourceCodeSeq(ctx context.Context, prefix string) (int, error)
@@ -5000,6 +5004,38 @@ type CodeRequestRepo interface {
 	// includeLegacy=true 时连 legacy_code（旧码）一起匹配；domains 为空表示
 	// 不限中心（超管）。
 	QueryResourcesByCode(ctx context.Context, domains []string, keyword string, includeLegacy bool, limit int) ([]*mechops.Resource, error)
+}
+
+// CodeRequestStatusWriter 是"带状态谓词的写"的**可选**能力（QA-R3-03）。
+//
+// 为什么是可选接口而不是并进 CodeRequestRepo：这个仓库里有 4 个 CodeRequestRepo 的
+// 测试替身（本人 1 个、QA 2 个、HTTP 层 1 个），并进主接口会让它们一起编译失败；
+// 与 LegacyResourceLookup / FieldVisibilityRepo 同一手法。**生产仓库（*store.Repo）
+// 实现它，并在 store 里用编译期断言钉住**（`var _ biz.CodeRequestStatusWriter = …`），
+// 所以漏实现会在打包前就红，不会退化成"线上跑了降级路径"。
+//
+// 没实现时的降级：调用方退回盲写/两步走（即 QA-R3-03 里那个有窗口的旧行为），并
+// 记一行 slog.Warn —— 替身无所谓，但真仓库若哪天被换成不实现它的实现，日志里看得见。
+type CodeRequestStatusWriter interface {
+	// CancelCodeRequestAtomic 在**一个事务**里把申请单转 cancelled 并软删它的
+	// pending 草稿。
+	//
+	// allowedFrom 是"允许从哪些状态取消"（由 biz 用状态机算出来传进来，store 不
+	// 写第二份状态机）。返回 `errs.ErrConflict` = CAS 落空（这行已经不在
+	// allowedFrom 里了）—— 调用方据此重读状态、回准确的 409 状态错。
+	//
+	// 为什么必须是一步：旧实现是「先 RemovePendingDrafts、再盲写 status=cancelled」，
+	// 中间那一瞬既没有草稿也没有终态 —— 并发的 EnsureCodeDrafts 会照常补草稿
+	// （造出 cancelled + pending 的孤儿），并发的审批还能把单批成 approved 之后被
+	// 盲写覆盖回 cancelled。
+	CancelCodeRequestAtomic(ctx context.Context, id uint64, allowedFrom []string) error
+	// UpdateCodeRequestIfStatus 是"带状态谓词的可变列写入"（CAS）。
+	//
+	// 列的写入集合与 UpdateCodeRequest 完全一致，只是多一条 `AND status IN (...)`
+	// 谓词；返回 `errs.ErrConflict` = 谓词不成立（单在两次读之间被别人改了）。
+	// 提交（draft/rejected → submitted）用它：盲写会把并发取消掉的单又"复活"
+	// 成 submitted、把并发批完的单覆盖回 submitted。
+	UpdateCodeRequestIfStatus(ctx context.Context, r *mechops.CodeRequest, allowedFrom []string) error
 }
 
 // LegacyResourceLookup 是"按旧码反查"的**可选**能力（FR-108 §3.4）。

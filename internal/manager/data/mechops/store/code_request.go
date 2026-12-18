@@ -35,9 +35,17 @@ import (
 // 编译期保证：*Repo 同时实现编码申请端口与"旧码反查"可选能力。
 // （bootstrap 把同一个 *Repo 交给所有消费方；少一个方法只会在打二进制时暴露，
 // 而没有 cgo 的机器根本打不出 manager。）
+// 编译期保证：*Repo 同时实现编码申请端口、"旧码反查"可选能力，以及
+// "带状态谓词的写"可选能力（CodeRequestStatusWriter，QA-R3-03）。
+//
+// 第三条尤其要钉住：它在 biz 侧是**可选**能力（替身可以不实现 → 退回两步走），
+// 所以少实现一个方法**不会**编译失败，而是默默走降级路径 —— 那是线上回归。
+// 断言把它挪回打包期：没有 cgo 的机器打不出 manager，但 `go build ./internal/...`
+// 就够了。
 var (
-	_ biz.CodeRequestRepo      = (*Repo)(nil)
-	_ biz.LegacyResourceLookup = (*Repo)(nil)
+	_ biz.CodeRequestRepo         = (*Repo)(nil)
+	_ biz.LegacyResourceLookup    = (*Repo)(nil)
+	_ biz.CodeRequestStatusWriter = (*Repo)(nil)
 )
 
 const (
@@ -174,14 +182,122 @@ func (r *Repo) UpdateCodeRequest(ctx context.Context, req *mechops.CodeRequest) 
 	}
 	if err := r.ctx(ctx).Model(&mechops.CodeRequest{}).
 		Where("id = ? AND delete_marker = 0", req.ID).
-		Select("system_code", "equ_code", "equ_name", "equ_position_code", "qty",
-			"purpose", "status", "approver_id", "approver", "submitted_at",
-			"approved_at", "reject_reason", "assigned_codes_json",
-			"assigned_resource_ids_json", "updated_at").
+		Select(codeRequestMutableColumns).
 		Updates(req).Error; err != nil {
 		return uniqueViolation(err)
 	}
 	return nil
+}
+
+// codeRequestMutableColumns 是 UpdateCodeRequest / UpdateCodeRequestIfStatus 共同
+// 写入的可变列白名单（单号 / 申请人 / dom / sys_org 是不可变的：改它们等于换一张
+// 单，而审批人批的是原来那张）。
+var codeRequestMutableColumns = []string{
+	"system_code", "equ_code", "equ_name", "equ_position_code", "qty",
+	"purpose", "status", "approver_id", "approver", "submitted_at",
+	"approved_at", "reject_reason", "assigned_codes_json",
+	"assigned_resource_ids_json", "updated_at",
+}
+
+// UpdateCodeRequestIfStatus 是"带状态谓词的可变列写入"（CAS，QA-R3-03）。
+//
+// 与 UpdateCodeRequest 的区别只有一条 `AND status IN (?)`：谓词不成立（RowsAffected
+// == 0）时返回 `errs.ErrConflict`，调用方据此重读状态、回准确的 409 状态错。
+//
+// 为什么需要它：提交（draft/rejected → submitted）原来是盲写 —— 并发取消刚把单
+// 改成 cancelled（并删掉草稿），失败方的盲写就把它**复活**成 submitted，而那张单
+// 的草稿已经被删了。带谓词的写让"谁赢"由数据库裁决。
+//
+// ⚠️ `RowsAffected == 0` 在这里**只**表示谓词不成立：提交必然把 status 从
+// draft/rejected 改成 submitted，值一定变（MySQL 未开 CLIENT_FOUND_ROWS 时"改成
+// 同一个值"才会返回 0，而这里改不到同值）。
+func (r *Repo) UpdateCodeRequestIfStatus(ctx context.Context, req *mechops.CodeRequest, allowedFrom []string) error {
+	if req == nil || req.ID == 0 {
+		return fmt.Errorf("%w: code request id is required", errs.ErrInvalid)
+	}
+	if len(allowedFrom) == 0 {
+		return fmt.Errorf("%w: allowedFrom is required", errs.ErrInvalid)
+	}
+	res := r.ctx(ctx).Model(&mechops.CodeRequest{}).
+		Where("id = ? AND delete_marker = 0 AND status IN ?", req.ID, allowedFrom).
+		Select(codeRequestMutableColumns).
+		Updates(req)
+	if res.Error != nil {
+		return uniqueViolation(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%w: code request %s is no longer in %v", errs.ErrConflict, req.RequestNo, allowedFrom)
+	}
+	return nil
+}
+
+// CancelCodeRequestAtomic 在**一个事务**里把申请单转 cancelled 并软删它的 pending
+// 草稿（QA-R3-03）。
+//
+// 旧实现是两步（先 RemovePendingDrafts、再盲写 status）且不在同一事务里，中间那一
+// 瞬「草稿已删、状态还没改」，于是：
+//
+//	形态 A：并发的 EnsureCodeDrafts 看到 status ∈ open → **补回一批草稿** →
+//	        随后盲写成 cancelled → cancelled + pending 的孤儿；
+//	形态 B：并发的审批把单批成 approved（草稿全 approved）→ 随后盲写把它
+//	        **覆盖成 cancelled**（真正的数据丢失）。
+//
+// 现在：锁/读申请单行 → CAS 改状态（谓词 `status IN allowedFrom`）→ 同一事务内删
+// pending 草稿。任一步失败整单回滚（状态不改、草稿不删）。
+//
+// 锁顺序与 EnsureCodeDrafts **一致**（先请求行、后草稿行），所以两者不会互相死锁。
+// MySQL 用 `SELECT ... FOR UPDATE` 取得行锁；SQLite 没有 FOR UPDATE（GORM 的
+// clause.Locking 会原样发出去直接语法错），按方言跳过 —— 那边的写事务本来就是
+// 串行的，而且下面的 CAS 本身也是一道防线。
+func (r *Repo) CancelCodeRequestAtomic(ctx context.Context, id uint64, allowedFrom []string) error {
+	if id == 0 {
+		return fmt.Errorf("%w: code request id is required", errs.ErrInvalid)
+	}
+	if len(allowedFrom) == 0 {
+		return fmt.Errorf("%w: allowedFrom is required", errs.ErrInvalid)
+	}
+	now := time.Now()
+	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		// ① 锁（MySQL）/ 读（SQLite）这张单 —— 与 EnsureCodeDrafts 同顺序。
+		var cur struct{ Status string }
+		q := tx.Model(&mechops.CodeRequest{}).Select("status").
+			Where("id = ? AND delete_marker = 0", id)
+		if tx.Dialector.Name() == "mysql" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Take(&cur).Error; err != nil {
+			return notFoundOr(err, "code request")
+		}
+		if !stringInSlice(cur.Status, allowedFrom) {
+			return fmt.Errorf("%w: code request %d is %s, not cancellable", errs.ErrConflict, id, cur.Status)
+		}
+		// ② CAS 改状态：谓词仍带 status IN —— 没有行锁的方言上它就是那道防线。
+		upd := tx.Model(&mechops.CodeRequest{}).
+			Where("id = ? AND delete_marker = 0 AND status IN ?", id, allowedFrom).
+			Updates(map[string]any{"status": biz.CodeRequestCancelled, "updated_at": now})
+		if upd.Error != nil {
+			return uniqueViolation(upd.Error)
+		}
+		if upd.RowsAffected == 0 {
+			return fmt.Errorf("%w: code request %d changed while cancelling", errs.ErrConflict, id)
+		}
+		// ③ 同一事务里软删 pending 草稿（与 ② 原子）。
+		if err := tx.Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+			id, biz.CodeStatePending).Delete(&mechops.Resource{}).Error; err != nil {
+			return fmt.Errorf("mechops: cancel code request drafts: %w", err)
+		}
+		return nil
+	})
+}
+
+// stringInSlice 是"在不在这个集合里"的小工具（本文件只用于状态白名单）。
+func stringInSlice(s string, list []string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 // GetCodeRequest 按 id 取一张活着的申请单。
