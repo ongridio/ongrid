@@ -93,7 +93,31 @@ export type MeResource = {
   created_at: string;
   updated_at: string;
   status_detail?: StatusCurrent;
+  // ---- FR-108 省标元数据（全部可选：老后端不返回时页面按「—」显示）----
+  //
+  // 主码 `resource_code` 是省标拼接码 `{system}-{equ}-{position}-{seq4}`；
+  // `legacy_code` 是换码前的原平台编码（过渡期双码查询用，扫码命中它时后端会
+  // 回 `legacy_matched`）。`std_status` 是**派生只读**（1 正常 / 2 故障 / 3 报废），
+  // 库里没有这一列，所以它不会出现在任何写请求里。
+  legacy_code?: string;
+  equip_name_code?: string;
+  equip_position_code?: string;
+  equip_position?: string;
+  longitude?: number;
+  latitude?: number;
+  std_status?: string;
+  /** code_state: approved（缺省，已赋码）/ pending（待审批赋码的草稿）。 */
+  code_state?: string;
+  code_request_id?: number;
+  /** 扫码按旧码命中时为 true（GET /scan/{code} 的双码查询标记）。 */
+  legacy_matched?: boolean;
 };
+
+/** isPendingCodeDraft 判断一条资源是不是「未审批赋码的草稿」（R-109-4）。 */
+export function isPendingCodeDraft(r: Pick<MeResource, 'code_state'> | null | undefined): boolean {
+  if (!r) return false;
+  return (r.code_state ?? 'approved') === 'pending';
+}
 
 // ---------------------------------------------------------------------------
 // FR-102 生命周期与变更事件
@@ -3148,3 +3172,261 @@ export const REPORT_DELIVERY_LABELS: Record<string, [string, string]> = {
   partial: ['部分送达', 'Partly delivered'],
   failed: ['投递失败', 'Delivery failed'],
 };
+
+// ---------------------------------------------------------------------------
+// FR-108 / FR-109 省标编码与编码申请审批（T-67）
+//
+// 类型逐字对齐后端的 JSON tag（model/mechops/code_request.go 与
+// biz/mechops/code_request_uc.go 的 CodeRequestView）：字段名一个字母都不能猜，
+// 猜错的表现是"响应解析出来了但某个字段永远是 undefined"，而那种错误不会抛。
+//
+// 错误码（9 个）用 CODE_REQUEST_ERROR_TEXT 映射成可读句子 —— 后端把
+// `code` 放进错误体（errorBody.code），前端按 code 分支、不按文案匹配。
+// ---------------------------------------------------------------------------
+
+/** CodeRequestStatus 是申请单的五态闭集（approved / cancelled 是终态）。 */
+export type CodeRequestStatus = 'draft' | 'submitted' | 'approved' | 'rejected' | 'cancelled';
+
+/** CodeDictType 是字典类型的五值闭集（与后端 biz.AllDictTypes 一致）。 */
+export type CodeDictType = 'equ_name' | 'equ_position' | 'component' | 'attribute' | 'core_param';
+
+export const CODE_REQUEST_STATUS_LABELS: Record<CodeRequestStatus, [string, string]> = {
+  draft: ['草稿', 'Draft'],
+  submitted: ['待审批', 'Submitted'],
+  approved: ['已通过（已赋码）', 'Approved'],
+  rejected: ['已驳回', 'Rejected'],
+  cancelled: ['已取消', 'Cancelled'],
+};
+
+export const CODE_REQUEST_STATUS_ORDER: CodeRequestStatus[] = [
+  'draft', 'submitted', 'approved', 'rejected', 'cancelled',
+];
+
+/** SYSTEM_CODES 是系统码闭集（XT1~XT5 业务系统 + XT9 其他）。 */
+export const SYSTEM_CODES = ['XT1', 'XT2', 'XT3', 'XT4', 'XT5', 'XT9'] as const;
+
+export const SYSTEM_CODE_LABELS: Record<string, [string, string]> = {
+  XT1: ['监控', 'Surveillance'],
+  XT2: ['收费', 'Tolling'],
+  XT3: ['通信', 'Communication'],
+  XT4: ['供配电', 'Power'],
+  XT5: ['隧道机电', 'Tunnel M&E'],
+  XT9: ['其他', 'Other'],
+};
+
+export const CODE_DICT_TYPE_LABELS: Record<CodeDictType, [string, string]> = {
+  equ_name: ['设备名称码', 'Equipment name code'],
+  equ_position: ['安装位置码', 'Installation position code'],
+  component: ['部件码', 'Component code'],
+  attribute: ['属性码', 'Attribute code'],
+  core_param: ['核心参数码', 'Core parameter code'],
+};
+
+export const CODE_DICT_TYPE_ORDER: CodeDictType[] = [
+  'equ_name', 'equ_position', 'component', 'attribute', 'core_param',
+];
+
+/** MAX_REQUEST_QTY 是单张申请单的数量上限（契约）。 */
+export const MAX_REQUEST_QTY = 50;
+
+/** PENDING_CODE_PREFIX 是待赋码占位主码前缀（绝不匹配省标主码正则）。 */
+export const PENDING_CODE_PREFIX = 'PENDING-';
+
+/**
+ * PROVINCE_CODE_PATTERN 是省标主码格式 `{system}-{equ}-{position}-{seq4}`。
+ *
+ * 镜像后端 biz.ProvinceCodePattern（位置段是字母数字短段，允许单个连字符）：
+ * 后端是唯一裁决处，这里只用于「格式校验」这一行提示文字。
+ */
+export const PROVINCE_CODE_PATTERN = /^(?:XT[1-5]|XT9)-SB\d{3}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-\d{4}$/;
+
+/** validateProvinceCode 判断字符串是否符合省标主码格式。 */
+export function validateProvinceCode(code: string | null | undefined): boolean {
+  const v = (code ?? '').trim();
+  return v !== '' && PROVINCE_CODE_PATTERN.test(v);
+}
+
+/** STD_STATUS_LABELS 是派生只读的省标状态（后端 DeriveStdStatus：1/2/3）。 */
+export const STD_STATUS_LABELS: Record<string, [string, string]> = {
+  '1': ['正常', 'Normal'],
+  '2': ['故障', 'Fault'],
+  '3': ['报废', 'Retired'],
+};
+
+/** CODE_STATE_LABELS 是资源赋码状态（pending = 待审批赋码的草稿）。 */
+export const CODE_STATE_LABELS: Record<string, [string, string]> = {
+  approved: ['已赋码', 'Code approved'],
+  pending: ['待审批赋码', 'Pending code approval'],
+};
+
+/** CODE_REQUEST_ERROR_TEXT 把 9 个业务错误码翻成可执行的中英文句子。 */
+export const CODE_REQUEST_ERROR_TEXT: Record<string, [string, string]> = {
+  'mechops.code_self_approval': ['申请人不能审批自己的申请（四眼原则）', 'You cannot approve your own request (four-eyes rule)'],
+  'mechops.code_approve_forbidden': ['只有运维管理员（A）能审批、驳回或维护字典', 'Only the operations admin (A) may approve, reject or maintain dictionaries'],
+  'mechops.code_dom_forbidden': ['只能操作本中心的申请单', 'You can only act on requests of your own centre'],
+  'mechops.code_export_forbidden': ['当前账号没有导出编码清单的权限（mechops:resources:export）', 'This account lacks mechops:resources:export for exporting code lists'],
+  'mechops.code_request_state_invalid': ['申请单当前状态不允许这个操作，请刷新后重试', 'The request is not in a state that allows this action — refresh and retry'],
+  'mechops.code_dict_missing': ['所选编码不在可用字典中，请改选或先维护字典版本', 'A code is not in the active dictionary — pick another or add a dictionary version first'],
+  'mechops.code_dict_duplicate': ['该条目码已存在（含历史与未生效版本）', 'That dictionary code already exists (history and future versions included)'],
+  'mechops.code_dict_version_conflict': ['字典版本已被他人更新，请刷新后重试', 'Someone else updated the dictionary first — refresh and retry'],
+  'mechops.code_not_approved': ['未审批赋码的草稿资源：不得进入在役、启用采集或贴标打印', 'A draft asset pending code approval cannot enter service, collect, or print a label'],
+};
+
+/** CODE_REQUEST_STATUS_TONE 是状态徽标的色调（Chip tone）。 */
+export const CODE_REQUEST_STATUS_TONE: Record<CodeRequestStatus, 'default' | 'warning' | 'success' | 'danger' | 'info'> = {
+  draft: 'default',
+  submitted: 'warning',
+  approved: 'success',
+  rejected: 'danger',
+  cancelled: 'info',
+};
+
+/** CodeDictEntry 是一个字典条目（added_codes_json 的元素形状）。 */
+export type CodeDictEntry = { code: string; name: string };
+
+/** CodeRequest 是 mechops_code_requests 的一行（后端 model 的 JSON 形状）。 */
+export type CodeRequest = {
+  id: number;
+  request_no: string;
+  applicant_id: number;
+  applicant: string;
+  sys_org: string;
+  dom: string;
+  system_code: string;
+  equ_code: string;
+  equ_name: string;
+  equ_position_code: string;
+  qty: number;
+  purpose: string;
+  status: CodeRequestStatus;
+  approver_id?: number;
+  approver: string;
+  submitted_at?: string;
+  approved_at?: string;
+  reject_reason: string;
+  assigned_codes_json: string;
+  assigned_resource_ids_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+/**
+ * CodeRequestView 是列表 / 详情 / 状态迁移端点的统一响应。
+ *
+ * 四个派生字段（overdue / assigned_codes / pending_drafts / allowed_next）都在
+ * 后端算好：前端不再自带一份状态机与超时阈值副本 —— 那份副本一定会漂开。
+ */
+export type CodeRequestView = CodeRequest & {
+  overdue: boolean;
+  assigned_codes: string[];
+  assigned_resource_ids?: number[];
+  pending_drafts?: number;
+  allowed_next: string[];
+};
+
+/** CodeDictVersion 是一个字典版本（追加式，版本号同类型内递增）。 */
+export type CodeDictVersion = {
+  id: number;
+  dict_type: CodeDictType;
+  version: string;
+  added_codes_json: string;
+  effective_at: string;
+  owner_id: number;
+  owner: string;
+  remark: string;
+  change_request_id?: number;
+  created_at: string;
+  updated_at: string;
+};
+
+/** CodeQueryRow 是编码查询/导出的一行（未命中时 exists=false 的单行）。 */
+export type CodeQueryRow = {
+  code: string;
+  format_ok: boolean;
+  exists: boolean;
+  legacy_matched: boolean;
+  resource_id?: number;
+  name: string;
+  type_code: string;
+  dom: string;
+  lifecycle_state: string;
+  code_state: string;
+  site_name: string;
+  std_status: string;
+  legacy_code?: string;
+};
+
+/** CodeRequestPayload 是新建 / 修改申请单的请求体（空字段 = 不改）。 */
+export type CodeRequestPayload = {
+  dom?: string;
+  sys_org?: string;
+  system_code?: string;
+  equ_code?: string;
+  equ_name?: string;
+  equ_position_code?: string;
+  qty?: number;
+  purpose?: string;
+};
+
+/** CodeDictVersionPayload 是新增字典版本的请求体。 */
+export type CodeDictVersionPayload = {
+  dict_type: CodeDictType;
+  added_codes: CodeDictEntry[];
+  effective_at?: string;
+  remark?: string;
+  expected_version?: string;
+};
+
+/** parseDictEntries 解 added_codes_json（脏值 → 空数组，不抛）。 */
+export function parseDictEntries(raw: string | undefined | null): CodeDictEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((e): e is CodeDictEntry => Boolean(e) && typeof (e as CodeDictEntry).code === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export const listCodeRequests = (p: {
+  status?: string; dom?: string; keyword?: string; page?: number; page_size?: number;
+} = {}) => request<Page<CodeRequestView>>('GET', `${base}/code-requests${qs(p)}`);
+
+export const createCodeRequest = (body: CodeRequestPayload) =>
+  request<CodeRequestView>('POST', `${base}/code-requests`, body);
+
+export const getCodeRequest = (id: number) => request<CodeRequestView>('GET', `${base}/code-requests/${id}`);
+
+export const updateCodeRequest = (id: number, body: CodeRequestPayload) =>
+  request<CodeRequestView>('PATCH', `${base}/code-requests/${id}`, body);
+
+export const submitCodeRequest = (id: number) =>
+  request<CodeRequestView>('POST', `${base}/code-requests/${id}/submit`, {});
+
+export const cancelCodeRequest = (id: number) =>
+  request<CodeRequestView>('POST', `${base}/code-requests/${id}/cancel`, {});
+
+export const approveCodeRequest = (id: number) =>
+  request<CodeRequestView>('POST', `${base}/code-requests/${id}/approve`, {});
+
+export const rejectCodeRequest = (id: number, reason: string) =>
+  request<CodeRequestView>('POST', `${base}/code-requests/${id}/reject`, { reason });
+
+export const listCodeDictVersions = (dict_type?: string) =>
+  request<Page<CodeDictVersion>>('GET', `${base}/code-dict/versions${qs({ dict_type })}`);
+
+export const addCodeDictVersion = (body: CodeDictVersionPayload) =>
+  request<CodeDictVersion>('POST', `${base}/code-dict/versions`, body);
+
+export const queryCodes = (p: { keyword?: string; dom?: string; include_legacy?: number } = {}) =>
+  request<Page<CodeQueryRow>>('GET', `${base}/code-query${qs(p)}`);
+
+/**
+ * exportCodeQueryCsv 下载编码查询 CSV。
+ *
+ * 与 exportResourcesCsv 同一手法（fetch 带 Authorization 取 blob）：老的
+ * `window.location.href` 导航不带 bearer，真实点击只会得到 401。
+ */
+export const exportCodeQueryCsv = (p: { keyword?: string; dom?: string; include_legacy?: number } = {}) =>
+  downloadFile(`${base}/code-query/export${qs(p)}`, 'mechops-code-query.csv');

@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import {
-  Button, Dialog, DialogContent, DialogTitle, Input, Label, Select, Tabs, TabsContent, TabsList, TabsTrigger, Textarea,
+  Button, Chip, Dialog, DialogContent, DialogTitle, Input, Label, Select, Tabs, TabsContent, TabsList, TabsTrigger, Textarea,
 } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { Sparkline } from '@/components/Sparkline';
 import {
   auditByResource, createResourceChange, getResource, getResourceContext, listMetricDefs, listResourceChanges, listResources, queryMetrics,
+  CODE_STATE_LABELS, STD_STATUS_LABELS, isPendingCodeDraft,
   CHANGE_TYPE_LABELS, VERIFY_STATE_LABELS, STATUS_LABELS,
   type AssetChange, type AssetChangeType, type MeResource, type MetricDef, type ResourceContext, type ResourceTimeline,
 } from '@/api/mechops';
@@ -367,6 +368,13 @@ export function ResourceDetailDrawer({
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <StatusChip status={current.status} />
               <LifecycleChip state={current.lifecycle_state} />
+              {/* FR-109：草稿资源的赋码状态。它不是运行状态、也不是生命周期 ——
+                  是「这台设备拿不到正式主码」的第三件事，所以单列一枚徽标。 */}
+              {isPendingCodeDraft(current) ? (
+                <Chip tone="warning" dense data-testid="code-pending-badge">
+                  {tr(CODE_STATE_LABELS.pending[0], CODE_STATE_LABELS.pending[1])}
+                </Chip>
+              ) : null}
             </div>
           </div>
           <Button variant="ghost" size="sm" aria-label={tr('关闭详情', 'Close details')} onClick={onClose}>
@@ -643,6 +651,33 @@ export function ResourceDetailDrawer({
           {/* ---------------- 资产信息 ---------------- */}
           <TabsContent value="info" className="pt-3">
             <h3 className="mb-2 text-sm font-medium text-zinc-200">{tr('资产信息', 'Asset info')}</h3>
+            <div className="mb-1 text-[11px] font-medium text-zinc-500">{tr('省标编码（FR-108）', 'Province code (FR-108)')}</div>
+            <dl className="mb-4 text-xs" data-testid="resource-province-block">
+              <InfoRow label={tr('省标主码', 'Province code')} value={current.resource_code} mono />
+              <InfoRow label={tr('旧码（换码前）', 'Legacy code')} value={current.legacy_code || ''} mono />
+              <InfoRow label={tr('设备名称码', 'Name code')} value={current.equip_name_code || ''} mono />
+              <InfoRow label={tr('安装位置码', 'Position code')} value={current.equip_position_code || ''} mono />
+              <InfoRow label={tr('安装位置', 'Position')} value={current.equip_position || ''} />
+              <InfoRow label={tr('省标状态', 'Std status')} value={(() => {
+                const pair = STD_STATUS_LABELS[current.std_status ?? ''];
+                return pair ? tr(pair[0], pair[1]) : '';
+              })()} />
+              <InfoRow label={tr('赋码状态', 'Code state')} value={(() => {
+                const state = current.code_state || 'approved';
+                const pair = CODE_STATE_LABELS[state];
+                return pair ? tr(pair[0], pair[1]) : state;
+              })()} />
+              <InfoRow label={tr('经纬度', 'Coordinates')}
+                value={current.longitude !== undefined && current.latitude !== undefined
+                  ? `${current.longitude}, ${current.latitude}`
+                  : ''} mono />
+            </dl>
+            {isPendingCodeDraft(current) ? (
+              <p className="mb-3 rounded border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200">
+                {tr('未审批赋码的草稿资源：不得进入在役（in_service）、不可启用采集、不可贴标打印。请到台账页「编码申请与审批」页签完成审批。',
+                  'A draft pending code approval cannot enter service, collect or print a label. Approve it under the "Code requests" tab.')}
+              </p>
+            ) : null}
             <div className="mb-1 text-[11px] font-medium text-zinc-500">{tr('基础信息', 'Basics')}</div>
             <dl className="mb-4 text-xs">
               <InfoRow label={tr('类型', 'Type')} value={typeLabel || current.resource_type} />

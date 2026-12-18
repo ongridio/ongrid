@@ -3,7 +3,7 @@ import QRCode from 'qrcode';
 import { Button } from '@/components/ui';
 import { useI18n } from '@/i18n/locale';
 import { printQrWindow } from '@/lib/qrPrint';
-import { printResourceQr, type MeResource } from '@/api/mechops';
+import { isPendingCodeDraft, printResourceQr, type MeResource } from '@/api/mechops';
 import { errorText } from './_shared';
 
 /**
@@ -23,14 +23,25 @@ export function QrPrintBlock({ resource, canPrint = true }: { resource: MeResour
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [printed, setPrinted] = useState(false);
+  // FR-109 R-109-4：未审批赋码的草稿不得贴标打印。
+  //
+  // 判在**预览之前**：不生成二维码载荷、不调打印接口 —— 那张标签贴上去之后扫出来
+  // 是个 PENDING-… 占位码，而占位码不会自己变成正式码，已经贴出去的标签只能重打
+  // 或误导现场。后端同样会 409 code_not_approved，这里是前端提前说清原因。
+  const pendingCode = isPendingCodeDraft(resource);
 
   useEffect(() => {
+    if (pendingCode) {
+      setPreview('');
+      setError('');
+      return;
+    }
     let alive = true;
     void QRCode.toDataURL(resource.resource_code, { margin: 1, width: 240, errorCorrectionLevel: 'M' })
       .then((url) => { if (alive) { setPreview(url); setError(''); } })
       .catch(() => { if (alive) setError(tr('二维码生成失败', 'Failed to render the QR code')); });
     return () => { alive = false; };
-  }, [resource.resource_code, tr]);
+  }, [resource.resource_code, pendingCode, tr]);
 
   async function onPrint() {
     setBusy(true);
@@ -49,6 +60,18 @@ export function QrPrintBlock({ resource, canPrint = true }: { resource: MeResour
     } finally {
       setBusy(false);
     }
+  }
+
+  if (pendingCode) {
+    return (
+      <div className="mt-4 rounded border border-amber-500/30 bg-amber-500/5 p-3 text-xs" data-testid="qr-pending-blocked">
+        <div className="mb-1 font-medium text-amber-200">{tr('二维码标签（暂不可用）', 'QR label (unavailable)')}</div>
+        <p className="text-[11px] text-amber-200/90">
+          {tr('未审批赋码的草稿资源：不得进入在役（in_service）、不可启用采集、不可贴标打印。请先完成编码申请审批。',
+            'A draft pending code approval cannot enter service, collect, or print a label. Finish the code request approval first.')}
+        </p>
+      </div>
+    );
   }
 
   return (

@@ -4,8 +4,8 @@ import {
   RefreshCw, RotateCcw, Settings2, ShieldCheck, Upload, Wrench, X,
 } from 'lucide-react';
 import {
-  Button, Card, Checkbox, Dialog, DialogContent, DialogTitle, Input, Label, PageHeader,
-  PaginationFooter, SearchInput, Select, Textarea,
+  Button, Card, Checkbox, Chip, Dialog, DialogContent, DialogTitle, Input, Label, PageHeader,
+  PaginationFooter, SearchInput, Select, Tabs, TabsContent, TabsList, TabsTrigger, Textarea,
 } from '@/components/ui';
 import { Modal } from '@/components/Modal';
 import { useSearchParams } from 'react-router-dom';
@@ -18,6 +18,7 @@ import {
   ALLOWED_PROTOCOLS, MAX_IMPORT_ROWS, PROTOCOL_LABELS, PROTOCOL_ORDER,
   RESOURCE_TYPE_LABELS, LIFECYCLE_LABELS, LIFECYCLE_ORDER, LIFECYCLE_TRANSITIONS,
   SUBTYPE_LABELS,
+  isPendingCodeDraft,
   type LifecycleImpact, type MeResource, type ResourceOpsSummary, type ResourceType, type Site,
 } from '@/api/mechops';
 import { hasObjAct, MECHOPS_MANUAL_STATUS_OBJ_ACT, useMechopsPermissions } from '@/store/mechopsPermissions';
@@ -31,6 +32,7 @@ import { LedgerCompletenessDialog } from './LedgerCompletenessDialog';
 import { BindCollectDialog } from './BindCollectDialog';
 import { BatchQrPrintDialog } from './BatchQrPrintDialog';
 import { QrPrintBlock } from './QrPrintBlock';
+import { CodeRequestPanel } from './CodeRequestPanel';
 
 // 兼容既有引用：Resources.qr.test.tsx 从 './Resources' 引入 QrPrintBlock。
 export { QrPrintBlock };
@@ -549,7 +551,13 @@ function LifecyclePanel({
 }) {
   const { tr } = useI18n();
   const current = row.lifecycle_state || 'in_service';
-  const options = LIFECYCLE_TRANSITIONS[current] ?? [];
+  // FR-109 R-109-4：未审批赋码的草稿资源不得进入在役。
+  //
+  // 在菜单里就把 in_service 摘掉并写明原因，而不是让人选了再吃 409 ——
+  // 后台仍然会拒（409 mechops.code_not_approved），这里是提前说清"为什么"。
+  // planning → purchased 仍然给：草稿可以先采购、先装机，只是不能投运。
+  const pendingCode = isPendingCodeDraft(row);
+  const options = (LIFECYCLE_TRANSITIONS[current] ?? []).filter((next) => !(pendingCode && next === 'in_service'));
   const [next, setNext] = useState(options[0] ?? '');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -631,6 +639,12 @@ function LifecyclePanel({
           <LifecycleChip state={current} />
           <span className="text-zinc-500">（{tr(currentPair[0], currentPair[1])}）</span>
         </div>
+        {pendingCode ? (
+          <div className="mb-3 max-w-3xl rounded border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200">
+            {tr('未审批赋码的草稿资源：不得进入在役（in_service）、不可启用采集、不可贴标打印。可以继续采购 / 装机，投运要等编码申请审批通过。',
+              'A draft pending code approval cannot enter service, collect or print a label; it can still be purchased and installed.')}
+          </div>
+        ) : null}
         {options.length === 0 ? (
           <p className="mb-3 text-xs text-zinc-400">
             {tr('该资产已处于退役终态，生命周期不可再迁移。', 'This asset is retired — the terminal state cannot move any further.')}
@@ -1086,6 +1100,8 @@ export default function MeChopsResources() {
   const [editOriginal, setEditOriginal] = useState<MeResource | null>(null);
   // R-10: batch QR print selection mode (off by default so the default table
   // keeps its exact column set / cell indexes).
+  // FR-109：页签。默认「设备台账」（既有用例一条断言都没动）。
+  const [tab, setTab] = useState<'ledger' | 'code'>('ledger');
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [batchPrintOpen, setBatchPrintOpen] = useState(false);
@@ -1192,7 +1208,7 @@ export default function MeChopsResources() {
   useEffect(() => { void load(); }, [load]);
   // 任何写入面板/抽屉打开时暂停轮询：否则列表刷新会把行状态换掉，或让
   // 抽屉背后的资产在用户还在操作时被轮询覆盖。
-  const polling = formMode === null && !importOpen && statusTarget === null && lifecycleTarget === null && detailTarget === null && !bindTarget && !completenessOpen && !batchPrintOpen;
+  const polling = tab === 'ledger' && formMode === null && !importOpen && statusTarget === null && lifecycleTarget === null && detailTarget === null && !bindTarget && !completenessOpen && !batchPrintOpen;
   usePoll(load, 30000, polling);
 
   const typeOptions = useMemo(
@@ -1685,7 +1701,27 @@ export default function MeChopsResources() {
   function renderCell(r: MeResource, key: ColumnKey): ReactNode {
     switch (key) {
       case 'code':
-        return <td key={key} className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">{r.resource_code}</td>;
+        return (
+          <td key={key} className="whitespace-nowrap px-3 py-2 font-mono text-xs text-zinc-300">
+            <span className="flex items-center gap-1.5">
+              <span>{r.resource_code}</span>
+              {/* FR-109 R-109-4：未审批赋码的草稿。文案不是"草稿"而是"待审批赋码"：
+                  它的 resource_code 还是 PENDING-… 占位码，扫码/打印/投运都做不到，
+                  而"草稿"听起来像"随便改改就能用"。 */}
+              {isPendingCodeDraft(r) ? (
+                <Chip
+                  tone="warning"
+                  dense
+                  data-testid="code-pending-badge"
+                  title={tr('未审批赋码的草稿资源：不得进入在役、启用采集或贴标打印',
+                    'Draft pending code approval: cannot enter service, collect or print a label')}
+                >
+                  {tr('待审批赋码', 'Pending code')}
+                </Chip>
+              ) : null}
+            </span>
+          </td>
+        );
       case 'name':
         return (
           <td key={key} className="max-w-[196px] px-3 py-2 text-zinc-200">
@@ -1859,7 +1895,7 @@ export default function MeChopsResources() {
       <PageHeader
         title={tr('设备台账', 'Device ledger')}
         subtitle={tr('设备即监控对象：点位、厂商、质保、采集归属', 'Every asset is a monitored object: site, vendor, warranty, edge binding')}
-        actions={
+        actions={tab === 'ledger' ? (
           <>
             {canWrite ? (
               <Button variant="ghost" onClick={() => { if (batchMode) exitBatchMode(); else { setBatchMode(true); setSelectedIds([]); } }}>
@@ -1889,8 +1925,8 @@ export default function MeChopsResources() {
               </Button>
             ) : null}
           </>
-        }
-        extra={
+        ) : null}
+        extra={tab === 'ledger' ? (
           <div className="flex flex-wrap items-center gap-2">
             {/* r44 / UI-07②：`aria-label` 保留 8 字段全量（读屏要用），可见的
                 placeholder 缩到"搜点什么"级别 —— 那条 30 多字的占位把输入框在
@@ -1954,9 +1990,23 @@ export default function MeChopsResources() {
               </Button>
             ) : null}
           </div>
-        }
+        ) : null}
       />
 
+      {/* FR-109：页头下两枚页签。默认仍是「设备台账」—— 既有列 / 分页 / 行为
+          一个字节都不变（面板只在切到第二枚页签时才挂载，所以台账页签不会为
+          编码申请多发一个请求）。编码申请的入口放在页签里而不是新菜单：
+          菜单条数 22 不因为 FR-109 增加。 */}
+      <Tabs value={tab} onValueChange={(v) => setTab(v === 'code' ? 'code' : 'ledger')}>
+        <TabsList className="shrink-0 px-6">
+          <TabsTrigger value="ledger" data-testid="resource-tab-ledger">
+            {tr('设备台账', 'Device ledger')}
+          </TabsTrigger>
+          <TabsTrigger value="code" data-testid="resource-tab-code">
+            {tr('编码申请与审批', 'Code requests')}
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="ledger">
       <div className="space-y-3 px-6 py-4">
         {listState === 'ready' && error ? <StaleBanner error={error} /> : null}
 
@@ -2326,7 +2376,14 @@ export default function MeChopsResources() {
                     {ledgerStatusNode(r)}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-500">
-                    <span>{r.resource_code}</span>
+                    <span className="flex items-center gap-1.5">
+                      <span>{r.resource_code}</span>
+                      {isPendingCodeDraft(r) ? (
+                        <Chip tone="warning" dense data-testid="code-pending-badge">
+                          {tr('待审批赋码', 'Pending code')}
+                        </Chip>
+                      ) : null}
+                    </span>
                     <span>{r.ip?.trim() ? `${r.ip}${r.port ? `:${r.port}` : ''}` : '—'}</span>
                     <span>{r.site_code}</span>
                   </div>
@@ -2407,6 +2464,15 @@ export default function MeChopsResources() {
           onPageChange={setPage}
         />
       </div>
+        </TabsContent>
+        {/* 编码申请与审批：面板只在切到这枚页签时挂载（TabsContent 未激活不渲染），
+            所以台账页签的请求数与既有用例一个都没变。 */}
+        <TabsContent value="code">
+          <div className="px-6 py-4">
+            <CodeRequestPanel />
+          </div>
+        </TabsContent>
+      </Tabs>
 
       {detailTarget ? (
         <ResourceDetailDrawer
