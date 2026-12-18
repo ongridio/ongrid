@@ -201,17 +201,6 @@ async function importRawKey(b64: string): Promise<CryptoKey | null> {
   }
 }
 
-async function generateKey(): Promise<CryptoKey | null> {
-  const subtle = subtleCrypto();
-  if (!subtle) return null;
-  const raw = randomBytes(32);
-  try {
-    return await subtle.importKey('raw', toArrayBuffer(raw), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * getStoredKey 只读已存在的密钥（解密路径）。
  * 绝不能在这里生成新 key：旧密文配新 key 只会解密失败并被误判成"队列为空"。

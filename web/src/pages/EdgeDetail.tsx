@@ -34,7 +34,6 @@ import {
   Network,
 } from 'lucide-react';
 import { StatusPill } from '@/components/StatusPill';
-import { Modal } from '@/components/Modal';
 import { Button } from '@/components/ui';
 import { cn } from '@/lib/cn';
 import { openMetricDrilldown } from '@/lib/drilldown';

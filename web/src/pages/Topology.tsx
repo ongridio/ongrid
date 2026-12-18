@@ -657,7 +657,6 @@ function NeighborRow({
   const managed = clusterMembership || synced;
   const outgoing = rel.src_id === centerID;
   const arrow = outgoing ? '→' : '←';
-  const otherID = outgoing ? rel.dst_id : rel.src_id;
   const handleDelete = async () => {
     if (!(await confirmAction(tr('删除这条关系？', 'Delete this relation?')))) return;
     try {

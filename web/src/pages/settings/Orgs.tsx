@@ -910,7 +910,10 @@ function AddMemberModal({
       .catch((e) => {
         // 普通用户大概率没有 /v1/users 权限（admin-only），给个友好提示。
         if (e instanceof ApiError && e.status === 403) {
-          setUsersError(tr('当前账号无权读取用户列表，请联系管理员添加成员', 'Your account cannot read the user list — ask an admin to add members'));
+          // ⚠️ 这里**不能**用 useI18n 的 `tr`：那会让它成为 effect 的依赖，而
+          // 这个 effect 是**取数**（`listUsers()`）→ 切语言会重发一次请求。
+          // 用模块级 trInline（读当前 locale、身份恒定）只影响文案，不重取数。
+          setUsersError(trInline('当前账号无权读取用户列表，请联系管理员添加成员', 'Your account cannot read the user list — ask an admin to add members'));
         } else {
           setUsersError(errMsg(e));
         }
