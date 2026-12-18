@@ -82,6 +82,7 @@ func (t *ServePageTool) Info(ctx context.Context) (*basetool.ToolInfo, error) {
 		info.WhenToUse = "用户要求输出 HTML 时，用当前上下文中的数据写好整页并调用此工具，返回页面链接。只需 html，无需先获取数据引用。"
 		info.Parameters = json.RawMessage(`{"type":"object","properties":{"html":{"type":"string","description":"Pass the complete HTML document in this tool call. Include every requested row. When columns are unspecified, choose the fields needed to identify the records and explain the selection. Share CSS across rows and keep the markup compact."},"title":{"type":"string"}},"required":["html"],"additionalProperties":false}`)
 	}
+	info.Description += " Use static HTML and CSS only. The viewer handles printing and PDF export. Omit scripts, event handlers and print or export buttons."
 	return info, nil
 }
 

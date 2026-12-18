@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 
+import { HostedPageViewer } from '@/components/HostedPageViewer';
 import { fetchPageHTML } from '@/api/pages';
 
 export default function PageView() {
@@ -48,12 +49,5 @@ export default function PageView() {
       </div>
     );
   }
-  return (
-    <iframe
-      title="page"
-      srcDoc={html}
-      sandbox="allow-popups allow-downloads"
-      className="h-screen w-screen border-0 bg-white"
-    />
-  );
+  return <HostedPageViewer key={id} html={html} title="page" />;
 }
