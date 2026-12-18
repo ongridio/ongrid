@@ -423,6 +423,107 @@ describe('O-10 编码申请表单的所属中心（QA 独立）', () => {
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0].body.dom).toBe(DOM_Q9);
   });
+
+  it('站点整页（200 条）跨两个中心：仍必填 Select，选项恰好两个', async () => {
+    // 满页本身不改变"多中心必须选"的规则；这一例确认满页分支没有把多中心
+    // 误判成单中心（也不会把两个候选吞成一个）。
+    const { posts } = wiring({
+      objs: S_OBJS,
+      roles: {},
+      doms: [],
+      sites: [
+        ...Array.from({ length: 199 }, () => ({ dom: DOM_Q7 })),
+        { dom: DOM_Q9 },
+      ],
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+
+    const field = await within(form).findByTestId('code-request-field-dom');
+    expect(within(form).queryByTestId('code-request-field-dom-fixed')).not.toBeInTheDocument();
+    const combo = within(field).getByRole('combobox', { name: '所属中心' });
+
+    await act(async () => { await user.click(combo); });
+    const labels = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '');
+    expect(labels).toEqual(['请选择所属中心', DOM_Q7, DOM_Q9]);
+    await act(async () => { await user.keyboard('{Escape}'); });
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('请选择所属中心');
+    expect(posts).toHaveLength(0);
+
+    // 选少数派那个中心（1 条站点的那个）：payload 必须跟选择走，不是按站点条数。
+    await selectOption(combo, DOM_Q9);
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body.dom).toBe(DOM_Q9);
+  });
+
+  it('站点整页（200 条）全是同一个中心：不认"恰好一个中心"，只读行不出现、必须显式点选', async () => {
+    // afb95eb8：回落路径只取一页（200 = 后端 Page.Normalize 的上限）。取满一页
+    // 意味着站点可能还有下一页 —— 此时"只看到一个中心"是**样本结论**、不是事实，
+    // 据此自动带入就是替人认定中心（我上一轮报的那条边角）。
+    const { posts } = wiring({
+      objs: S_OBJS,
+      roles: {},
+      doms: [],
+      sites: Array.from({ length: 200 }, () => ({ dom: DOM_Q7 })),
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+
+    // 有选择器、没有只读行（候选不全时不自动带）。
+    const field = await within(form).findByTestId('code-request-field-dom');
+    expect(within(form).queryByTestId('code-request-field-dom-fixed')).not.toBeInTheDocument();
+    const combo = within(field).getByRole('combobox', { name: '所属中心' });
+
+    // 只有一个选项也仍然要显式选一次（占位项在前）。
+    await act(async () => { await user.click(combo); });
+    const labels = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '');
+    expect(labels).toEqual(['请选择所属中心', DOM_Q7]);
+    await act(async () => { await user.keyboard('{Escape}'); });
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('请选择所属中心');
+    expect(posts).toHaveLength(0);
+
+    await selectOption(combo, DOM_Q7);
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body.dom).toBe(DOM_Q7);
+  });
+
+  it('站点未取满一页（199 条）且只有一个中心：仍按"事实"处理 —— 只读行自动带入', async () => {
+    // 同一条规则的**反面**：短页说明站点已经取全，"只有一个中心"就是事实，
+    // 该自动带就自动带（A 的正常体验不变）。
+    const { posts } = wiring({
+      objs: S_OBJS,
+      roles: {},
+      doms: [],
+      sites: Array.from({ length: 199 }, () => ({ dom: DOM_Q7 })),
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+
+    expect(await within(form).findByTestId('code-request-field-dom-fixed')).toHaveTextContent(DOM_Q7);
+    expect(within(form).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body.dom).toBe(DOM_Q7);
+  });
 });
 
 // ---------------------------------------------------------------------------
