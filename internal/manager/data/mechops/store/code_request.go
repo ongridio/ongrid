@@ -46,6 +46,10 @@ var (
 	_ biz.CodeRequestRepo         = (*Repo)(nil)
 	_ biz.LegacyResourceLookup    = (*Repo)(nil)
 	_ biz.CodeRequestStatusWriter = (*Repo)(nil)
+	// CodeRequestSubmitter 是 r4 的"提交一步做完"（T-66c 同批交付）。它同样是
+	// **可选**能力（替身可以不实现 → biz 退回旧两步并记 warn），所以少实现一个
+	// 方法不会编译失败而是默默降级 —— 断言把它挪回打包期。
+	_ biz.CodeRequestSubmitter = (*Repo)(nil)
 )
 
 const (
@@ -609,89 +613,7 @@ func (r *Repo) EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) (
 	ids := make([]uint64, 0, qty)
 	codes := make([]string, 0, qty)
 	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
-		// ① 先看这张单现在是什么状态（事务内读，MySQL 上加行锁）。
-		var cur struct{ Status string }
-		q := tx.Model(&mechops.CodeRequest{}).Select("status").
-			Where("id = ? AND delete_marker = 0", req.ID)
-		if tx.Dialector.Name() == "mysql" {
-			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		if err := q.Take(&cur).Error; err != nil {
-			// 单不存在（被硬删/传了个没落库的 req）：不替它造草稿，上抛 404 语义。
-			return notFoundOr(err, "code request")
-		}
-		if cur.Status == biz.CodeRequestApproved || cur.Status == biz.CodeRequestCancelled {
-			return fmt.Errorf("%w: code request %s is already %s (no draft is created or removed)",
-				errs.ErrConflict, req.RequestNo, cur.Status)
-		}
-		var existing []*mechops.Resource
-		if err := tx.Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
-			req.ID, biz.CodeStatePending).Order("id asc").Find(&existing).Error; err != nil {
-			return err
-		}
-		if len(existing) > qty {
-			drop := make([]uint64, 0, len(existing)-qty)
-			for _, d := range existing[qty:] {
-				drop = append(drop, d.ID)
-			}
-			if err := tx.Where("id IN ? AND delete_marker = 0", drop).
-				Delete(&mechops.Resource{}).Error; err != nil {
-				return fmt.Errorf("mechops: prune code drafts: %w", err)
-			}
-			existing = existing[:qty]
-		}
-		for _, d := range existing {
-			ids = append(ids, d.ID)
-			codes = append(codes, d.ResourceCode)
-		}
-		if len(existing) >= qty {
-			return nil
-		}
-		site, err := siteForPosition(tx, req.Dom, req.EquPositionCode)
-		if err != nil {
-			return err
-		}
-		posName := biz.SeededDictName(biz.DictTypeEquPosition, req.EquPositionCode)
-		baseName := strings.TrimSpace(req.EquName)
-		if baseName == "" {
-			// 名称为空时用名称码兜底：草稿要能在台账列表里被认出来（一行没有名字的
-			// 资源在列表里显示成空白，审批人会以为它不存在）。
-			baseName = req.EquCode
-		}
-		for i := len(existing); i < qty; i++ {
-			index := i + 1
-			code := biz.PendingCodeOf(req.RequestNo, index)
-			reqID := req.ID
-			d := &mechops.Resource{
-				ResourceCode:      code,
-				Name:              fmt.Sprintf(codeDraftNameFormat, baseName, index),
-				ResourceType:      req.EquCode,
-				SiteID:            site.ID,
-				SiteCode:          site.SiteCode,
-				SectionCode:       site.SectionCode,
-				StakeNumber:       site.StakeNumber,
-				Dom:               req.Dom,
-				Status:            mechops.StatusUnknown,
-				Reachability:      mechops.ReachabilityUnknown,
-				Health:            mechops.HealthUnknown,
-				Availability:      mechops.AvailabilityUnknown,
-				LifecycleState:    mechops.LifecyclePlanning,
-				CodeState:         biz.CodeStatePending,
-				CodeRequestID:     &reqID,
-				EquipNameCode:     req.EquCode,
-				EquipPositionCode: req.EquPositionCode,
-				EquipPosition:     posName,
-				LabelsJSON:        "{}",
-				PropsJSON:         "{}",
-				Enabled:           true,
-			}
-			if err := tx.Create(d).Error; err != nil {
-				return uniqueViolation(err)
-			}
-			ids = append(ids, d.ID)
-			codes = append(codes, d.ResourceCode)
-		}
-		return nil
+		return ensureCodeDraftsTx(tx, req, &ids, &codes)
 	})
 	if err != nil {
 		// 锁竞争（InnoDB 1213/1205、SQLite database is locked）→ 409 而不是 500；
@@ -700,6 +622,200 @@ func (r *Repo) EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) (
 		return nil, nil, lockContention(err)
 	}
 	return ids, codes, nil
+}
+
+// ensureCodeDraftsTx 是"对齐 qty 条 pending 草稿"的**唯一实现**（事务体内那一半）。
+//
+// ⚠️ 抽出来的理由（r4 / Submit 原子化）：`EnsureCodeDrafts`（公共，供
+// `ApproveCodeRequest` 与替身/回归用例用）和 `SubmitCodeRequestAtomic`（提交
+// 一步做完）**必须调同一份对齐逻辑** —— 两份实现迟早在"qty 变小删哪几条 /
+// 认不认 lifecycle / 站点怎么解析"上漂开，而漂开的症状是"同一张单提交时 2 条、
+// 审批时 3 条"。
+//
+// 锁序：本函数**先读/锁申请单行，再动草稿行**，与
+// `AssignCodesAndApprove` / `CancelCodeRequestAtomic` 一致 —— 三者都是
+// 「申请单行 → 草稿行」，顺序反过来就成了一对反向持锁，InnoDB 会判 1213 死锁
+// （r54 在 47 上正是这么踩的）。调用方（Submit 的事务）已经先锁过同一行，
+// 这里再读一次是幂等的（同一事务内的行锁可重入）。
+//
+// 参数 ids/codes 是出参：按草稿 id 升序追加（赋码顺序 = 草稿顺序）。
+func ensureCodeDraftsTx(tx *gorm.DB, req *mechops.CodeRequest, ids *[]uint64, codes *[]string) error {
+	qty := req.Qty
+	if qty < 0 {
+		qty = 0
+	}
+	// ① 先看这张单现在是什么状态（事务内读，MySQL 上加行锁）。
+	var cur struct{ Status string }
+	q := tx.Model(&mechops.CodeRequest{}).Select("status").
+		Where("id = ? AND delete_marker = 0", req.ID)
+	if tx.Dialector.Name() == "mysql" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := q.Take(&cur).Error; err != nil {
+		// 单不存在（被硬删/传了个没落库的 req）：不替它造草稿，上抛 404 语义。
+		return notFoundOr(err, "code request")
+	}
+	if cur.Status == biz.CodeRequestApproved || cur.Status == biz.CodeRequestCancelled {
+		return fmt.Errorf("%w: code request %s is already %s (no draft is created or removed)",
+			errs.ErrConflict, req.RequestNo, cur.Status)
+	}
+	var existing []*mechops.Resource
+	if err := tx.Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		req.ID, biz.CodeStatePending).Order("id asc").Find(&existing).Error; err != nil {
+		return err
+	}
+	if len(existing) > qty {
+		drop := make([]uint64, 0, len(existing)-qty)
+		for _, d := range existing[qty:] {
+			drop = append(drop, d.ID)
+		}
+		if err := tx.Where("id IN ? AND delete_marker = 0", drop).
+			Delete(&mechops.Resource{}).Error; err != nil {
+			return fmt.Errorf("mechops: prune code drafts: %w", err)
+		}
+		existing = existing[:qty]
+	}
+	for _, d := range existing {
+		*ids = append(*ids, d.ID)
+		*codes = append(*codes, d.ResourceCode)
+	}
+	if len(existing) >= qty {
+		return nil
+	}
+	site, err := siteForPosition(tx, req.Dom, req.EquPositionCode)
+	if err != nil {
+		return err
+	}
+	posName := biz.SeededDictName(biz.DictTypeEquPosition, req.EquPositionCode)
+	baseName := strings.TrimSpace(req.EquName)
+	if baseName == "" {
+		// 名称为空时用名称码兜底：草稿要能在台账列表里被认出来（一行没有名字的
+		// 资源在列表里显示成空白，审批人会以为它不存在）。
+		baseName = req.EquCode
+	}
+	for i := len(existing); i < qty; i++ {
+		index := i + 1
+		code := biz.PendingCodeOf(req.RequestNo, index)
+		reqID := req.ID
+		d := &mechops.Resource{
+			ResourceCode:      code,
+			Name:              fmt.Sprintf(codeDraftNameFormat, baseName, index),
+			ResourceType:      req.EquCode,
+			SiteID:            site.ID,
+			SiteCode:          site.SiteCode,
+			SectionCode:       site.SectionCode,
+			StakeNumber:       site.StakeNumber,
+			Dom:               req.Dom,
+			Status:            mechops.StatusUnknown,
+			Reachability:      mechops.ReachabilityUnknown,
+			Health:            mechops.HealthUnknown,
+			Availability:      mechops.AvailabilityUnknown,
+			LifecycleState:    mechops.LifecyclePlanning,
+			CodeState:         biz.CodeStatePending,
+			CodeRequestID:     &reqID,
+			EquipNameCode:     req.EquCode,
+			EquipPositionCode: req.EquPositionCode,
+			EquipPosition:     posName,
+			LabelsJSON:        "{}",
+			PropsJSON:         "{}",
+			Enabled:           true,
+		}
+		if err := tx.Create(d).Error; err != nil {
+			return uniqueViolation(err)
+		}
+		*ids = append(*ids, d.ID)
+		*codes = append(*codes, d.ResourceCode)
+	}
+	return nil
+}
+
+// SubmitCodeRequestAtomic 在**一个事务**里把申请单从 draft/rejected 转 submitted
+// 并原子地建/对齐它的 qty 条 pending 草稿（r4 / Submit 原子化）。
+//
+// 为什么需要它（docs/17 §B）：提交原来是两步、两个事务 ——
+//
+//	① EnsureCodeDrafts（自己一个事务：造/对齐草稿）
+//	② UpdateCodeRequestIfStatus（另一个事务：CAS 改状态）
+//
+// 两步之间那一瞬「草稿已建、状态还是 draft/rejected」是可被观察的：
+//
+//	形态 A：并发取消在这一瞬把单改成 cancelled 并删掉草稿 → 失败方的 CAS 落空
+//	        拿 409 走人，但它自己那个已提交的事务里**已经把草稿落库** →
+//	        cancelled + pending 的孤儿（r52 查库查出来的那种行）；
+//	形态 B：qty 在两次读之间被改过 → 草稿按旧 qty 建，与状态一起提交后
+//	        "单说 3 个号、台账只有 2 条草稿"（现状用的是 biz 读到的旧 qty）。
+//
+// 现在四步同一个事务：
+//
+//	① 锁/读申请单整行（MySQL `SELECT … FOR UPDATE`；SQLite 按方言跳过）
+//	② `status ∈ allowedFrom`（由 biz 用状态机算出来传进来，store 不写第二份）
+//	③ 用**事务内读到的行**（含最新的 Qty）调 ensureCodeDraftsTx
+//	④ CAS：`UPDATE … SET status='submitted', submitted_at=now, updated_at=now
+//	   WHERE id=? AND delete_marker=0 AND status IN ?`（0 行 → ErrConflict）
+//
+// 任一步失败整单回滚：状态未改、草稿不残留。
+//
+// 锁序与 `CancelCodeRequestAtomic` / `AssignCodesAndApprove` / `EnsureCodeDrafts`
+// 一致：**申请单行 → 草稿行**（反过来就是一对反向持锁，InnoDB 判 1213）。
+//
+// `submitted_at` 只写一次（与状态同一语句）：已 submitted 的单再提交 → ② 直接
+// 409，不会二次写时间。`rejected` 重提会覆盖 `submitted_at` 为本次时间（与现状
+// 一致，不引入新语义）。
+func (r *Repo) SubmitCodeRequestAtomic(ctx context.Context, id uint64, allowedFrom []string) (*mechops.CodeRequest, error) {
+	if id == 0 {
+		return nil, fmt.Errorf("%w: code request id is required", errs.ErrInvalid)
+	}
+	if len(allowedFrom) == 0 {
+		return nil, fmt.Errorf("%w: allowedFrom is required", errs.ErrInvalid)
+	}
+	now := time.Now()
+	var cur mechops.CodeRequest
+	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		// ① 锁（MySQL）/ 读（SQLite）**整行** —— 后面的草稿对齐要用它自己的
+		//    Qty / RequestNo / Dom / EquCode / EquPositionCode（不是 biz 的旧快照）。
+		q := tx.Model(&mechops.CodeRequest{}).Where("id = ? AND delete_marker = 0", id)
+		if tx.Dialector.Name() == "mysql" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.First(&cur).Error; err != nil {
+			return notFoundOr(err, "code request")
+		}
+		// ② 状态校验：不符 → 409，**一个字段都不写**（连草稿都不对齐）。
+		if !stringInSlice(cur.Status, allowedFrom) {
+			return fmt.Errorf("%w: code request %d is %s, not submittable", errs.ErrConflict, id, cur.Status)
+		}
+		// ③ 草稿对齐（与 EnsureCodeDrafts 同一份实现）。
+		var ids []uint64
+		var codes []string
+		if err := ensureCodeDraftsTx(tx, &cur, &ids, &codes); err != nil {
+			return err
+		}
+		// ④ CAS 改状态：谓词仍带 `status IN ?` —— 没有行锁的方言上它就是那道防线。
+		upd := tx.Model(&mechops.CodeRequest{}).
+			Where("id = ? AND delete_marker = 0 AND status IN ?", id, allowedFrom).
+			Updates(map[string]any{
+				"status":       biz.CodeRequestSubmitted,
+				"submitted_at": now,
+				"updated_at":   now,
+			})
+		if upd.Error != nil {
+			return uniqueViolation(upd.Error)
+		}
+		if upd.RowsAffected == 0 {
+			return fmt.Errorf("%w: code request %d changed while submitting", errs.ErrConflict, id)
+		}
+		cur.Status = biz.CodeRequestSubmitted
+		cur.SubmittedAt = &now
+		cur.UpdatedAt = now
+		return nil
+	})
+	// 锁竞争（与 cancel/approve 并发时 InnoDB 的 1213/1205、SQLite 的
+	// `database is locked`）→ 409 而不是 500；业务哨兵原样透传。
+	if err != nil {
+		return nil, lockContention(err)
+	}
+	out := cur
+	return &out, nil
 }
 
 // siteForPosition 按位置码解析草稿的站点归属（FR-108 §3.4 步骤 3）。

@@ -5038,6 +5038,37 @@ type CodeRequestStatusWriter interface {
 	UpdateCodeRequestIfStatus(ctx context.Context, r *mechops.CodeRequest, allowedFrom []string) error
 }
 
+// CodeRequestSubmitter 是"提交一步做完"的**可选**能力（r4 / Submit 原子化）。
+//
+// 与 CodeRequestStatusWriter 同一手法，也同一理由：
+//
+//   - **不并进 CodeRequestRepo**：该接口已有 4 个测试替身（工程师 1 + QA 2 +
+//     HTTP 层 1，见上面 CodeRequestStatusWriter 的说明），并进去会让它们一起
+//     编译失败。
+//   - **不往 CodeRequestStatusWriter 里加方法**：r3 引入它之后那批替身**已经**
+//     实现了它（3 处 `var _`/fake），往上加第 3 个方法等于让它们编译失败 ——
+//     与并进主接口同一后果，只是晚一步暴露。
+//
+// 生产仓库（*store.Repo）实现它，并用编译期断言钉住
+// （`var _ biz.CodeRequestSubmitter = (*Repo)(nil)`）。
+//
+// 没实现时调用方退回旧的两步（EnsureCodeDrafts → 带谓词的状态写入）并记一行
+// slog.Warn：替身无所谓，但真仓库若哪天被换成不实现它的实现，日志里看得见。
+type CodeRequestSubmitter interface {
+	// SubmitCodeRequestAtomic 在**一个事务**里：锁申请单行 → 校验状态 ∈
+	// allowedFrom → 对齐 qty 条 pending 草稿 → CAS 改状态 submitted。返回事务内
+	// 的最新行（status / submitted_at 已就位）。
+	//
+	// allowedFrom 是"允许从哪些状态提交"（由 biz 用状态机算出来传进来，store 不
+	// 写第二份状态机）。返回 `errs.ErrConflict` = 状态不符 / CAS 落空 / 草稿撞键
+	// —— 调用方据此重读状态、回准确的 409 状态错（不新造错误码）。
+	//
+	// 为什么必须是一步：旧实现是两个事务，中间那一瞬「草稿已建、状态还是
+	// draft/rejected」既可能被并发取消清掉（造出 cancelled + pending 的孤儿），
+	// 也可能撞上 qty 被改过（按旧 qty 建草稿 → 单说 3 个号、台账只有 2 条）。
+	SubmitCodeRequestAtomic(ctx context.Context, id uint64, allowedFrom []string) (*mechops.CodeRequest, error)
+}
+
 // LegacyResourceLookup 是"按旧码反查"的**可选**能力（FR-108 §3.4）。
 //
 // 与 FieldVisibilityRepo / ResourceOpsSummaryRepo 同一手法：不并进

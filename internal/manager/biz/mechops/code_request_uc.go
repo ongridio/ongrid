@@ -858,13 +858,16 @@ func firstNonEmptyStr(patch, cur string) string {
 	return cur
 }
 
-// SubmitCodeRequest 提交一张申请单：三码必须都在**当前可用**的字典里，然后
-// 建/对齐 qty 条 pending 草稿（占位码 PENDING-…）。
+// SubmitCodeRequest 提交一张申请单：三码必须都在**当前可用**的字典里，然后在
+// **一个事务**里对齐 qty 条 pending 草稿（占位码 PENDING-…）并把状态改 submitted。
 //
-// 顺序是"先建草稿、再改状态"：反过来时，若建草稿失败（例如占位码撞唯一键），
-// 单子会停在 submitted 而没有任何草稿 —— 下一次提交又被状态机挡住，只能改库。
-// 现在这个顺序的失败面是"草稿建出来了但单还是 draft"，重提一次即自愈
-// （EnsureCodeDrafts 是幂等的）。
+// 顺序保持不动：GetCodeRequest → requireCodeCentre → CanTransitionCodeRequest
+// （快速失败）→ codeDictMissing（只读，必须在写之前）→ 提交。
+//
+// 「提交」这一步优先走 store 的原子能力 `CodeRequestSubmitter.SubmitCodeRequestAtomic`
+// （r4）：锁申请单行 → 校验状态 ∈ allowedFrom → 对齐草稿 → CAS 改状态，同一个
+// 事务。旧的两步（EnsureCodeDrafts + 带谓词的状态写入）作为**降级路径**保留：
+// 某些测试替身不实现那个可选能力，走它；真仓库由编译期断言钉住，不会落到这里。
 func (s *Service) SubmitCodeRequest(ctx context.Context, sc Scope, id uint64) (*CodeRequestView, error) {
 	repo, err := s.codeRequestRepo()
 	if err != nil {
@@ -888,43 +891,61 @@ func (s *Service) SubmitCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 	if len(missing) > 0 {
 		return nil, &codeDictMissingError{Missing: missing}
 	}
-	// ⚠️ EnsureCodeDrafts 读的是 req.Qty / req.RequestNo，所以必须在改状态之前
-	// （草稿条数 = 申请数量，而不是"提交了几次"）。
-	//
-	// 并发下这条单可能已被别人**取消**掉了（cancel 清掉 pending 草稿并把状态改
-	// cancelled）—— EnsureCodeDrafts 的"已结束"守则会拒绝造草稿（否则又造出孤儿，
-	// 而且下面的 UpdateCodeRequest 没有状态谓词，会把一张 cancelled 的单写回
-	// submitted）。撞上守卫时重读一次状态，报准确的 409 状态错而不是笼统的
-	// mechops.conflict。
-	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
-		if errors.Is(err, errs.ErrConflict) {
-			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil && again.Status != req.Status {
-				return nil, &codeRequestStateError{
-					RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+	allowedFrom := CodeRequestStatusesLeadingTo(CodeRequestSubmitted)
+	if sub, ok := repo.(CodeRequestSubmitter); ok {
+		if _, serr := sub.SubmitCodeRequestAtomic(ctx, id, allowedFrom); serr != nil {
+			// 谓词落空 / 撞键 / 锁竞争都是 errs.ErrConflict → 重读状态，报准确的
+			// 409 状态错（不新造错误码）。重读失败就原样上抛。
+			if errors.Is(serr, errs.ErrConflict) {
+				if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
+					return nil, &codeRequestStateError{
+						RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+					}
 				}
 			}
+			return nil, serr
 		}
-		return nil, err
-	}
-	req.Status = CodeRequestSubmitted
-	req.SubmittedAt = &now
-	// 状态写入带谓词（CAS）：`draft/rejected → submitted` 必须由数据库裁决。
-	//
-	// 盲写（UpdateCodeRequest）会在这两个窗口里出错：并发取消已经把单改成
-	// cancelled（并删掉了草稿）之后，盲写把它**复活**成 submitted 而那张单没有
-	// 草稿；并发审批已经批完（approved）之后，盲写把 approved 覆盖成 submitted。
-	// 谓词不成立 → 重读状态 → 准确的 409 状态错（不新造错误码）。
-	if err := s.writeCodeRequestIfStatus(ctx, repo, req,
-		CodeRequestStatusesLeadingTo(CodeRequestSubmitted)); err != nil {
-		if errors.Is(err, errs.ErrConflict) {
-			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
-				return nil, &codeRequestStateError{
-					RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+	} else {
+		s.log.Warn("mechops: code request repo lacks CodeRequestSubmitter; submitting in two steps (dev only)",
+			slog.String("request_no", req.RequestNo))
+		// ⚠️ EnsureCodeDrafts 读的是 req.Qty / req.RequestNo，所以必须在改状态之前
+		// （草稿条数 = 申请数量，而不是"提交了几次"）。
+		//
+		// 并发下这条单可能已被别人**取消**掉了（cancel 清掉 pending 草稿并把状态改
+		// cancelled）—— EnsureCodeDrafts 的"已结束"守则会拒绝造草稿（否则又造出孤儿，
+		// 而且下面的 UpdateCodeRequest 没有状态谓词，会把一张 cancelled 的单写回
+		// submitted）。撞上守卫时重读一次状态，报准确的 409 状态错而不是笼统的
+		// mechops.conflict。
+		if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+			if errors.Is(err, errs.ErrConflict) {
+				if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil && again.Status != req.Status {
+					return nil, &codeRequestStateError{
+						RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+					}
 				}
 			}
+			return nil, err
 		}
-		return nil, err
+		req.Status = CodeRequestSubmitted
+		req.SubmittedAt = &now
+		// 状态写入带谓词（CAS）：`draft/rejected → submitted` 必须由数据库裁决。
+		//
+		// 盲写（UpdateCodeRequest）会在这两个窗口里出错：并发取消已经把单改成
+		// cancelled（并删掉了草稿）之后，盲写把它**复活**成 submitted 而那张单没有
+		// 草稿；并发审批已经批完（approved）之后，盲写把 approved 覆盖成 submitted。
+		// 谓词不成立 → 重读状态 → 准确的 409 状态错（不新造错误码）。
+		if err := s.writeCodeRequestIfStatus(ctx, repo, req, allowedFrom); err != nil {
+			if errors.Is(err, errs.ErrConflict) {
+				if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil {
+					return nil, &codeRequestStateError{
+						RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+					}
+				}
+			}
+			return nil, err
+		}
 	}
+	// `fresh` 仍重读一次（视图构建不变：状态/时间/赋码清单都以库里的为准）。
 	fresh, err := repo.GetCodeRequest(ctx, id)
 	if err != nil {
 		return nil, err
