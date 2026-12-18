@@ -593,6 +593,52 @@ describe('FR-109 所属中心（O-10）', () => {
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0].body).toMatchObject({ dom: 'dom:3' });
   });
+
+  it('auto-carries a single site-derived centre when the site page is complete', async () => {
+    // 站点不足一页且全属一个中心 → 那就是事实上的唯一中心：只读行 + 自动带入。
+    const { posts } = wiring({
+      centres: { doms: [], roles: {} },
+      sites: [{ dom: 'dom:2' }, { dom: 'dom:2' }],
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+    expect(await within(form).findByTestId('code-request-field-dom-fixed')).toHaveTextContent('dom:2');
+    expect(within(form).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toMatchObject({ dom: 'dom:2' });
+  });
+
+  it('refuses to auto-fix the centre when the site page is full (candidates may be truncated)', async () => {
+    // 200 条 = 正好一页：站点可能还有下一页，"只看到 dom:2 一个中心"只是样本
+    // 结论。此时**不能**自动带入 —— 否则站点跨中心、而第一页恰好同属一个中心时
+    // A 会被静默落进那个中心（resolveWriteDom 那条"不猜一个"的反面）。
+    const fullPage = Array.from({ length: 200 }, () => ({ dom: 'dom:2' }));
+    const { posts } = wiring({ centres: { doms: [], roles: {} }, sites: fullPage });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+    // 仍然给选择器（只有一个选项也要显式点一下），不给只读行。
+    const field = await within(form).findByTestId('code-request-field-dom');
+    expect(within(form).queryByTestId('code-request-field-dom-fixed')).not.toBeInTheDocument();
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('请选择所属中心');
+    expect(posts).toHaveLength(0);
+
+    await selectOption(within(field).getByRole('combobox', { name: '所属中心' }), 'dom:2');
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toMatchObject({ dom: 'dom:2' });
+  });
 });
 
 describe('FR-109 权限裁剪与四眼', () => {

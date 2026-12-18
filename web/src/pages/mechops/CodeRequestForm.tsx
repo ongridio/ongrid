@@ -42,7 +42,12 @@ import { codeRequestErrorText } from './codeRequestText';
 //	   全量站点，站点自带 `dom` —— 用**数据里真实存在的中心**当候选，既不猜
 //	   也不新增接口，A 就能自建申请了。
 //	仅当 ① 为空且是新建模式才发这个请求（S 的 roles 有值 → 不发，不变慢）。
+//	② 拿到的是一整页（200 条）时不把"只看到 1 个中心"当作唯一中心 —— 站点还
+//	   可能有下一页，据此自动带入等于替人选中心（见 centresMayBeIncomplete）。
 // ---------------------------------------------------------------------------
+
+/** SITE_PAGE_LIMIT 是回落路径一次取的站点条数（与后端 Page.Normalize 的 200 上限一致）。 */
+const SITE_PAGE_LIMIT = 200;
 
 /**
  * centreOptionsOf 摊出"本次建单可以落在哪些中心"。
@@ -128,6 +133,8 @@ export function CodeRequestForm({
   const [error, setError] = useState('');
   // 站点推导出来的中心（只在权限面一个中心都问不出来时才去取，见文件头）。
   const [siteCentres, setSiteCentres] = useState<string[]>([]);
+  // 站点是否只取到"一整页"（= 可能还有下一页 → 候选中心不全）。
+  const [sitePageFull, setSitePageFull] = useState(false);
 
   const permHasCentres = permCentres.length > 0;
 
@@ -138,22 +145,39 @@ export function CodeRequestForm({
   useEffect(() => {
     if (mode !== 'create' || permHasCentres) return;
     let alive = true;
-    listSites({ page: 1, page_size: 200 })
-      .then((res) => { if (alive) setSiteCentres(centreOptionsOfSites(res.items ?? [])); })
-      .catch(() => { if (alive) setSiteCentres([]); });
+    listSites({ page: 1, page_size: SITE_PAGE_LIMIT })
+      .then((res) => {
+        if (!alive) return;
+        const items = res?.items ?? [];
+        setSiteCentres(centreOptionsOfSites(items));
+        // 拿到正满一页 = 站点可能还没取全：此时"只有一个中心"是**样本结论**而
+        // 不是事实，不能据此替人认定中心（见 centresMayBeIncomplete）。
+        setSitePageFull(items.length >= SITE_PAGE_LIMIT);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setSiteCentres([]);
+        setSitePageFull(false);
+      });
     return () => { alive = false; };
   }, [mode, permHasCentres]);
 
   const centreOptions = permHasCentres ? permCentres : siteCentres;
+  // 候选可能不全（站点满页）时，即使只看到 1 个中心也不当作"唯一中心"：
+  // 否则站点跨中心、而第一页 200 条恰好同属一个中心时，A 会在没有选择器的
+  // 情况下被静默落进那个中心 —— 正是 resolveWriteDom 那条"不猜一个最近的"
+  // 要避免的后果。宁可让他在只有一个选项的下拉里显式点一下。
+  const centresMayBeIncomplete = !permHasCentres && sitePageFull;
 
   // 编辑：中心在建单那一刻就定了（PATCH 也不接受改 dom），原样保留。
   const centreLocked = mode === 'edit' && Boolean(request?.dom);
-  const needsCentrePick = !centreLocked && centreOptions.length > 1;
+  const singleCentreFixed = centreOptions.length === 1 && !centresMayBeIncomplete;
+  const needsCentrePick = !centreLocked && (centreOptions.length > 1 || (centreOptions.length === 1 && centresMayBeIncomplete));
   const fixedCentre = centreLocked
     ? (request?.dom ?? '')
-    : (centreOptions.length === 1 ? centreOptions[0] : '');
-  // 落库用的 dom：锁定 → 原值；单中心 → 自动带入；多中心 → 用户选的；
-  // 一个都没有 → 空串（不放进 payload，交给后端按角色中心派生）。
+    : (singleCentreFixed ? centreOptions[0] : '');
+  // 落库用的 dom：锁定 → 原值；单中心 → 自动带入；多中心（或候选可能不全）
+  // → 用户选的；一个都没有 → 空串（不放进 payload，交给后端按角色中心派生）。
   const dom = needsCentrePick ? pickedDom : fixedCentre;
 
   function onEquChange(next: string) {
