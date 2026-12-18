@@ -46,6 +46,8 @@
   {"method":"GET","path":"/v1/chat/sessions/{id}/context","reason":"The context usage snapshot belongs to the authenticated chat session and is used by the console composer."},
   {"method":"POST","path":"/v1/chat/sessions/{id}/messages/stream","reason":"Streaming, multipart, or binary transport; use the console or authenticated download."},
   {"method":"GET","path":"/v1/devices/{device_id}/shell","reason":"Browser, upload, or temporary access ticket endpoint."},
+  {"method":"POST","path":"/v1/webshell/commands/search","reason":"Sensitive shell command history is restricted to system administrators in the console."},
+  {"method":"GET","path":"/v1/webshell/sessions/{id}/recording","reason":"Sensitive terminal output requires an authenticated system administrator in the console."},
   {"method":"POST","path":"/v1/devices/{device_id}/shell/tickets","reason":"Browser, upload, or temporary access ticket endpoint."},
   {"method":"DELETE","path":"/v1/devices/{id}","reason":"Use the existing dedicated MCP tool with revision checks and action policy."},
   {"method":"PATCH","path":"/v1/devices/{id}","reason":"Use the existing dedicated MCP tool with revision checks and action policy."},

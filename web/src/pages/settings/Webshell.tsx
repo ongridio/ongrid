@@ -2,7 +2,7 @@ import { useAssistantPage } from '@/lib/assistantPage';
 import { Label, Input } from '@/components/ui';
 import { useDialogs } from '@/components/ui/useDialogs';
 import { Hint } from '@/components/ui/Tooltip';
-// /settings/webshell — WebSSH 会话审计 + 在线踢人。
+// /edges/shell-sessions — WebSSH 会话审计、录像回放和在线踢人。
 //
 // 数据源：
 //   GET    /api/v1/webshell/sessions   (任何登录用户可见)
@@ -21,12 +21,14 @@ import { Hint } from '@/components/ui/Tooltip';
 // 单浏览器内 pre-fill 用户名，不会出现在本审计列表里（后端审计的是
 // ssh_user，本来就是该字段；不会泄露浏览器侧的偏好缓存）。
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Loader2,
+  Play,
   RefreshCw,
   Skull,
   TerminalSquare,
+  ListChecks,
 } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import {
@@ -40,6 +42,9 @@ import { Button, Card, Chip, EmptyState, PageHeader } from '@/components/ui';
 import { useMe } from '@/store/me';
 import { cn } from '@/lib/cn';
 import { useI18n } from '@/i18n/locale';
+
+const WebshellCommands = lazy(() => import('@/components/WebshellCommands'));
+const WebshellReplay = lazy(() => import('@/components/WebshellReplay'));
 
 type Tone = 'default' | 'danger' | 'warning' | 'info';
 const TERMINATED_LABELS: Record<string, { zh: string; en: string; tone: Tone }> = {
@@ -62,10 +67,15 @@ export default function SettingsWebshell() {
   const isAdmin = me?.role === 'admin';
 
   const [items, setItems] = useState<ShellSession[]>([]);
+  const [nextBefore, setNextBefore] = useState<string>();
+  const requestId = useRef(0);
   const [users, setUsers] = useState<User[]>([]);
   const [edges, setEdges] = useState<Edge[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [commandEnabled, setCommandEnabled] = useState(false);
+  const [audit, setAudit] = useState<ShellSession | 'all' | null>(null);
+  const [replay, setReplay] = useState<ShellSession | null>(null);
   const [killBusy, setKillBusy] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   // Filters.
@@ -75,10 +85,21 @@ export default function SettingsWebshell() {
   // the user having to hit refresh.
   const [, setTick] = useState(0);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (before?: string) => {
+    const id = ++requestId.current;
     setLoading(true);
     setError(null);
     try {
+      if (before) {
+        const page = await listShellSessions(before);
+        if (requestId.current !== id) return;
+        setItems(current => {
+          const ids = new Set(current.map(row => row.id));
+          return sortSessions([...current, ...page.items.filter(row => !ids.has(row.id))]);
+        });
+        setNextBefore(page.next_before);
+        return;
+      }
       // listUsers requires admin per backend ACL — fall back to []
       // for non-admins so we still surface email for the rows where
       // the auditor IS the actor (me.email matches own ongrid_user_id).
@@ -89,13 +110,17 @@ export default function SettingsWebshell() {
           ? listUsers().catch(() => ({ items: [] as User[], total: 0 }))
           : Promise.resolve({ items: [] as User[], total: 0 }),
       ]);
+      if (requestId.current !== id) return;
+      setCommandEnabled(Boolean(sess.command_audit_enabled));
+      setNextBefore(sess.next_before);
       setItems(sortSessions(sess.items ?? []));
       setEdges(edgesResp.items ?? []);
       setUsers(usersResp.items ?? []);
     } catch (e) {
+      if (requestId.current !== id) return;
       setError(e instanceof ApiError ? e.message : (e as Error).message);
     } finally {
-      setLoading(false);
+      if (requestId.current === id) setLoading(false);
     }
   }, [isAdmin]);
 
@@ -249,7 +274,15 @@ export default function SettingsWebshell() {
   });
 
   return (
-    <>{dialog}<main className="anim-fade flex flex-1 flex-col overflow-hidden">
+    <>{dialog}
+      {isAdmin && audit && <Suspense fallback={<div role="status">{tr('正在加载…', 'Loading…')}</div>}>
+        <WebshellCommands session={audit === 'all' ? undefined : audit} onClose={() => setAudit(null)}
+          userLabel={id => userMap.get(id)?.display_name || userMap.get(id)?.email || tr(`用户 #${id}`, `User #${id}`)} />
+      </Suspense>}
+      {isAdmin && replay && <Suspense fallback={<div role="status">{tr('正在加载…', 'Loading…')}</div>}>
+        <WebshellReplay key={replay.id} session={replay} onClose={() => setReplay(null)} />
+      </Suspense>}
+      <main className="anim-fade flex flex-1 flex-col overflow-hidden">
       <PageHeader
         title={
           <span className="inline-flex items-center gap-2">
@@ -262,12 +295,15 @@ export default function SettingsWebshell() {
             {tr('当前活跃 ', 'Active ')}<span className="text-zinc-300">{counts.active}</span>{tr(' 个 · 历史 ', ' · history ')}<span className="text-zinc-300">{counts.history}</span>{tr(' 条', '')}
           </span>
         }
-        actions={
-          <Button onClick={refresh} disabled={loading}>
+        actions={<>
+          {isAdmin && commandEnabled && <Button variant="outline" onClick={() => setAudit('all')}>
+            <ListChecks size={13} />{tr('命令审计', 'Command audit')}
+          </Button>}
+          <Button onClick={() => void refresh()} disabled={loading}>
             {loading ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
             {tr('刷新', 'Refresh')}
           </Button>
-        }
+        </>}
       />
 
       <div className="border-b border-zinc-800/60 px-6 py-2.5">
@@ -275,8 +311,8 @@ export default function SettingsWebshell() {
           {filterChip('all', tr('全部', 'All'), items.length)}
           {filterChip('active', tr('活跃', 'Active'), counts.active)}
           {filterChip('terminated', tr('已结束', 'Ended'), counts.history)}
-          <div className="ml-auto flex items-center gap-2">
-            <Label className="relative block w-72">
+          <div className="ml-auto flex min-w-0 max-w-full items-center gap-2">
+            <Label className="relative block min-w-0 w-72">
               <span className="sr-only">{tr('搜索', 'Search')}</span>
               <Input
                 type="search"
@@ -343,16 +379,26 @@ export default function SettingsWebshell() {
               isAdmin={isAdmin}
               killBusy={killBusy}
               onKill={handleKill}
+              onReplay={setReplay}
+              onAudit={setAudit}
             />
           )}
         </Card>
+        {isAdmin && nextBefore && statusFilter !== 'active' && (
+          <div className="mt-3 flex justify-center">
+            <Button size="sm" variant="outline" disabled={loading} onClick={() => void refresh(nextBefore)}>
+              {loading && <Loader2 className="animate-spin" size={12} />}
+              {tr('加载更早会话', 'Load earlier sessions')}
+            </Button>
+          </div>
+        )}
       </div>
 
       {toast && (
         <div
           role="status"
           className={cn(
-            'fixed bottom-6 right-6 z-50 max-w-sm rounded-lg px-4 py-2.5 text-sm shadow-2xl ring-1 ring-inset',
+            'fixed bottom-6 right-6 z-50 max-w-sm rounded-lg px-3 py-2.5 text-sm shadow-2xl ring-1 ring-inset',
             toast.kind === 'ok'
               ? 'bg-emerald-500/15 text-emerald-200 ring-emerald-500/40'
               : 'bg-red-500/15 text-red-200 ring-red-500/40',
@@ -374,6 +420,8 @@ function SessionTable({
   isAdmin,
   killBusy,
   onKill,
+  onReplay,
+  onAudit,
 }: {
   items: ShellSession[];
   userMap: Map<number, User>;
@@ -381,20 +429,22 @@ function SessionTable({
   isAdmin: boolean;
   killBusy: string | null;
   onKill: (s: ShellSession) => void;
+  onReplay: (s: ShellSession) => void;
+  onAudit: (s: ShellSession) => void;
 }) {
-  const { tr } = useI18n();
+  const { tr, locale } = useI18n();
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-sm">
+      <table className="og-action-table w-full whitespace-nowrap text-xs">
         <thead>
           <tr className="border-b border-zinc-800/60 text-left text-[11px] uppercase tracking-wide text-zinc-500">
-            <th className="px-4 py-2.5 font-medium">{tr('状态', 'Status')}</th>
-            <th className="px-4 py-2.5 font-medium">{tr('用户', 'User')}</th>
-            <th className="px-4 py-2.5 font-medium">{tr('设备', 'Device')}</th>
-            <th className="px-4 py-2.5 font-medium">{tr('SSH 用户', 'SSH user')}</th>
-            <th className="px-4 py-2.5 font-medium">{tr('持续', 'Duration')}</th>
-            <th className="px-4 py-2.5 font-medium">{tr('流量', 'Traffic')}</th>
-            <th className="px-4 py-2.5 font-medium">{tr('操作', 'Actions')}</th>
+            <th className="px-3 py-2.5 font-medium">{tr('状态', 'Status')}</th>
+            <th className="px-3 py-2.5 font-medium">{tr('用户', 'User')}</th>
+            <th className="px-3 py-2.5 font-medium">{tr('设备', 'Device')}</th>
+            <th className="px-3 py-2.5 font-medium">{tr('SSH 用户', 'SSH user')}</th>
+            <th className="px-3 py-2.5 font-medium">{tr('开始时间 / 时长', 'Started / duration')}</th>
+            <th className="px-3 py-2.5 font-medium">{tr('流量', 'Traffic')}</th>
+            <th className="sticky right-0 z-10 w-px px-3 py-2.5 font-medium">{tr('操作', 'Actions')}</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-zinc-800/40">
@@ -413,8 +463,8 @@ function SessionTable({
                 ? ` · exit ${s.exit_code}`
                 : '';
             return (
-              <tr key={s.id} className="hover:bg-zinc-900/40">
-                <td className="px-4 py-2.5">
+              <tr key={s.id}>
+                <td className="px-3 py-2.5">
                   {s.is_active ? (
                     <Chip tone="success">
                       <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
@@ -424,24 +474,27 @@ function SessionTable({
                     <TerminatedChip reason={s.terminated_by ?? ''} />
                   )}
                 </td>
-                <td className="px-4 py-2.5">
-                  <div className="text-zinc-100">{userLabel}</div>
+                <td className="px-3 py-2.5">
+                  <div className="max-w-48 truncate text-text" title={userLabel}>{userLabel}</div>
                   {user?.email && user.display_name && (
-                    <div className="text-[11px] text-zinc-500">{user.email}</div>
+                    <div className="max-w-48 truncate text-[11px] text-text-muted" title={user.email}>{user.email}</div>
                   )}
                 </td>
-                <td className="px-4 py-2.5">
-                  <div className="text-zinc-100">{deviceLabel}</div>
+                <td className="px-3 py-2.5">
+                  <div className="max-w-52 truncate text-text" title={deviceLabel}>{deviceLabel}</div>
                   <div className="font-mono text-[11px] text-zinc-500">device #{s.device_id}</div>
                 </td>
-                <td className="px-4 py-2.5 font-mono text-[12px] text-zinc-300">
-                  {s.ssh_user}:{s.ssh_port || 22}
+                <td className="px-3 py-2.5 font-mono text-[12px] text-zinc-300">
+                  <div className="max-w-44 truncate" title={s.ssh_user}>{s.ssh_user}:{s.ssh_port || 22}</div>
+                  {isAdmin && s.command_audit === 'unavailable' && <span className="font-sans text-[11px] text-text-muted">
+                    {tr('命令采集不可用', 'Command capture unavailable')}
+                  </span>}
                 </td>
-                <td className="px-4 py-2.5 text-zinc-300">
-                  {duration}
-                  <span className="text-[11px] text-zinc-600">{exitInfo}</span>
+                <td className="px-3 py-2.5 text-zinc-300">
+                  <time dateTime={s.started_at}>{new Date(s.started_at).toLocaleString(locale)}</time>
+                  <div className="text-[11px] text-text-muted">{duration}{exitInfo}</div>
                 </td>
-                <td className="px-4 py-2.5">
+                <td className="px-3 py-2.5">
                   <div className="font-mono text-[11px] text-zinc-400">
                     <span className="text-zinc-600">↓</span>{' '}
                     {formatBytes(s.bytes_stdout)}
@@ -451,7 +504,7 @@ function SessionTable({
                     {formatBytes(s.bytes_stdin)}
                   </div>
                 </td>
-                <td className="px-4 py-2.5">
+                <td className="sticky right-0 z-10 w-px px-3 py-2.5">
                   {s.is_active && isAdmin ? (
                     <Hint content={tr('管理员强制终止该会话', 'Admin force-terminate this session')}><Button
                       variant="danger"
@@ -466,6 +519,16 @@ function SessionTable({
                       )}
                       {tr('踢出', 'Kill')}
                     </Button></Hint>
+                  ) : isAdmin && !s.is_active && (s.recording_available || s.command_audit === 'bash' || s.command_audit === 'partial') ? (
+                    <div className="flex flex-col items-stretch gap-1.5 sm:flex-row">
+                      {(s.command_audit === 'bash' || s.command_audit === 'partial') &&
+                        <Button variant="outline" size="sm" onClick={() => onAudit(s)}>
+                          <ListChecks size={12} /> {tr('命令', 'Commands')}{s.command_audit === 'partial' && ' *'}
+                        </Button>}
+                      {s.recording_available && <Button variant="outline" size="sm" onClick={() => onReplay(s)}>
+                        <Play size={12} /> {tr('回放', 'Replay')}
+                      </Button>}
+                    </div>
                   ) : (
                     <span className="text-[11px] text-zinc-600">—</span>
                   )}

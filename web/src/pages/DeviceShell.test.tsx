@@ -78,7 +78,12 @@ describe('ConnectModal', () => {
     expect(first.send).toHaveBeenCalledTimes(1);
     expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 42, term: 'xterm-256color' }));
     terminalSize.rows = 38;
-    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready', recording: true, command_audit: true }) } as MessageEvent); });
+    expect(screen.getByText('已开启输出录制')).toBeInTheDocument();
+    // A legacy optimistic ready flag is insufficient. Wait for the actual Bash acknowledgement.
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'command_audit', enabled: true }) } as MessageEvent); });
+    expect(screen.getByText('已启用命令审计')).toBeInTheDocument();
     expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
 
     const requestFullscreen = vi.fn().mockRejectedValue(new Error('denied'));
@@ -96,6 +101,8 @@ describe('ConnectModal', () => {
     expect(second.send).toHaveBeenCalledTimes(1);
     expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 38, term: 'xterm-256color' }));
     await act(async () => { await second.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    expect(screen.queryByText('已开启输出录制')).not.toBeInTheDocument();
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
     expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
   });
 
