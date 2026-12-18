@@ -808,9 +808,21 @@ func TestCreateCodeRequestDomResolution(t *testing.T) {
 			sc:   sectionTwoCentres, reqDom: "", wantDom: crDomB,
 		},
 		{
-			name: "S 显式传本域中心 → 原样采用（显式路径一字未改）",
-			sc:   sectionTwoCentres, reqDom: crDomA, wantDom: crDomA,
+			// QA-1 之后，显式路径只接受"本组织**且**在该中心有 A/S 角色"的中心。
+			// 这条用例钉的是「显式路径不经派生、原样采用」：传 crDomB（它有角色的
+			// 那个中心）→ 原样落库，不会被派生逻辑改写成别的值。
+			name: "S 显式传有角色的中心 → 原样采用（显式路径一字未改）",
+			sc:   sectionTwoCentres, reqDom: crDomB, wantDom: crDomB,
 		},
+		{
+			// QA-1 收紧（docs/15 §2）：「Domains 里在」不等于「能写」。这个人组织上
+			// 属于 crDomA（member），但 mechops 角色只在 crDomB —— 显式传 crDomA
+			// 现在必须是 403，而不是靠"域内"混进写面。
+			name: "S 显式传组织内但无写角色的中心 → 403（QA-1）",
+			sc:   sectionTwoCentres, reqDom: crDomA,
+			wantErr: errs.ErrForbidden, wantText: "没有机电运维写角色",
+		},
+
 		{
 			name: "S 显式传越权中心 → 403（不因为没有别的中心就放行）",
 			sc:   sectionTwoCentres, reqDom: "dom:404", wantErr: errs.ErrForbidden,
@@ -1340,5 +1352,134 @@ func TestCodeRequestNotWired(t *testing.T) {
 	}
 	if _, err := svc.QueryCodes(context.Background(), sc, CodeQueryInput{Keyword: "x"}); !errors.Is(err, errs.ErrNotWiredYet) {
 		t.Errorf("未装配查询 err = %v, want errs.ErrNotWiredYet", err)
+	}
+}
+
+// --- QA-1：requireCodeCentre 的两步判据（中心 + 该中心的写角色） ---------------
+
+// TestRequireCodeCentreRoles 是 `requireCodeCentre` 的表驱动四组（docs/15 §2.4）：
+//
+//	① 越界（不在 Domains 里）        → 403 + out_of_center + 越界文案
+//	② 域内但没有 mechops 写角色      → 403 + out_of_center + 「没有写角色」文案
+//	③ 域内是 V（只读）               → 403（本轮按主理人裁定取 {A, S}，不留口子）
+//	④ 超管 + 有域 S/A                → 通过
+//
+// 两条 403 文案**必须不同**：越界该"换中心"，无角色该"找该中心管理员要角色"——
+// 下一步动作不同，文案就不能合并。错误码与 deny_code 都不新增。
+func TestRequireCodeCentreRoles(t *testing.T) {
+	// 一个"组织上属于两个中心、mechops 角色只在 dom:9"的 S（47 上的验收形状）。
+	sectionOnlyInB := Scope{
+		UserID: 600, UserName: "验收 S", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomB: RoleSection},
+	}
+	// 同一个中心里是 V：有角色、但不能写（QA-1 收紧掉的那一格）。
+	viewerInA := Scope{
+		UserID: 601, UserName: "混角色", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomA: RoleViewer, crDomB: RoleSection},
+	}
+	// 单角色回退：MechopsRoles 为空 → RoleIn 回退 Scope.Role（老 scope / H5 令牌）。
+	singleRoleA := Scope{UserID: 602, UserName: "单角色 A", Role: RoleAdmin, Domains: []string{crDomA}}
+
+	cases := []struct {
+		name     string
+		sc       Scope
+		dom      string
+		wantErr  bool
+		wantText string
+	}{
+		{"① 越界：不在 Domains 里 → 403 越界文案", sectionOnlyInB, "dom:404", true, "只能操作本中心"},
+		{"② 域内但无 mechops 写角色 → 403 无角色文案", sectionOnlyInB, crDomA, true, "没有机电运维写角色"},
+		{"③ 域内是 V（只读）→ 403（本轮口径 {A, S}）", viewerInA, crDomA, true, "没有机电运维写角色"},
+		{"④ 域内是 A → 通过", singleRoleA, crDomA, false, ""},
+		{"④ 域内是 S → 通过", sectionOnlyInB, crDomB, false, ""},
+		{"④ 域内是 A（显式 MechopsRoles）→ 通过", Scope{
+			UserID: 603, Role: "member", Domains: []string{crDomA},
+			MechopsRoles: map[string]string{crDomA: RoleAdmin},
+		}, crDomA, false, ""},
+		{"④ 超管跨域 → 通过（IsSuperuser 豁免）", Scope{
+			UserID: 1, UserName: "平台管理员", Role: RoleAdmin,
+			Domains: []string{crDomA}, IsSuperuser: true,
+		}, crDomB, false, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := requireCodeCentre(c.sc, c.dom, "12")
+			if !c.wantErr {
+				if err != nil {
+					t.Fatalf("requireCodeCentre = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("requireCodeCentre = nil, want 403")
+			}
+			if !errors.Is(err, errs.ErrForbidden) {
+				t.Errorf("err = %v, want errs.ErrForbidden（403）", err)
+			}
+			// 复用同一类型与同一个业务码：deny_code 闭集不扩，客户端错误码不新增。
+			if !errors.Is(err, ErrCodeDomForbidden) {
+				t.Errorf("err = %v, want ErrCodeDomForbidden", err)
+			}
+			var fe *codeForbiddenError
+			if !errors.As(err, &fe) {
+				t.Fatalf("err = %v, want *codeForbiddenError", err)
+			}
+			if fe.Sentinel != ErrCodeDomForbidden {
+				t.Errorf("Sentinel = %v, want ErrCodeDomForbidden", fe.Sentinel)
+			}
+			if fe.Code != DenyOutOfCenter {
+				t.Errorf("deny_code = %q, want %q（闭集不扩第 6 值）", fe.Code, DenyOutOfCenter)
+			}
+			if fe.Center != c.dom {
+				t.Errorf("center = %q, want %q", fe.Center, c.dom)
+			}
+			if fe.TargetType != TargetCodeRequest || fe.TargetID != "12" {
+				t.Errorf("target = %s/%s, want %s/12", fe.TargetType, fe.TargetID, TargetCodeRequest)
+			}
+			if !strings.Contains(fe.Message, c.wantText) {
+				t.Errorf("message = %q, 必须含 %q（两分支的下一步动作不同）", fe.Message, c.wantText)
+			}
+			// Deny() 是审计 8 字段的提取契约。
+			info := fe.Deny()
+			if info.Code != DenyOutOfCenter || info.Center != c.dom {
+				t.Errorf("Deny() = %+v, want out_of_center / center=%s", info, c.dom)
+			}
+		})
+	}
+}
+
+// TestCreateCodeRequestDeniesViewerCentre 钉住 QA-1 对**写路径**的端到端效果：
+// 在 A 中心是 V、B 中心是 S 的账号，显式在 A 建单必须 403 且一条都没落库。
+func TestCreateCodeRequestDeniesViewerCentre(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	sc := Scope{
+		UserID: 601, UserName: "混角色", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomA: RoleViewer, crDomB: RoleSection},
+	}
+	q := 1
+	_, err := h.svc.CreateCodeRequest(ctx, sc, CodeRequestInput{
+		Dom: crDomA, SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Qty: &q, Purpose: "隧道通风扩容",
+	})
+	if !errors.Is(err, ErrCodeDomForbidden) {
+		t.Fatalf("err = %v, want ErrCodeDomForbidden（V 中心不能建单）", err)
+	}
+	var fe *codeForbiddenError
+	if !errors.As(err, &fe) || fe.Code != DenyOutOfCenter {
+		t.Errorf("err = %v, want *codeForbiddenError{out_of_center}", err)
+	}
+	if len(h.repo.requests) != 0 {
+		t.Errorf("403 之后不该有申请单落库，got %d 张", len(h.repo.requests))
+	}
+	// 同一账号在 B 中心（S）照常能建 —— 收紧的是"A 中心"，不是"这个账号"。
+	if _, err := h.svc.CreateCodeRequest(ctx, sc, CodeRequestInput{
+		Dom: crDomB, SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Qty: &q, Purpose: "隧道通风扩容",
+	}); err != nil {
+		t.Fatalf("B 中心（S）建单失败：%v", err)
 	}
 }

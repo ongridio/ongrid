@@ -539,6 +539,18 @@ export type PermissionView = {
   roles?: Record<string, string>;
   /** = 不同角色的种类 > 1。为真时前端应显示「多中心」样式，而不是死盯 role。 */
   mixed_roles?: boolean;
+  /**
+   * 按中心的键集合（QA-2）：centre → 该中心上被允许的 obj:act。
+   *
+   * 语义与 `objs` 同源：**仍然是「这个按钮该不该出现」，不是授权凭据** —— 最终
+   * 裁决永远在服务端。区别只在于求值范围：`objs` 是各中心的**并集**，这里是
+   * **单个中心**。判"某台设备的按钮"时用对象自己的 `dom` 问它（`hasObjActForDom`）。
+   *
+   * 三种情况字段不出现（`omitempty`）：超管（roles 为空）、单值回退（off 档老
+   * scope）、老后端（r48 不认识这个字段）。此时 `hasObjActForDom` 自动退回并集，
+   * 观感与今天逐字节一致。
+   */
+  objs_by_dom?: Record<string, string[]>;
 };
 
 const base = '/mechops';

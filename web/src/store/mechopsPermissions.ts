@@ -157,6 +157,39 @@ export function hasObjAct(view: PermissionView | null, objAct: string): boolean 
 }
 
 /**
+ * hasObjActForDom answers the same question as `hasObjAct`, but **for one
+ * centre** — the centre of the object the button acts on (QA-2).
+ *
+ * 为什么需要它：`objs` 是**按中心取并集**。在 A 中心是 S、在 B 中心是 V 的
+ * 账号，并集里有 `audit:list`（来自 A）—— 于是打开 B 中心的资源详情时按钮
+ * 亮着，点下去 403。按钮的判定对象是"这一台设备"，它属于哪个中心，就该按哪个
+ * 中心求值。
+ *
+ * 三条口径（与后端 `PermissionView.ObjsByDom` 一一对应）：
+ *   - `view == null`（加载中 / 权限接口失败）→ **true**：fail-open，与
+ *     `hasObjAct` 同一条口径（真正的拦截在服务端）；
+ *   - `view.objs_by_dom?.[dom]` 存在 → **只看它**（这一行就是答案）；
+ *   - 否则（字段缺失 = 老后端 / 超管 / 单值回退；或该中心不在 map 里；或
+ *     `dom` 是空串）→ 退回 `hasObjAct(view, objAct)` 的并集。
+ *
+ * `hasObjAct` 本体一字未改：其它调用点（页面级写按钮、还没选中具体资源的面板）
+ * 判的是"这个人整体上能不能写"，那本来就是这个并集的意思。
+ */
+export function hasObjActForDom(
+  view: PermissionView | null,
+  dom: string | undefined,
+  objAct: string,
+): boolean {
+  if (!view) return true;
+  const byDom = view.objs_by_dom;
+  if (dom && byDom) {
+    const list = byDom[dom];
+    if (list) return list.includes(objAct);
+  }
+  return hasObjAct(view, objAct);
+}
+
+/**
  * menuCanWrite reports whether the caller may perform the **write** action of
  * one menu page, using the backend's own answer (`menu[].can_write`).
  *

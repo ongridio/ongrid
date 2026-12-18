@@ -352,20 +352,49 @@ func (s *Service) codeRequestRepo() (CodeRequestRepo, error) {
 	return s.dep.CodeRequests, nil
 }
 
-// requireCodeCentre 是写路径的中心级复核：S 只能动本域的申请单。
+// requireCodeCentre 是写路径的中心级复核：中心要对、**该中心里还得有写角色**。
 //
-// 错误是业务码 CODE_DOM_FORBIDDEN（403）而不是通用的 mechops.forbidden：
-// 写路径的越界要能与"键级没权限"分开 —— 后者该去找管理员要权限，前者该换
-// 中心的单子（或找本中心管理员）。音频码仍落在闭集里（out_of_center），
-// 所以审计按 deny_code 分组的口径不变。
+// 判两步，顺序不能换：
+//
+//	① !domAllowed(sc, dom)            → 403 越界（"换一个中心的单子"）
+//	② 超管豁免；否则 RoleIn(dom) ∈ {A, S} → 否则 403（"找该中心管理员要角色"）
+//
+// 为什么要有 ②（QA-1）：只判 ① 的话，组织上属于 dom:1（member）但 mechops 角色
+// 只在 dom:2 的账号，显式传 dom=dom:1 也能建单 —— 一个在所有中心都没有写角色的
+// 人拿到了写面。② 补的就是这一格。
+//
+// 判据为什么是 `∈ {A, S}` 而不是 `!= ""`：V（只读）在该中心也算"有角色"，而
+// 路由守卫是按并集求值的（混角色账号只要任一中心有 resources:write 就拿到了键），
+// 于是"A 中心 S + B 中心 V"的人能用 A 的键去写 B 中心的单。本轮按主理人裁定取
+// 更紧的 {A, S}，残余（本中心有角色但不能写）不再留口子。
+//
+// 兼容性靠 RoleIn 的单一回退：MechopsRoles 为空时它回退 Scope.Role，所以
+// 单角色 scope、手工造的测试 scope、H5 的 mechops_field 令牌照旧被正确判。
+//
+// 错误**不新增码**：两条分支都是业务码 CODE_DOM_FORBIDDEN（403）+ 闭集里的
+// out_of_center（deny.go 的 5 值闭集是 T-51 契约，不开第 6 值），只有文案不同 ——
+// 两条分支的"下一步动作"不同，文案必须让人一眼看出该做什么。
+//
+// 四个写路径（建单 / 改单 / 提交 / 取消）共用这一个函数；读、查、审批、导出与
+// 字典都不走它（审批另有 codeApproverAllowed，判据是"在该中心是 A"）。
 func requireCodeCentre(sc Scope, dom, targetID string) error {
-	if domAllowed(sc, dom) {
+	if !domAllowed(sc, dom) {
+		return &codeForbiddenError{
+			Sentinel: ErrCodeDomForbidden, Code: DenyOutOfCenter, Center: dom,
+			TargetType: TargetCodeRequest, TargetID: targetID,
+			Message: "只能操作本中心（dom=" + dom + "）的编码申请单",
+		}
+	}
+	if sc.IsSuperuser {
+		return nil
+	}
+	if role := sc.RoleIn(dom); role == RoleAdmin || role == RoleSection {
 		return nil
 	}
 	return &codeForbiddenError{
 		Sentinel: ErrCodeDomForbidden, Code: DenyOutOfCenter, Center: dom,
 		TargetType: TargetCodeRequest, TargetID: targetID,
-		Message: "只能操作本中心（dom=" + dom + "）的编码申请单",
+		Message: "你在该中心没有机电运维写角色（dom=" + dom + "），不能操作这里的编码申请单",
 	}
 }
 

@@ -15,7 +15,7 @@ import {
 import { QrPrintBlock } from './QrPrintBlock';
 import { BindCollectDialog } from './BindCollectDialog';
 import { LifecycleChip, StatusChip, errorText, formatTime } from './_shared';
-import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
+import { hasObjActForDom, useMechopsPermissions } from '@/store/mechopsPermissions';
 
 // ---------------------------------------------------------------------------
 // ResourceDetailDrawer — 设备台账的右侧详情抽屉（FR-102 / FR-702）
@@ -33,8 +33,11 @@ import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 // 一打开详情就在「状态与变更」下渲染一行红色 forbidden。这不是错误，是权限
 // 事实，所以 canAudit=false 时**根本不发请求**、并改一行弱化说明；同一个
 // tab 里的趋势（metric-defs / status metrics）与「变更记录」
-// （resources:list）都照常。canAudit 用 hasObjAct 判（view=null 时 fail-open，
-// 与菜单/按钮同一口径：这一层只是省一次必然 403 的请求，真正的拦截在服务端）。
+// （resources:list）都照常。canAudit 按**这台设备的中心**判（QA-2）：
+// `hasObjActForDom(permsView, current.dom, AUDIT_OBJ_ACT)` —— 并集里有
+// `audit:list` 不代表在**这个中心**有（在 A 中心是 S、B 中心是 V 的账号就是
+// 那个反例）。view=null 时仍 fail-open，与菜单/按钮同一口径：这一层只是省一次
+// 必然 403 的请求，真正的拦截在服务端。
 // ---------------------------------------------------------------------------
 
 /** AUDIT_OBJ_ACT is the route guard key of GET /audit/resource/{id}. */
@@ -180,8 +183,10 @@ export function ResourceDetailDrawer({
 }: ResourceDetailDrawerProps) {
   const { tr } = useI18n();
   const { view: permsView } = useMechopsPermissions();
-  const canAudit = hasObjAct(permsView, AUDIT_OBJ_ACT);
   const [current, setCurrent] = useState<MeResource>(resource);
+  // QA-2：按**这台设备的中心**求值（并集不够 —— 见文件头）。`current` 必须已经
+  // 声明（上面那一行）：这条不能提到 useState 之前。
+  const canAudit = hasObjActForDom(permsView, current.dom, AUDIT_OBJ_ACT);
 
   // Timeline + trend state
   const [timeline, setTimeline] = useState<ResourceTimeline | null>(null);
@@ -243,7 +248,7 @@ export function ResourceDetailDrawer({
       .catch((err) => { if (alive) setTimelineError(err); })
       .finally(() => { if (alive) setTimelineLoading(false); });
     return () => { alive = false; };
-  }, [current.id, current.resource_type, canAudit]);
+  }, [current.id, current.resource_type, current.dom, canAudit]);
 
   // Trend: last 6 hours, 60s step. Failure only degrades the trend area.
   useEffect(() => {

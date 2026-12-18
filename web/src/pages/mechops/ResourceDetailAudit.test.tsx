@@ -74,18 +74,41 @@ function permissions(objs: string[]) {
 }
 
 /**
+ * permsMixed 是 QA-2 的混角色形状：R1 是 S（持 audit:list）、R2 是 V。
+ *
+ * 关键点：`objs`（并集）里**有** `mechops:audit:list` —— 它在 R1 拿到的。所以
+ * 只看并集的话，打开 R2 的资源时按钮亮着、点下去 403。`objs_by_dom` 才是答案。
+ */
+function permsMixed() {
+  return {
+    doms: ['dom:R1', 'dom:R2'],
+    objs: [...FULL_OBJS, 'mechops:audit:list'],
+    objs_by_dom: {
+      'dom:R1': [...FULL_OBJS, 'mechops:audit:list'],
+      'dom:R2': [...FULL_OBJS],
+    },
+    roles: { 'dom:R1': 'mechops_section', 'dom:R2': 'mechops_viewer' },
+    mixed_roles: true,
+    menu: [{ key: 'resources', path: '/mechops/resources', obj_act: 'mechops:resources:list', can_read: true, can_write: true }],
+  };
+}
+
+/**
  * wiring mounts the ledger + drawer endpoints. `auditCalls` counts the audit
  * requests: "没有权限就不发请求" 只能靠请求计数证明，不能靠断言 DOM。
+ *
+ * `perm` 覆盖 /permissions/me 的整份响应（QA-2 的混角色用例要用它）；
+ * `dom` 覆盖那一行资源的中心（同一个 view 在两个中心下的答案必须不同）。
  */
-function wiring(opts: { objs?: string[] } = {}) {
-  const rows = [row()];
+function wiring(opts: { objs?: string[]; perm?: Record<string, unknown>; dom?: string } = {}) {
+  const rows = [row(opts.dom ? { dom: opts.dom } : {})];
   const auditCalls: string[] = [];
   const metricDefsCalls: string[] = [];
 
   server.use(
     http.get(TYPES_URL, () => HttpResponse.json({ items: [], total: 0 })),
     http.get(TREE_URL, () => HttpResponse.json({ items: [] })),
-    http.get(PERMISSIONS_URL, () => HttpResponse.json(permissions(opts.objs ?? FULL_OBJS))),
+    http.get(PERMISSIONS_URL, () => HttpResponse.json(opts.perm ?? permissions(opts.objs ?? FULL_OBJS))),
     http.get(RESOURCES_URL, () => HttpResponse.json({ items: rows, total: rows.length })),
     http.get(`${RESOURCES_URL}/:id/changes`, () => HttpResponse.json({ items: [], total: 0 })),
     http.get(`${RESOURCES_URL}/:id/context`, () => HttpResponse.json({ fa: [], open_alerts: 0, open_orders: 0 })),
@@ -168,5 +191,37 @@ describe('资源详情的审计权限裁剪（O-11）', () => {
     // /resources/{id}/changes 的守卫是 resources:list，S 可用 —— 切到变更记录照常。
     await act(async () => { await user.click(within(drawer).getByRole('tab', { name: '变更记录' })) });
     expect(await within(drawer).findByText('尚无变更记录。')).toBeInTheDocument();
+  });
+});
+
+describe('按中心的审计权限（QA-2）', () => {
+  // 混角色账号（R1=S / R2=V）在**别的**中心不该看到按钮、也不该发那次必然
+  // 403 的请求。注意这一组不断言错误码名（docs/13 §15.4）：只断言"有没有发请求"
+  // 与那个既有 testid。
+  it('does not request the audit endpoint for a V centre even though the union holds the key', async () => {
+    const { auditCalls, metricDefsCalls } = wiring({ perm: permsMixed(), dom: 'dom:R2' });
+    const user = userEvent.setup();
+    await renderPage();
+    const drawer = await openDrawer(user);
+
+    expect(await within(drawer).findByTestId('timeline-audit-no-permission'))
+      .toHaveTextContent('当前账号没有审计查看权限（mechops:audit:list），状态时间线与变更留痕不展示。');
+    expect(auditCalls).toHaveLength(0);
+    // 其它东西不受影响：指标词典照常加载、「状态时间线」页签仍在。
+    expect(metricDefsCalls.length).toBeGreaterThan(0);
+    expect(within(drawer).getByRole('tab', { name: '状态时间线' })).toBeInTheDocument();
+  });
+
+  it('still requests the audit endpoint for the S centre under the very same view', async () => {
+    // 同一份 view（并集相同、objs_by_dom 相同），只把资源换到 R1 —— 答案必须翻转。
+    // 这一对才证明"按中心"生效，而不是"把 audit 一起砍了"。
+    const { auditCalls } = wiring({ perm: permsMixed(), dom: 'dom:R1' });
+    const user = userEvent.setup();
+    await renderPage();
+    const drawer = await openDrawer(user);
+
+    expect(await within(drawer).findByText('在线 → 离线')).toBeInTheDocument();
+    expect(auditCalls).toHaveLength(1);
+    expect(within(drawer).queryByTestId('timeline-audit-no-permission')).not.toBeInTheDocument();
   });
 });

@@ -49,6 +49,24 @@ type PermissionView struct {
 	// MixedRoles is true when the caller holds more than one distinct role, i.e.
 	// when "role" is empty and the UI must show per-centre styling.
 	MixedRoles bool `json:"mixed_roles"`
+	// ObjsByDom 是**按中心**的键集合（QA-2）：centre → 该中心上被允许的 obj:act。
+	//
+	// 为什么需要它：`objs` 是**按中心取并集**，不是授权凭据（上面那条强注）。
+	// 在 A 中心是 S、在 B 中心是 V 的账号，并集里有 S 的键 —— 于是打开 B 中心
+	// 的资源详情时，"审计"这类按钮会出现在一个它在 B 中心根本拿不到的页面上，
+	// 点下去 403。`objs_by_dom` 就是那个问题的答案：按对象自己的中心求值。
+	//
+	// 语义三条，读之前先看清：
+	//
+	//	① **仍然是"按钮该不该出现"，不是授权凭据** —— 最终裁决永远在服务端；
+	//	② 只有调用者**有按中心角色信息**（`len(roles) > 0`）时才填。超管 /
+	//	   单值回退（off 档老 scope）/ 没有角色的人 → 字段不出现（omitempty），
+	//	   前端退回 `objs` 并集，观感与今天逐字节一致；
+	//	③ 每个键都是逐个 `s.Allowed(ctx, sub, key)` 求出来的（与路由守卫同一条
+	//	   求值路径），不是第二份"键 → 角色"矩阵查表。
+	//
+	// 老后端（r48）不回这个字段 —— 前端 `hasObjActForDom` 的回落就是为它留的。
+	ObjsByDom map[string][]string `json:"objs_by_dom,omitempty"`
 }
 
 // MenuItem is one sidebar entry gated by an obj:act.
@@ -105,7 +123,13 @@ var menuWriteKeyAsReadKey = map[string]string{
 func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView, error) {
 	doms := sc.Domains
 	if sc.AllDomains() && s.dep.IAM != nil {
-		if all, err := s.dep.IAM.Domains(); err == nil && len(all) > 0 {
+		all, err := s.dep.IAM.Domains()
+		if err != nil {
+			// 降级行为不变（仍用 sc.Domains），只是不再静默：把 IAM 故障伪装成
+			// "你没有中心"是最坏的假象 —— 超管会以为系统里没有数据了（O-14）。
+			s.log.Warn("mechops: iam domains unreadable; falling back to scope domains",
+				slog.Any("err", err), slog.Uint64("user", sc.UserID))
+		} else if len(all) > 0 {
 			doms = all
 		}
 	}
@@ -124,6 +148,33 @@ func (s *Service) PermissionsMe(ctx context.Context, sc Scope) (*PermissionView,
 		if s.Allowed(ctx, sc, objAct) {
 			out.Objs = append(out.Objs, objAct)
 		}
+	}
+	// QA-2：按中心的键集合（见 PermissionView.ObjsByDom）。
+	//
+	// 只在调用者**有按中心角色信息**时才算（`len(roles) > 0`）：超管（roles 空）、
+	// 单值回退（off 档老 scope）与没有角色的人一律不填 —— 他们没有一个"按中心
+	// 不同"的答案可给，前端退回并集就是最准的那个答案。
+	//
+	// 每个中心建一个子 scope 再逐个键问 s.Allowed：这是**同一条求值路径**（T-51
+	// §2.2(b) 的纪律：不手写矩阵查表，否则第二份口径迟早与路由守卫漂开）。成本
+	// = N（有角色的中心数）× 45 次缓存内的查表，可以忽略。
+	// 不做"按角色去重"：off/shadow 档 Allow 是 per-org 策略，同一个角色在两个
+	// 中心可以合法地给出不同答案。
+	if len(roles) > 0 {
+		byDom := make(map[string][]string, len(roles))
+		for _, dom := range sortedMechopsDoms(roles) {
+			sub := sc
+			sub.MechopsRoles = map[string]string{dom: roles[dom]}
+			sub.Domains = []string{dom}
+			keys := make([]string, 0, len(allObjActs))
+			for _, objAct := range allObjActs {
+				if s.Allowed(ctx, sub, objAct) {
+					keys = append(keys, objAct)
+				}
+			}
+			byDom[dom] = keys
+		}
+		out.ObjsByDom = byDom
 	}
 	// Order matches the SPA sidebar, so the client can render it verbatim.
 	// Every entry names the obj:act its route guard uses (routes.go), which is

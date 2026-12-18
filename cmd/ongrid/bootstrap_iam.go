@@ -26,6 +26,14 @@ type iamModule struct {
 	signer     *auth.Signer
 	iamHandler *iamserver.Handler
 	authzMW    *authzmw.Middleware
+	// orgSvc 是 iam 的组织表读面（`SELECT * FROM orgs`）。
+	//
+	// 为什么必须带出模块：mechops 的 dom 就是 casbin 的 org id，而
+	// `GET /permissions/domains` 与超管的 `permissions/me.doms` 要的就是
+	// "全部组织"（O-14）。orgSvc 在 bootstrapIAM 里是局部变量，不带出来
+	// 跨文件的 adapter 就拿不到 —— 那正是它退化成一个 `return nil, nil`
+	// 桩、超管 doms 恒为 null 的原因。
+	orgSvc *iambizorg.Service
 }
 
 func bootstrapIAM(rootCtx context.Context, cfg *config.Config, log *slog.Logger, storage *storageModule) (*iamModule, error) {
@@ -144,5 +152,6 @@ func bootstrapIAM(rootCtx context.Context, cfg *config.Config, log *slog.Logger,
 		signer:     signer,
 		iamHandler: iamHandler,
 		authzMW:    authzMW,
+		orgSvc:     orgSvc,
 	}, nil
 }

@@ -33,23 +33,30 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	// ProvinceCodePattern 是省标主码格式（PD-02 / Q16 建议稿）：
+	// ProvinceCodePattern 是省标主码格式（PD-02）：
 	// `{system}-{equ_code}-{equ_position_code}-{seq4}`，例如
 	// `XT5-SB010-ST-T01-0001`。
 	//
-	// ⚠️ 与 Q16 建议稿的**唯一差异**（必须记在这里，别再抄一份到别处）：
-	// 建议稿把位置码段写成 `AZ\d{6}`，而本仓库的待赋码字典（附录 B，与演示
-	// 工程 app/src/store/seedCode.ts 逐条一致）用的是站点编码形态
+	// **过渡期已确认口径（2026-12-18，见 docs/16）**：校验用**并集**，即本常量，
+	// `ValidateProvinceCode` 用的是它；前端镜像 web/src/api/mechops.ts 的
+	// PROVINCE_CODE_PATTERN 已同式，两边都不要动。
+	//
+	// ⚠️ 与 Q16 原始建议的**唯一差异**（必须记在这里，别再抄一份到别处）：
+	// 建议/目标形态把位置码段写成 `AZ\d{6}`，而本仓库的待赋码字典（附录 B，
+	// 与演示工程 app/src/store/seedCode.ts 逐条一致）用的是站点编码形态
 	// `ST-C01 / ST-01 / ST-T01`；演示工程自己的 RESOURCE_CODE_PATTERN 也是
 	// `[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*`。两者不一致时，若照抄 `AZ\d{6}`，
 	// 种子字典产出的主码会**过不了自己的格式校验**（列表里 format_ok 全 false）。
 	//
 	// 因此这里有两条常量：
-	//   - ProvinceCodeAzig6Pattern 是建议稿原样的形态（AZ + 6 位数字）；
+	//   - ProvinceCodeAzig6Pattern 是**未来收紧目标形态**（AZ + 6 位数字），
+	//     当前不被校验引用，只作为口径锚点保留；
 	//   - ProvinceCodePattern 是**并集**（alnum 段天然覆盖 AZ123456），
 	//     校验函数 ValidateProvinceCode 用的是它。
 	//
-	// Q16 冻结后要收紧只改这两行 —— 判据集中在此处的意义就是"改一处"。
+	// 收紧（切到 AZ-only）的前置条件见 docs/16 §2.4：C1 位置码字典出 AZ6 位版本
+	// 并停用 `ST-xx` → C2 T-66b 全量重赋完成 → C3 标签重打 / 过渡期结束。不设
+	// 截止日期。到那时要改的仍然只有这两行 —— 判据集中在此处的意义就是"改一处"。
 	ProvinceCodeAzig6Pattern = `^(?:XT[1-5]|XT9)-SB\d{3}-AZ\d{6}-\d{4}$`
 	ProvinceCodePattern      = `^(?:XT[1-5]|XT9)-SB\d{3}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-\d{4}$`
 

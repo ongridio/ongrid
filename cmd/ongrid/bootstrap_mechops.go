@@ -14,6 +14,7 @@ import (
 	"time"
 
 	iambizuser "github.com/ongridio/ongrid/internal/iam/biz/user"
+	iammodel "github.com/ongridio/ongrid/internal/iam/model"
 	manageralertbiz "github.com/ongridio/ongrid/internal/manager/biz/alert"
 	managerbizedge "github.com/ongridio/ongrid/internal/manager/biz/edge"
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
@@ -345,8 +346,28 @@ func mechOpsBizConfig(cfg *config.Config) bizmechops.Config {
 // domain identifier is rendered as "dom:<orgID>".
 // ---------------------------------------------------------------------------
 
+// orgLister 是 iam 组织表的最小读面：只取 `List(ctx)`。
+//
+// 窄接口（而不是直接要 *iambizorg.Service）：adapter 单测不必拖进整个 IAM
+// 装配；而 `iam/biz/org.UseCase` 恰好有 `List(ctx) ([]*Org, error)`，
+// 满足它的对象只有这一个，所以生产侧不需要任何转换。
+type orgLister interface {
+	List(ctx context.Context) ([]*iammodel.Org, error)
+}
+
+// iamDomainListTimeout 是 Domains() 自己的时间预算。
+//
+// 端口（mechops/ports.go 的 IAMPort.Domains()）不带 ctx —— 改端口签名会波及
+// biz 侧全部 fake 与调用点（T-51 的替身一个不留）。所以这里自带 2s 上限：
+// orgs 表是几十行、单条 `SELECT * FROM orgs`，同进程启动路径上的
+// orgSvc.List 实测可忽略；2s 是"绝不拖住页面加载"的兜底，不是性能假设。
+const iamDomainListTimeout = 2 * time.Second
+
 type iamDomainAdapter struct {
 	enf iamAuthzEnforcer
+	// orgs 是 dom 树的来源（O-14）。nil = 未装配 → Domains() 返回 nil, nil
+	// （与从前那个桩同形：PermissionsMe 的 `len(all) > 0` 兜住，不污染 doms）。
+	orgs orgLister
 }
 
 type iamAuthzEnforcer interface {
@@ -361,7 +382,14 @@ func newIAMDomainAdapter(iam *iamModule) *iamDomainAdapter {
 	if iam == nil || iam.authzEnf == nil {
 		return nil
 	}
-	return &iamDomainAdapter{enf: iam.authzEnf}
+	a := &iamDomainAdapter{enf: iam.authzEnf}
+	// 显式判 nil 再赋：把 (*iambizorg.Service)(nil) 装进接口会得到一个
+	// "非 nil 接口 + nil 指针"，`a.orgs == nil` 变成 false，Domains() 就会
+	// 在未装配时直接调用 List 而 panic。
+	if iam.orgSvc != nil {
+		a.orgs = iam.orgSvc
+	}
+	return a
 }
 
 func (a *iamDomainAdapter) DomainsOf(ctx context.Context, userID uint64) ([]string, error) {
@@ -390,7 +418,49 @@ func (a *iamDomainAdapter) Allow(ctx context.Context, userID uint64, dom, obj, a
 	return a.enf.Allow(ctx, userID, oid, obj, act), nil
 }
 
-func (a *iamDomainAdapter) Domains() ([]string, error) { return nil, nil }
+// Domains 返回 dom 树 = 组织树（O-14 的根治点：这里原先是 `return nil, nil`）。
+//
+// 三条口径：
+//
+//   - **不过滤任何组织**（含 `默认组织`）：mechops 的 dom 就是 casbin 的 org id，
+//     不存在"非中心组织"这回事；过滤会造出一份与 orgs 表不一致的答案。
+//   - **按 org id 数值升序**：字符串序会把 `dom:10` 排到 `dom:2` 前面。前端
+//     `normalizeCentres` 会再归一，但后端只输出一种确定序，日志与 diff 才可比。
+//   - **错误透传不吞**：`List` 出错就返回 err。把 IAM 故障伪装成"你没有中心"
+//     是最坏的假象（超管会以为系统没数据）；`PermissionsMe` 那边只记一行 warn
+//     并退回 sc.Domains，行为不变但不再静默。
+//
+// 不缓存：调用面只有 /permissions/me（每次页面加载 1 次）与 /permissions/domains
+// （手动）。缓存会引入"新建组织后 doms 不更新"的不一致，得不偿失。
+func (a *iamDomainAdapter) Domains() ([]string, error) {
+	if a == nil || a.orgs == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), iamDomainListTimeout)
+	defer cancel()
+	orgs, err := a.orgs.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(orgs) == 0 {
+		// 空表 → nil（而不是空切片）：PermissionsMe 的 `len(all) > 0` 兜住，
+		// 不会把空 doms 当成"dom 树是空的"覆盖掉 sc.Domains。
+		return nil, nil
+	}
+	ids := make([]uint64, 0, len(orgs))
+	for _, o := range orgs {
+		if o == nil {
+			continue
+		}
+		ids = append(ids, o.ID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, "dom:"+strconv.FormatUint(id, 10))
+	}
+	return out, nil
+}
 
 // MechopsRolesOf returns centre → mechops role, keyed by "dom:<orgID>" (the
 // manager-side spelling). It is a READ: no policy is written, so no other BC can
