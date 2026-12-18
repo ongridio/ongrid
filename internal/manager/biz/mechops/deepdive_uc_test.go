@@ -89,13 +89,13 @@ func TestDeepDiveSessionDrivesExactlyTwoDispatches(t *testing.T) {
 	if start.Session == nil || start.Session.ID == "" {
 		t.Fatalf("start 没有返回会话: %+v", start)
 	}
-	if edgeCfg.calls != 1 {
-		t.Fatalf("开会话后下发次数 = %d, want 1（升档）", edgeCfg.calls)
+	if edgeCfg.Calls() != 1 {
+		t.Fatalf("开会话后下发次数 = %d, want 1（升档）", edgeCfg.Calls())
 	}
 	if start.Dispatch == nil || start.Dispatch.Generation != 1 {
 		t.Fatalf("升档 generation = %+v, want 1", start.Dispatch)
 	}
-	up := parseDispatchedSpec(t, edgeCfg.lastSpec)
+	up := parseDispatchedSpec(t, edgeCfg.LastSpec())
 	if up.Targets[0].IntervalSeconds != TierT2IntervalSeconds {
 		t.Fatalf("深采期 interval = %d, want %d", up.Targets[0].IntervalSeconds, TierT2IntervalSeconds)
 	}
@@ -107,13 +107,13 @@ func TestDeepDiveSessionDrivesExactlyTwoDispatches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if edgeCfg.calls != 2 {
-		t.Fatalf("结束会话后下发次数 = %d, want 2（恰好两次）", edgeCfg.calls)
+	if edgeCfg.Calls() != 2 {
+		t.Fatalf("结束会话后下发次数 = %d, want 2（恰好两次）", edgeCfg.Calls())
 	}
 	if stop.Dispatch == nil || stop.Dispatch.Generation != 2 {
 		t.Fatalf("回退 generation = %+v, want 2", stop.Dispatch)
 	}
-	down := parseDispatchedSpec(t, edgeCfg.lastSpec)
+	down := parseDispatchedSpec(t, edgeCfg.LastSpec())
 	if down.Targets[0].IntervalSeconds != 60 {
 		t.Fatalf("结束后 interval = %d, want 60（回到 profile 原值）", down.Targets[0].IntervalSeconds)
 	}
@@ -136,14 +136,14 @@ func TestConcurrentDeepDiveSessionsDoNotCollide(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start b: %v", err)
 	}
-	if edgeCfg.calls != 2 {
-		t.Fatalf("两次开会话后下发次数 = %d, want 2", edgeCfg.calls)
+	if edgeCfg.Calls() != 2 {
+		t.Fatalf("两次开会话后下发次数 = %d, want 2", edgeCfg.Calls())
 	}
 
 	if _, err := svc.StopDeepDive(ctx, 7, a.Session.ID); err != nil {
 		t.Fatalf("stop a: %v", err)
 	}
-	mid := parseDispatchedSpec(t, edgeCfg.lastSpec)
+	mid := parseDispatchedSpec(t, edgeCfg.LastSpec())
 	if mid.Targets[0].IntervalSeconds != TierT2IntervalSeconds {
 		t.Fatalf("关掉一个会话后 interval = %d, want %d（b 仍在深采）",
 			mid.Targets[0].IntervalSeconds, TierT2IntervalSeconds)
@@ -152,13 +152,13 @@ func TestConcurrentDeepDiveSessionsDoNotCollide(t *testing.T) {
 	if _, err := svc.StopDeepDive(ctx, 7, b.Session.ID); err != nil {
 		t.Fatalf("stop b: %v", err)
 	}
-	final := parseDispatchedSpec(t, edgeCfg.lastSpec)
+	final := parseDispatchedSpec(t, edgeCfg.LastSpec())
 	if final.Targets[0].IntervalSeconds != 60 {
 		t.Fatalf("两个会话都关掉后 interval = %d, want 60", final.Targets[0].IntervalSeconds)
 	}
 	// 每个会话一次开会话下发 + 一次关会话下发 = 4 次。
-	if edgeCfg.calls != 4 {
-		t.Fatalf("下发总次数 = %d, want 4", edgeCfg.calls)
+	if edgeCfg.Calls() != 4 {
+		t.Fatalf("下发总次数 = %d, want 4", edgeCfg.Calls())
 	}
 }
 
@@ -287,8 +287,8 @@ func TestListAndStopDeepDiveByID(t *testing.T) {
 	if _, err := svc.StopDeepDiveByID(ctx, start.Session.ID, 0); err != nil {
 		t.Fatalf("stop by id: %v", err)
 	}
-	if edgeCfg.calls != 2 {
-		t.Fatalf("下发次数 = %d，want 2（开 + 关）", edgeCfg.calls)
+	if edgeCfg.Calls() != 2 {
+		t.Fatalf("下发次数 = %d，want 2（开 + 关）", edgeCfg.Calls())
 	}
 	if list, _ := svc.ListDeepDiveSessions(nil); len(list) != 0 {
 		t.Fatalf("结束之后会话列表 = %+v，want 空", list)
@@ -298,8 +298,8 @@ func TestListAndStopDeepDiveByID(t *testing.T) {
 	if _, err := svc.StopDeepDiveByID(ctx, start.Session.ID, 0); err != nil {
 		t.Fatalf("重复结束应该幂等: %v", err)
 	}
-	if edgeCfg.calls != 2 {
-		t.Fatalf("重复结束产生了额外的下发，calls = %d", edgeCfg.calls)
+	if edgeCfg.Calls() != 2 {
+		t.Fatalf("重复结束产生了额外的下发，calls = %d", edgeCfg.Calls())
 	}
 }
 
@@ -314,8 +314,8 @@ func TestDeepDiveSweepLoopReclaimsExpiredSession(t *testing.T) {
 	if _, err := svc.StartDeepDive(ctx, 7, []uint64{faID}, time.Minute); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if edgeCfg.calls != 1 {
-		t.Fatalf("下发次数 = %d，want 1", edgeCfg.calls)
+	if edgeCfg.Calls() != 1 {
+		t.Fatalf("下发次数 = %d，want 1", edgeCfg.Calls())
 	}
 
 	// 把时钟推过 TTL：循环的第一拍就该拿到这个过期会话并回退档位。
@@ -326,17 +326,21 @@ func TestDeepDiveSweepLoopReclaimsExpiredSession(t *testing.T) {
 	go func() { done <- svc.RunDeepDiveSweepLoop(loopCtx, time.Millisecond) }()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for edgeCfg.calls < 2 && time.Now().Before(deadline) {
+	for edgeCfg.Calls() < 2 && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("循环必须把取消当正常退出: %v", err)
 	}
-	if edgeCfg.calls != 2 {
-		t.Fatalf("到期回收没有下发，calls = %d（want 2）", edgeCfg.calls)
+	// 这里用 Snapshot 一次取齐（计数 + 最后一次 spec 必须自洽）：goroutine 已经
+	// 退出、happens-before 成立，但读点统一走访问器 —— 下一个复制这行的人不一定
+	// 在退出之后。
+	calls, _, spec := edgeCfg.Snapshot()
+	if calls != 2 {
+		t.Fatalf("到期回收没有下发，calls = %d（want 2）", calls)
 	}
-	if got := parseDispatchedSpec(t, edgeCfg.lastSpec).Targets[0].IntervalSeconds; got != 60 {
+	if got := parseDispatchedSpec(t, spec).Targets[0].IntervalSeconds; got != 60 {
 		t.Fatalf("到期回退后 interval = %d，want 60", got)
 	}
 }
@@ -352,16 +356,16 @@ func TestSweepExpiredDeepDivesRestoresTier(t *testing.T) {
 	if _, err := svc.StartDeepDive(ctx, 7, []uint64{faID}, time.Minute); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if edgeCfg.calls != 1 {
-		t.Fatalf("下发次数 = %d, want 1", edgeCfg.calls)
+	if edgeCfg.Calls() != 1 {
+		t.Fatalf("下发次数 = %d, want 1", edgeCfg.Calls())
 	}
 
 	// 未过期：扫描不应产生任何下发。
 	if edges, err := svc.SweepExpiredDeepDives(ctx); err != nil || len(edges) != 0 {
 		t.Fatalf("未过期时 sweep = %v / %v, want 空", edges, err)
 	}
-	if edgeCfg.calls != 1 {
-		t.Fatalf("未过期时不该下发，calls = %d", edgeCfg.calls)
+	if edgeCfg.Calls() != 1 {
+		t.Fatalf("未过期时不该下发，calls = %d", edgeCfg.Calls())
 	}
 
 	now = now.Add(2 * time.Minute)
@@ -372,10 +376,10 @@ func TestSweepExpiredDeepDivesRestoresTier(t *testing.T) {
 	if len(edges) != 1 || edges[0] != 7 {
 		t.Fatalf("sweep 返回 = %v, want [7]", edges)
 	}
-	if edgeCfg.calls != 2 {
-		t.Fatalf("过期后下发次数 = %d, want 2", edgeCfg.calls)
+	if edgeCfg.Calls() != 2 {
+		t.Fatalf("过期后下发次数 = %d, want 2", edgeCfg.Calls())
 	}
-	if got := parseDispatchedSpec(t, edgeCfg.lastSpec).Targets[0].IntervalSeconds; got != 60 {
+	if got := parseDispatchedSpec(t, edgeCfg.LastSpec()).Targets[0].IntervalSeconds; got != 60 {
 		t.Fatalf("过期回退后 interval = %d, want 60", got)
 	}
 }

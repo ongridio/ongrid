@@ -283,6 +283,29 @@ func (s *verifyStack) createOrder(body map[string]any) mechops.WorkOrder {
 	return o
 }
 
+// createOrderBypass 是**同设备再开一张单**的合法出口：`force=true` +
+// `dedupe_bypass_reason`（理由 ≥4 字符，`DedupeBypass.validate`）。
+//
+// 为什么这些夹具需要它：r44/P2-11 的**设备级门禁** `checkResourceOrderDedupe`
+// 在 `fa_id == 0 || fault_family == ""` 时接管（夹具 incident 由 fixtures 直写，
+// 告警表没有 fa_id / fault_family → 永远走这条），它按「同设备 + 同来源类型」
+// 判"还有没有在途单"。本文件的成本 / SLA 用例都在**同一个 fixture incident**
+// （= 同一台设备、同一 kind）上连开 2~3 张单，而前一张仍在途 → 第二张必 409。
+// 门禁本身是对的（r44 有意新增），缺的是这些夹具没跟上 —— 所以走 force 出口，
+// **不改门禁、不改断言**。
+//
+// createOrder 的签名刻意不动（qa_s3a_acceptance_test.go 也在用）。
+func (s *verifyStack) createOrderBypass(body map[string]any, reason string) mechops.WorkOrder {
+	s.tb.Helper()
+	withForce := make(map[string]any, len(body)+2)
+	for k, v := range body {
+		withForce[k] = v
+	}
+	withForce["force"] = true
+	withForce["dedupe_bypass_reason"] = reason
+	return s.createOrder(withForce)
+}
+
 // insertOrder 直接落一行（用于"SLA 快照已在库里"的夹具，绕开建单路径）。
 func (s *verifyStack) insertOrder(o *mechops.WorkOrder) *mechops.WorkOrder {
 	s.tb.Helper()
@@ -424,15 +447,25 @@ func TestVerifyRateChangeOnlyAffectsNewOrders(t *testing.T) {
 	s.putRate("downtime_loss_cent_per_minute", "500")
 
 	inc := s.DS.IncidentsIn(fixtures.DomA)[0]
-	mk := func(title string) mechops.WorkOrder {
-		o := s.createOrder(map[string]any{"incident_id": inc.ID, "level_code": "P3", "title": title})
+	// force：第二张起走 r44 设备级门禁的合法出口（同 incident 连开两张，前一张
+	// 仍在途）。**第一张仍走无 force 的生产路径** —— 门禁若回归挂掉，第一张的
+	// 断言不受掩盖。
+	mk := func(title string, force bool) mechops.WorkOrder {
+		var o mechops.WorkOrder
+		if force {
+			o = s.createOrderBypass(map[string]any{
+				"incident_id": inc.ID, "level_code": "P3", "title": title,
+			}, "验收夹具：同设备第二张单（费率快照新旧对照）")
+		} else {
+			o = s.createOrder(map[string]any{"incident_id": inc.ID, "level_code": "P3", "title": title})
+		}
 		if got := s.patchCost(o.ID, map[string]any{"labor_minutes": 60}); got.Status != http.StatusOK {
 			t.Fatalf("PATCH cost: status = %d (body %.300s)", got.Status, got.Body)
 		}
 		return o
 	}
 
-	oldOrder := mk("改费率前的老单")
+	oldOrder := mk("改费率前的老单", false)
 	before, _ := s.detail(oldOrder.ID)
 	if before.Cost.LaborCostCent == nil || *before.Cost.LaborCostCent != 12000 {
 		t.Fatalf("老单人工成本 = %v, want 12000（60min × 120 元/时）", before.Cost.LaborCostCent)
@@ -459,7 +492,7 @@ func TestVerifyRateChangeOnlyAffectsNewOrders(t *testing.T) {
 	}
 
 	// 新单按新费率
-	newOrder := mk("改费率后的新单")
+	newOrder := mk("改费率后的新单", true)
 	fresh, _ := s.detail(newOrder.ID)
 	if fresh.Cost.LaborRateCent == nil || *fresh.Cost.LaborRateCent != 20000 {
 		t.Fatalf("新单 labor_rate_cent = %v, want 20000", fresh.Cost.LaborRateCent)
@@ -584,13 +617,15 @@ func TestVerifySLADerivationAndSnapshot(t *testing.T) {
 	}
 
 	// 手工单：显式传 fault_started_at → 来源不可考 → 不得用 created_at 兜底
+	//
+	// force：与上一条同一个 incident（设备级门禁的在途单冲突），走合法出口。
 	manualStart := time.Now().Add(-5 * time.Hour).Truncate(time.Second)
-	manual := s.createOrder(map[string]any{
+	manual := s.createOrderBypass(map[string]any{
 		"incident_id":      inc.ID,
 		"level_code":       "P2",
 		"title":            "调用方显式传起点的单",
 		"fault_started_at": manualStart.Format(time.RFC3339),
-	})
+	}, "验收夹具：SLA 快照对照（第 2 张）")
 	var manualRow mechops.WorkOrder
 	if err := s.DB.Where("id = ?", manual.ID).First(&manualRow).Error; err != nil {
 		t.Fatalf("reload manual order: %v", err)
@@ -620,9 +655,10 @@ func TestVerifySLADerivationAndSnapshot(t *testing.T) {
 		t.Fatalf("老单 sla_due_at 变了：%v", oldAgain.SLA.SLADueAt)
 	}
 
-	fresh := s.createOrder(map[string]any{
+	// force：第 3 张（前两张仍在途）。
+	fresh := s.createOrderBypass(map[string]any{
 		"incident_id": inc.ID, "level_code": "P2", "title": "改时限后的新单",
-	})
+	}, "验收夹具：SLA 快照对照（第 3 张）")
 	freshDetail, _ := s.detail(fresh.ID)
 	if freshDetail.SLA.SLAMinutes == nil || *freshDetail.SLA.SLAMinutes != 45 {
 		t.Fatalf("新单 sla_minutes = %v, want 45（改一次要生效）", freshDetail.SLA.SLAMinutes)
@@ -898,7 +934,10 @@ func TestVerifyRateMissingVersusReadFailure(t *testing.T) {
 	}
 
 	// --- 关单不受阻：费率一直没配，单子照样能走到 closed ---
-	closeMe := s.createOrder(map[string]any{"incident_id": inc.ID, "level_code": "P3", "title": "无费率的单"})
+	// force：本用例的第二张单（`o` 仍 pending，同一 incident = 同一台设备）。
+	closeMe := s.createOrderBypass(map[string]any{
+		"incident_id": inc.ID, "level_code": "P3", "title": "无费率的单",
+	}, "验收夹具：缺费率关单不受阻（同设备第 2 张）")
 	for _, to := range []string{"assigned", "processing"} {
 		if got := s.transition(closeMe.ID, map[string]any{"to_status": to, "note": "夹具 " + to}); got.Status != http.StatusOK {
 			t.Fatalf("transition → %s: %d (%.300s)", to, got.Status, got.Body)
