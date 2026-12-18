@@ -22,6 +22,13 @@ import (
 // 而本文件与 qa_prd001_prune_test.go 只验策略矩阵（SeedRolePolicies /
 // PruneMechopsPolicies），压根不碰 grants/成员派生 —— 给一个"没有成员"的实现即可，
 // 不必为这两个用例造 org_memberships 行。
+//
+// ⚠️ 用它可以断言 `Enforce(role, …)` / `MechopsGrantsOf(role)`（策略矩阵），但
+// **不能**拿它断言 `Allow` / `AllowAnyOrg` 的"放行"：`allowIn` 遍历
+// `CurrentGrants` 的行，这里恒返回空切片 ⇒ `Allow` **恒 false**，那样的断言是
+// **恒假的绿**（写了也测不到东西）。要断言放行请换一个会返回成员行的 fake
+// （见 `qa_t51_rollback_mechanism_test.go` 的 `qaFakeMemberships` +
+// `TestQAAllowReadsMembershipsNotGroupingRows`）。
 type emptyMemberships struct{}
 
 func (emptyMemberships) CurrentGrants(context.Context, uint64) ([]iammodel.OrgMembership, error) {

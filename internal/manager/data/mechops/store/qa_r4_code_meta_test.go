@@ -354,6 +354,65 @@ func TestQAR4UpdateCodeMetaHalfFilledAndIdempotent(t *testing.T) {
 	})
 }
 
+// TestQAR4UpdateCodeMetaDoesNotInventPosName 是 QA N-2 的存储侧钉子：
+// **位置名不该盖在别人填的位置码上**。
+//
+// 症状（半填行的一种）：`equip_position_code` 已有值（比如别人按另一条链路填的
+// `ST-T01`），`equip_position`（可读位置名）为空。旧行为会在补名称码时顺手把
+// "按 site_id 派生的站点名"写进 `equip_position` → 台账上出现"位置码是 A、
+// 位置名是 B"的错配。
+//
+// 修法在 biz 侧（`PlanCodeMeta` 只在旧位置码为空时派生 `PosName`），store 侧
+// 只保证"传空名字就写空名字"。这里按调用方的两种形状钉住：
+//
+//	① 位置码有值 + 位置名空 + 传空名字 → 名称码照补、位置码不覆盖、**位置名保持空**；
+//	② 两列全空 → 位置名照写（正路径不退化）。
+func TestQAR4UpdateCodeMetaDoesNotInventPosName(t *testing.T) {
+	r, ctx := qaR4DB(t)
+
+	t.Run("位置码有值 + 位置名空 → 不写入派生来的位置名", func(t *testing.T) {
+		id := qaR4SeedRes(t, r, &mechops.Resource{
+			Name: "半填-位置码有值", EquipPositionCode: "ST-T01",
+		})
+		applied, err := r.UpdateResourceCodeMeta(ctx, id, "SB039", "ACC-A-SITE-CAB01", "")
+		if err != nil {
+			t.Fatalf("UpdateResourceCodeMeta: %v", err)
+		}
+		if !applied {
+			t.Fatal("applied = false, want true（名称码那列还空着，该被补上）")
+		}
+		post := qaR4Reload(t, r, id)
+		if post.EquipNameCode != "SB039" {
+			t.Errorf("equip_name_code = %q, want SB039", post.EquipNameCode)
+		}
+		if post.EquipPositionCode != "ST-T01" {
+			t.Errorf("equip_position_code = %q, want 旧值 ST-T01（不许覆盖别人填的位置码）", post.EquipPositionCode)
+		}
+		if post.EquipPosition != "" {
+			t.Errorf("equip_position = %q, want 空（派生名属于另一个位置语义，会写出「位置码 A / 位置名 B」）",
+				post.EquipPosition)
+		}
+	})
+
+	t.Run("两列全空 → 位置名照写（正路径不退化）", func(t *testing.T) {
+		id := qaR4SeedRes(t, r, &mechops.Resource{Name: "全空行"})
+		applied, err := r.UpdateResourceCodeMeta(ctx, id, "SB006", "ACC-A-SITE-CAB01", "47 验收站点")
+		if err != nil {
+			t.Fatalf("UpdateResourceCodeMeta: %v", err)
+		}
+		if !applied {
+			t.Fatal("applied = false, want true")
+		}
+		post := qaR4Reload(t, r, id)
+		if post.EquipPosition != "47 验收站点" {
+			t.Errorf("equip_position = %q, want 47 验收站点", post.EquipPosition)
+		}
+		if post.EquipNameCode != "SB006" || post.EquipPositionCode != "ACC-A-SITE-CAB01" {
+			t.Errorf("两码 = %q/%q, want SB006/ACC-A-SITE-CAB01", post.EquipNameCode, post.EquipPositionCode)
+		}
+	})
+}
+
 // ---------------------------------------------------------------------------
 // ④ 取数：ListResourcesForCodeMeta
 // ---------------------------------------------------------------------------
@@ -512,8 +571,9 @@ func TestQAR4ListSitePositionEntries(t *testing.T) {
 	if err := r.ctx(ctx).Where("id = ?", gone).Delete(&mechops.Site{}).Error; err != nil {
 		t.Fatalf("soft delete site: %v", err)
 	}
-	// 大小写不敏感：小写站点码也会进条目（当前实现原样保留大小写 —— 见报告 QA-R4-01）。
-	lower := qaR4SeedSite(t, r, &mechops.Site{SiteCode: "acc-a-site-cab05", NameZh: "小写站点"})
+	// 小写（且带空白）的站点码：字典条目必须归一成大写（QA-R4-01，见函数尾的硬断言）。
+	qaR4SeedSite(t, r, &mechops.Site{SiteCode: "acc-a-site-cab05", NameZh: "小写站点"})
+	qaR4SeedSite(t, r, &mechops.Site{SiteCode: "  acc-b-site-tn09  ", NameZh: "带空白小写"})
 
 	entries, err := r.ListSitePositionEntries(ctx)
 	if err != nil {
@@ -548,18 +608,49 @@ func TestQAR4ListSitePositionEntries(t *testing.T) {
 	if _, ok := byCode["ACC-A-SITE-CAB09"]; ok {
 		t.Error("已软删站点进了字典条目")
 	}
-	if len(byCode) != 3 {
-		t.Errorf("条目 %d 条, want 3（2 正常 + 1 小写）；实际=%v", len(byCode), byCode)
+	if len(byCode) != 4 {
+		t.Errorf("条目 %d 条, want 4（2 正常 + 2 小写归一后）；实际=%v", len(byCode), byCode)
 	}
-	// ⚠️ QA-R4-01：biz.CodeMetaPosition 会把位置码 ToUpper，这里却原样保留 ——
-	// 小写站点码的库里，"写进资源的 equip_position_code" 与 "字典里的条目码"
-	// 大小写会不一致 → 提交/审批路径 code_dict_missing。本轮**不改业务源码**，
-	// 这里只把当前行为钉下来并记日志，供主理人裁定。
-	if _, ok := byCode["acc-a-site-cab05"]; !ok {
-		t.Logf("⚠️ QA-R4-01: 小写站点码 %q 没有按原样进字典（行为已变更，请核对是否已归一）", lower)
-	} else if _, up := byCode["ACC-A-SITE-CAB05"]; !up {
-		t.Logf("⚠️ QA-R4-01: 字典条目保持小写 %q，而 biz.CodeMetaPosition 会把 "+
-			"equip_position_code 写成大写 —— 两者大小写不一致", "acc-a-site-cab05")
+
+	// --- QA-R4-01（硬断言）：字典条目码必须与 biz.CodeMetaPosition **同口径大写** ---
+	//
+	// 为什么必须是硬断言：`CodeMetaPosition` 把派生出的位置码 `ToUpper` 写进资源的
+	// `equip_position_code`，字典条目若留着站点表里的原始大小写，两处就对不上 →
+	// 补出来的码过不了 `DictHasCode` → 后续提交/审批判 `code_dict_missing`
+	// （"补了码却字典不认"）。这里钉三件事：
+	//
+	//	① 小写/带空白的站点码 → 条目码是大写、**名字保持原样**（名不该被大写）；
+	//	② 小写条目不得残留（否则大小写两套并存 = 两个"同码"）；
+	//	③ 端到端：派生值 == 条目码，且进字典后 `DictHasCode` 立即可用。
+	if got, ok := byCode["ACC-A-SITE-CAB05"]; !ok {
+		t.Errorf("小写站点码没归一成大写条目：缺 ACC-A-SITE-CAB05（实际=%v）", byCode)
+	} else if got != "小写站点" {
+		t.Errorf("ACC-A-SITE-CAB05 的名字 = %q, want 小写站点（名字不该被大写）", got)
+	}
+	if _, ok := byCode["ACC-B-SITE-TN09"]; !ok {
+		t.Errorf("带空白的站点码没归一成大写条目：缺 ACC-B-SITE-TN09（实际=%v）", byCode)
+	}
+	if _, ok := byCode["acc-a-site-cab05"]; ok {
+		t.Error("字典里仍有小写条目 acc-a-site-cab05（与 CodeMetaPosition 的 ToUpper 不同口径）")
+	}
+	posCode, _, posReason := biz.CodeMetaPosition("acc-a-site-cab05", "小写站点")
+	if posReason != "" {
+		t.Fatalf("CodeMetaPosition(小写站点码) reason = %q, want 空", posReason)
+	}
+	if got := byCode[posCode]; got != "小写站点" {
+		t.Errorf("派生值 %q 在字典条目里的名字 = %q, want 小写站点（两处必须同码）", posCode, got)
+	}
+	if res, err := r.EnsureCodeDictEntries(ctx, biz.DictTypeEquPosition, entries, 0, "qa", "QA-R4-01"); err != nil {
+		t.Fatalf("EnsureCodeDictEntries: %v", err)
+	} else if !res.Created || res.Added != len(entries) {
+		t.Errorf("Created=%v Added=%d, want true/%d", res.Created, res.Added, len(entries))
+	}
+	posVersions, err := r.ListDictVersions(ctx, biz.DictTypeEquPosition)
+	if err != nil {
+		t.Fatalf("ListDictVersions: %v", err)
+	}
+	if !biz.DictHasCode(biz.DictTypeEquPosition, posCode, posVersions, time.Now()) {
+		t.Errorf("DictHasCode(%s) = false（字典不认 → 后续提交判 code_dict_missing）", posCode)
 	}
 }
 
@@ -981,13 +1072,20 @@ func TestQAR4EnsureCodeDictEntriesChunksOver200(t *testing.T) {
 // 不是被测逻辑的失败 —— 这里只断言"不丢条目、单版内不重复、至少写进去一次"，
 // 并且**记录下来**一个已知的窄窗口（见下）。
 //
-// ⚠️ QA-R4-02（已回报主理人，本轮不改业务源码）：`EnsureCodeDictEntries` 里的
-// 「ListDictVersions → MaxDictVersion」是**两次独立读**、没有包在事务里。并发下
-// 可能出现：B 的 ListDictVersions 只看到 v1（toAdd = 11 条），随后 A 提交 v2，
-// B 再读 MaxDictVersion 拿到 v2 → 算出 next=v3 并把**同一批 11 条**又写进 v3。
-// 这时 uk_code_dict_ver 兜不住（版本号不同，不撞键），结果同一个码出现在两个版本里。
-// 影响面窄（要两个 backfill 进程同时跑），且 DictCodeExists 仍把它们当"已有"，
-// 只是版本表里多了两条重复条目。**这里不断言失败**（会把定向回归染红），只记日志。
+// ⚠️ QA-R4-02 = **Known Low（主理人已裁定本轮不修，已记 docs/13 §14.8.6 与 docs/17）**：
+// `EnsureCodeDictEntries` 里的「ListDictVersions → MaxDictVersion」是**两次独立读**、
+// 没有包在事务里。并发下可能出现：B 的 ListDictVersions 只看到 v1（toAdd = 11 条），
+// 随后 A 提交 v2，B 再读 MaxDictVersion 拿到 v2 → 算出 next=v3 并把**同一批 11 条**
+// 又写进 v3。这时 uk_code_dict_ver 兜不住（版本号不同，不撞键），结果同一个码出现在
+// 两个版本里。影响面窄（要两个 backfill 进程同时跑；本子命令是运维单人跑），且
+// DictCodeExists / DictHasCode / DictCandidates（已去重）的结论不变，只是版本表里
+// 多了一份重复条目。**这里不断言失败**（会把定向回归染红），只记日志 —— 日志里的
+// "跨版本重复码" 就是这个 Known Low 的观测量（修好后它应该恒为 0）。
+//
+// 留给后续的修法（两点坑）：① `toAdd` 与 `next` 必须来自**同一快照**（读版本 + 算
+// 下一版 + 建版同事务，或建版后复核 DictCodeExists 回退）；② 别把 `MaxDictVersion`
+// （Unscoped：软删版本不复用号）替换成 `versions[0].Version` —— 那会重新启用被撤掉的
+// 版本号。
 func TestQAR4EnsureCodeDictEntriesConcurrent(t *testing.T) {
 	r, ctx := qaR4DB(t)
 

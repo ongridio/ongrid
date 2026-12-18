@@ -781,6 +781,11 @@ func TestQAR4PlanCodeMetaBuckets(t *testing.T) {
 		if p.OldNameCode != "SB010" || p.OldPosCode != "" {
 			t.Errorf("old_* = %q/%q, want SB010/空", p.OldNameCode, p.OldPosCode)
 		}
+		// 位置码是我们补的（旧值为空）→ 位置名也照派生（N-2 的另一半：
+		// 判据是"旧位置码为空"，不是"位置名为空"）。
+		if p.PosName != "验收站点" {
+			t.Errorf("PosName = %q, want 验收站点（位置码是我们补的，名字一起补）", p.PosName)
+		}
 	})
 
 	t.Run("半填行：只填了位置码 → 补名称码，位置码不动", func(t *testing.T) {
@@ -798,6 +803,11 @@ func TestQAR4PlanCodeMetaBuckets(t *testing.T) {
 		}
 		if p.NewPosCode != "ST-T01" {
 			t.Errorf("NewPosCode = %q, want 旧值 ST-T01（不能覆盖已有位置码）", p.NewPosCode)
+		}
+		// N-2：位置码是**别人填的**（旧值非空）→ 不派生位置名。否则会造出
+		// 「位置码 ST-T01 / 位置名 = 按 site_id 派生的另一个站点名」的错配。
+		if p.PosName != "" {
+			t.Errorf("PosName = %q, want 空（位置码不是我们补的，不许盖一个派生的位置名上去）", p.PosName)
 		}
 	})
 
@@ -886,6 +896,92 @@ func TestQAR4PlanCodeMetaBuckets(t *testing.T) {
 		plan, counts := PlanCodeMeta(nil, nil)
 		if len(plan) != 0 || counts != (CodeMetaCounts{}) {
 			t.Errorf("空输入得到 plan=%d counts=%+v", len(plan), counts)
+		}
+	})
+}
+
+// TestQAR4PlanPosNameOnlyWhenPosCodeEmpty 是 QA N-2 的规划侧钉子。
+//
+// 判据是「**旧位置码为空**」而不是「位置名为空」：位置码若是别人填的（旧值非空），
+// 那一行的位置名该由人补 —— 我们按 `site_id` 派生的名字属于**另一个**位置语义，
+// 写进去就是"位置码是 A、位置名是 B"的错配（台账上看起来还"齐全"，最难查）。
+//
+// 三形态逐条钉住，并保留"真实 150 行仍全部派生 PosName"这条正路径不变量。
+func TestQAR4PlanPosNameOnlyWhenPosCodeEmpty(t *testing.T) {
+	const siteID = uint64(88)
+	siteNames := map[uint64]string{siteID: "47 验收站点"}
+
+	t.Run("旧位置码有值 → 不派生位置名", func(t *testing.T) {
+		plan, counts := PlanCodeMeta([]CodeMetaRow{{
+			ID: 1, ResourceType: "tunnel_device", Name: "验收-PLC-01",
+			SiteID: siteID, SiteCode: "ACC-A-SITE-CAB01", EquipPositionCode: "ST-T01",
+		}}, siteNames)
+		if counts.Planned != 1 {
+			t.Fatalf("counts = %+v, want Planned=1", counts)
+		}
+		p := plan[0]
+		if p.PosName != "" {
+			t.Errorf("PosName = %q, want 空（位置码不是我们补的）", p.PosName)
+		}
+		if p.NewNameCode != "SB039" || p.NewPosCode != "ST-T01" {
+			t.Errorf("new = %q/%q, want SB039/ST-T01", p.NewNameCode, p.NewPosCode)
+		}
+	})
+
+	t.Run("旧名称码有值、位置码空 → 位置名照派生", func(t *testing.T) {
+		plan, counts := PlanCodeMeta([]CodeMetaRow{{
+			ID: 2, ResourceType: "camera", Name: "验收批量设备001",
+			SiteID: siteID, SiteCode: "ACC-A-SITE-CAB01", EquipNameCode: "SB010",
+		}}, siteNames)
+		if counts.Planned != 1 {
+			t.Fatalf("counts = %+v, want Planned=1", counts)
+		}
+		p := plan[0]
+		if p.PosName != "47 验收站点" {
+			t.Errorf("PosName = %q, want 47 验收站点（位置码是空的，名字该一起补）", p.PosName)
+		}
+		if p.NewPosCode != "ACC-A-SITE-CAB01" || p.NewNameCode != "SB010" {
+			t.Errorf("new = %q/%q, want ACC-A-SITE-CAB01/SB010", p.NewPosCode, p.NewNameCode)
+		}
+	})
+
+	t.Run("两列全空 → 位置名照派生", func(t *testing.T) {
+		plan, counts := PlanCodeMeta([]CodeMetaRow{{
+			ID: 3, ResourceType: "camera", Name: "验收批量设备002",
+			SiteID: siteID, SiteCode: "ACC-A-SITE-CAB01",
+		}}, siteNames)
+		if counts.Planned != 1 {
+			t.Fatalf("counts = %+v, want Planned=1", counts)
+		}
+		if plan[0].PosName != "47 验收站点" {
+			t.Errorf("PosName = %q, want 47 验收站点", plan[0].PosName)
+		}
+	})
+
+	t.Run("真实 150 行（两列全空）→ 133 条规划行全部派生 PosName（正路径不退化）", func(t *testing.T) {
+		rows := qaR4RealRows()
+		in := make([]CodeMetaRow, 0, len(rows))
+		for i, r := range rows {
+			in = append(in, CodeMetaRow{
+				ID: uint64(i + 1), Dom: "dom:2", ResourceType: r.Type, Name: r.Name,
+				SiteID: siteID, SiteCode: "ACC-A-SITE-CAB01",
+			})
+		}
+		plan, counts := PlanCodeMeta(in, siteNames)
+		if counts.Planned != 133 {
+			t.Fatalf("Planned = %d, want 133", counts.Planned)
+		}
+		missing := 0
+		for _, p := range plan {
+			if p.Skip {
+				continue
+			}
+			if p.PosName != "47 验收站点" {
+				missing++
+			}
+		}
+		if missing != 0 {
+			t.Errorf("133 条规划行里有 %d 条没有派生 PosName（正路径被 N-2 的收紧改坏了）", missing)
 		}
 	})
 }
