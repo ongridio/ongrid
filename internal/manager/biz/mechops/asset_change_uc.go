@@ -70,6 +70,16 @@ func (s *Service) SetResourceLifecycle(ctx context.Context, sc Scope, id uint64,
 		return nil, invalid("reason is required when retiring resource %s", cur.ResourceCode)
 	}
 	from := mechops.NormalizeLifecycleState(cur.LifecycleState)
+	// FR-109 R-109-4：未审批赋码的草稿资源不得进入在役。
+	//
+	// 判在迁移表**之前**：一张 planning 草稿要直跳 in_service 时，先走迁移表
+	// 会得到「planning → in_service 不合法」—— 那是另一件事（要经 purchased、
+	// installed 两步）。真正的原因是"它还没赋码"，两句话给的下一步动作完全不同：
+	// 前者去改状态，后者去等审批。而 planning → purchased 仍然允许：草稿可以
+	// 先采购、先装机，只是不能投运（投运就要被采集、被计入可用率分母）。
+	if !IsCodeApproved(cur) && next == mechops.LifecycleInService {
+		return nil, NewCodeNotApprovedError(cur.ID, codeRequestIDOf(cur), "resource.lifecycle")
+	}
 	if !mechops.LifecycleTransitionAllowed(from, next) {
 		return nil, conflict("lifecycle transition %s -> %s is not allowed for %s", from, next, cur.ResourceCode)
 	}

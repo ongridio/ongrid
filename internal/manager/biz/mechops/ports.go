@@ -4923,3 +4923,91 @@ type AnomalyDaySpan struct {
 	FirstDay uint64
 	LastDay  uint64
 }
+
+// ---------------------------------------------------------------------------
+// FR-108 / FR-109：省标编码与编码申请审批（T-61 ~ T-65）
+// ---------------------------------------------------------------------------
+
+// CodeRequestQuery is the storage query of GET /code-requests.
+//
+// Domains 由用例层按 Scope 填（dom 过滤是唯一的数据级隔离维度），handler
+// 不能直接传 —— 与 ResourceQuery 的分层同一条规矩。
+type CodeRequestQuery struct {
+	Page
+	Domains []string
+	Status  string
+	Keyword string
+}
+
+// ProvinceFields is the FR-108 province-standard metadata of one resource.
+//
+// 只含**省标元数据**五列：resource_code / code_state / code_request_id /
+// legacy_code 都**不在**这里 —— 它们是系统维护字段（赋码与回填是唯一写入口），
+// 页面 PATCH 改不到，所以不该出现在一个"页面可写"的窄更新结构里。
+type ProvinceFields struct {
+	EquipNameCode     string
+	EquipPositionCode string
+	EquipPosition     string
+	Longitude         *float64
+	Latitude          *float64
+}
+
+// CodeAssignment is one "这张草稿资源 = 这个省标主码" pair computed by
+// ApproveCodeRequest and applied inside one transaction.
+type CodeAssignment struct {
+	ResourceID        uint64
+	Code              string
+	EquipNameCode     string
+	EquipPositionCode string
+	EquipPosition     string
+}
+
+// CodeRequestRepo owns mechops_code_requests / mechops_code_dict_versions
+// plus the FR-108 writes on mechops_resources that only this workflow performs
+// (draft alignment + code assignment).
+//
+// 为什么后两组方法（草稿对齐 / 赋码落库）在这一张端口上而不是 ResourceRepo：
+// 它们**必须与申请单的状态迁移在同一个事务里**（提交时建草稿、审批时赋码）。
+// 拆到两个端口意味着"两步之间可能断"，而断在中间的症状是"单已通过但设备没有
+// 码"—— 那是最难被发现的形态。同一个端口、同一段事务，断不了。
+type CodeRequestRepo interface {
+	CreateCodeRequest(ctx context.Context, r *mechops.CodeRequest) error
+	UpdateCodeRequest(ctx context.Context, r *mechops.CodeRequest) error
+	GetCodeRequest(ctx context.Context, id uint64) (*mechops.CodeRequest, error)
+	ListCodeRequests(ctx context.Context, q CodeRequestQuery) ([]*mechops.CodeRequest, int64, error)
+	// NextCodeRequestSeq 返回当日单号的下一个序号（CR-YYYYMMDD-000N 的 N）。
+	NextCodeRequestSeq(ctx context.Context, dayPrefix string) (int, error)
+
+	ListDictVersions(ctx context.Context, dictType string) ([]*mechops.CodeDictVersion, error)
+	CreateDictVersion(ctx context.Context, v *mechops.CodeDictVersion) error
+	// MaxDictVersion 返回该 dict_type 的最新版本号（"" = 还没有版本）。
+	MaxDictVersion(ctx context.Context, dictType string) (string, error)
+
+	// SetResourceProvinceFields 是省标元数据的窄更新（不覆盖并发编辑的整行）。
+	SetResourceProvinceFields(ctx context.Context, id uint64, f ProvinceFields) error
+	// AssignCodesAndApprove 是审批的原子落库：草稿转 approved + 写主码 +
+	// 回填省标字段 + 申请单转 approved（单事务，任一步失败整单回滚）。
+	AssignCodesAndApprove(ctx context.Context, req *mechops.CodeRequest, assignments []CodeAssignment) error
+	// EnsureCodeDrafts 幂等对齐本单 qty 条 pending 草稿，返回草稿 id 与占位码。
+	EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) (ids []uint64, codes []string, err error)
+	// ListCodeDrafts 返回本单的 pending 草稿（id 升序 = 赋码顺序）。
+	ListCodeDrafts(ctx context.Context, reqID uint64) ([]*mechops.Resource, error)
+	// RemovePendingDrafts 移除本单的 pending 草稿（取消时用），返回删除条数。
+	RemovePendingDrafts(ctx context.Context, reqID uint64) (int, error)
+	// MaxResourceCodeSeq 扫描同前缀既有主码，返回最大 seq4（无命中返回 0）。
+	MaxResourceCodeSeq(ctx context.Context, prefix string) (int, error)
+	// QueryResourcesByCode 是编码查询的取数面：按 主码/名称/位置码 模糊匹配，
+	// includeLegacy=true 时连 legacy_code（旧码）一起匹配；domains 为空表示
+	// 不限中心（超管）。
+	QueryResourcesByCode(ctx context.Context, domains []string, keyword string, includeLegacy bool, limit int) ([]*mechops.Resource, error)
+}
+
+// LegacyResourceLookup 是"按旧码反查"的**可选**能力（FR-108 §3.4）。
+//
+// 与 FieldVisibilityRepo / ResourceOpsSummaryRepo 同一手法：不并进
+// ResourceRepo 是因为那会让 8 个测试替身一起编译失败，而这是一条"过渡期才有
+// 意义"的读路径（旧标签扫不动的那天它就下线了）。**没实现时回落成"只查主码"**
+// —— 生产仓库实现它，替身不实现时旧码行为与今天一致。
+type LegacyResourceLookup interface {
+	GetResourceByLegacyCode(ctx context.Context, code string) (*mechops.Resource, error)
+}

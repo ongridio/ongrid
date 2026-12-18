@@ -1084,8 +1084,8 @@ func TestQAGateNumbersAfterT44T45(t *testing.T) {
 	}
 
 	// 表 41 张 + 新表在清单里。
-	if n := store.TableCount(); n != 43 {
-		t.Fatalf("mechopsTableCount = %d, want 43（… FR-703 月度关账第 42 张、FR-905 归档第 43 张）", n)
+	if n := store.TableCount(); n != 45 {
+		t.Fatalf("mechopsTableCount = %d, want 45（… FR-703 月度关账第 42 张、FR-905 归档第 43 张、FR-109 第 44/45 张）", n)
 	}
 
 	// 菜单 15 条（附录 C 的 14 个页面 + h5），且每条 ObjAct 都被某个路由用着。

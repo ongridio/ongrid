@@ -70,8 +70,8 @@ func TestAnomalyTablesRegistered(t *testing.T) {
 		t.Fatalf("allModels() = %d，want %d（migrate.go 的 mechopsTableCount）", n, mechopsTableCount)
 	}
 	// T-46 把表数从 39 推到 41（第 40/41 张）。
-	if mechopsTableCount != 43 {
-		t.Fatalf("mechopsTableCount = %d，want 43（… T-46 的 40/41；FR-703 月度关账第 42、FR-905 归档第 43）", mechopsTableCount)
+	if mechopsTableCount != 45 {
+		t.Fatalf("mechopsTableCount = %d，want 45（… T-46 的 40/41；FR-703 月度关账第 42、FR-905 归档第 43；FR-109 编码申请第 44、字典版本第 45）", mechopsTableCount)
 	}
 	if got := (mechops.AnomalyModel{}).TableName(); got != "mechops_anomaly_models" {
 		t.Fatalf("AnomalyModel.TableName() = %q", got)

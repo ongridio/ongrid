@@ -213,4 +213,19 @@ const (
 	ResourceAudit              = auditctx.ResourceAudit
 	ResourceAuth               = auditctx.ResourceAuth
 	ResourceMechops            = auditctx.ResourceMechops
+
+	// FR-109 编码申请与审批（6 个动作覆盖 8 个写端点）+ 字典版本 + 导出。
+	// 同样的别名，注释见 auditctx。
+	//
+	// 单独一组（前面空一行）：它们的标识符比 Resource* 那组更长，混在一起
+	// 会让 gofmt 把 15 行 Resource 别名的对齐全部重排 —— 那是与本次改动无关的
+	// 噪音，而 diff 里看不出哪一行才是新的。
+	ActionMechopsCodeRequestCreate  = auditctx.ActionMechopsCodeRequestCreate
+	ActionMechopsCodeRequestUpdate  = auditctx.ActionMechopsCodeRequestUpdate
+	ActionMechopsCodeRequestSubmit  = auditctx.ActionMechopsCodeRequestSubmit
+	ActionMechopsCodeRequestCancel  = auditctx.ActionMechopsCodeRequestCancel
+	ActionMechopsCodeRequestApprove = auditctx.ActionMechopsCodeRequestApprove
+	ActionMechopsCodeRequestReject  = auditctx.ActionMechopsCodeRequestReject
+	ActionMechopsCodeDictAddVersion = auditctx.ActionMechopsCodeDictAddVersion
+	ActionMechopsCodeExport         = auditctx.ActionMechopsCodeExport
 )

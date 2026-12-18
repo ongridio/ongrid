@@ -13,10 +13,15 @@ import (
 
 // ResourceDetail is the GET /resources/{id} payload: the ledger row plus the
 // current status snapshot and the collect binding projection (R-02).
+//
+// LegacyMatched 只在**扫码按旧码命中**时为 true（FR-108 §3.4 过渡期双码查询）：
+// omitempty 让它不出现在普通详情/主码命中的响应里，那些端点的字节与改动前
+// 完全一致（局部修复不改响应结构）。
 type ResourceDetail struct {
 	*mechops.Resource
-	Status  *mechops.StatusCurrent `json:"status_detail,omitempty"`
-	Collect *ResourceCollectInfo   `json:"collect,omitempty"`
+	Status        *mechops.StatusCurrent `json:"status_detail,omitempty"`
+	Collect       *ResourceCollectInfo   `json:"collect,omitempty"`
+	LegacyMatched bool                   `json:"legacy_matched,omitempty"`
 }
 
 // ResourceCollectInfo is the collect-target projection shown in the ledger
@@ -166,6 +171,9 @@ func (s *Service) ListResources(ctx context.Context, sc Scope, q ResourceQuery) 
 		return nil, 0, err
 	}
 	s.enrichResourcesCollect(ctx, rows)
+	// 省标状态是派生只读字段（不落库），在列表出口统一填一次：详情/导出各自
+	// 也会填，但列表是最容易被忘记的那一处（而它正是台账页要看的那一列）。
+	FillStdStatus(rows...)
 	return rows, total, nil
 }
 
@@ -285,6 +293,7 @@ func (s *Service) GetResource(ctx context.Context, sc Scope, id uint64) (*Resour
 		return nil, err
 	}
 	detail := &ResourceDetail{Resource: r}
+	FillStdStatus(r)
 	if s.dep.Status != nil {
 		if sc2, err := s.dep.Status.GetCurrent(ctx, id); err == nil {
 			detail.Status = sc2
@@ -317,8 +326,25 @@ func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) 
 		return nil, invalid("resource_code is required")
 	}
 	r, err := s.dep.Resources.GetResourceByCode(ctx, code)
+	legacyMatched := false
 	if err != nil {
-		return nil, err
+		// FR-108 §3.4：主码未命中时按 legacy_code 再查一次（过渡期双码查询）。
+		//
+		// 三个刻意的选择：
+		//  ① **先主码、后旧码**：新码必须优先。两处命中不同资源时以主码为准
+		//     （一个旧标签被贴到新设备上时，扫出来的是新设备）。
+		//  ② 旧码查询是**可选能力**（LegacyResourceLookup 类型断言）：生产仓库
+		//     实现它，测试替身不实现时行为与改动前逐字节一致（不 panic）。
+		//  ③ 两次都没命中 → 返回**原来的**主码错误（404 的文案是"主码没找到"，
+		//     不要去改写它，否则同一次未命中的两种原因会互相覆盖）。
+		if lookup, ok := s.dep.Resources.(LegacyResourceLookup); ok {
+			if lr, lerr := lookup.GetResourceByLegacyCode(ctx, code); lerr == nil && lr != nil {
+				r, legacyMatched, err = lr, true, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := requireDomain(sc, r.Dom); err != nil {
 		return nil, withTarget(err, TargetResource, uitoa(r.ID))
@@ -326,7 +352,8 @@ func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) 
 	if err := s.requireResourceVisible(ctx, sc, r, ActionResourceScanRead); err != nil {
 		return nil, err
 	}
-	detail := &ResourceDetail{Resource: r}
+	detail := &ResourceDetail{Resource: r, LegacyMatched: legacyMatched}
+	FillStdStatus(r)
 	if s.dep.Status != nil {
 		if st, err := s.dep.Status.GetCurrent(ctx, r.ID); err == nil {
 			detail.Status = st
@@ -382,6 +409,27 @@ func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Reso
 	in.ID = 0
 	in.LabelsJSON = jsonOrEmpty(in.LabelsJSON)
 	in.PropsJSON = jsonOrEmpty(in.PropsJSON)
+	// FR-108：三个系统维护字段在**普通新增与导入**里一律忽略：
+	//
+	//	legacy_code     由迁移回填写（存量主码的退役副本）
+	//	code_request_id 由编码申请提交时写（草稿归属）
+	//	code_state      由赋码流程写（pending 只能是草稿）
+	//
+	// 允许客户端写这三个字段等于给"绕过审批直接造一条已赋码的草稿"开一个口
+	// —— 而这条口子不会报错，只会让 R-109-4 的守卫静默失效。
+	// 空 code_state 归一到 approved（与 DB 默认值一致，让响应回显与实际落库
+	// 相同；否则新建响应会带着一个不在库里的空串）。
+	in.LegacyCode = ""
+	in.CodeRequestID = nil
+	in.CodeState = CodeStateApproved
+	// 省标元数据的两段码可写，但要合乎字典形状（写进去的码是"这台设备是什么
+	// 类型/装在哪儿"的省标口径，脏值会让后续赋码算不出合法主码）。
+	if in.EquipNameCode != "" && !ValidDictCode(DictTypeEquName, in.EquipNameCode) {
+		return nil, invalid("equip_name_code must look like SB000")
+	}
+	if in.EquipPositionCode != "" && !ValidDictCode(DictTypeEquPosition, in.EquipPositionCode) {
+		return nil, invalid("equip_position_code must be an installation position code")
+	}
 	if in.Status == "" {
 		in.Status = mechops.StatusUnknown
 	}
@@ -556,6 +604,35 @@ func (s *Service) UpdateResourceWithClear(ctx context.Context, sc Scope, id uint
 	}
 	if patch.LabelsJSON != "" {
 		cur.LabelsJSON = patch.LabelsJSON
+	}
+	// ---- FR-108 省标元数据（可写的部分）----
+	//
+	// 可写：equip_name_code / equip_position_code / equip_position / 经纬度
+	// （它们是"这台设备是什么、装在哪儿"，是运维填的台账字段）。
+	// 不可写：legacy_code / code_state / code_request_id / std_status —— 前三个
+	// 是系统维护字段（由迁移回填与赋码流程写），最后一个根本不是列（派生只读）。
+	// 这里的白名单式拷贝本身就挡住"PATCH 改 code_state"：patch 里带了也不会被
+	// 复制，store 的 UpdateResource 的 Select 列表里也没有那三列 —— 两道。
+	if patch.EquipNameCode != "" {
+		if !ValidDictCode(DictTypeEquName, patch.EquipNameCode) {
+			return nil, invalid("equip_name_code must look like SB000")
+		}
+		cur.EquipNameCode = patch.EquipNameCode
+	}
+	if patch.EquipPositionCode != "" {
+		if !ValidDictCode(DictTypeEquPosition, patch.EquipPositionCode) {
+			return nil, invalid("equip_position_code must be an installation position code")
+		}
+		cur.EquipPositionCode = patch.EquipPositionCode
+	}
+	if patch.EquipPosition != "" {
+		cur.EquipPosition = patch.EquipPosition
+	}
+	if patch.Longitude != nil {
+		cur.Longitude = patch.Longitude
+	}
+	if patch.Latitude != nil {
+		cur.Latitude = patch.Latitude
 	}
 	if err := applyResourceClears(cur, clearFields); err != nil {
 		return nil, err
@@ -834,6 +911,13 @@ type ExportRow struct {
 	PropsJSON         string
 	CreatedAt         string
 	LastSeenAt        string
+	// ---- FR-108：省标列追加在**末尾**（老脚本按列名解析不受影响，列序不变）----
+	LegacyCode        string
+	EquipNameCode     string
+	EquipPositionCode string
+	EquipPosition     string
+	StdStatus         string
+	CodeState         string
 }
 
 // formatDateCell renders an optional date column as RFC3339 so the same CSV
@@ -893,6 +977,9 @@ func (s *Service) ExportResources(ctx context.Context, sc Scope, q ResourceQuery
 				InstallDate: formatDateCell(r.InstallDate), WarrantyUntil: formatDateCell(r.WarrantyUntil),
 				LabelsJSON: r.LabelsJSON, PropsJSON: r.PropsJSON,
 				CreatedAt: r.CreatedAt.Format(time.RFC3339), LastSeenAt: lastSeen,
+				LegacyCode: r.LegacyCode, EquipNameCode: r.EquipNameCode,
+				EquipPositionCode: r.EquipPositionCode, EquipPosition: r.EquipPosition,
+				StdStatus: DeriveStdStatus(r.LifecycleState, r.Status), CodeState: r.CodeState,
 			})
 		}
 		if int64(len(out)) >= total || len(batch) == 0 || len(out) >= 50000 {

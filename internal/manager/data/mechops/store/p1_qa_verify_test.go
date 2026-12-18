@@ -566,11 +566,11 @@ func TestQAP1CentreColumnsDeclareRollingUpgradeShape(t *testing.T) {
 // ⑦ 表数门禁未被这次改动动过：加列不加表。
 func TestQAP1TableCountStillFortyOne(t *testing.T) {
 	t.Parallel()
-	if mechopsTableCount != 43 {
-		t.Fatalf("mechopsTableCount = %d, want 43（… FR-703 月度关账第 42、FR-905 归档第 43）", mechopsTableCount)
+	if mechopsTableCount != 45 {
+		t.Fatalf("mechopsTableCount = %d, want 45（… FR-703 月度关账第 42、FR-905 归档第 43、FR-109 第 44/45）", mechopsTableCount)
 	}
-	if got := TableCount(); got != 43 {
-		t.Fatalf("TableCount() = %d, want 43", got)
+	if got := TableCount(); got != 45 {
+		t.Fatalf("TableCount() = %d, want 45", got)
 	}
 	if got := len(allModels()); got != mechopsTableCount {
 		t.Fatalf("len(allModels()) = %d, mechopsTableCount = %d", got, mechopsTableCount)

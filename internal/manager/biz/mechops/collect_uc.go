@@ -169,6 +169,15 @@ func (s *Service) CreateCollectTarget(ctx context.Context, sc Scope, in *mechops
 	if err := requireDomain(sc, res.Dom); err != nil {
 		return nil, err
 	}
+	// FR-109 R-109-4：未审批赋码的草稿资源不得启用采集。
+	//
+	// 采集是"这台设备开始产生样本"的入口，而样本会进状态机、进告警、进可用率
+	// 分母 —— 一个还没拿到省标主码、连标签都印不了的草稿设备不该有这些数字。
+	// 建目标时挡（而不是只在下发时跳）是关键：目标一旦建出来，收数就只差一次
+	// dispatch，而 dispatch 是定时任务，人不会盯着它。
+	if !IsCodeApproved(res) {
+		return nil, NewCodeNotApprovedError(res.ID, codeRequestIDOf(res), "collect.target.create")
+	}
 	if profile.ResourceType != res.ResourceType {
 		return nil, invalid("profile type %q does not match resource type %q", profile.ResourceType, res.ResourceType)
 	}
@@ -259,6 +268,12 @@ func (s *Service) SetCollectTargetEnabled(ctx context.Context, sc Scope, id uint
 			if err := requireDomain(sc, res.Dom); err != nil {
 				return nil, err
 			}
+			// FR-109 R-109-4：**启用**一个指向 pending 草稿的目标同样要拒。
+			// 停用（enabled=false）不拒 —— 那是"把它关掉"，方向相反（而且挡住
+			// 停用会让运维连"先别采"都做不到）。
+			if enabled && !IsCodeApproved(res) {
+				return nil, NewCodeNotApprovedError(res.ID, codeRequestIDOf(res), "collect.target.enable")
+			}
 		}
 	}
 	if err := s.dep.Collect.UpdateTargetEnabled(ctx, id, enabled); err != nil {
@@ -320,6 +335,11 @@ type DispatchResult struct {
 	// not block collection config).
 	Applied       int      `json:"applied"`
 	FailedTargets []string `json:"failed_targets"`
+	// Skipped lists the resource codes left out of this dispatch because their
+	// code_state is still pending (FR-109 R-109-4：未审批赋码的草稿不得采集).
+	//
+	// omitempty 是有意的：没有跳过时这个键**不出现**，响应字节与改动前一致。
+	Skipped []string `json:"skipped,omitempty"`
 }
 
 // credentialBatch is the per-call ceiling for credential staging. The tunnel
@@ -359,8 +379,47 @@ func (s *Service) Dispatch(ctx context.Context, edgeID uint64, generation int64)
 			targets = append(targets, t)
 		}
 	}
+	// skippedCodes 是本次因"未审批赋码"被跳过的资源码（FR-109 R-109-4）。
+	var skippedCodes []string
 	if len(targets) == 0 {
 		return nil, invalid("edge %d has no collection targets", edgeID)
+	}
+	// FR-109 R-109-4：**已建成**的目标也可能指向一张后来才变 pending 的资源
+	// （历史数据 / 手工改库），所以下发前再筛一次。
+	//
+	// 这里的选择是**跳过并记 skipped**，而不是拒绝整次下发：一条草稿不该让
+	// 同一台 Edge 上另外 200 个目标的配置推不下去（采集配置是整包覆盖的，
+	// 整次失败等于全体停采）。跳过的资源码回带在 DispatchResult.Skipped，
+	// 定时任务把它记进日志（"有东西没下发"必须是可查的，不能静默消失）。
+	if s.dep.Resources != nil {
+		kept := make([]*mechops.CollectTarget, 0, len(targets))
+		skipped := make([]string, 0)
+		for _, t := range targets {
+			if t == nil {
+				continue
+			}
+			if t.ResourceID != nil {
+				if res, err := s.dep.Resources.GetResource(ctx, *t.ResourceID); err == nil && !IsCodeApproved(res) {
+					code := res.ResourceCode
+					if code == "" {
+						code = fmt.Sprintf("resource:%d", res.ID)
+					}
+					skipped = append(skipped, code)
+					continue
+				}
+			}
+			kept = append(kept, t)
+		}
+		if len(skipped) > 0 {
+			s.log.Warn("mechops: dispatch skipped targets whose resource code is not approved",
+				"edge_id", edgeID, "skipped", len(skipped), "codes", skipped)
+			if len(kept) == 0 {
+				return nil, invalid("edge %d has no collectable targets: %d target(s) point at resources pending code approval",
+					edgeID, len(skipped))
+			}
+			targets = kept
+			skippedCodes = skipped
+		}
 	}
 	if len(targets) > s.cfg.MaxTargetsPerEdge {
 		return nil, invalid("edge %d exceeds the %d target ceiling", edgeID, s.cfg.MaxTargetsPerEdge)
@@ -383,7 +442,7 @@ func (s *Service) Dispatch(ctx context.Context, edgeID uint64, generation int64)
 	}
 	return &DispatchResult{
 		Dispatched: len(targets), Generation: generation,
-		Applied: applied, FailedTargets: failed,
+		Applied: applied, FailedTargets: failed, Skipped: skippedCodes,
 	}, nil
 }
 

@@ -1,0 +1,601 @@
+package store
+
+// ---------------------------------------------------------------------------
+// FR-108 / FR-109 的**存储层**验证（T-61 / T-66）
+//
+// 这一组测的是"只有真库能回答"的东西：
+//
+//	① 两张新表与 8 个新列真的建出来了，且新列带上了滚动发布需要的默认值
+//	   （存量行读出来是空串（legacy_code/equip_*）与 approved（code_state））；
+//	② 字典 v1 种子幂等（重跑 0 变更、不覆盖已追加的版本）；
+//	③ legacy_code 回填幂等（重跑 0 变更、只填空、跳过 PENDING- 占位码）；
+//	④ 草稿对齐幂等（少补多删、认领不看 lifecycle）；
+//	⑤ 赋码事务原子（任一步失败整单回滚 —— 单还是 submitted、草稿还是 pending）；
+//	⑥ 取号单调（按日 / 按主码前缀；含软删行，不回收）。
+//
+// 用词与 biz 的 code_request_uc_test.go 分开：那边测判定，这边测落库。
+// ---------------------------------------------------------------------------
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"gorm.io/gorm"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+)
+
+func codeRequestTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := testDB(t)
+	if err := Migrate(db, true); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return db
+}
+
+// TestCodeRequestSchemaColumns 断言 FR-108 的 8 个新列都在，且默认值符合滚动发布
+// 的要求（NOT NULL + DEFAULT）。
+func TestCodeRequestSchemaColumns(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	assertColumns(t, db, "mechops_resources", []columnSpec{
+		{Name: "legacy_code", NotNull: true, Default: `""`},
+		{Name: "equip_name_code", NotNull: true, Default: `""`},
+		{Name: "equip_position_code", NotNull: true, Default: `""`},
+		{Name: "equip_position", NotNull: true, Default: `""`},
+		{Name: "longitude", NumType: "decimal"},
+		{Name: "latitude", NumType: "decimal"},
+		{Name: "code_state", NotNull: true, Default: `"approved"`},
+		{Name: "code_request_id", NumType: "integer"},
+	})
+	for _, table := range []string{"mechops_code_requests", "mechops_code_dict_versions"} {
+		if !db.Migrator().HasTable(table) {
+			t.Fatalf("缺表 %s（FR-109 的第 44/45 张）", table)
+		}
+	}
+	// 两张新表的 TEXT 列必须 NOT NULL 且**不带** DDL 默认值（MySQL 8 的 TEXT 不接受
+	// 字面量 DEFAULT，写成 default:'[]' 会让生产启动即崩 —— 见
+	// migrate_text_default_test.go 的那条闸门）。
+	assertColumns(t, db, "mechops_code_requests", []columnSpec{
+		{Name: "request_no", NotNull: true},
+		{Name: "status", NotNull: true, Default: "draft"},
+		{Name: "assigned_codes_json", NotNull: true, NumType: "text"},
+		{Name: "assigned_resource_ids_json", NotNull: true, NumType: "text"},
+	})
+	assertColumns(t, db, "mechops_code_dict_versions", []columnSpec{
+		{Name: "dict_type", NotNull: true},
+		{Name: "version", NotNull: true},
+		{Name: "added_codes_json", NotNull: true},
+		{Name: "effective_at", NotNull: true},
+	})
+	// 存量行（在这一列存在之前写进去的）读出来必须是 approved：判成 pending 会把
+	// 整张台账当成"未审批草稿"，三处守卫会集体拒掉在役/采集/打印。
+	var n int64
+	db.Model(&mechops.Resource{}).Where("code_state = ?", biz.CodeStateApproved).Count(&n)
+	if n != 0 {
+		t.Fatalf("空库不该有资源行，got %d", n)
+	}
+	row := &mechops.Resource{ResourceCode: "OLD-1", Name: "存量设备", ResourceType: "camera",
+		SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1", LabelsJSON: "{}", PropsJSON: "{}"}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("insert legacy resource: %v", err)
+	}
+	var got mechops.Resource
+	if err := db.First(&got, row.ID).Error; err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if got.CodeState != biz.CodeStateApproved {
+		t.Errorf("新行 code_state = %q, want %q（DB 默认值必须生效）", got.CodeState, biz.CodeStateApproved)
+	}
+	if got.LegacyCode != "" || got.EquipNameCode != "" || got.EquipPositionCode != "" {
+		t.Errorf("新行省标列应为空串，got legacy=%q equip=%q/%q",
+			got.LegacyCode, got.EquipNameCode, got.EquipPositionCode)
+	}
+	if got.CodeRequestID != nil {
+		t.Errorf("新行 code_request_id 应为 NULL，got %v", *got.CodeRequestID)
+	}
+}
+
+// TestEnsureCodeDictV1IsIdempotent 断言字典 v1 种子：写了 8+11 条，重跑 0 变更，
+// 且不覆盖运维追加过的版本。
+func TestEnsureCodeDictV1IsIdempotent(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	count := func(dictType string) int64 {
+		var n int64
+		db.Model(&mechops.CodeDictVersion{}).Where("dict_type = ?", dictType).Count(&n)
+		return n
+	}
+	if got := count(biz.DictTypeEquName); got != 1 {
+		t.Fatalf("equ_name 版本数 = %d, want 1（v1 基线）", got)
+	}
+	if got := count(biz.DictTypeEquPosition); got != 1 {
+		t.Fatalf("equ_position 版本数 = %d, want 1（v1 基线）", got)
+	}
+	var v1 mechops.CodeDictVersion
+	if err := db.Where("dict_type = ? AND version = ?", biz.DictTypeEquName, "v1").First(&v1).Error; err != nil {
+		t.Fatalf("读 v1: %v", err)
+	}
+	if got := len(biz.ParseDictEntries(v1.AddedCodesJSON)); got != 8 {
+		t.Errorf("equ_name v1 条目数 = %d, want 8", got)
+	}
+	var v1p mechops.CodeDictVersion
+	db.Where("dict_type = ? AND version = ?", biz.DictTypeEquPosition, "v1").First(&v1p)
+	if got := len(biz.ParseDictEntries(v1p.AddedCodesJSON)); got != 11 {
+		t.Errorf("equ_position v1 条目数 = %d, want 11", got)
+	}
+	// 再跑一次 Migrate：版本数不变（不重种）。
+	if err := Migrate(db, true); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	if got := count(biz.DictTypeEquName); got != 1 {
+		t.Errorf("重跑后 equ_name 版本数 = %d, want 1", got)
+	}
+	// 追加一版后重跑：不许把 v1 再写一遍、也不许删掉 v2。
+	if err := db.Create(&mechops.CodeDictVersion{
+		DictType: biz.DictTypeEquName, Version: "v2",
+		AddedCodesJSON: `[{"code":"SB900","name":"新增"}]`, EffectiveAt: v1.EffectiveAt,
+	}).Error; err != nil {
+		t.Fatalf("append v2: %v", err)
+	}
+	if err := Migrate(db, true); err != nil {
+		t.Fatalf("third Migrate: %v", err)
+	}
+	if got := count(biz.DictTypeEquName); got != 2 {
+		t.Errorf("重跑后 equ_name 版本数 = %d, want 2（v1 + v2）", got)
+	}
+}
+
+// TestBackfillResourceLegacyCodeIdempotent 断言回填：只填空、跳过占位码、重跑 0 变更。
+func TestBackfillResourceLegacyCodeIdempotent(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	seed := []*mechops.Resource{
+		{ResourceCode: "CAM-001", Name: "旧码设备 1", ResourceType: "camera", SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1", LabelsJSON: "{}", PropsJSON: "{}"},
+		{ResourceCode: "CAM-002", Name: "旧码设备 2", ResourceType: "camera", SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1", LabelsJSON: "{}", PropsJSON: "{}"},
+		{ResourceCode: "XT5-SB010-ST-T01-0001", Name: "已有旧码", ResourceType: "camera", SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1",
+			LabelsJSON: "{}", PropsJSON: "{}", LegacyCode: "KEEP-ME"},
+		// 待赋码草稿：占位码**不能**被抄进 legacy_code。
+		{ResourceCode: "PENDING-CR-20261217-0001-01", Name: "草稿", ResourceType: "SB010", SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1",
+			LabelsJSON: "{}", PropsJSON: "{}", CodeState: biz.CodeStatePending},
+	}
+	for _, r := range seed {
+		if err := db.Create(r).Error; err != nil {
+			t.Fatalf("seed resource: %v", err)
+		}
+	}
+	n, err := backfillResourceLegacyCode(db, 1) // batch=1 强制走多批循环
+	if err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("回填行数 = %d, want 2（两条空 legacy_code 的活行）", n)
+	}
+	// 重跑 0 变更（幂等）。
+	again, err := backfillResourceLegacyCode(db, 10)
+	if err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+	if again != 0 {
+		t.Errorf("重跑回填行数 = %d, want 0", again)
+	}
+	var rows []mechops.Resource
+	db.Order("id asc").Find(&rows)
+	for _, r := range rows {
+		switch r.ResourceCode {
+		case "CAM-001", "CAM-002":
+			if r.LegacyCode != r.ResourceCode {
+				t.Errorf("%s legacy_code = %q, want 等于 resource_code", r.ResourceCode, r.LegacyCode)
+			}
+		case "XT5-SB010-ST-T01-0001":
+			if r.LegacyCode != "KEEP-ME" {
+				t.Errorf("已有旧码被覆盖成 %q（回填只许填空）", r.LegacyCode)
+			}
+		case "PENDING-CR-20261217-0001-01":
+			if r.LegacyCode != "" {
+				t.Errorf("占位码被抄进 legacy_code：%q", r.LegacyCode)
+			}
+		}
+	}
+}
+
+// TestEnsureCodeDraftsAlignsQty 断言草稿对齐：少补、多删、等则不动，且占位码
+// 形如 PENDING-{requestNo}-{NN}。
+func TestEnsureCodeDraftsAlignsQty(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261217-0001", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 3, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	ids, codes, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	if len(ids) != 3 || len(codes) != 3 {
+		t.Fatalf("草稿 = %d 条 / 码 %d 个, want 3/3", len(ids), len(codes))
+	}
+	for i, code := range codes {
+		if want := biz.PendingCodeOf(req.RequestNo, i+1); code != want {
+			t.Errorf("草稿 %d 占位码 = %q, want %q", i, code, want)
+		}
+	}
+	// 幂等：再调一次不新增。
+	ids2, codes2, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts again: %v", err)
+	}
+	if len(ids2) != 3 || ids2[0] != ids[0] || codes2[2] != codes[2] {
+		t.Errorf("第二次对齐改动了已有草稿：%v vs %v", ids2, ids)
+	}
+	// 数量改成 2 → 从末尾删一条（软删）。
+	req.Qty = 2
+	ids3, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("prune drafts: %v", err)
+	}
+	if len(ids3) != 2 {
+		t.Fatalf("删除后草稿 = %d 条, want 2", len(ids3))
+	}
+	var live int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ?", req.ID, biz.CodeStatePending).Count(&live)
+	if live != 2 {
+		t.Errorf("库里 pending 草稿 = %d, want 2（多删的那条已软删）", live)
+	}
+	// 数量改回 3 → 补一条新的（占位码用第 3 号，与软删的那条同码不冲突）。
+	req.Qty = 3
+	ids4, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("backfill drafts: %v", err)
+	}
+	if len(ids4) != 3 {
+		t.Fatalf("补回后草稿 = %d 条, want 3", len(ids4))
+	}
+	// 草稿的省标字段与 lifecycle 必须是文档要求的那组值。
+	var draft mechops.Resource
+	if err := db.First(&draft, ids4[0]).Error; err != nil {
+		t.Fatalf("read draft: %v", err)
+	}
+	if draft.LifecycleState != mechops.LifecyclePlanning {
+		t.Errorf("草稿 lifecycle_state = %q, want planning", draft.LifecycleState)
+	}
+	if draft.CodeState != biz.CodeStatePending {
+		t.Errorf("草稿 code_state = %q, want pending", draft.CodeState)
+	}
+	if draft.LegacyCode != "" {
+		t.Errorf("草稿不该有旧码：%q", draft.LegacyCode)
+	}
+	if draft.EquipPosition != "蜀山隧道" {
+		t.Errorf("草稿 equip_position = %q, want 从字典取到「蜀山隧道」", draft.EquipPosition)
+	}
+}
+
+// TestRemovePendingDraftsKeepsApproved 断言取消只删 pending 草稿：已赋码的
+// 资源不是草稿，删它等于删设备。
+func TestRemovePendingDraftsKeepsApproved(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261217-0002", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestDraft, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	// 把第一条改成"已赋码"（模拟已审批的一部分），再取消。
+	if err := db.Model(&mechops.Resource{}).Where("id = ?", ids[0]).
+		Updates(map[string]any{"code_state": biz.CodeStateApproved, "resource_code": "XT5-SB010-ST-T01-0001"}).Error; err != nil {
+		t.Fatalf("mark approved: %v", err)
+	}
+	n, err := repo.RemovePendingDrafts(ctx, req.ID)
+	if err != nil {
+		t.Fatalf("RemovePendingDrafts: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("删掉的草稿 = %d 条, want 1（只删 pending）", n)
+	}
+	var alive []mechops.Resource
+	db.Where("code_request_id = ?", req.ID).Find(&alive)
+	if len(alive) != 1 || alive[0].ID != ids[0] {
+		t.Errorf("取消后应只剩已赋码那条，got %+v", alive)
+	}
+}
+
+// TestAssignCodesAndApproveIsAtomic 断言赋码事务的原子性：
+// 任一条草稿已不在 pending → 整单回滚（申请单还是 submitted、其他草稿还是 pending）。
+func TestAssignCodesAndApproveIsAtomic(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261217-0003", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	// 先让第二条草稿"不再 pending"（模拟被别的路径改过）。
+	if err := db.Model(&mechops.Resource{}).Where("id = ?", ids[1]).
+		Update("code_state", biz.CodeStateApproved).Error; err != nil {
+		t.Fatalf("tamper draft: %v", err)
+	}
+	approver := uint64(99)
+	now := time.Now()
+	approved := *req
+	approved.Status = biz.CodeRequestApproved
+	approved.ApproverID = &approver
+	approved.Approver = "管理员"
+	approved.ApprovedAt = &now
+	approved.AssignedCodesJSON = `["XT5-SB010-ST-T01-0001","XT5-SB010-ST-T01-0002"]`
+	err = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+		{ResourceID: ids[0], Code: "XT5-SB010-ST-T01-0001", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+		{ResourceID: ids[1], Code: "XT5-SB010-ST-T01-0002", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+	})
+	if err == nil {
+		t.Fatal("AssignCodesAndApprove 应该失败（第二条草稿已不是 pending）")
+	}
+	// ① 申请单必须还在 submitted（事务回滚带走了状态迁移）。
+	fresh, gerr := repo.GetCodeRequest(ctx, req.ID)
+	if gerr != nil {
+		t.Fatalf("re-read request: %v", gerr)
+	}
+	if fresh.Status != biz.CodeRequestSubmitted {
+		t.Errorf("回滚后申请单状态 = %q, want submitted", fresh.Status)
+	}
+	if fresh.ApproverID != nil {
+		t.Errorf("回滚后 approver_id = %v, want nil", *fresh.ApproverID)
+	}
+	// ② 第一条草稿必须还是 pending 且没有主码（第一条的 UPDATE 被回滚）。
+	var d mechops.Resource
+	if err := db.First(&d, ids[0]).Error; err != nil {
+		t.Fatalf("read draft 0: %v", err)
+	}
+	if d.CodeState != biz.CodeStatePending {
+		t.Errorf("回滚后草稿 0 code_state = %q, want pending", d.CodeState)
+	}
+	if d.ResourceCode != biz.PendingCodeOf(req.RequestNo, 1) {
+		t.Errorf("回滚后草稿 0 resource_code = %q, want 占位码", d.ResourceCode)
+	}
+	// ③ 修好第二条后重试 → 一次成功（正路径）。
+	if err := db.Model(&mechops.Resource{}).Where("id = ?", ids[1]).Update("code_state", biz.CodeStatePending).Error; err != nil {
+		t.Fatalf("restore draft: %v", err)
+	}
+	if err := repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+		{ResourceID: ids[0], Code: "XT5-SB010-ST-T01-0001", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+		{ResourceID: ids[1], Code: "XT5-SB010-ST-T01-0002", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+	}); err != nil {
+		t.Fatalf("AssignCodesAndApprove 正路径失败：%v", err)
+	}
+	fresh, _ = repo.GetCodeRequest(ctx, req.ID)
+	if fresh.Status != biz.CodeRequestApproved {
+		t.Errorf("审批后状态 = %q, want approved", fresh.Status)
+	}
+	if fresh.ApprovedAt == nil {
+		t.Error("审批后 approved_at 必须写")
+	}
+	if got := biz.ParseStringList(fresh.AssignedCodesJSON); len(got) != 2 {
+		t.Errorf("assigned_codes_json = %v, want 2 个码", got)
+	}
+	var d0 mechops.Resource
+	db.First(&d0, ids[0])
+	if d0.CodeState != biz.CodeStateApproved || d0.ResourceCode != "XT5-SB010-ST-T01-0001" {
+		t.Errorf("草稿 0 赋码后 = (%q,%q)", d0.CodeState, d0.ResourceCode)
+	}
+	if d0.EquipPosition != "蜀山隧道" {
+		t.Errorf("赋码后 equip_position = %q", d0.EquipPosition)
+	}
+	if d0.LifecycleState != mechops.LifecyclePlanning {
+		t.Errorf("赋码后 lifecycle_state = %q, want 保持 planning（投运走正常迁移）", d0.LifecycleState)
+	}
+	// ④ 同一张单再批一次 → 已不是 submitted，必须失败（并发审批的 CAS）。
+	if err := repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+		{ResourceID: ids[0], Code: "XT5-SB010-ST-T01-0009"},
+	}); err == nil {
+		t.Error("重复审批应失败（status=submitted 的 CAS 必须挡住）")
+	}
+}
+
+// TestMaxResourceCodeSeq 断言取号：含软删行、只认四位尾部、按前缀分段。
+func TestMaxResourceCodeSeq(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	mk := func(code string) *mechops.Resource {
+		return &mechops.Resource{ResourceCode: code, Name: code, ResourceType: "camera",
+			SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1", LabelsJSON: "{}", PropsJSON: "{}"}
+	}
+	for _, code := range []string{
+		"XT5-SB010-ST-T01-0001",
+		"XT5-SB010-ST-T01-0007",
+		"XT5-SB010-ST-T01-0007A", // 脏尾部：不算 7、更不算 70
+		"XT5-SB010-ST-T02-0042",  // 另一个位置段
+	} {
+		if err := db.Create(mk(code)).Error; err != nil {
+			t.Fatalf("seed %s: %v", code, err)
+		}
+	}
+	got, err := repo.MaxResourceCodeSeq(ctx, "XT5-SB010-ST-T01-")
+	if err != nil {
+		t.Fatalf("MaxResourceCodeSeq: %v", err)
+	}
+	if got != 7 {
+		t.Errorf("最大序号 = %d, want 7", got)
+	}
+	// 软删的行仍然占号（现场那张标签还贴着）。
+	if err := db.Where("resource_code = ?", "XT5-SB010-ST-T01-0007").Delete(&mechops.Resource{}).Error; err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	got, err = repo.MaxResourceCodeSeq(ctx, "XT5-SB010-ST-T01-")
+	if err != nil {
+		t.Fatalf("MaxResourceCodeSeq after delete: %v", err)
+	}
+	if got != 7 {
+		t.Errorf("软删后最大序号 = %d, want 7（号不回收）", got)
+	}
+	if _, err := repo.MaxResourceCodeSeq(ctx, ""); err == nil {
+		t.Error("空前缀必须被拒（否则会扫全表）")
+	}
+}
+
+// TestNextCodeRequestSeq 断言按日取号单调且不回收（含软删行）。
+func TestNextCodeRequestSeq(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	prefix := "CR-20261217-"
+	seq, err := repo.NextCodeRequestSeq(ctx, prefix)
+	if err != nil || seq != 1 {
+		t.Fatalf("空表单号序号 = (%d, %v), want (1, nil)", seq, err)
+	}
+	for i := 0; i < 2; i++ {
+		req := &mechops.CodeRequest{
+			RequestNo: prefix + "000" + string(rune('1'+i)), ApplicantID: 1, Dom: "dom:1",
+			SystemCode: "XT5", EquCode: "SB010", EquPositionCode: "ST-T01", Qty: 1,
+			Status: biz.CodeRequestDraft, AssignedCodesJSON: "[]",
+		}
+		if err := repo.CreateCodeRequest(ctx, req); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+	if seq, _ := repo.NextCodeRequestSeq(ctx, prefix); seq != 3 {
+		t.Errorf("序号 = %d, want 3", seq)
+	}
+	// 软删最新那张 → 号仍然前进（不回收）。
+	if err := db.Where("request_no = ?", prefix+"0002").Delete(&mechops.CodeRequest{}).Error; err != nil {
+		t.Fatalf("soft delete request: %v", err)
+	}
+	if seq, _ := repo.NextCodeRequestSeq(ctx, prefix); seq != 3 {
+		t.Errorf("软删后序号 = %d, want 3（不回收）", seq)
+	}
+	// 别的日期不受影响。
+	if seq, _ := repo.NextCodeRequestSeq(ctx, "CR-20261218-"); seq != 1 {
+		t.Errorf("另一天序号 = %d, want 1", seq)
+	}
+}
+
+// TestGetResourceByLegacyCode 断言旧码反查（过渡期双码查询的存储半边）。
+func TestGetResourceByLegacyCode(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	row := &mechops.Resource{ResourceCode: "XT5-SB010-ST-T01-0001", LegacyCode: "CAM-701",
+		Name: "摄像机", ResourceType: "camera", SiteCode: "S1", SectionCode: "SEC",
+		Dom: "dom:1", LabelsJSON: "{}", PropsJSON: "{}"}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	got, err := repo.GetResourceByLegacyCode(ctx, "CAM-701")
+	if err != nil {
+		t.Fatalf("GetResourceByLegacyCode: %v", err)
+	}
+	if got.ID != row.ID {
+		t.Errorf("命中 id = %d, want %d", got.ID, row.ID)
+	}
+	if _, err := repo.GetResourceByLegacyCode(ctx, "NOPE-1"); err == nil {
+		t.Error("未命中必须报错（不是返回空行）")
+	}
+	if _, err := repo.GetResourceByLegacyCode(ctx, ""); err == nil {
+		t.Error("空旧码必须被拒（否则一条未命中会被解释成命中）")
+	}
+}
+
+// TestSetResourceProvinceFieldsIsNarrow 断言省标元数据是**窄更新**：只动那五列，
+// 不覆盖并发编辑的其它列（ip / owner_team 等）。
+func TestSetResourceProvinceFieldsIsNarrow(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	row := &mechops.Resource{ResourceCode: "CAM-701", Name: "原名", ResourceType: "camera",
+		SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1", IP: "10.0.0.1",
+		OwnerTeam: "机电班", LabelsJSON: "{}", PropsJSON: "{}"}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	law, lat := 117.283042, 31.86119
+	if err := repo.SetResourceProvinceFields(ctx, row.ID, biz.ProvinceFields{
+		EquipNameCode: "SB020", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道",
+		Longitude: &law, Latitude: &lat,
+	}); err != nil {
+		t.Fatalf("SetResourceProvinceFields: %v", err)
+	}
+	var got mechops.Resource
+	db.First(&got, row.ID)
+	if got.EquipNameCode != "SB020" || got.EquipPositionCode != "ST-T01" || got.EquipPosition != "蜀山隧道" {
+		t.Errorf("省标字段没写进去：%+v", got)
+	}
+	if got.Longitude == nil || got.Latitude == nil {
+		t.Errorf("经纬度没写进去")
+	}
+	if got.IP != "10.0.0.1" || got.OwnerTeam != "机电班" || got.Name != "原名" {
+		t.Errorf("窄更新覆盖了别的列：ip=%q owner=%q name=%q", got.IP, got.OwnerTeam, got.Name)
+	}
+	if err := repo.SetResourceProvinceFields(ctx, 99999, biz.ProvinceFields{}); err == nil {
+		t.Error("不存在的资源必须 404（不是静默成功）")
+	}
+}
+
+// TestQueryResourcesByCode 断言编码查询的取数面：匹配面、域过滤、旧码开关。
+func TestQueryResourcesByCode(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	seed := []*mechops.Resource{
+		{ResourceCode: "XT5-SB010-ST-T01-0001", LegacyCode: "CAM-701", Name: "蜀山 1 号风机",
+			ResourceType: "fan", SiteCode: "S1", SectionCode: "SEC", Dom: "dom:1", LabelsJSON: "{}", PropsJSON: "{}"},
+		{ResourceCode: "XT5-SB020-ST-T01-0001", LegacyCode: "CAM-702", Name: "蜀山摄像机",
+			ResourceType: "camera", SiteCode: "S1", SectionCode: "SEC", Dom: "dom:9", LabelsJSON: "{}", PropsJSON: "{}"},
+	}
+	for _, r := range seed {
+		if err := db.Create(r).Error; err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	// 按名称模糊命中两条（不限中心）。
+	rows, err := repo.QueryResourcesByCode(ctx, nil, "蜀山", false, 50)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("按名称命中 = %d 条 (%v), want 2", len(rows), err)
+	}
+	// 域过滤生效。
+	rows, err = repo.QueryResourcesByCode(ctx, []string{"dom:1"}, "蜀山", false, 50)
+	if err != nil || len(rows) != 1 || rows[0].Dom != "dom:1" {
+		t.Fatalf("域过滤后 = %v (%v), want 只剩 dom:1", rows, err)
+	}
+	// 旧码：不开开关搜不到，开了才搜到。
+	if rows, _ := repo.QueryResourcesByCode(ctx, nil, "CAM-701", false, 50); len(rows) != 0 {
+		t.Errorf("不开 include_legacy 不该按旧码命中：%d 条", len(rows))
+	}
+	if rows, _ := repo.QueryResourcesByCode(ctx, nil, "CAM-701", true, 50); len(rows) != 1 {
+		t.Errorf("include_legacy 应命中 1 条，got %d", len(rows))
+	}
+	// 空关键字不返回任何行（不是"整张台账"）。
+	if rows, _ := repo.QueryResourcesByCode(ctx, nil, "  ", false, 50); len(rows) != 0 {
+		t.Errorf("空关键字应返回 0 行，got %d", len(rows))
+	}
+}

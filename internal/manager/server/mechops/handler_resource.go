@@ -314,6 +314,18 @@ func (h *Handler) printResourceQR(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	// FR-109 R-109-4：未审批赋码的草稿不得贴标打印。
+	//
+	// 判在 handler 而不是 biz 打印用例里，是因为"打印"这件事本来就是 handler
+	// （只写审计、不改资产，所以它没有独立的 biz 用例）。判据仍走 biz 的
+	// IsCodeApproved —— 三处守卫用同一个函数，不各写一遍。
+	//
+	// 为什么不生成载荷而不是"打个 PENDING-… 的标签"：那张标签贴上去之后扫出来
+	// 是个占位码，而码不会自己变成正式码 —— 已经贴出去的标签要么重打要么误导。
+	if !biz.IsCodeApproved(detail.Resource) {
+		writeErr(w, r, biz.NewCodeNotApprovedError(detail.Resource.ID, biz.CodeRequestIDOf(detail.Resource), "resource.qrcode.print"))
+		return
+	}
 	code := strings.TrimSpace(detail.Resource.ResourceCode)
 	auditSuccess(r, auditmodel.ActionMechopsResourceQrPrint, strconv.FormatUint(id, 10),
 		detail.Resource.Name, map[string]any{"resource_code": code})

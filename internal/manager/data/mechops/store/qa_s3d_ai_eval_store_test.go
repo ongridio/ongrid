@@ -48,8 +48,8 @@ func qaS3DRepo(t *testing.T) *Repo {
 
 func TestQAS3DTableCountIs41(t *testing.T) {
 	t.Parallel()
-	if got := TableCount(); got != 43 {
-		t.Fatalf("TableCount() = %d，want 43（… FR-703 第 42、FR-905 第 43）", got)
+	if got := TableCount(); got != 45 {
+		t.Fatalf("TableCount() = %d，want 45（… FR-703 第 42、FR-905 第 43、FR-109 第 44/45）", got)
 	}
 	if mechopsTableCount != len(allModels()) {
 		t.Fatalf("mechopsTableCount = %d != len(allModels()) = %d",
@@ -61,8 +61,8 @@ func TestQAS3DTableCountIs41(t *testing.T) {
 		WHERE type = 'table' AND name LIKE 'mechops\_%' ESCAPE '\'`).Scan(&tables).Error; err != nil {
 		t.Fatalf("list tables: %v", err)
 	}
-	if len(tables) != 43 {
-		t.Fatalf("库里 mechops_ 表 = %d 张，want 43（allModels 与常量必须同数）", len(tables))
+	if len(tables) != 45 {
+		t.Fatalf("库里 mechops_ 表 = %d 张，want 45（allModels 与常量必须同数）", len(tables))
 	}
 	names := map[string]bool{}
 	for _, n := range tables {

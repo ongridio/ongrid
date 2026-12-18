@@ -150,6 +150,9 @@ func TestSRS81_34_CrossDomainExports(t *testing.T) {
 			"site_code", "section_code", "dom", "ip", "port", "protocol", "vendor", "model",
 			"serial_no", "owner_team", "stake_number", "maintenance_vendor", "manufacturer",
 			"install_date", "warranty_until", "labels_json", "props_json", "created_at", "last_seen_at",
+			// FR-108 追加的 6 列（末尾追加，前 25 列不动）。
+			"legacy_code", "equip_name_code", "equip_position_code", "equip_position",
+			"std_status", "code_state",
 		}
 		if strings.Join(header, ",") != strings.Join(wantHeader, ",") {
 			t.Fatalf("header = %v\nwant %v", header, wantHeader)

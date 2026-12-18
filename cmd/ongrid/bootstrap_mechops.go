@@ -155,6 +155,15 @@ func bootstrapMechOps(
 		// 不可领件"门禁不受影响**（它走 SpareStock.HasOpenStocktake）——
 		// 所以这个装配缺陷不会伪装成"盘点功能没上线"，它只会让盘点做不了。
 		Stocktakes: repo,
+		// FR-109：编码申请单与编码字典版本（mechops_code_requests 第 44 张、
+		// mechops_code_dict_versions 第 45 张）+ FR-108 的赋码落库。同一个 *store.Repo。
+		//
+		// 漏了这一行的后果是确定的：12 条编码端点全部 501 mechops.not_wired
+		// （**不返回空列表** —— 空列表长得像"还没有任何申请单"，而真相是装配
+		// 缺陷），编码查询导出也一样。newService 里还有一次从 Resources 做类型
+		// 断言的自动接续（同 FR-703 的 SAMonthly），但那是兜底，不是借口：
+		// 这一行必须显式写出来（"哪个任务装配了哪个端口"要能从装配文件读出来）。
+		CodeRequests: repo,
 		// T-49：绩效五维评价（mechops_performance_snapshots，第 38 张表）。
 		// 同一个 *store.Repo。
 		//

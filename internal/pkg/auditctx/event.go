@@ -391,6 +391,37 @@ const (
 	// 深采"这个问题在大量系统行里失去意义。到期只记 slog。
 	ActionMechopsDeepDiveStart = "mechops_deep_dive_start"
 	ActionMechopsDeepDiveStop  = "mechops_deep_dive_stop"
+
+	// FR-109 编码申请与审批（T-65）：6 个动作覆盖 8 个写端点，折叠规则同前几片。
+	//
+	//	code_request_create   建草稿（POST /code-requests）
+	//	code_request_update   PATCH（改草稿 / 改被驳回的单，payload.op 分开）
+	//	code_request_submit   提交（生成/对齐 pending 草稿）
+	//	code_request_cancel   取消（移除 pending 草稿）
+	//	code_request_approve  通过并赋码（payload 带生成的码清单 —— 那一串码是
+	//	                      这张标签上印的东西，事后唯一能追的就是这一行）
+	//	code_request_reject   驳回（payload 带驳回原因）
+	//
+	// 为什么审批与驳回分两个动作：方向相反、审计读者问的问题也不同（"谁批的"
+	// vs "谁驳回的、为什么"）。折叠成一个 approve + payload.decision 会让"被驳回
+	// 的单有哪些"只能靠 JSON 反查。
+	//
+	// 为什么取消与提交分开：提交会造资源草稿（台账里多出几行），取消会把它们
+	// 删掉 —— 两个都改台账，但改的方向相反，合并之后"台账里这几行为什么没了"
+	// 在审计里查不出来。
+	ActionMechopsCodeRequestCreate  = "mechops_code_request_create"
+	ActionMechopsCodeRequestUpdate  = "mechops_code_request_update"
+	ActionMechopsCodeRequestSubmit  = "mechops_code_request_submit"
+	ActionMechopsCodeRequestCancel  = "mechops_code_request_cancel"
+	ActionMechopsCodeRequestApprove = "mechops_code_request_approve"
+	ActionMechopsCodeRequestReject  = "mechops_code_request_reject"
+	// ActionMechopsCodeDictAddVersion 是追加一个编码字典版本（只有 A 能做）。
+	// 必须留痕：字典决定"谁能拿到哪个码"，而一个字被改掉的含义是"以前批过的
+	// 码现在不合法了"。
+	ActionMechopsCodeDictAddVersion = "mechops_code_dict_add_version"
+	// ActionMechopsCodeExport 是导出编码查询（FR-109 验收原文「导出留痕」）。
+	// 与其它 export 同待遇：它是把台账编码带走的一次性取数。
+	ActionMechopsCodeExport = "mechops_code_export"
 )
 
 // 已下线但仍被保留的 mechops 审计动作（PRD-001 §2.3，裁决③）。

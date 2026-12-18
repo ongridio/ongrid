@@ -125,6 +125,10 @@ func TestMigrateCreatesAllTablesAndSeedsCatalogs(t *testing.T) {
 		// "数量对、名字缺"仍然只有双向集合比对兜着，而这份名单是人读"现在有
 		// 哪些表"的第一处 —— 它少一行，下一个人就以为不用登记。
 		"mechops_knowledge_entries",
+		// 2 FR-109 tables (编码申请单 / 编码字典版本). 第 44、45 张。
+		// 与 T-37/T-38/T-44 三次同一个理由登记在这里：这份名单是人读"现在有
+		// 哪些表"的第一处，只改常量不改名字清单会让下一个加表的人以为不用登记。
+		"mechops_code_requests", "mechops_code_dict_versions",
 	} {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("missing table %s", table)

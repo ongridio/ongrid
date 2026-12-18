@@ -291,12 +291,21 @@ func (r *Repo) CreateResource(ctx context.Context, res *mechops.Resource) error 
 }
 
 func (r *Repo) UpdateResource(ctx context.Context, res *mechops.Resource) error {
+	// FR-108：白名单追加省标元数据五列（equip_name_code / equip_position_code /
+	// equip_position / longitude / latitude）—— 它们是台账表单可写的字段。
+	//
+	// **不含** legacy_code / code_state / code_request_id：那三列是系统维护字段
+	// （迁移回填与赋码流程的唯一写面）。把它们放进这个 Select 就等于让任何一次
+	// 整行 PATCH 都能把 code_state 从 pending 改成 approved —— R-109-4 的守卫
+	// 会当场失效，而且不会报错。
 	return r.ctx(ctx).Model(&mechops.Resource{}).Where("id = ? AND delete_marker = 0", res.ID).
 		Select("name", "subtype", "site_id", "site_code", "section_code", "dom", "edge_id",
 			"device_id", "node_id", "collect_target_id", "ip", "port", "protocol",
 			"credential_ref", "vendor", "model", "serial_no", "owner_team",
 			"maintenance_vendor", "manufacturer", "install_date", "warranty_until",
 			"stake_number", "props_json", "labels_json",
+			"equip_name_code", "equip_position_code", "equip_position",
+			"longitude", "latitude",
 			"enabled", "updated_at").
 		Updates(res).Error
 }

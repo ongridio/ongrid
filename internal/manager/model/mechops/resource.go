@@ -183,16 +183,53 @@ type Resource struct {
 	StakeNumber  string `gorm:"column:stake_number;size:32;not null;default:'';index:idx_res_stake,priority:2" json:"stake_number"`
 	LabelsJSON   string `gorm:"column:labels_json;type:text;not null" json:"labels_json"`
 	PropsJSON    string `gorm:"column:props_json;type:text;not null" json:"props_json"`
+	// -----------------------------------------------------------------------
+	// FR-108 省标元数据（PD-02：resource_code 是省标拼接主码
+	// `{system}-{equ_code}-{equ_position_code}-{seq4}`，原平台编码保留为
+	// legacy_code）。
+	//
+	// 四列都带 NOT NULL DEFAULT ''：滚动发布安全 —— 旧进程不读它们，新进程跑
+	// 旧库时 AutoMigrate 直接补列且存量行读出来是空串而不是 NULL。
+	//
+	// 三处**映射而不是新列**（避免同一件事两个真相源）：
+	//
+	//	serial_number（PRD 名称）→ 复用上面的 serial_no
+	//	stake（PRD 名称）        → 复用上面的 stake_number
+	//	props_json               → 已存在，只增扩展项协议
+	//
+	// std_status（1 正常 / 2 故障 / 3 报废）**不落库**：它由 lifecycle_state +
+	// status 派生（biz.DeriveStdStatus），落库就等于维护第二个状态源 —— 那张
+	// 派生表一定会和事实表漂开，而 AGENTS.md 明确禁止第二状态源。
+	// -----------------------------------------------------------------------
+	LegacyCode        string   `gorm:"column:legacy_code;size:128;not null;default:'';index:idx_res_legacy_code" json:"legacy_code"`
+	EquipNameCode     string   `gorm:"column:equip_name_code;size:16;not null;default:'';index:idx_res_equip" json:"equip_name_code"`
+	EquipPositionCode string   `gorm:"column:equip_position_code;size:16;not null;default:''" json:"equip_position_code"`
+	EquipPosition     string   `gorm:"column:equip_position;size:128;not null;default:''" json:"equip_position"`
+	Longitude         *float64 `gorm:"column:longitude;type:decimal(11,8)" json:"longitude,omitempty"`
+	Latitude          *float64 `gorm:"column:latitude;type:decimal(11,8)" json:"latitude,omitempty"`
+	// CodeState 是 FR-109 R-109-4 的"未审批赋码草稿"开关，缺省 approved：
+	// 存量行与新普通新增都视为已批准，因此这条守卫对既有流程零行为变化。
+	// 只有编码申请提交时建出的占位草稿（resource_code=PENDING-…）写 pending。
+	CodeState string `gorm:"column:code_state;size:16;not null;default:approved;index:idx_res_code_state" json:"code_state"`
+	// CodeRequestID 指向产生这条草稿的申请单（mechops_code_requests.id）。
+	// 可空：非草稿资源没有申请单。
+	CodeRequestID *uint64 `gorm:"column:code_request_id;index:idx_res_code_request" json:"code_request_id,omitempty"`
 	// Read-model fields populated by ledger list/detail enrichment; never
 	// persisted (gorm:"-"). Empty CollectState means "no live collect target".
-	CollectState         string                `gorm:"-" json:"collect_state,omitempty"`
-	CollectFailureReason string                `gorm:"-" json:"collect_failure_reason,omitempty"`
-	CollectLastAt        *time.Time            `gorm:"-" json:"collect_last_at,omitempty"`
-	Enabled              bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`
-	CreatedAt            time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
-	UpdatedAt            time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
-	DeletedAt            *time.Time            `gorm:"column:deleted_at" json:"-"`
-	DeleteMarker         soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_res_code,priority:2" json:"-"`
+	CollectState         string     `gorm:"-" json:"collect_state,omitempty"`
+	CollectFailureReason string     `gorm:"-" json:"collect_failure_reason,omitempty"`
+	CollectLastAt        *time.Time `gorm:"-" json:"collect_last_at,omitempty"`
+	// StdStatus 是省标状态（FR-108 R-108-7：1 正常 / 2 故障 / 3 报废），**派生
+	// 只读、不落库**（gorm:"-"，没有这一列）。由 biz.DeriveStdStatus 从
+	// lifecycle_state + status 算出，在 list / 详情 / 扫码 / 导出响应里返回。
+	// 声明在这里而不是另建 DTO：这些端点直接序列化 Resource 本体，而派生字段
+	// 一旦不进这个结构，就必然有人另写一个 Map 版本（两份口径）。
+	StdStatus    string                `gorm:"-" json:"std_status,omitempty"`
+	Enabled      bool                  `gorm:"column:enabled;not null;default:true" json:"enabled"`
+	CreatedAt    time.Time             `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt    time.Time             `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+	DeletedAt    *time.Time            `gorm:"column:deleted_at" json:"-"`
+	DeleteMarker soft_delete.DeletedAt `gorm:"column:delete_marker;not null;default:0;softDelete:milli,DeletedAtField:DeletedAt;uniqueIndex:uk_res_code,priority:2" json:"-"`
 }
 
 func (Resource) TableName() string { return "mechops_resources" }

@@ -164,6 +164,10 @@ func TestSRS81_30_ExportColumnListsAndRedaction(t *testing.T) {
 				"site_code", "section_code", "dom", "ip", "port", "protocol", "vendor", "model",
 				"serial_no", "owner_team", "stake_number", "maintenance_vendor", "manufacturer",
 				"install_date", "warranty_until", "labels_json", "props_json", "created_at", "last_seen_at",
+				// FR-108 追加 6 列（省标元数据 + 派生 std_status + 赋码状态），
+				// **追加在末尾**：既有 25 列的名字与位置一个都没动。
+				"legacy_code", "equip_name_code", "equip_position_code", "equip_position",
+				"std_status", "code_state",
 			},
 			domCol: 8,
 		},

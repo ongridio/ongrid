@@ -18,14 +18,15 @@ import (
 // allModels is the single list auto-migrated at startup (no standalone SQL
 // migration files, per AGENTS.md).
 //
-// **43 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
+// **45 tables** = the 15 that shipped before the S0 slice, the 6 the S0 slice
 // introduced, fa_state_history (T-13), the 4 spare-part tables of T-55,
 // alert_labels (T-21), technicians (T-32), the 2 inspection tables of T-34,
 // the 2 spare-relation tables of T-36, the 2 stock tables of T-37, the
 // 2 stocktake tables of T-38, knowledge_entries (T-44), performance_snapshots
 // (T-49), report_runs (T-50), the 2 anomaly tables of T-46 (anomaly_models
-// = 40, anomaly_results = 41), sa_monthly_closings (FR-703 = 42) and
-// archive_rows (FR-905 = 43):
+// = 40, anomaly_results = 41), sa_monthly_closings (FR-703 = 42),
+// archive_rows (FR-905 = 43), code_requests (FR-109 = 44) and
+// code_dict_versions (FR-109 = 45):
 //
 //	data_contracts        FR-101 接入契约
 //	functional_assets     FR-104 功能体
@@ -241,6 +242,19 @@ func allModels() []any {
 		//
 		// 同样是 append-only、无 delete_marker：归档行是「曾经存在过」的事实。
 		&mechops.ArchiveRow{},
+		// FR-109 的第 44、45 张表：编码申请与编码字典版本。
+		//
+		// 两张表一起进：申请单的提交要校验"这三个码在不在字典里"，而字典的
+		// 校验源就是第 45 张。只建其中一张，另一张的功能当场 500。
+		//
+		// 两张都带 delete_marker，且唯一键都收尾它（项目铁律）：
+		//   uk_code_req_no(request_no, delete_marker)    撤销过的单号可以重新发
+		//   uk_code_dict_ver(dict_type, version, delete_marker) 同版本可重建
+		//
+		// ⚠️ 它们**不是** append-only：申请单有状态迁移（UpdateCodeRequest），
+		// 字典版本有软删 —— 所以"唯一键不收尾 delete_marker"的例外在这里不成立。
+		&mechops.CodeRequest{},
+		&mechops.CodeDictVersion{},
 	}
 }
 
@@ -255,8 +269,9 @@ func allModels() []any {
 // 加表时的顺序：allModels() 加一行 → 这个数字 +1 → 注释写明"第 N 张、属哪个
 // 任务"。
 //
-// 现状：**43**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
-// T-49 = 38、T-50 = 39、T-46 = 40/41、FR-703 月度关账 = 42、FR-905 归档 = 43）。
+// 现状：**45**（T-36 = 31/32、T-37 = 33/34、T-38 = 35/36、T-44 = 37、
+// T-49 = 38、T-50 = 39、T-46 = 40/41、FR-703 月度关账 = 42、FR-905 归档 = 43、
+// FR-109 编码申请 = 44、FR-109 编码字典版本 = 45）。
 // S2 备件线三个切片与 S3 的知识线已合入；T-44 的知识条目是第 37 张，它带来
 // 两条唯一索引 uk_kb_code(entry_code, delete_marker) 与 uk_kb_source(
 // source_order_id, delete_marker) —— 后者承载"同一工单最多 1 条"这条验收。
@@ -277,7 +292,14 @@ func allModels() []any {
 //
 // PRD-001 验收收口：第 42 张 mechops_sa_monthly_closings（FR-703 月度关账）、
 // 第 43 张 mechops_archive_rows（FR-905 归档可查），常量推到 43。
-const mechopsTableCount = 43
+//
+// FR-108 / FR-109：第 44 张 mechops_code_requests（编码申请单）、第 45 张
+// mechops_code_dict_versions（编码字典版本），常量推到 45 —— 与上一个切片同样，
+// **6 处字面量同提交**（本常量 + ai_eval_verify_test / knowledge_verify_test /
+// performance_verify_test / p1_qa_verify_test / qa_s3d_ai_eval_store_test +
+// server 的 qa_knowledge_http_test）：只改常量会让那 6 条断言一起变红，而它们的
+// 失败与本次改动的关系只写在错误文案里。
+const mechopsTableCount = 45
 
 // TableCount exposes mechopsTableCount to callers outside this package.
 //
@@ -291,7 +313,7 @@ const mechopsTableCount = 43
 // 只读、无副作用：它的用途就是让两个包从同一个源头取数。
 func TableCount() int { return mechopsTableCount }
 
-// Migrate creates / patches the 43 mechops_ tables and (when seed is true)
+// Migrate creates / patches the 45 mechops_ tables and (when seed is true)
 // upserts the built-in catalogs. It never touches existing ongrid tables.
 //
 // Every column this slice adds to an existing table is NULL or carries a
@@ -337,6 +359,27 @@ func Migrate(db *gorm.DB, seed bool) error {
 	// —— 那是"影子 2 周"的唯一计时起点，重启/重部署/迁移都不能把两周清零。
 	if err := ensureAnomalyModels(db); err != nil {
 		return fmt.Errorf("mechops seed anomaly models: %w", err)
+	}
+	// FR-109：字典 v1 基线（equ_name 8 条 + equ_position 11 条）。
+	//
+	// **必须在这里（`if !seed` 之前）**：字典不是"运维该录的业务目录"，而是编码
+	// 申请这条链路的**开箱前提** —— 空库 + seed=false 启动时，没有这两版基线
+	// 就意味着"第一次提交申请单必然 400 CODE_DICT_MISSING"。幂等：该 dict_type
+	// 已存在任何版本就一个字节都不写（不覆盖运维追加过的版本）。
+	if err := ensureCodeDictV1(db); err != nil {
+		return fmt.Errorf("mechops seed code dict v1: %w", err)
+	}
+	// FR-108：存量 legacy_code 回填（幂等分批）。
+	//
+	// 同 BackfillReviewDueAt 的位置与理由：这是**数据修复**而不是目录种子，生产
+	// 可以用 seed=false 启动，但回填一次都不能省 —— 省掉的后果是过渡期扫旧标签
+	// 全部 404，而设备就在现场贴着那张旧标签。
+	//
+	// 它**不改 resource_code**（改主码是 PD-02 的独立变更，见设计 §6.2 / T-66b）。
+	if n, err := backfillResourceLegacyCode(db, legacyCodeBackfillBatch); err != nil {
+		return fmt.Errorf("mechops backfill legacy_code: %w", err)
+	} else if n > 0 {
+		log.Printf("mechops: backfilled legacy_code for %d resources", n)
 	}
 	if !seed {
 		return nil

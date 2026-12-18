@@ -1,0 +1,1199 @@
+package mechops
+
+// ---------------------------------------------------------------------------
+// FR-109 编码申请 / 审批 / 字典 / 查询导出的**用例层**验证（T-63 / T-64）
+//
+// 覆盖的验收：
+//
+//	AC-109-1 提交 → 通过 → 赋码草稿（一条申请单从 draft 到 approved 的全链路）
+//	AC-109-2 驳回必填原因；rejected 改后重提
+//	AC-109-3 未审批草稿不得进在役 / 启采集（asset_change_uc 与 collect_uc 的守卫）
+//	AC-109-5 字典版本：重复 409、乐观锁 409、未入字典的码提交 400
+//	AC-109-6 查询域过滤、导出留痕、越权 403（V/F 无导出权）
+//
+// 另加三条"顺序"断言（它们最容易被一次重构改掉）：
+//
+//	审批先判角色（403）再判状态（409）—— 非 A 拿到的永远是 403
+//	四眼（approver == applicant）在状态之前
+//	写路径中心复核是 CODE_DOM_FORBIDDEN 而不是通用的 mechops.forbidden
+//
+// 替身说明：codeRequestFakeRepo 是"内存实现"而不是打桩（它真的做对齐/赋码的
+// 记账），所以这些用例同时验证了用例层的判定与它对端口的调用顺序。
+// ---------------------------------------------------------------------------
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// --- 替身 -------------------------------------------------------------------
+
+// codeRequestFakeRepo 实现 CodeRequestRepo 的全部方法（嵌入接口只是为了
+// "万一加了新方法"时不至于编译不过，但每个方法这里都真实实现了）。
+type codeRequestFakeRepo struct {
+	CodeRequestRepo
+	requests    map[uint64]*mechops.CodeRequest
+	nextReqID   uint64
+	reqSeqByDay map[string]int
+	versions    []*mechops.CodeDictVersion
+	nextVerID   uint64
+	resources   map[uint64]*mechops.Resource
+	nextResID   uint64
+	// maxSeq 是"同前缀最大序号"的替身（真实现扫 resource_code；替身直接记账）。
+	maxSeq    map[string]int
+	assignErr error
+	// lastAssignments 留最后一次赋码的入参（断言"赋了什么码"）。
+	lastAssignments []CodeAssignment
+	ensureCalls     int
+}
+
+func newCodeRequestFakeRepo() *codeRequestFakeRepo {
+	return &codeRequestFakeRepo{
+		requests: map[uint64]*mechops.CodeRequest{}, nextReqID: 1,
+		reqSeqByDay: map[string]int{}, nextVerID: 1,
+		resources: map[uint64]*mechops.Resource{}, nextResID: 1,
+		maxSeq: map[string]int{},
+	}
+}
+
+func (f *codeRequestFakeRepo) CreateCodeRequest(_ context.Context, r *mechops.CodeRequest) error {
+	r.ID = f.nextReqID
+	f.nextReqID++
+	cp := *r
+	f.requests[r.ID] = &cp
+	return nil
+}
+
+func (f *codeRequestFakeRepo) UpdateCodeRequest(_ context.Context, r *mechops.CodeRequest) error {
+	if _, ok := f.requests[r.ID]; !ok {
+		return fmt.Errorf("%w: code request", errs.ErrNotFound)
+	}
+	cp := *r
+	f.requests[r.ID] = &cp
+	return nil
+}
+
+func (f *codeRequestFakeRepo) GetCodeRequest(_ context.Context, id uint64) (*mechops.CodeRequest, error) {
+	r, ok := f.requests[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: code request %d", errs.ErrNotFound, id)
+	}
+	cp := *r
+	return &cp, nil
+}
+
+func (f *codeRequestFakeRepo) ListCodeRequests(_ context.Context, q CodeRequestQuery) ([]*mechops.CodeRequest, int64, error) {
+	var out []*mechops.CodeRequest
+	for _, r := range f.requests {
+		if len(q.Domains) > 0 && !containsString(q.Domains, r.Dom) {
+			continue
+		}
+		if q.Status != "" && r.Status != q.Status {
+			continue
+		}
+		if q.Keyword != "" && !strings.Contains(r.RequestNo+r.EquName+r.Purpose+r.Applicant, q.Keyword) {
+			continue
+		}
+		cp := *r
+		out = append(out, &cp)
+	}
+	return out, int64(len(out)), nil
+}
+
+func (f *codeRequestFakeRepo) NextCodeRequestSeq(_ context.Context, dayPrefix string) (int, error) {
+	f.reqSeqByDay[dayPrefix]++
+	return f.reqSeqByDay[dayPrefix], nil
+}
+
+func (f *codeRequestFakeRepo) ListDictVersions(_ context.Context, dictType string) ([]*mechops.CodeDictVersion, error) {
+	out := make([]*mechops.CodeDictVersion, 0, len(f.versions))
+	for _, v := range f.versions {
+		if dictType != "" && v.DictType != dictType {
+			continue
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func (f *codeRequestFakeRepo) CreateDictVersion(_ context.Context, v *mechops.CodeDictVersion) error {
+	for _, cur := range f.versions {
+		if cur.DictType == v.DictType && cur.Version == v.Version {
+			return fmt.Errorf("%w: duplicate code dict version", errs.ErrConflict)
+		}
+	}
+	v.ID = f.nextVerID
+	f.nextVerID++
+	f.versions = append(f.versions, v)
+	return nil
+}
+
+func (f *codeRequestFakeRepo) MaxDictVersion(_ context.Context, dictType string) (string, error) {
+	max := ""
+	for _, v := range f.versions {
+		if v.DictType != dictType {
+			continue
+		}
+		if max == "" || v.Version > max {
+			if NextDictVersion(max) == v.Version || max == "" {
+				max = v.Version
+			}
+		}
+	}
+	return max, nil
+}
+
+func (f *codeRequestFakeRepo) SetResourceProvinceFields(_ context.Context, id uint64, pf ProvinceFields) error {
+	r, ok := f.resources[id]
+	if !ok {
+		return fmt.Errorf("%w: resource %d", errs.ErrNotFound, id)
+	}
+	r.EquipNameCode, r.EquipPositionCode, r.EquipPosition = pf.EquipNameCode, pf.EquipPositionCode, pf.EquipPosition
+	r.Longitude, r.Latitude = pf.Longitude, pf.Latitude
+	return nil
+}
+
+func (f *codeRequestFakeRepo) AssignCodesAndApprove(_ context.Context, req *mechops.CodeRequest, assignments []CodeAssignment) error {
+	if f.assignErr != nil {
+		return f.assignErr
+	}
+	f.lastAssignments = append([]CodeAssignment{}, assignments...)
+	for _, a := range assignments {
+		r, ok := f.resources[a.ResourceID]
+		if !ok {
+			return fmt.Errorf("%w: resource %d", errs.ErrNotFound, a.ResourceID)
+		}
+		if r.CodeState != CodeStatePending {
+			return fmt.Errorf("%w: draft is not pending", errs.ErrConflict)
+		}
+		r.ResourceCode, r.CodeState = a.Code, CodeStateApproved
+		r.EquipNameCode, r.EquipPositionCode, r.EquipPosition = a.EquipNameCode, a.EquipPositionCode, a.EquipPosition
+	}
+	cp := *req
+	f.requests[req.ID] = &cp
+	return nil
+}
+
+func (f *codeRequestFakeRepo) EnsureCodeDrafts(_ context.Context, req *mechops.CodeRequest) ([]uint64, []string, error) {
+	f.ensureCalls++
+	var existing []*mechops.Resource
+	for _, r := range f.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == req.ID && r.CodeState == CodeStatePending {
+			existing = append(existing, r)
+		}
+	}
+	sortResourcesByID(existing)
+	if len(existing) > req.Qty {
+		for _, d := range existing[req.Qty:] {
+			delete(f.resources, d.ID)
+		}
+		existing = existing[:req.Qty]
+	}
+	ids := make([]uint64, 0, req.Qty)
+	codes := make([]string, 0, req.Qty)
+	for _, d := range existing {
+		ids = append(ids, d.ID)
+		codes = append(codes, d.ResourceCode)
+	}
+	for i := len(existing); i < req.Qty; i++ {
+		index := i + 1
+		id := f.nextResID
+		f.nextResID++
+		reqID := req.ID
+		f.resources[id] = &mechops.Resource{
+			ID: id, ResourceCode: PendingCodeOf(req.RequestNo, index),
+			Name:         fmt.Sprintf("%s（待赋码草稿 %d）", req.EquName, index),
+			ResourceType: req.EquCode, Dom: req.Dom, LifecycleState: mechops.LifecyclePlanning,
+			CodeState: CodeStatePending, CodeRequestID: &reqID,
+			EquipNameCode: req.EquCode, EquipPositionCode: req.EquPositionCode,
+		}
+		ids = append(ids, id)
+		codes = append(codes, f.resources[id].ResourceCode)
+	}
+	return ids, codes, nil
+}
+
+func (f *codeRequestFakeRepo) ListCodeDrafts(_ context.Context, reqID uint64) ([]*mechops.Resource, error) {
+	var out []*mechops.Resource
+	for _, r := range f.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == reqID && r.CodeState == CodeStatePending {
+			out = append(out, r)
+		}
+	}
+	sortResourcesByID(out)
+	return out, nil
+}
+
+func (f *codeRequestFakeRepo) RemovePendingDrafts(_ context.Context, reqID uint64) (int, error) {
+	n := 0
+	for id, r := range f.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == reqID && r.CodeState == CodeStatePending {
+			delete(f.resources, id)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *codeRequestFakeRepo) MaxResourceCodeSeq(_ context.Context, prefix string) (int, error) {
+	return f.maxSeq[prefix], nil
+}
+
+func (f *codeRequestFakeRepo) QueryResourcesByCode(_ context.Context, domains []string, keyword string, includeLegacy bool, limit int) ([]*mechops.Resource, error) {
+	out := []*mechops.Resource{}
+	if strings.TrimSpace(keyword) == "" {
+		return out, nil
+	}
+	low := strings.ToLower(keyword)
+	for _, r := range f.resources {
+		if len(domains) > 0 && !containsString(domains, r.Dom) {
+			continue
+		}
+		hay := strings.ToLower(r.ResourceCode + " " + r.Name + " " + r.EquipPositionCode)
+		if includeLegacy {
+			hay += " " + strings.ToLower(r.LegacyCode)
+		}
+		if strings.Contains(hay, low) {
+			out = append(out, r)
+		}
+	}
+	sortResourcesByID(out)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// sortResourcesByID 让替身的返回顺序确定（真实现按 id asc）。
+func sortResourcesByID(rows []*mechops.Resource) {
+	for i := 1; i < len(rows); i++ {
+		for j := i; j > 0 && rows[j-1].ID > rows[j].ID; j-- {
+			rows[j-1], rows[j] = rows[j], rows[j-1]
+		}
+	}
+}
+
+// codeRequestFakeResources 是 ResourceRepo 的最小替身（只实现守卫用到的方法）。
+type codeRequestFakeResources struct {
+	ResourceRepo
+	byID            map[uint64]*mechops.Resource
+	byCode          map[string]*mechops.Resource
+	byLegacy        map[string]*mechops.Resource
+	lifecycleWrites map[uint64]string
+}
+
+func newCodeRequestFakeResources() *codeRequestFakeResources {
+	return &codeRequestFakeResources{
+		byID: map[uint64]*mechops.Resource{}, byCode: map[string]*mechops.Resource{},
+		byLegacy: map[string]*mechops.Resource{}, lifecycleWrites: map[uint64]string{},
+	}
+}
+
+func (f *codeRequestFakeResources) add(r *mechops.Resource) *mechops.Resource {
+	if r.ID == 0 {
+		r.ID = uint64(len(f.byID) + 1)
+	}
+	f.byID[r.ID] = r
+	if r.ResourceCode != "" {
+		f.byCode[r.ResourceCode] = r
+	}
+	if r.LegacyCode != "" {
+		f.byLegacy[r.LegacyCode] = r
+	}
+	return r
+}
+
+func (f *codeRequestFakeResources) GetResource(_ context.Context, id uint64) (*mechops.Resource, error) {
+	if r, ok := f.byID[id]; ok {
+		return r, nil
+	}
+	return nil, fmt.Errorf("%w: resource %d", errs.ErrNotFound, id)
+}
+
+func (f *codeRequestFakeResources) GetResourceByCode(_ context.Context, code string) (*mechops.Resource, error) {
+	if r, ok := f.byCode[code]; ok {
+		return r, nil
+	}
+	return nil, fmt.Errorf("%w: resource code %s", errs.ErrNotFound, code)
+}
+
+// GetResourceByLegacyCode 是过渡期旧码反查（LegacyResourceLookup 可选能力）。
+func (f *codeRequestFakeResources) GetResourceByLegacyCode(_ context.Context, code string) (*mechops.Resource, error) {
+	if r, ok := f.byLegacy[code]; ok {
+		return r, nil
+	}
+	return nil, fmt.Errorf("%w: legacy code %s", errs.ErrNotFound, code)
+}
+
+func (f *codeRequestFakeResources) SetLifecycleState(_ context.Context, id uint64, state string) error {
+	r, ok := f.byID[id]
+	if !ok {
+		return fmt.Errorf("%w: resource %d", errs.ErrNotFound, id)
+	}
+	r.LifecycleState = state
+	f.lifecycleWrites[id] = state
+	return nil
+}
+
+func (f *codeRequestFakeResources) SetResourceRetired(_ context.Context, id uint64) error {
+	if r, ok := f.byID[id]; ok {
+		r.Status = mechops.StatusRetired
+		r.Enabled = false
+	}
+	return nil
+}
+
+func (f *codeRequestFakeResources) UpdateResource(_ context.Context, r *mechops.Resource) error {
+	f.byID[r.ID] = r
+	return nil
+}
+
+func (f *codeRequestFakeResources) FieldVisibleResourceID(_ context.Context, resourceID uint64, userID string, doms []string) (bool, error) {
+	r, ok := f.byID[resourceID]
+	if !ok {
+		return false, nil
+	}
+	if doms != nil && !containsString(doms, r.Dom) {
+		return false, nil
+	}
+	if userID == "" {
+		return false, nil
+	}
+	return normalizeScannedBy(r.LastScannedBy) == normalizeScannedBy(userID), nil
+}
+
+// codeRequestFakeSites 只实现编码查询要用的 AllSites。
+type codeRequestFakeSites struct {
+	SiteRepo
+	sites []*mechops.Site
+}
+
+func (f *codeRequestFakeSites) AllSites(_ context.Context, domains []string) ([]*mechops.Site, error) {
+	out := []*mechops.Site{}
+	for _, s := range f.sites {
+		if len(domains) > 0 && !containsString(domains, s.Dom) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// codeRequestFakeCollect 是采集端口的替身（只实现 R-109-4 守卫用到的方法）。
+type codeRequestFakeCollect struct {
+	CollectRepo
+	target *mechops.CollectTarget
+}
+
+func (f *codeRequestFakeCollect) GetProfile(_ context.Context, id uint64) (*mechops.CollectProfile, error) {
+	return &mechops.CollectProfile{ID: id, ResourceType: "camera", Protocol: mechops.ProtocolICMP, IntervalSeconds: 60}, nil
+}
+
+func (f *codeRequestFakeCollect) GetTarget(_ context.Context, _ uint64) (*mechops.CollectTarget, error) {
+	if f.target != nil {
+		return f.target, nil
+	}
+	return nil, fmt.Errorf("%w: collect target", errs.ErrNotFound)
+}
+
+func (f *codeRequestFakeCollect) CreateTarget(_ context.Context, t *mechops.CollectTarget) error {
+	f.target = t
+	return nil
+}
+
+func (f *codeRequestFakeCollect) UpdateTargetEnabled(_ context.Context, _ uint64, _ bool) error {
+	return nil
+}
+
+func (f *codeRequestFakeCollect) TargetsByResource(_ context.Context, _ uint64) ([]*mechops.CollectTarget, error) {
+	return nil, nil
+}
+
+// codeRequestStatusFake 让详情里的状态段取不到（biz 已容错，留空即可）。
+type codeRequestStatusFake struct{ StatusRepo }
+
+func (f *codeRequestStatusFake) GetCurrent(_ context.Context, _ uint64) (*mechops.StatusCurrent, error) {
+	return nil, fmt.Errorf("%w: status", errs.ErrNotFound)
+}
+
+// --- 装配 -------------------------------------------------------------------
+
+const (
+	crDomA = "dom:1"
+	crDomB = "dom:9"
+)
+
+// codeRequestHarness 是一套完整的依赖 + 直接可用的 scope 工厂。
+type codeRequestHarness struct {
+	svc     *Service
+	repo    *codeRequestFakeRepo
+	res     *codeRequestFakeResources
+	admin   Scope
+	section Scope
+	viewer  Scope
+	field   Scope
+	other   Scope // 另一个中心的 S
+}
+
+func newCodeRequestHarness(t *testing.T) *codeRequestHarness {
+	t.Helper()
+	repo := newCodeRequestFakeRepo()
+	res := newCodeRequestFakeResources()
+	sites := &codeRequestFakeSites{sites: []*mechops.Site{
+		{ID: 11, SiteCode: "ST-T01", NameZh: "蜀山隧道", Dom: crDomA, SectionCode: "SEC-1"},
+		{ID: 12, SiteCode: "ST-T02", NameZh: "大阳垾隧道", Dom: crDomA, SectionCode: "SEC-1"},
+	}}
+	svc := New(Options{
+		Config:       Config{Enabled: true},
+		CodeRequests: repo,
+		Resources:    res,
+		Sites:        sites,
+		Status:       &codeRequestStatusFake{},
+	})
+	return &codeRequestHarness{
+		svc: svc, repo: repo, res: res,
+		admin:   Scope{UserID: 100, UserName: "管理员", Role: RoleAdmin, Domains: []string{crDomA, crDomB}},
+		section: Scope{UserID: 200, UserName: "路段管理员", Role: RoleSection, Domains: []string{crDomA}},
+		viewer:  Scope{UserID: 300, UserName: "只读", Role: RoleViewer, Domains: []string{crDomA}},
+		field:   Scope{UserID: 400, UserName: "技师", Role: RoleField, Domains: []string{crDomA}},
+		other:   Scope{UserID: 500, UserName: "别的中心", Role: RoleSection, Domains: []string{crDomB}},
+	}
+}
+
+// addResource 把一条资源同时放进两个替身（ResourceRepo 的与 CodeRequestRepo 的）：
+// 守卫用例读前者（GetResource / SetLifecycleState），编码查询与旧码反查读后者
+// （QueryResourcesByCode / ListCodeDrafts）。只放一个会让"查询命中 0 行"这类
+// 假红出现，而那不是逻辑错、是夹具错。
+func (h *codeRequestHarness) addResource(r *mechops.Resource) *mechops.Resource {
+	if r.ID == 0 {
+		r.ID = h.repo.nextResID
+		h.repo.nextResID++
+	}
+	h.repo.resources[r.ID] = r
+	return h.res.add(r)
+}
+
+// newDraftInDom 建一张指定中心的草稿（多中心 / 超管必须显式传 dom）。
+func (h *codeRequestHarness) newDraftInDom(t *testing.T, sc Scope, dom string, qty int) *CodeRequestView {
+	t.Helper()
+	q := qty
+	v, err := h.svc.CreateCodeRequest(context.Background(), sc, CodeRequestInput{
+		Dom: dom, SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Qty: &q, Purpose: "隧道通风扩容",
+	})
+	if err != nil {
+		t.Fatalf("CreateCodeRequest: %v", err)
+	}
+	return v
+}
+
+// newDraft 建一张草稿（默认 XT5 / SB010 / ST-T01 / qty 条；dom 由 scope 派生）。
+func (h *codeRequestHarness) newDraft(t *testing.T, sc Scope, qty int) *CodeRequestView {
+	t.Helper()
+	return h.newDraftInDom(t, sc, "", qty)
+}
+
+// --- AC-109-1：提交 → 通过 → 赋码 -------------------------------------------
+
+func TestCodeRequestHappyPath(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+
+	// ① 草稿：编号 CR-YYYYMMDD-0001，状态 draft，dom 由 scope 派生。
+	draft := h.newDraft(t, h.section, 2)
+	if draft.Status != CodeRequestDraft {
+		t.Fatalf("新建状态 = %q, want draft", draft.Status)
+	}
+	if draft.Dom != crDomA {
+		t.Errorf("dom = %q, want %q（S 只有本域，必须派生）", draft.Dom, crDomA)
+	}
+	if !strings.HasPrefix(draft.RequestNo, "CR-") || !strings.HasSuffix(draft.RequestNo, "-0001") {
+		t.Errorf("单号 = %q, want CR-YYYYMMDD-0001", draft.RequestNo)
+	}
+	if len(draft.AssignedCodes) != 0 {
+		t.Errorf("草稿期不该有赋码：%v", draft.AssignedCodes)
+	}
+
+	// ② 提交：建 2 条 pending 草稿。
+	sub, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID)
+	if err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	if sub.Status != CodeRequestSubmitted {
+		t.Fatalf("提交后状态 = %q, want submitted", sub.Status)
+	}
+	if sub.SubmittedAt == nil {
+		t.Error("提交必须写 submitted_at（超时徽标的起点）")
+	}
+	// 提交时 pending 草稿 = qty（assigned_resource_ids 要等审批那一刻才落库：
+	// 赋码后草稿不再是 pending，派生的写法在"通过之后回看"时永远拿到空数组）。
+	if sub.PendingDrafts != 2 {
+		t.Errorf("pending 草稿 = %d, want 2", sub.PendingDrafts)
+	}
+	if len(sub.AssignedResourceIDs) != 0 {
+		t.Errorf("未审批不该有 assigned_resource_ids：%v", sub.AssignedResourceIDs)
+	}
+	if !containsString(sub.AllowedNext, CodeRequestApproved) {
+		t.Errorf("submitted 的 allowed_next = %v，必须含 approved", sub.AllowedNext)
+	}
+
+	// ③ 审批：只 A 能批，且不能是申请人自己（这里 A 与 S 是两个人）。
+	appr, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err != nil {
+		t.Fatalf("ApproveCodeRequest: %v", err)
+	}
+	if appr.Status != CodeRequestApproved {
+		t.Fatalf("审批后状态 = %q, want approved", appr.Status)
+	}
+	if len(appr.AssignedCodes) != 2 {
+		t.Fatalf("赋码清单 = %v, want 2 个", appr.AssignedCodes)
+	}
+	for i, code := range appr.AssignedCodes {
+		if !ValidateProvinceCode(code) {
+			t.Errorf("第 %d 个码 %q 不合省标主码格式", i, code)
+		}
+		if IsPendingCode(code) {
+			t.Errorf("赋出的码不该是占位码：%q", code)
+		}
+	}
+	if appr.AssignedCodes[0] != "XT5-SB010-ST-T01-0001" || appr.AssignedCodes[1] != "XT5-SB010-ST-T01-0002" {
+		t.Errorf("赋码 = %v, want …-0001/…-0002（同前缀从 1 顺延）", appr.AssignedCodes)
+	}
+	if appr.ApproverID == nil || *appr.ApproverID != h.admin.UserID {
+		t.Errorf("approver_id = %v, want %d", appr.ApproverID, h.admin.UserID)
+	}
+	if appr.ApprovedAt == nil {
+		t.Error("审批必须写 approved_at")
+	}
+	if len(appr.AssignedResourceIDs) != 2 {
+		t.Errorf("assigned_resource_ids = %v, want 2 个（审批那一刻落库的凭据）", appr.AssignedResourceIDs)
+	}
+	if appr.PendingDrafts != 0 {
+		t.Errorf("审批后 pending 草稿 = %d, want 0", appr.PendingDrafts)
+	}
+	// 草稿行：已赋码、省标字段回填、lifecycle 保持 planning。
+	for _, a := range h.repo.lastAssignments {
+		r := h.repo.resources[a.ResourceID]
+		if r.CodeState != CodeStateApproved {
+			t.Errorf("草稿 %d 未转 approved：%q", r.ID, r.CodeState)
+		}
+		if r.EquipNameCode != "SB010" || r.EquipPositionCode != "ST-T01" {
+			t.Errorf("草稿 %d 省标码未回填：%+v", r.ID, r)
+		}
+		if r.EquipPosition == "" {
+			t.Errorf("草稿 %d 的 equip_position（字典名）没回填", r.ID)
+		}
+		if r.LifecycleState != mechops.LifecyclePlanning {
+			t.Errorf("草稿 %d lifecycle = %q, want 保持 planning", r.ID, r.LifecycleState)
+		}
+	}
+	// ④ 已通过的单不能再批（状态机 409）。
+	if _, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID); !errors.Is(err, ErrCodeRequestState) {
+		t.Errorf("重复审批 err = %v, want ErrCodeRequestState", err)
+	}
+}
+
+// TestCodeRequestSequenceContinuesFromExistingCodes 断言 seq4 接在既有最大序号之后。
+func TestCodeRequestSequenceContinuesFromExistingCodes(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	h.repo.maxSeq["XT5-SB010-ST-T01-"] = 41
+	draft := h.newDraft(t, h.section, 2)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	out, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if want := []string{"XT5-SB010-ST-T01-0042", "XT5-SB010-ST-T01-0043"}; out.AssignedCodes[0] != want[0] || out.AssignedCodes[1] != want[1] {
+		t.Errorf("赋码 = %v, want %v", out.AssignedCodes, want)
+	}
+}
+
+// TestApproveRejectsExhaustedSeq 断言号段用尽 → 400（不绕回 0001）。
+func TestApproveRejectsExhaustedSeq(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	h.repo.maxSeq["XT5-SB010-ST-T01-"] = MaxCodeSeq
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	_, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("号段用尽 err = %v, want errs.ErrInvalid（400）", err)
+	}
+}
+
+// --- AC-109-2：驳回必填原因 + 改后重提 -------------------------------------
+
+func TestCodeRequestRejectAndResubmit(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	// 空原因 → 400。
+	if _, err := h.svc.RejectCodeRequest(ctx, h.admin, draft.ID, "   "); !errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("空原因 err = %v, want errs.ErrInvalid", err)
+	}
+	out, err := h.svc.RejectCodeRequest(ctx, h.admin, draft.ID, "位置码需按附录 B 核定")
+	if err != nil {
+		t.Fatalf("reject: %v", err)
+	}
+	if out.Status != CodeRequestRejected || out.RejectReason == "" {
+		t.Fatalf("驳回后 = (%q, %q)", out.Status, out.RejectReason)
+	}
+	// 草稿保留 pending（不删）：改完重提时就地对齐，不会换号。
+	if len(h.repo.resources) != 1 {
+		t.Errorf("驳回后草稿被删了：剩 %d 条", len(h.repo.resources))
+	}
+	// rejected → submitted（改后重提）。
+	if out.Status != CodeRequestRejected {
+		t.Fatalf("状态不对：%q", out.Status)
+	}
+	if _, err := h.svc.UpdateCodeRequest(ctx, h.section, draft.ID, CodeRequestInput{Purpose: "按附录 B 改为大阳垾隧道"}); err != nil {
+		t.Fatalf("update after reject: %v", err)
+	}
+	again, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID)
+	if err != nil {
+		t.Fatalf("resubmit: %v", err)
+	}
+	if again.Status != CodeRequestSubmitted {
+		t.Errorf("重提后状态 = %q, want submitted", again.Status)
+	}
+	// 已 submitted 的单不能再改（409）。
+	if _, err := h.svc.UpdateCodeRequest(ctx, h.section, draft.ID, CodeRequestInput{Purpose: "偷偷改"}); !errors.Is(err, ErrCodeRequestState) {
+		t.Errorf("submitted 还允许改：err = %v", err)
+	}
+}
+
+// --- 四眼原则 / 角色 / 中心（三个 403 各测一条） ------------------------------
+
+func TestApproveSelfApprovalForbidden(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	// 申请人自己是 A：建单后由**本人**审批 → 403 CODE_SELF_APPROVAL。
+	// A 被授权了两个中心，所以 dom 必须显式传（resolveWriteDom 不猜）。
+	draft := h.newDraftInDom(t, h.admin, crDomA, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.admin, draft.ID); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	_, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if !errors.Is(err, ErrCodeSelfApproval) {
+		t.Fatalf("自审 err = %v, want ErrCodeSelfApproval", err)
+	}
+	if !errors.Is(err, errs.ErrForbidden) {
+		t.Errorf("四眼拒绝必须同时是 errs.ErrForbidden（403），got %v", err)
+	}
+}
+
+func TestApproveRoleBeforeState(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	// ① 状态是 draft（本来就不允许审批，409）—— 但非 A 必须先拿到 403。
+	_, err := h.svc.ApproveCodeRequest(ctx, h.section, draft.ID)
+	if !errors.Is(err, ErrCodeApproveForbidden) {
+		t.Fatalf("非 A 审批 err = %v, want ErrCodeApproveForbidden（先判角色）", err)
+	}
+	if errors.Is(err, ErrCodeRequestState) {
+		t.Error("非 A 拿到的是状态错（409）—— 顺序写反了：会把他引去查状态而不是权限")
+	}
+	// ② 驳回同理。
+	if _, err := h.svc.RejectCodeRequest(ctx, h.viewer, draft.ID, "x"); !errors.Is(err, ErrCodeApproveForbidden) {
+		t.Errorf("非 A 驳回 err = %v, want ErrCodeApproveForbidden", err)
+	}
+	// ③ 字典版本新增同理（只有 A）。
+	if _, err := h.svc.AddCodeDictVersion(ctx, h.section, CodeDictVersionInput{
+		DictType: DictTypeEquName, AddedCodes: []DictEntry{{Code: "SB900", Name: "新设备"}},
+	}); !errors.Is(err, ErrCodeApproveForbidden) {
+		t.Errorf("非 A 加字典 err = %v, want ErrCodeApproveForbidden", err)
+	}
+}
+
+func TestCodeRequestDomForbidden(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1) // 单在 dom:1
+	// 另一个中心的 S 改/提交/取消 → 403 CODE_DOM_FORBIDDEN。
+	if _, err := h.svc.UpdateCodeRequest(ctx, h.other, draft.ID, CodeRequestInput{Purpose: "越界"}); !errors.Is(err, ErrCodeDomForbidden) {
+		t.Errorf("跨中心改 err = %v, want ErrCodeDomForbidden", err)
+	}
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.other, draft.ID); !errors.Is(err, ErrCodeDomForbidden) {
+		t.Errorf("跨中心提交 err = %v, want ErrCodeDomForbidden", err)
+	}
+	if _, err := h.svc.CancelCodeRequest(ctx, h.other, draft.ID); !errors.Is(err, ErrCodeDomForbidden) {
+		t.Errorf("跨中心取消 err = %v, want ErrCodeDomForbidden", err)
+	}
+	// 读（详情）走既有的 requireDomain：也是 403，但走 audit 的 out_of_center。
+	if _, err := h.svc.GetCodeRequest(ctx, h.other, draft.ID); !errors.Is(err, errs.ErrForbidden) {
+		t.Errorf("跨中心读 err = %v, want errs.ErrForbidden", err)
+	}
+	// 列表：跨中心的单根本不在可见集里（不是 403，是空集）。
+	if items, total, err := h.svc.ListCodeRequests(ctx, h.other, CodeRequestFilter{}); err != nil || total != 0 || len(items) != 0 {
+		t.Errorf("跨中心列表 = (%d, %v), want 空集", total, err)
+	}
+	// dom 是筛选不是授权：指定别的中心 → 空集。
+	if items, total, err := h.svc.ListCodeRequests(ctx, h.section, CodeRequestFilter{Dom: crDomB}); err != nil || total != 0 || len(items) != 0 {
+		t.Errorf("伪造 dom 筛选 = (%d, %v), want 空集", total, err)
+	}
+}
+
+// --- AC-109-5：字典 ---------------------------------------------------------
+
+func TestSubmitDictMissing(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	q := 1
+	// 位置码 ST-XX9 不在字典（也不在基线）里。
+	draft, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-XX9", Qty: &q,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, err = h.svc.SubmitCodeRequest(ctx, h.section, draft.ID)
+	if !errors.Is(err, ErrCodeDictMissing) {
+		t.Fatalf("未入字典提交 err = %v, want ErrCodeDictMissing", err)
+	}
+	if !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("CODE_DICT_MISSING 必须是 400（errs.ErrInvalid），got %v", err)
+	}
+	// data 里要带候选（只说"这个码不认"会让人去猜是拼错还是字典没录）。
+	var missing *codeDictMissingError
+	if !errors.As(err, &missing) || len(missing.Missing) != 1 {
+		t.Fatalf("err 里没带 missing 明细：%v", err)
+	}
+	if missing.Missing[0].Field != "equ_position_code" || missing.Missing[0].Value != "ST-XX9" {
+		t.Errorf("missing[0] = %+v", missing.Missing[0])
+	}
+	if !containsString(missing.Missing[0].Candidates, "ST-T01") {
+		t.Errorf("candidates 缺基线位置码：%v", missing.Missing[0].Candidates)
+	}
+	// 失败时状态必须还是 draft（没有半边提交）。
+	fresh, _ := h.repo.GetCodeRequest(ctx, draft.ID)
+	if fresh.Status != CodeRequestDraft {
+		t.Errorf("提交失败后状态 = %q, want draft", fresh.Status)
+	}
+	// 未生效的字典版本里的码**不可用**（R-109-6）。
+	future := time.Now().Add(24 * time.Hour)
+	if err := h.repo.CreateDictVersion(ctx, &mechops.CodeDictVersion{
+		DictType: DictTypeEquPosition, Version: "v2",
+		AddedCodesJSON: DictEntriesJSON([]DictEntry{{Code: "ST-NEW1", Name: "未来站点"}}),
+		EffectiveAt:    future,
+	}); err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+	draft2, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-NEW1", Qty: &q,
+	})
+	if err != nil {
+		t.Fatalf("create 2: %v", err)
+	}
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft2.ID); !errors.Is(err, ErrCodeDictMissing) {
+		t.Errorf("未生效版本里的码被接受了：err = %v", err)
+	}
+}
+
+func TestAddCodeDictVersionDuplicateAndConflict(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	// ① 与基础字典重复 → 409 CODE_DICT_DUPLICATE。
+	_, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType: DictTypeEquName, AddedCodes: []DictEntry{{Code: "SB010", Name: "重复的"}},
+	})
+	if !errors.Is(err, ErrCodeDictDuplicate) {
+		t.Fatalf("重复条目 err = %v, want ErrCodeDictDuplicate", err)
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("CODE_DICT_DUPLICATE 必须是 409，got %v", err)
+	}
+	// ② 乐观锁：expected_version 与当前不一致 → 409 CODE_DICT_VERSION_CONFLICT。
+	_, err = h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType: DictTypeEquName, ExpectedVersion: "v7",
+		AddedCodes: []DictEntry{{Code: "SB900", Name: "新增设备"}},
+	})
+	if !errors.Is(err, ErrCodeDictVersionConflict) {
+		t.Fatalf("乐观锁 err = %v, want ErrCodeDictVersionConflict", err)
+	}
+	var conflict *codeDictVersionConflictError
+	if errors.As(err, &conflict) {
+		if conflict.Expected != "v7" || conflict.Current != "" {
+			t.Errorf("冲突明细 = %+v（data 要带 expected/current）", conflict)
+		}
+	}
+	// ③ 正常追加：v1（没有历史版本 → 从 v1 起）。
+	v1, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType: DictTypeEquName, AddedCodes: []DictEntry{{Code: "SB900", Name: "新增设备"}},
+		Remark: "首次新增",
+	})
+	if err != nil {
+		t.Fatalf("add version: %v", err)
+	}
+	if v1.Version != "v1" {
+		t.Errorf("第一版 = %q, want v1", v1.Version)
+	}
+	if v1.OwnerID != h.admin.UserID {
+		t.Errorf("owner_id = %d, want %d", v1.OwnerID, h.admin.UserID)
+	}
+	// ④ 第二版：带 expected_version=v1 → v2。
+	v2, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType: DictTypeEquName, ExpectedVersion: "v1",
+		AddedCodes: []DictEntry{{Code: "SB901", Name: "再新增"}},
+	})
+	if err != nil {
+		t.Fatalf("add v2: %v", err)
+	}
+	if v2.Version != "v2" {
+		t.Errorf("第二版 = %q, want v2", v2.Version)
+	}
+	// ⑤ 与**历史版本**重复也要拒（查重连历史一起看）。
+	if _, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType: DictTypeEquName, AddedCodes: []DictEntry{{Code: "SB900", Name: "重复历史"}},
+	}); !errors.Is(err, ErrCodeDictDuplicate) {
+		t.Errorf("与历史版本重复 err = %v, want ErrCodeDictDuplicate", err)
+	}
+	// ⑥ 同一次 payload 内部自重复也要拒。
+	if _, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType:   DictTypeEquName,
+		AddedCodes: []DictEntry{{Code: "SB902", Name: "a"}, {Code: "SB902", Name: "b"}},
+	}); !errors.Is(err, ErrCodeDictDuplicate) {
+		t.Errorf("payload 内自重复 err = %v, want ErrCodeDictDuplicate", err)
+	}
+	// ⑦ 非法 dict_type / 空条目 → 400。
+	if _, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{
+		DictType: "equ_unknown", AddedCodes: []DictEntry{{Code: "X1", Name: "x"}},
+	}); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("非法 dict_type err = %v, want errs.ErrInvalid", err)
+	}
+	if _, err := h.svc.AddCodeDictVersion(ctx, h.admin, CodeDictVersionInput{DictType: DictTypeEquName}); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("空 added_codes err = %v, want errs.ErrInvalid", err)
+	}
+	// ⑧ 列表按 scope 可读（A/D/S/V 都持 types:list）。
+	items, err := h.svc.ListCodeDictVersions(ctx, h.viewer, DictTypeEquName)
+	if err != nil {
+		t.Fatalf("list versions: %v", err)
+	}
+	if len(items) != 2 {
+		t.Errorf("equ_name 版本 = %d 条, want 2", len(items))
+	}
+}
+
+// --- AC-109-3：pending 草稿的三处守卫 ---------------------------------------
+
+func TestPendingDraftCannotEnterInService(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	reqID := uint64(77)
+	pending := h.addResource(&mechops.Resource{
+		ResourceCode: PendingCodeOf("CR-20261217-0001", 1), Name: "草稿",
+		ResourceType: "SB010", Dom: crDomA, SiteCode: "ST-T01", SectionCode: "SEC-1",
+		LifecycleState: mechops.LifecyclePlanning,
+		CodeState:      CodeStatePending, CodeRequestID: &reqID,
+	})
+	// planning → in_service：409 CODE_NOT_APPROVED（判在迁移表之前）。
+	_, err := h.svc.SetResourceLifecycle(ctx, h.section, pending.ID, LifecycleInput{
+		LifecycleState: mechops.LifecycleInService,
+	})
+	if !errors.Is(err, ErrCodeNotApproved) {
+		t.Fatalf("pending 进在役 err = %v, want ErrCodeNotApproved", err)
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("CODE_NOT_APPROVED 必须是 409，got %v", err)
+	}
+	var na *codeNotApprovedError
+	if errors.As(err, &na) {
+		if na.ResourceID != pending.ID || na.RequestID != reqID {
+			t.Errorf("守卫明细 = %+v（要带 resource_id 与 request_id）", na)
+		}
+		if !strings.Contains(na.Error(), CodeNotApprovedMessage) {
+			t.Errorf("文案不含固定句：%q", na.Error())
+		}
+	} else {
+		t.Errorf("err 里没带结构化明细：%v", err)
+	}
+	// planning → purchased **仍然允许**（草稿可以先采购）。
+	if _, err := h.svc.SetResourceLifecycle(ctx, h.section, pending.ID, LifecycleInput{
+		LifecycleState: mechops.LifecyclePurchased,
+	}); err != nil {
+		t.Fatalf("planning → purchased 被挡了：%v", err)
+	}
+	// 已赋码的资源不受这条守卫影响（存量流程零变化）。
+	approved := h.addResource(&mechops.Resource{
+		ResourceCode: "CAM-701", Name: "老设备", ResourceType: "camera", Dom: crDomA,
+		SiteCode: "ST-T01", SectionCode: "SEC-1",
+		LifecycleState: mechops.LifecycleInstalled, CodeState: CodeStateApproved,
+	})
+	if _, err := h.svc.SetResourceLifecycle(ctx, h.section, approved.ID, LifecycleInput{
+		LifecycleState: mechops.LifecycleInService,
+	}); err != nil {
+		t.Fatalf("已赋码资源进在役被挡了：%v", err)
+	}
+}
+
+func TestPendingDraftCannotCreateCollectTarget(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	reqID := uint64(88)
+	pending := h.addResource(&mechops.Resource{
+		ResourceCode: PendingCodeOf("CR-20261217-0002", 1), Name: "草稿",
+		ResourceType: "camera", Dom: crDomA,
+		SiteCode: "ST-T01", SectionCode: "SEC-1",
+		LifecycleState: mechops.LifecyclePlanning, CodeState: CodeStatePending, CodeRequestID: &reqID,
+	})
+	// 采集端口未装配时，CreateCollectTarget 会在取 profile 前就失败 —— 这里只验证
+	// "在拿到资源之后、真正建目标之前"这条守卫会拒，所以给一个最小 collect 替身。
+	h.svc.dep.Collect = &codeRequestFakeCollect{}
+	target := &mechops.CollectTarget{ProfileID: 1, EdgeID: 1, ResourceID: &pending.ID}
+	_, err := h.svc.CreateCollectTarget(ctx, h.section, target)
+	if !errors.Is(err, ErrCodeNotApproved) {
+		t.Fatalf("pending 建采集目标 err = %v, want ErrCodeNotApproved", err)
+	}
+	// 启用一个指向 pending 资源的目标同样被拒（停用不拒）。
+	h.svc.dep.Collect = &codeRequestFakeCollect{target: &mechops.CollectTarget{
+		ID: 1, ProfileID: 1, EdgeID: 1, ResourceID: &pending.ID, Enabled: false,
+	}}
+	if _, err := h.svc.SetCollectTargetEnabled(ctx, h.section, 1, true); !errors.Is(err, ErrCodeNotApproved) {
+		t.Errorf("启用 pending 的目标 err = %v, want ErrCodeNotApproved", err)
+	}
+	// 停用不拒（方向相反：挡住停用会让运维连"先别采"都做不到）。
+	if _, err := h.svc.SetCollectTargetEnabled(ctx, h.section, 1, false); err != nil {
+		t.Errorf("停用 pending 的目标被误拒：%v", err)
+	}
+}
+
+// --- AC-109-6：查询与导出 ---------------------------------------------------
+
+func TestQueryCodesDomainFilterAndMiss(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	h.addResource(&mechops.Resource{
+		ID: 11, ResourceCode: "XT5-SB010-ST-T01-0001", Name: "蜀山 1 号风机",
+		ResourceType: "fan", Dom: crDomA, SiteID: 11, EquipPositionCode: "ST-T01",
+		LifecycleState: mechops.LifecycleInService, Status: mechops.StatusOnline,
+		CodeState: CodeStateApproved, LegacyCode: "FAN-001",
+	})
+	h.addResource(&mechops.Resource{
+		ID: 12, ResourceCode: "XT5-SB010-ST-T01-0002", Name: "蜀山 2 号风机",
+		ResourceType: "fan", Dom: crDomB, SiteID: 11, EquipPositionCode: "ST-T01",
+		LifecycleState: mechops.LifecycleInService, Status: mechops.StatusOffline,
+		CodeState: CodeStateApproved,
+	})
+	// ① 空关键字 → 空列表（不是整张台账）。
+	if rows, err := h.svc.QueryCodes(ctx, h.admin, CodeQueryInput{Keyword: "  "}); err != nil || len(rows) != 0 {
+		t.Errorf("空关键字 = (%d, %v), want 空", len(rows), err)
+	}
+	// ② 命中：带 format_ok / exists / 站点名 / std_status。
+	rows, err := h.svc.QueryCodes(ctx, h.admin, CodeQueryInput{Keyword: "蜀山"})
+	if err != nil {
+		t.Fatalf("QueryCodes: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("命中 = %d 行, want 2", len(rows))
+	}
+	for _, row := range rows {
+		if !row.FormatOK || !row.Exists {
+			t.Errorf("行 %+v 应为 format_ok + exists", row)
+		}
+		if row.SiteName != "蜀山隧道" {
+			t.Errorf("site_name = %q, want 蜀山隧道", row.SiteName)
+		}
+		if row.ResourceID == 12 && row.StdStatus != StdStatusFault {
+			t.Errorf("离线设备的 std_status = %q, want 2", row.StdStatus)
+		}
+		if row.ResourceID == 11 && row.StdStatus != StdStatusNormal {
+			t.Errorf("在线设备的 std_status = %q, want 1", row.StdStatus)
+		}
+	}
+	// ③ 域过滤：S 只看本域。
+	rows, err = h.svc.QueryCodes(ctx, h.section, CodeQueryInput{Keyword: "蜀山"})
+	if err != nil {
+		t.Fatalf("QueryCodes(section): %v", err)
+	}
+	if len(rows) != 1 || rows[0].ResourceID != 11 {
+		t.Errorf("域过滤后 = %+v, want 只剩 dom:1 那条", rows)
+	}
+	// ④ 指定的 dom 越权 → 空集（不是 403，也不是忽略）。
+	rows, err = h.svc.QueryCodes(ctx, h.section, CodeQueryInput{Keyword: "蜀山", Dom: crDomB})
+	if err != nil || len(rows) != 0 {
+		t.Errorf("伪造 dom = (%d, %v), want 空集", len(rows), err)
+	}
+	// ⑤ 无命中 → **单行 exists=false**（不是空列表）。
+	rows, err = h.svc.QueryCodes(ctx, h.section, CodeQueryInput{Keyword: "XT5-SB099-ST-T01-0009"})
+	if err != nil {
+		t.Fatalf("miss query: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("无命中 = %d 行, want 恰好 1 行 exists=false", len(rows))
+	}
+	if rows[0].Exists {
+		t.Error("无命中的那一行 exists 必须是 false")
+	}
+	if !rows[0].FormatOK {
+		t.Error("关键字本身是合法主码 → format_ok 必须 true（面板据此提示「格式对但没赋出去」）")
+	}
+	if rows[0].Name != "—" || rows[0].SiteName != "—" {
+		t.Errorf("无命中行的占位 = (%q, %q), want 「—」", rows[0].Name, rows[0].SiteName)
+	}
+	// ⑥ 旧码：不开 include_legacy 搜不到，开了才搜到，且打 legacy_matched。
+	if rows, _ := h.svc.QueryCodes(ctx, h.admin, CodeQueryInput{Keyword: "FAN-001"}); len(rows) != 1 || rows[0].Exists {
+		t.Errorf("不开 include_legacy 不该命中旧码：%+v", rows)
+	}
+	rows, err = h.svc.QueryCodes(ctx, h.admin, CodeQueryInput{Keyword: "FAN-001", IncludeLegacy: true})
+	if err != nil || len(rows) != 1 || !rows[0].Exists || !rows[0].LegacyMatched {
+		t.Fatalf("include_legacy 命中 = %+v (%v)", rows, err)
+	}
+}
+
+func TestExportCodesPermission(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	// V 与 F 都没有导出权（P0-3.1 同族）。
+	for _, sc := range []Scope{h.viewer, h.field} {
+		if _, err := h.svc.ExportCodes(ctx, sc, CodeQueryInput{Keyword: "蜀山"}); !errors.Is(err, ErrCodeExportForbidden) {
+			t.Errorf("角色 %q 导出 err = %v, want ErrCodeExportForbidden", sc.Role, err)
+		}
+	}
+	// A / S 可以导（路由守卫 resources:export 的第二道）。
+	if _, err := h.svc.ExportCodes(ctx, h.admin, CodeQueryInput{Keyword: "蜀山"}); err != nil {
+		t.Errorf("管理员导出失败：%v", err)
+	}
+}
+
+// --- 取消 / 列表派生 --------------------------------------------------------
+
+func TestCancelRemovesPendingDrafts(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 2)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if len(h.repo.resources) != 2 {
+		t.Fatalf("草稿 = %d 条, want 2", len(h.repo.resources))
+	}
+	out, err := h.svc.CancelCodeRequest(ctx, h.section, draft.ID)
+	if err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if out.Status != CodeRequestCancelled {
+		t.Errorf("取消后状态 = %q, want cancelled", out.Status)
+	}
+	if len(h.repo.resources) != 0 {
+		t.Errorf("取消后仍有 %d 条 pending 草稿（台账里会留僵尸行）", len(h.repo.resources))
+	}
+	// cancelled 是终态：不能再提交。
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); !errors.Is(err, ErrCodeRequestState) {
+		t.Errorf("cancelled 再提交 err = %v, want ErrCodeRequestState", err)
+	}
+	// 已通过的单不能取消（approved 无出边）。
+	draft2 := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft2.ID); err != nil {
+		t.Fatalf("submit 2: %v", err)
+	}
+	if _, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft2.ID); err != nil {
+		t.Fatalf("approve 2: %v", err)
+	}
+	if _, err := h.svc.CancelCodeRequest(ctx, h.section, draft2.ID); !errors.Is(err, ErrCodeRequestState) {
+		t.Errorf("取消已赋码的单 err = %v, want ErrCodeRequestState", err)
+	}
+}
+
+func TestListCodeRequestsOverdueDerived(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	// 把 submitted_at 挪到 3 天前 → overdue=true（建议稿 Q70：2 个自然日）。
+	old := time.Now().Add(-72 * time.Hour)
+	h.repo.requests[draft.ID].SubmittedAt = &old
+	items, total, err := h.svc.ListCodeRequests(ctx, h.section, CodeRequestFilter{})
+	if err != nil || total != 1 || len(items) != 1 {
+		t.Fatalf("list = (%d, %v)", total, err)
+	}
+	if !items[0].Overdue {
+		t.Error("submit 3 天的单没有 overdue=true")
+	}
+	// 刚提交的不超时；已通过的不再挂超时徽标。
+	fresh := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, fresh.ID); err != nil {
+		t.Fatalf("submit fresh: %v", err)
+	}
+	items, _, _ = h.svc.ListCodeRequests(ctx, h.section, CodeRequestFilter{Status: CodeRequestSubmitted})
+	for _, it := range items {
+		if it.ID == fresh.ID && it.Overdue {
+			t.Error("刚提交的单不该 overdue")
+		}
+	}
+	if _, _, err := h.svc.ListCodeRequests(ctx, h.section, CodeRequestFilter{Status: "bogus"}); !errors.Is(err, errs.ErrInvalid) {
+		t.Errorf("非法 status err = %v, want errs.ErrInvalid", err)
+	}
+}
+
+// --- T-64：旧码反查（扫码双读） ----------------------------------------------
+
+func TestGetResourceByCodeFallsBackToLegacy(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	h.addResource(&mechops.Resource{
+		ID: 21, ResourceCode: "XT5-SB010-ST-T01-0001", LegacyCode: "CAM-701",
+		Name: "换了码的摄像机", ResourceType: "camera", Dom: crDomA,
+		SiteCode: "ST-T01", SectionCode: "SEC-1",
+		LifecycleState: mechops.LifecycleInService, Status: mechops.StatusOnline,
+		CodeState: CodeStateApproved,
+	})
+	// 主码命中：legacy_matched 必须是 false（否则旧码提示会误报）。
+	detail, err := h.svc.GetResourceByCode(ctx, h.admin, "XT5-SB010-ST-T01-0001")
+	if err != nil {
+		t.Fatalf("主码命中失败：%v", err)
+	}
+	if detail.LegacyMatched {
+		t.Error("主码命中被标成 legacy_matched")
+	}
+	if detail.StdStatus == "" {
+		t.Error("详情必须带 std_status（派生只读）")
+	}
+	if detail.CodeState != CodeStateApproved {
+		t.Errorf("详情 code_state = %q", detail.CodeState)
+	}
+	// 旧码命中：legacy_matched=true，且拿到同一台设备。
+	detail, err = h.svc.GetResourceByCode(ctx, h.admin, "CAM-701")
+	if err != nil {
+		t.Fatalf("旧码反查失败：%v", err)
+	}
+	if !detail.LegacyMatched {
+		t.Error("旧码命中没有标 legacy_matched（前端无法提示「已换码」）")
+	}
+	if detail.ID != 21 {
+		t.Errorf("旧码命中的设备 id = %d, want 21", detail.ID)
+	}
+	// 两次都没命中 → 404（不是 200 空行）。
+	if _, err := h.svc.GetResourceByCode(ctx, h.admin, "NOPE-1"); !errors.Is(err, errs.ErrNotFound) {
+		t.Errorf("未命中 err = %v, want errs.ErrNotFound", err)
+	}
+}
+
+// --- 端口未装配 -------------------------------------------------------------
+
+func TestCodeRequestNotWired(t *testing.T) {
+	svc := New(Options{Config: Config{Enabled: true}})
+	sc := Scope{UserID: 1, Role: RoleAdmin}
+	if _, _, err := svc.ListCodeRequests(context.Background(), sc, CodeRequestFilter{}); !errors.Is(err, errs.ErrNotWiredYet) {
+		t.Errorf("未装配 err = %v, want errs.ErrNotWiredYet（501，不是空列表）", err)
+	}
+	if _, err := svc.QueryCodes(context.Background(), sc, CodeQueryInput{Keyword: "x"}); !errors.Is(err, errs.ErrNotWiredYet) {
+		t.Errorf("未装配查询 err = %v, want errs.ErrNotWiredYet", err)
+	}
+}

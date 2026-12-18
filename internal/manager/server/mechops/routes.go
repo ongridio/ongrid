@@ -114,6 +114,35 @@ func (h *Handler) Register(r chi.Router) {
 	h.r(r, "GET", "/resources/{id}/changes", "mechops:resources:list", h.listResourceChanges)
 	h.r(r, "POST", "/resources/{id}/changes", "mechops:resources:write", h.createResourceChange)
 
+	// A1b. FR-109 编码申请与审批（T-65）。十二条路由，**零新增权限键**（方案 A）：
+	//
+	//	读（列表/详情/编码查询）   resources:list   （A/D/S/V 持有，F 无）
+	//	写（建/改/提交/取消）      resources:write  （A/S 持有；D/V 没有）
+	//	审批/驳回/字典写           types:write      （roles.go 里**只有 A**持）
+	//	字典读                     types:list       （A/D/S/V）
+	//	导出                       resources:export （A/D/S；V/F 没有 —— P0-3.1 同族）
+	//
+	// 为什么"仅 A"能靠 types:write 而不新开键：那个键的语义是"配置治理"，
+	// 而"批准一个省标主码"与"批准一个资源类型/数据契约"是同一类治理动作；代价
+	// 是两个语义耦合在一把钥匙上（Q47 冻结后再拆，方案 B 的机械迁移见设计 §5.2）。
+	// 好处是 45 键闭集、5 处矩阵断言、casbin 的 130 条 p 行一个字节都不动。
+	//
+	// 段数：/code-requests（1 段）、/code-requests/{id}（2 段）、
+	// /code-requests/{id}/submit（3 段）各层不同，chi 按整段匹配，不存在被通配段
+	// 吃掉的情形；/code-dict/versions 与 /code-query[/export] 都是静态段。
+	h.r(r, "GET", "/code-requests", "mechops:resources:list", h.listCodeRequests)
+	h.r(r, "POST", "/code-requests", "mechops:resources:write", h.createCodeRequest)
+	h.r(r, "GET", "/code-requests/{id}", "mechops:resources:list", h.getCodeRequest)
+	h.r(r, "PATCH", "/code-requests/{id}", "mechops:resources:write", h.updateCodeRequest)
+	h.r(r, "POST", "/code-requests/{id}/submit", "mechops:resources:write", h.submitCodeRequest)
+	h.r(r, "POST", "/code-requests/{id}/cancel", "mechops:resources:write", h.cancelCodeRequest)
+	h.r(r, "POST", "/code-requests/{id}/approve", "mechops:types:write", h.approveCodeRequest)
+	h.r(r, "POST", "/code-requests/{id}/reject", "mechops:types:write", h.rejectCodeRequest)
+	h.r(r, "GET", "/code-dict/versions", "mechops:types:list", h.listCodeDictVersions)
+	h.r(r, "POST", "/code-dict/versions", "mechops:types:write", h.addCodeDictVersion)
+	h.r(r, "GET", "/code-query", "mechops:resources:list", h.queryCodes)
+	h.r(r, "GET", "/code-query/export", "mechops:resources:export", h.exportCodeQuery)
+
 	// A2. data contracts (FR-101). 读用 types:list（契约是类型目录的延伸），
 	// 写用 contracts:write（A 独有）。
 	h.r(r, "GET", "/data-contracts", "mechops:types:list", h.listDataContracts)
@@ -943,7 +972,15 @@ func writeOK(w http.ResponseWriter) {
 func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	status, code := mapError(err)
 	if status == http.StatusForbidden {
-		code = "mechops.forbidden"
+		// FR-109：403 的 code 不再一律改写成 mechops.forbidden —— 四个业务码
+		// （code_self_approval / code_approve_forbidden / code_dom_forbidden /
+		// code_export_forbidden）必须能被前端区分：它们的下一步动作完全不同
+		// （换人审批 / 找管理员要权限 / 换本中心的单 / 无导出权）。
+		//
+		// 通用 403 仍然是 mechops.forbidden：mapError 对 ErrForbidden /
+		// ErrTenantMismatch / DenyError 都返回它，所以既有响应体一个字节没变。
+		// 审计行也跟着用同一个 code —— 那一列记录的是"客户端看到的码"，
+		// 越界原因的细分仍走 deny_code（闭集 5 值）。
 		action := objActFrom(r.Context())
 		if action == "" {
 			action = forbiddenAction
@@ -1030,6 +1067,35 @@ func mapError(err error) (int, string) {
 		return http.StatusOK, ""
 	case errors.Is(err, errs.ErrUnauthorized):
 		return http.StatusUnauthorized, "mechops.unauthenticated"
+	// ---- FR-109 编码申请与审批（T-65）----
+	//
+	// 这九条**必须排在最前段**（在 errs.ErrForbidden / errs.ErrConflict /
+	// errs.ErrInvalid 之前）：每个业务错误类型都同时命中专属哨兵与一个通用
+	// 兜底哨兵（mapError 是顺序 switch）。写反了前端永远只看到
+	// mechops.conflict / mechops.invalid_argument，拿不到 data 里的
+	// {from,to,allowed} / {missing} / {expected,current} —— 而那几个字段正是
+	// 这条错误唯一的出口（T-21/T-29/T-44/T-48 各踩过一次）。
+	case errors.Is(err, biz.ErrCodeSelfApproval):
+		return http.StatusForbidden, "mechops.code_self_approval"
+	case errors.Is(err, biz.ErrCodeApproveForbidden):
+		return http.StatusForbidden, "mechops.code_approve_forbidden"
+	case errors.Is(err, biz.ErrCodeDomForbidden):
+		return http.StatusForbidden, "mechops.code_dom_forbidden"
+	case errors.Is(err, biz.ErrCodeExportForbidden):
+		return http.StatusForbidden, "mechops.code_export_forbidden"
+	case errors.Is(err, biz.ErrCodeRequestState):
+		return http.StatusConflict, "mechops.code_request_state_invalid"
+	case errors.Is(err, biz.ErrCodeDictDuplicate):
+		return http.StatusConflict, "mechops.code_dict_duplicate"
+	case errors.Is(err, biz.ErrCodeDictVersionConflict):
+		return http.StatusConflict, "mechops.code_dict_version_conflict"
+	case errors.Is(err, biz.ErrCodeNotApproved):
+		// R-109-4 的三处守卫（进在役 / 启采集 / 贴标打印）。409 而不是 403：
+		// 调用方有权限，错的是**这张单还没批** —— 能改的是时序（等审批）。
+		return http.StatusConflict, "mechops.code_not_approved"
+	case errors.Is(err, biz.ErrCodeDictMissing):
+		// 400 而不是 409：请求内容错了（码不在字典里），能改的是请求本身。
+		return http.StatusBadRequest, "mechops.code_dict_missing"
 	case errors.Is(err, errs.ErrForbidden), errors.Is(err, errs.ErrTenantMismatch):
 		return http.StatusForbidden, "mechops.forbidden"
 	case errors.Is(err, biz.ErrTechnicianNotFound):

@@ -127,6 +127,23 @@ const (
 	// 判的是**这条 run 的中心** —— 所以动作名取 inspection.order.write 而不是
 	// order.*：审计按 action 分组要能看出"哪条路径上的越界"。
 	ActionInspectionOrderWrite = "inspection.order.write"
+
+	// ---- FR-109 编码申请与审批（T-65）的四条业务动作 ----
+	//
+	// 命名词表与上面同族（`<domain>.<object>.<verb>`）：
+	//
+	//	code.request.read     看一张申请单（跨中心被拒时落这条）
+	//	code.request.write    建/改/提交/取消
+	//	code.request.approve  审批/驳回
+	//	code.request.export   导出编码查询（P0-3.1 同族：V 不能导出）
+	//
+	// 为什么写与审批分成两个动作而不是一个 code.request.write：它们被拒的
+	// 原因完全不同（前者是"这不在你的中心"，后者是"你没有审批权"），审计里
+	// 分成两行才能分别数出"哪个中心的越权最多"与"谁在试图自审"。
+	ActionCodeRequestRead    = "code.request.read"
+	ActionCodeRequestWrite   = "code.request.write"
+	ActionCodeRequestApprove = "code.request.approve"
+	ActionCodeRequestExport  = "code.request.export"
 )
 
 // 目标对象类型闭集（audit_logs.resource_type 的取值）。
@@ -143,6 +160,8 @@ const (
 	TargetReplenishment  = "replenishment"
 	TargetStocktake      = "stocktake"
 	TargetInspectionPlan = "inspection_plan"
+	// FR-109 编码申请单（mechops_code_requests）作为被拒对象时的类型名。
+	TargetCodeRequest = "code_request"
 )
 
 // ---------------------------------------------------------------------------

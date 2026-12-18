@@ -1,0 +1,1300 @@
+package mechops
+
+// ---------------------------------------------------------------------------
+// FR-109 编码申请 / 审批 / 字典版本 / 查询导出的用例层（T-63）
+//
+// 一条申请单的一生（每个箭头都是一个用例，状态机在 code_request_rule.go）：
+//
+//	create(draft) → update → submit(submitted) → approve(approved)
+//	                          └→ reject(rejected) → update → submit
+//	                          └→ cancel(cancelled)
+//
+// 四件必须一起成立的事（它们决定了下面每一行代码的形状）：
+//
+//  1. **权限是两层**：路由守卫（resources:write / types:write / resources:export）
+//     挡角色，用例里复核**中心**（S 只能动本域的申请单）。只做路由层的话，
+//     一个在 A 中心是 S、在 B 中心是 V 的混合角色能用 A 的键去动 B 的单。
+//  2. **审批是四眼的**：approver == applicant → 403 CODE_SELF_APPROVAL。
+//     顺序是"先角色、再四眼、最后状态"：非 A 无论单在什么状态都该拿到 403，
+//     而不是"这张单状态不对"（那会把他引去查状态，而真正的问题是权限）。
+//  3. **赋码是原子的**：取号 + 写主码 + 草稿转 approved + 申请单转 approved
+//     在同一个事务里（store.AssignCodesAndApprove）。断在中间的形态是"单已
+//     通过但设备没有码"，那是最难被发现的一种。
+//  4. **读不写审计**：审计在 handler（auditSuccess/auditFailure），与全仓库
+//     一致 —— 用例层没有审计端口（dep.Audit 是读端口）。
+// ---------------------------------------------------------------------------
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ongridio/ongrid/internal/manager/model/mechops"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+)
+
+// ---------------------------------------------------------------------------
+// §一、错误：专属哨兵 + 带 data 的结构
+//
+// ⚠️ 顺序陷阱（T-21/T-29/T-44 各踩过一次）：server 的 mapError 是顺序 switch，
+// 新 code 必须排在它 wrap 的通用哨兵（errs.ErrConflict / errs.ErrInvalid /
+// errs.ErrForbidden）**之前**，否则前端永远只看到 mechops.conflict，拿不到
+// details 里的下一步动作。本文件的哨兵在 routes.go 的 mapError 里排在最前段。
+//
+// 响应体沿用 mechops 既有 errorBody（{code,message,data,error,details}）：
+// 不发明第二套包装，只把 code 换成业务码、把结构化补充放 data/details。
+// ---------------------------------------------------------------------------
+
+var (
+	// ErrCodeRequestState 非法状态迁移（409）。detail: {from,to,allowed}。
+	ErrCodeRequestState = errors.New("mechops.code_request_state_invalid")
+	// ErrCodeDictMissing 提交时三码不在字典（400）。data: {missing:[{field,value,candidates}]}。
+	ErrCodeDictMissing = errors.New("mechops.code_dict_missing")
+	// ErrCodeDictDuplicate 字典新增条目已存在（409）。
+	ErrCodeDictDuplicate = errors.New("mechops.code_dict_duplicate")
+	// ErrCodeDictVersionConflict 乐观锁版本不一致（409）。data: {expected,current}。
+	ErrCodeDictVersionConflict = errors.New("mechops.code_dict_version_conflict")
+	// ErrCodeNotApproved 未审批赋码的草稿资源被要求做"已赋码才能做"的事（409）。
+	ErrCodeNotApproved = errors.New("mechops.code_not_approved")
+	// ErrCodeApproveForbidden 非 A 调审批/驳回/字典版本新增（403）。
+	ErrCodeApproveForbidden = errors.New("mechops.code_approve_forbidden")
+	// ErrCodeSelfApproval 审批人 == 申请人（403，四眼原则）。
+	ErrCodeSelfApproval = errors.New("mechops.code_self_approval")
+	// ErrCodeDomForbidden S 动了非本域的申请单（403）。
+	ErrCodeDomForbidden = errors.New("mechops.code_dom_forbidden")
+	// ErrCodeExportForbidden 无导出权调导出（403，路由守卫 resources:export 的双保险）。
+	ErrCodeExportForbidden = errors.New("mechops.code_export_forbidden")
+)
+
+// codeRequestStateError 是"这张单现在不能做这个动作"的 409。
+type codeRequestStateError struct {
+	RequestID uint64
+	From      string
+	// To 为空 = 这不是一次迁移，而是"该状态不允许这个动作"（如改一张已通过的单）。
+	To string
+}
+
+func (e *codeRequestStateError) Error() string {
+	if e.To == "" {
+		return fmt.Sprintf("%s: 编码申请单 %d 当前状态 %q 不允许该操作（可做的动作：%s）",
+			ErrCodeRequestState.Error(), e.RequestID, e.From, strings.Join(CodeRequestNextStates(e.From), "/"))
+	}
+	return fmt.Sprintf("%s: 编码申请单 %d 不能从 %q 迁移到 %q（可做的动作：%s）",
+		ErrCodeRequestState.Error(), e.RequestID, e.From, e.To, strings.Join(CodeRequestNextStates(e.From), "/"))
+}
+
+// Is 同时命中专属哨兵与 errs.ErrConflict（409 兜底）。
+func (e *codeRequestStateError) Is(target error) bool {
+	return target == ErrCodeRequestState || target == errs.ErrConflict
+}
+
+// ErrorDetail 进 409 的 details/data：现在是什么状态、能做什么。
+func (e *codeRequestStateError) ErrorDetail() any {
+	return map[string]any{
+		"from": e.From, "to": e.To, "allowed": CodeRequestNextStates(e.From),
+	}
+}
+
+// CodeDictMissing 是"提交时某个码不在字典"的补充信息。
+type CodeDictMissing struct {
+	Field      string   `json:"field"`
+	Value      string   `json:"value"`
+	Candidates []string `json:"candidates"`
+}
+
+// codeDictMissingError 是 400 CODE_DICT_MISSING。
+type codeDictMissingError struct {
+	Missing []CodeDictMissing
+}
+
+func (e *codeDictMissingError) Error() string {
+	parts := make([]string, 0, len(e.Missing))
+	for _, m := range e.Missing {
+		parts = append(parts, fmt.Sprintf("%s=%s", m.Field, m.Value))
+	}
+	return fmt.Sprintf("%s: %s 不在可用字典中（先维护字典版本再提交，或改用候选值）",
+		ErrCodeDictMissing.Error(), strings.Join(parts, ", "))
+}
+
+// Is 命中专属哨兵与 errs.ErrInvalid（400 兜底）。
+func (e *codeDictMissingError) Is(target error) bool {
+	return target == ErrCodeDictMissing || target == errs.ErrInvalid
+}
+
+func (e *codeDictMissingError) ErrorDetail() any {
+	return map[string]any{"missing": e.Missing}
+}
+
+// codeDictDuplicateError 是 409 CODE_DICT_DUPLICATE。
+type codeDictDuplicateError struct {
+	DictType string
+	Code     string
+}
+
+func (e *codeDictDuplicateError) Error() string {
+	return fmt.Sprintf("%s: 字典 %s 已存在条目码 %q（含历史与未生效版本）",
+		ErrCodeDictDuplicate.Error(), e.DictType, e.Code)
+}
+
+func (e *codeDictDuplicateError) Is(target error) bool {
+	return target == ErrCodeDictDuplicate || target == errs.ErrConflict
+}
+
+func (e *codeDictDuplicateError) ErrorDetail() any {
+	return map[string]any{"dict_type": e.DictType, "code": e.Code}
+}
+
+// codeDictVersionConflictError 是 409 CODE_DICT_VERSION_CONFLICT（乐观锁）。
+type codeDictVersionConflictError struct {
+	DictType string
+	Expected string
+	Current  string
+}
+
+func (e *codeDictVersionConflictError) Error() string {
+	return fmt.Sprintf("%s: 字典 %s 的当前最新版本是 %q，与 expected_version %q 不一致（先重新拉最新版本再提交）",
+		ErrCodeDictVersionConflict.Error(), e.DictType, codeDictVersionOrDefault(e.Current), e.Expected)
+}
+
+func (e *codeDictVersionConflictError) Is(target error) bool {
+	return target == ErrCodeDictVersionConflict || target == errs.ErrConflict
+}
+
+func (e *codeDictVersionConflictError) ErrorDetail() any {
+	return map[string]any{
+		"expected": e.Expected,
+		"current":  codeDictVersionOrDefault(e.Current),
+	}
+}
+
+// codeDictVersionOrDefault 把"还没有任何版本"报成 "v0" 而不是空串：空串在
+// 响应里看起来像"字段没填"，而 expected/current 的对比是这条错误唯一的出口。
+func codeDictVersionOrDefault(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "v0"
+	}
+	return v
+}
+
+// codeNotApprovedError 是 409 CODE_NOT_APPROVED（R-109-4）。
+//
+// 文案固定为「未审批赋码的草稿资源：不得进入在役（in_service）」这一句：
+// 三个落点（进在役 / 启采集 / 贴标打印）给的是同一句解释，前端按 code 分支，
+// 不按文案 —— 但文案必须能被现场一眼读懂，且不能随落点变。
+type codeNotApprovedError struct {
+	ResourceID uint64
+	RequestID  uint64
+	// Action 是"他想做的那件事"（只进日志/审计，不进响应文案）。
+	Action string
+}
+
+// CodeNotApprovedMessage 是 CODE_NOT_APPROVED 的固定文案（三个落点共用）。
+const CodeNotApprovedMessage = "未审批赋码的草稿资源：不得进入在役（in_service）"
+
+func (e *codeNotApprovedError) Error() string {
+	return fmt.Sprintf("%s: %s（resource_id=%d, request_id=%d）",
+		ErrCodeNotApproved.Error(), CodeNotApprovedMessage, e.ResourceID, e.RequestID)
+}
+
+func (e *codeNotApprovedError) Is(target error) bool {
+	return target == ErrCodeNotApproved || target == errs.ErrConflict
+}
+
+func (e *codeNotApprovedError) ErrorDetail() any {
+	return map[string]any{
+		"resource_id": e.ResourceID,
+		"request_id":  e.RequestID,
+		"message":     CodeNotApprovedMessage,
+	}
+}
+
+// NewCodeNotApprovedError 让 handler 层（贴标打印那条守卫）能抛出同一种错误。
+func NewCodeNotApprovedError(resourceID, requestID uint64, action string) error {
+	return &codeNotApprovedError{ResourceID: resourceID, RequestID: requestID, Action: action}
+}
+
+// codeForbiddenError 是四个 403 共用的形状：业务码不同、审计原因码同族。
+//
+// Deny() 是为了让 writeErr 的 8 字段审计仍然填得满：DenyCode 是闭集 5 值，
+// 这里只映射到最贴切的那一个（中心越界 → out_of_center，其余 → no_key）。
+// 响应体的 code 是业务码，审计的 deny_code 是闭集值 —— 两者各答一个问题。
+type codeForbiddenError struct {
+	Sentinel   error
+	Code       DenyCode
+	Center     string
+	TargetType string
+	TargetID   string
+	Message    string
+}
+
+func (e *codeForbiddenError) Error() string { return e.Sentinel.Error() + ": " + e.Message }
+
+func (e *codeForbiddenError) Is(target error) bool {
+	return target == e.Sentinel || errors.Is(errs.ErrForbidden, target) || target == errs.ErrForbidden
+}
+
+// Deny 实现 writeErr 的审计提取契约（errors.As 到 Deny() DenyInfo）。
+func (e *codeForbiddenError) Deny() DenyInfo {
+	return DenyInfo{
+		Code:       DenyCodeOrFallback(e.Code),
+		Center:     e.Center,
+		TargetType: e.TargetType,
+		TargetID:   e.TargetID,
+	}
+}
+
+// ErrorDetail 把业务码也带进 data（响应里 code 已有，这里是冗余但便于前端
+// 从 data 里读 target 信息）。
+func (e *codeForbiddenError) ErrorDetail() any {
+	d := map[string]any{}
+	if e.Center != "" {
+		d["center"] = e.Center
+	}
+	if e.TargetID != "" {
+		d["target_id"] = e.TargetID
+	}
+	if len(d) == 0 {
+		return nil
+	}
+	return d
+}
+
+// ---------------------------------------------------------------------------
+// §二、入参与读模型
+// ---------------------------------------------------------------------------
+
+// CodeRequestInput is the create / PATCH body of /code-requests.
+//
+// 所有字段都是"空 = 不改"（PATCH 语义），唯一例外是 Qty 用指针：0 是非法值，
+// 而"没传"必须是可区分的 —— 否则 PATCH 一张 qty=1 的单会把它改成 0 或永远
+// 改不了 qty。
+type CodeRequestInput struct {
+	Dom             string `json:"dom"`
+	SysOrg          string `json:"sys_org"`
+	SystemCode      string `json:"system_code"`
+	EquCode         string `json:"equ_code"`
+	EquName         string `json:"equ_name"`
+	EquPositionCode string `json:"equ_position_code"`
+	Qty             *int   `json:"qty,omitempty"`
+	Purpose         string `json:"purpose"`
+}
+
+// CodeRequestView 是列表 / 详情 / 状态迁移端点的统一响应形状。
+//
+// 三个派生字段（overdue / assigned_codes / allowed_next）都**不落库**：
+// 前端不必自带一份状态机与超时阈值副本 —— 那份副本一定会和这里漂开。
+type CodeRequestView struct {
+	*mechops.CodeRequest
+	// Overdue 是"待审批超时"（R-109-9，建议稿 Q70）。
+	Overdue bool `json:"overdue"`
+	// AssignedCodes 是 assigned_codes_json 的数组形态。
+	AssignedCodes []string `json:"assigned_codes"`
+	// AssignedResourceIDs 是本单的草稿资源 id（详情端点才填：列表填它要 N+1）。
+	AssignedResourceIDs []uint64 `json:"assigned_resource_ids,omitempty"`
+	// PendingDrafts 是本单仍在 pending 的草稿条数（详情端点才填）。
+	PendingDrafts int `json:"pending_drafts,omitempty"`
+	// AllowedNext 是当前状态的合法下一态（前端按它决定按钮可不可点）。
+	AllowedNext []string `json:"allowed_next"`
+}
+
+// CodeRequestFilter is the list query of GET /code-requests.
+type CodeRequestFilter struct {
+	Page
+	Status  string
+	Dom     string
+	Keyword string
+}
+
+// CodeQueryInput is the query / export input of GET /code-query[/export].
+type CodeQueryInput struct {
+	Keyword string
+	Dom     string
+	// IncludeLegacy 是否连 legacy_code（旧码）一起匹配（过渡期双码查询）。
+	IncludeLegacy bool
+}
+
+// CodeQueryRow 是编码查询的一行（也是导出的 CSV 物料）。
+//
+// 未命中时返回**单行 exists=false**（而不是空列表）：面板直接把这一行渲染成
+// "这个码还没赋出去，格式 OK/不 OK"，而空列表在 UI 上无法与"请求失败"分开。
+type CodeQueryRow struct {
+	Code           string `json:"code"`
+	FormatOK       bool   `json:"format_ok"`
+	Exists         bool   `json:"exists"`
+	LegacyMatched  bool   `json:"legacy_matched"`
+	ResourceID     uint64 `json:"resource_id,omitempty"`
+	Name           string `json:"name"`
+	TypeCode       string `json:"type_code"`
+	Dom            string `json:"dom"`
+	LifecycleState string `json:"lifecycle_state"`
+	CodeState      string `json:"code_state"`
+	SiteName       string `json:"site_name"`
+	StdStatus      string `json:"std_status"`
+	LegacyCode     string `json:"legacy_code,omitempty"`
+}
+
+// codeQueryRowLimit 是一次查询/导出最多返回的行数（200）。
+const codeQueryRowLimit = 200
+
+// ---------------------------------------------------------------------------
+// §三、装配与权限复核
+// ---------------------------------------------------------------------------
+
+// codeRequestRepo 是"端口漏装配"的响亮回答（501），绝不是静默的空列表：
+// 空列表长得像"还没有任何申请单"，而真相是装配缺陷。
+func (s *Service) codeRequestRepo() (CodeRequestRepo, error) {
+	if s.dep.CodeRequests == nil {
+		return nil, fmt.Errorf("%w: mechops.code_request_not_wired", errs.ErrNotWiredYet)
+	}
+	return s.dep.CodeRequests, nil
+}
+
+// requireCodeCentre 是写路径的中心级复核：S 只能动本域的申请单。
+//
+// 错误是业务码 CODE_DOM_FORBIDDEN（403）而不是通用的 mechops.forbidden：
+// 写路径的越界要能与"键级没权限"分开 —— 后者该去找管理员要权限，前者该换
+// 中心的单子（或找本中心管理员）。音频码仍落在闭集里（out_of_center），
+// 所以审计按 deny_code 分组的口径不变。
+func requireCodeCentre(sc Scope, dom, targetID string) error {
+	if domAllowed(sc, dom) {
+		return nil
+	}
+	return &codeForbiddenError{
+		Sentinel: ErrCodeDomForbidden, Code: DenyOutOfCenter, Center: dom,
+		TargetType: TargetCodeRequest, TargetID: targetID,
+		Message: "只能操作本中心（dom=" + dom + "）的编码申请单",
+	}
+}
+
+// codeApproverAllowed 判断调用者能否审批/驳回**这张单**。
+//
+// 判据是"在这张单的中心上是 A"：审批权是按中心授的，一个在 A 中心是 A、
+// 在 B 中心是 V 的账号不该能批 B 中心的单。超管（平台 admin）直通。
+//
+// 这是路由守卫（types:write，只有 A 持）之外的第二道：守卫答"这个键你有没有"，
+// 这里答"在这张单的中心上你有没有"。
+func codeApproverAllowed(sc Scope, dom string) bool {
+	if sc.IsSuperuser {
+		return true
+	}
+	if dom != "" {
+		return sc.RoleIn(dom) == RoleAdmin
+	}
+	return codeAdminAnywhere(sc)
+}
+
+// codeAdminAnywhere 是"在任意一个中心上是 A"（字典版本这类**无中心**对象用它：
+// 字典是全域资产，没有"哪个中心的字典"这回事）。
+func codeAdminAnywhere(sc Scope) bool {
+	if sc.IsSuperuser {
+		return true
+	}
+	if len(sc.MechopsRoles) > 0 {
+		for _, r := range sc.MechopsRoles {
+			if canonicalMechopsRole(r) == RoleAdmin {
+				return true
+			}
+		}
+		return false
+	}
+	return canonicalMechopsRole(sc.Role) == RoleAdmin
+}
+
+// codeExportAllowed 是导出权的业务复核（CODE_EXPORT_FORBIDDEN）。
+//
+// 路由守卫已经挂了 resources:export（A/D/S 持有，V/F 没有），这里是第二道：
+// 用例也可以被非 HTTP 调用方（脚本、未来的批量任务）直接调用，那时没有守卫。
+func codeExportAllowed(sc Scope) bool {
+	if sc.IsSuperuser {
+		return true
+	}
+	allow := func(role string) bool {
+		switch canonicalMechopsRole(role) {
+		case RoleAdmin, RoleOperator, RoleSection:
+			return true
+		}
+		return false
+	}
+	if len(sc.MechopsRoles) > 0 {
+		for _, r := range sc.MechopsRoles {
+			if allow(r) {
+				return true
+			}
+		}
+		return false
+	}
+	return allow(sc.Role)
+}
+
+// errCodeExportForbidden 构造导出越界的 403。
+func errCodeExportForbidden() error {
+	return &codeForbiddenError{
+		Sentinel: ErrCodeExportForbidden, Code: DenyNoKey,
+		TargetType: "code_query",
+		Message:    "当前角色没有导出编码清单的权限（resources:export）",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// §四、读模型装配
+// ---------------------------------------------------------------------------
+
+// codeRequestView 把一行申请单投影成响应形状。withDrafts 只在详情端点开
+// （列表开它要对每一行查一次草稿表 = N+1）。
+func (s *Service) codeRequestView(ctx context.Context, repo CodeRequestRepo, req *mechops.CodeRequest, now time.Time, withDrafts bool) *CodeRequestView {
+	if req == nil {
+		return nil
+	}
+	v := &CodeRequestView{
+		CodeRequest:         req,
+		AssignedCodes:       ParseStringList(req.AssignedCodesJSON),
+		AssignedResourceIDs: ParseUintList(req.AssignedResourceIDsJSON),
+		Overdue:             req.Status == CodeRequestSubmitted && IsApprovalOverdue(req.SubmittedAt, now),
+		AllowedNext:         CodeRequestNextStates(req.Status),
+	}
+	if withDrafts && req.ID != 0 && repo != nil {
+		// pending 草稿条数是**当下**的事实（审批前 = qty，审批后 = 0），与
+		// assigned_resource_ids（审批那一刻的凭据，落库）不是同一件事。
+		if drafts, err := repo.ListCodeDrafts(ctx, req.ID); err == nil {
+			v.PendingDrafts = len(drafts)
+		}
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// §五、用例：建 / 改 / 提交 / 取消
+// ---------------------------------------------------------------------------
+
+// CreateCodeRequest 建一张草稿申请单。
+//
+// 单号 CR-YYYYMMDD-000N 由 store 按日取号（单调、不回收）；dom 由调用者的
+// 授权中心派生或显式给出（多中心/超管必须显式传，不猜一个"最近的"）。
+func (s *Service) CreateCodeRequest(ctx context.Context, sc Scope, in CodeRequestInput) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	dom, err := resolveWriteDom(sc, in.Dom)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireCodeCentre(sc, dom, ""); err != nil {
+		return nil, err
+	}
+	qty := 1
+	if in.Qty != nil {
+		qty = *in.Qty
+	}
+	systemCode, equCode, posCode, purpose, err := normalizeCodeRequestFields(
+		in.SystemCode, in.EquCode, in.EquPositionCode, in.Purpose, qty)
+	if err != nil {
+		return nil, err
+	}
+	equName := strings.TrimSpace(in.EquName)
+	if equName == "" {
+		// 名称码的名称随码联动填充（字典里没有就留空：不编一个假的设备名）。
+		equName = s.codeDictName(ctx, repo, DictTypeEquName, equCode)
+	}
+	if len(equName) > 128 {
+		return nil, invalid("equ_name is too long (max 128)")
+	}
+	sysOrg := strings.TrimSpace(in.SysOrg)
+	if sysOrg == "" {
+		// 本仓库没有独立的"组织名"列（C-04 不引入 tenant_id），dom 即组织标识。
+		sysOrg = dom
+	}
+	now := time.Now()
+	dayPrefix := "CR-" + now.Format("20060102") + "-"
+	seq, err := repo.NextCodeRequestSeq(ctx, dayPrefix)
+	if err != nil {
+		return nil, err
+	}
+	req := &mechops.CodeRequest{
+		RequestNo:         fmt.Sprintf("%s%04d", dayPrefix, seq),
+		ApplicantID:       sc.UserID,
+		Applicant:         sc.UserName,
+		SysOrg:            sysOrg,
+		Dom:               dom,
+		SystemCode:        systemCode,
+		EquCode:           equCode,
+		EquName:           equName,
+		EquPositionCode:   posCode,
+		Qty:               qty,
+		Purpose:           purpose,
+		Status:            CodeRequestDraft,
+		AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	return s.codeRequestView(ctx, repo, req, now, true), nil
+}
+
+// normalizeCodeRequestFields 做建/改共用的字段校验与归一（大写 + 去空白）。
+//
+// 校验的形状与字典无关（system_code 闭集、equ 段 SB+3 位、位置段 alnum 短段、
+// qty 1~50、purpose ≤512）。**"这个码在不在字典里"留给 submit**：草稿允许先
+// 把单记下来再等字典版本生效 —— 那正是"未生效版本不可用"的用法（今天存草稿，
+// 明天版本生效再提交）。
+func normalizeCodeRequestFields(systemCode, equCode, posCode, purpose string, qty int) (string, string, string, string, error) {
+	systemCode = strings.ToUpper(strings.TrimSpace(systemCode))
+	equCode = strings.ToUpper(strings.TrimSpace(equCode))
+	posCode = strings.ToUpper(strings.TrimSpace(posCode))
+	purpose = strings.TrimSpace(purpose)
+	if !ValidSystemCode(systemCode) {
+		return "", "", "", "", invalid("system_code must be one of %v", SystemCodes())
+	}
+	if !ValidDictCode(DictTypeEquName, equCode) {
+		return "", "", "", "", invalid("equ_code must look like SB000")
+	}
+	if !ValidDictCode(DictTypeEquPosition, posCode) {
+		return "", "", "", "", invalid("equ_position_code must be an installation position code (alnum, optional single dashes, max %d chars)", equPositionMaxL)
+	}
+	if qty < 1 || qty > MaxRequestQty {
+		return "", "", "", "", invalid("qty must be between 1 and %d", MaxRequestQty)
+	}
+	if len(purpose) > MaxPurposeLen {
+		return "", "", "", "", invalid("purpose is too long (max %d)", MaxPurposeLen)
+	}
+	return systemCode, equCode, posCode, purpose, nil
+}
+
+// codeDictName 在字典里找一个码的名称（基础字典优先，其次各版本）。
+// 找不到返回 "" —— 调用方决定要不要回落（名称缺失不是错误）。
+func (s *Service) codeDictName(ctx context.Context, repo CodeRequestRepo, dictType, code string) string {
+	if name := SeededDictName(dictType, code); name != "" {
+		return name
+	}
+	if repo == nil {
+		return ""
+	}
+	versions, err := repo.ListDictVersions(ctx, dictType)
+	if err != nil {
+		return ""
+	}
+	for _, v := range versions {
+		for _, e := range ParseDictEntries(v.AddedCodesJSON) {
+			if e.Code == code {
+				return e.Name
+			}
+		}
+	}
+	return ""
+}
+
+// UpdateCodeRequest 改一张草稿 / 已驳回的申请单。
+//
+// 只允许 draft / rejected：submitted 的单在被审批，改它等于"审批人批的和申请人
+// 说的不是一回事"；approved 的单已赋码，改它要做的是改码，不是改单。
+func (s *Service) UpdateCodeRequest(ctx context.Context, sc Scope, id uint64, in CodeRequestInput) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	req, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireCodeCentre(sc, req.Dom, uitoa(req.ID)); err != nil {
+		return nil, err
+	}
+	if req.Status != CodeRequestDraft && req.Status != CodeRequestRejected {
+		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status}
+	}
+	qty := req.Qty
+	if in.Qty != nil {
+		qty = *in.Qty
+	}
+	systemCode, equCode, posCode, purpose, err := normalizeCodeRequestFields(
+		firstNonEmptyStr(in.SystemCode, req.SystemCode),
+		firstNonEmptyStr(in.EquCode, req.EquCode),
+		firstNonEmptyStr(in.EquPositionCode, req.EquPositionCode),
+		firstNonEmptyStr(in.Purpose, req.Purpose),
+		qty)
+	if err != nil {
+		return nil, err
+	}
+	equName := strings.TrimSpace(in.EquName)
+	if equName == "" && equCode != req.EquCode {
+		// 换了名称码而调用方没给名称：按新码重新联动（否则名称与新码对不上，
+		// 而名称是审批人第一眼看的东西）。
+		equName = s.codeDictName(ctx, repo, DictTypeEquName, equCode)
+	}
+	if len(equName) > 128 {
+		return nil, invalid("equ_name is too long (max 128)")
+	}
+	req.SystemCode, req.EquCode, req.EquPositionCode = systemCode, equCode, posCode
+	req.Purpose, req.Qty = purpose, qty
+	if equName != "" {
+		req.EquName = equName
+	}
+	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	fresh, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.codeRequestView(ctx, repo, fresh, time.Now(), true), nil
+}
+
+// firstNonEmptyStr 是 PATCH 语义的最小助手（空串 = 沿用原值）。
+func firstNonEmptyStr(patch, cur string) string {
+	if strings.TrimSpace(patch) != "" {
+		return patch
+	}
+	return cur
+}
+
+// SubmitCodeRequest 提交一张申请单：三码必须都在**当前可用**的字典里，然后
+// 建/对齐 qty 条 pending 草稿（占位码 PENDING-…）。
+//
+// 顺序是"先建草稿、再改状态"：反过来时，若建草稿失败（例如占位码撞唯一键），
+// 单子会停在 submitted 而没有任何草稿 —— 下一次提交又被状态机挡住，只能改库。
+// 现在这个顺序的失败面是"草稿建出来了但单还是 draft"，重提一次即自愈
+// （EnsureCodeDrafts 是幂等的）。
+func (s *Service) SubmitCodeRequest(ctx context.Context, sc Scope, id uint64) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	req, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireCodeCentre(sc, req.Dom, uitoa(req.ID)); err != nil {
+		return nil, err
+	}
+	if !CanTransitionCodeRequest(req.Status, CodeRequestSubmitted) {
+		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestSubmitted}
+	}
+	now := time.Now()
+	missing, err := s.codeDictMissing(ctx, repo, req, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		return nil, &codeDictMissingError{Missing: missing}
+	}
+	// ⚠️ EnsureCodeDrafts 读的是 req.Qty / req.RequestNo，所以必须在改状态之前
+	// （草稿条数 = 申请数量，而不是"提交了几次"）。
+	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+		return nil, err
+	}
+	req.Status = CodeRequestSubmitted
+	req.SubmittedAt = &now
+	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	fresh, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.codeRequestView(ctx, repo, fresh, now, true), nil
+}
+
+// codeDictMissing 校验三码是否都在可用字典里（空切片 = 通过）。
+func (s *Service) codeDictMissing(ctx context.Context, repo CodeRequestRepo, req *mechops.CodeRequest, now time.Time) ([]CodeDictMissing, error) {
+	out := make([]CodeDictMissing, 0, 3)
+	if !ValidSystemCode(req.SystemCode) {
+		out = append(out, CodeDictMissing{
+			Field: "system_code", Value: req.SystemCode, Candidates: SystemCodes(),
+		})
+	}
+	for _, tc := range []struct {
+		field    string
+		dictType string
+		value    string
+	}{
+		{"equ_code", DictTypeEquName, req.EquCode},
+		{"equ_position_code", DictTypeEquPosition, req.EquPositionCode},
+	} {
+		versions, err := repo.ListDictVersions(ctx, tc.dictType)
+		if err != nil {
+			return nil, err
+		}
+		if !DictHasCode(tc.dictType, tc.value, versions, now) {
+			out = append(out, CodeDictMissing{
+				Field: tc.field, Value: tc.value,
+				Candidates: DictCandidates(tc.dictType, versions, now),
+			})
+		}
+	}
+	return out, nil
+}
+
+// CancelCodeRequest 取消一张申请单，并移除本单的 pending 草稿。
+//
+// 为什么删草稿而不是留成孤儿：占位码 PENDING-… 会一直占着 uk_res_code 与
+// 台账列表（一条"待赋码草稿"永远不赋码），而申请单已经 cancelled —— 留着的
+// 后果是台账里出现谁也删不掉的僵尸行。已 approved 的草稿**不在此列**：取消
+// 在状态机里就到不了 approved（CanTransition 会拒），那是另一件事。
+func (s *Service) CancelCodeRequest(ctx context.Context, sc Scope, id uint64) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	req, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireCodeCentre(sc, req.Dom, uitoa(req.ID)); err != nil {
+		return nil, err
+	}
+	if !CanTransitionCodeRequest(req.Status, CodeRequestCancelled) {
+		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestCancelled}
+	}
+	if _, err := repo.RemovePendingDrafts(ctx, req.ID); err != nil {
+		return nil, err
+	}
+	req.Status = CodeRequestCancelled
+	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	fresh, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.codeRequestView(ctx, repo, fresh, time.Now(), true), nil
+}
+
+// ---------------------------------------------------------------------------
+// §六、用例：审批 / 驳回
+// ---------------------------------------------------------------------------
+
+// ApproveCodeRequest 通过并赋码（R-109-2 / R-109-3）。
+//
+// 判定顺序（刻意如此，见文件头 §3）：
+//
+//	① 角色（非 A → 403 CODE_APPROVE_FORBIDDEN）
+//	② 四眼（approver == applicant → 403 CODE_SELF_APPROVAL）
+//	③ 状态（非 submitted → 409 CODE_REQUEST_STATE_INVALID）
+//
+// 赋码规则：`{system}-{equ}-{position}-{seq4}`，seq4 = 同前缀既有最大序号 +1
+// （4 位零填充）。同前缀的号段用尽（>9999）→ 400，绝不绕回 0001。
+func (s *Service) ApproveCodeRequest(ctx context.Context, sc Scope, id uint64) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	req, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !codeApproverAllowed(sc, req.Dom) {
+		return nil, &codeForbiddenError{
+			Sentinel: ErrCodeApproveForbidden, Code: DenyNoKey, Center: req.Dom,
+			TargetType: TargetCodeRequest, TargetID: uitoa(req.ID),
+			Message: "只有运维管理员（A）能审批编码申请",
+		}
+	}
+	if req.ApplicantID != 0 && req.ApplicantID == sc.UserID {
+		return nil, &codeForbiddenError{
+			Sentinel: ErrCodeSelfApproval, Code: DenyNoKey, Center: req.Dom,
+			TargetType: TargetCodeRequest, TargetID: uitoa(req.ID),
+			Message: "申请人不能审批自己的编码申请（四眼原则）",
+		}
+	}
+	if !CanTransitionCodeRequest(req.Status, CodeRequestApproved) {
+		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestApproved}
+	}
+	now := time.Now()
+	// 草稿对齐（幂等）：提交后草稿可能被删掉，或字典/数量改过。少补多删，
+	// 免得"批了 3 个号但只有 2 条草稿"。
+	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+		return nil, err
+	}
+	drafts, err := repo.ListCodeDrafts(ctx, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(drafts) == 0 {
+		return nil, invalid("code request %s has no pending draft to assign", req.RequestNo)
+	}
+	prefix := req.SystemCode + "-" + req.EquCode + "-" + req.EquPositionCode + "-"
+	maxSeq, err := repo.MaxResourceCodeSeq(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	base, err := NextSeq4(maxSeq)
+	if err != nil {
+		return nil, err
+	}
+	posName := s.codeDictName(ctx, repo, DictTypeEquPosition, req.EquPositionCode)
+	assignments := make([]CodeAssignment, 0, len(drafts))
+	codes := make([]string, 0, len(drafts))
+	resourceIDs := make([]uint64, 0, len(drafts))
+	for i, d := range drafts {
+		seq := base + i
+		if seq > MaxCodeSeq {
+			return nil, invalid("省标主码号段 %s 已用尽（上限 %d），无法为 %d 条草稿全部分配序号",
+				prefix, MaxCodeSeq, len(drafts))
+		}
+		code := fmt.Sprintf("%s%04d", prefix, seq)
+		codes = append(codes, code)
+		resourceIDs = append(resourceIDs, d.ID)
+		assignments = append(assignments, CodeAssignment{
+			ResourceID: d.ID, Code: code,
+			EquipNameCode: req.EquCode, EquipPositionCode: req.EquPositionCode,
+			EquipPosition: posName,
+		})
+	}
+	approverID := sc.UserID
+	req.Status = CodeRequestApproved
+	req.ApproverID = &approverID
+	req.Approver = sc.UserName
+	req.ApprovedAt = &now
+	req.AssignedCodesJSON = mechops.MarshalStringList(codes)
+	req.AssignedResourceIDsJSON = MarshalUintList(resourceIDs)
+	if err := repo.AssignCodesAndApprove(ctx, req, assignments); err != nil {
+		return nil, err
+	}
+	fresh, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.codeRequestView(ctx, repo, fresh, now, true), nil
+}
+
+// RejectCodeRequest 驳回一张待审批的申请单。
+//
+// reason 必填（空 → 400）：驳回是申请人**唯一**能拿到的反馈，没有原因的驳回
+// 会让他原样再提一次 —— 那条环路对双方都是纯损耗。草稿保持 pending（不删）：
+// 申请人改完重提时 EnsureCodeDrafts 会就地对齐，删了要重建、还可能换号。
+func (s *Service) RejectCodeRequest(ctx context.Context, sc Scope, id uint64, reason string) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	req, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !codeApproverAllowed(sc, req.Dom) {
+		return nil, &codeForbiddenError{
+			Sentinel: ErrCodeApproveForbidden, Code: DenyNoKey, Center: req.Dom,
+			TargetType: TargetCodeRequest, TargetID: uitoa(req.ID),
+			Message: "只有运维管理员（A）能驳回编码申请",
+		}
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, invalid("reject_reason is required")
+	}
+	if len(reason) > MaxRejectReasonLen {
+		return nil, invalid("reject_reason is too long (max %d)", MaxRejectReasonLen)
+	}
+	if !CanTransitionCodeRequest(req.Status, CodeRequestRejected) {
+		return nil, &codeRequestStateError{RequestID: req.ID, From: req.Status, To: CodeRequestRejected}
+	}
+	approverID := sc.UserID
+	req.Status = CodeRequestRejected
+	req.ApproverID = &approverID
+	req.Approver = sc.UserName
+	req.RejectReason = reason
+	if err := repo.UpdateCodeRequest(ctx, req); err != nil {
+		return nil, err
+	}
+	fresh, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.codeRequestView(ctx, repo, fresh, time.Now(), true), nil
+}
+
+// ---------------------------------------------------------------------------
+// §七、用例：列表与详情
+// ---------------------------------------------------------------------------
+
+// ListCodeRequests 返回申请单分页（按 Scope 的 dom 过滤）。
+func (s *Service) ListCodeRequests(ctx context.Context, sc Scope, f CodeRequestFilter) ([]*CodeRequestView, int64, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, 0, err
+	}
+	f.Page.Normalize()
+	if f.Status != "" && !IsValidCodeRequestStatus(f.Status) {
+		return nil, 0, invalid("status must be one of %v", AllCodeRequestStatuses())
+	}
+	domains, _ := domFilter(sc)
+	if f.Dom != "" {
+		// dom 是**筛选**不是授权：不在授权中心里 → 空集（不是 403，也不是忽略）。
+		if !domAllowed(sc, f.Dom) {
+			return []*CodeRequestView{}, 0, nil
+		}
+		domains = []string{f.Dom}
+	}
+	rows, total, err := repo.ListCodeRequests(ctx, CodeRequestQuery{
+		Page: f.Page, Domains: domains, Status: f.Status, Keyword: strings.TrimSpace(f.Keyword),
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	now := time.Now()
+	out := make([]*CodeRequestView, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, s.codeRequestView(ctx, repo, r, now, false))
+	}
+	return out, total, nil
+}
+
+// GetCodeRequest 返回一张申请单的详情（含草稿 id 与赋码清单）。
+func (s *Service) GetCodeRequest(ctx context.Context, sc Scope, id uint64) (*CodeRequestView, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	req, err := repo.GetCodeRequest(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDomain(sc, req.Dom); err != nil {
+		return nil, withBusiness(withTarget(err, TargetCodeRequest, uitoa(req.ID)), "codeRequest.read")
+	}
+	return s.codeRequestView(ctx, repo, req, time.Now(), true), nil
+}
+
+// ---------------------------------------------------------------------------
+// §八、用例：字典版本
+// ---------------------------------------------------------------------------
+
+// CodeDictVersionInput is the body of POST /code-dict/versions.
+type CodeDictVersionInput struct {
+	DictType        string      `json:"dict_type"`
+	AddedCodes      []DictEntry `json:"added_codes"`
+	EffectiveAt     *time.Time  `json:"effective_at,omitempty"`
+	Remark          string      `json:"remark"`
+	ExpectedVersion string      `json:"expected_version"`
+}
+
+// ListCodeDictVersions 返回字典版本（dictType 空 = 全部；按 version 倒序）。
+func (s *Service) ListCodeDictVersions(ctx context.Context, sc Scope, dictType string) ([]*mechops.CodeDictVersion, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	dictType = strings.TrimSpace(dictType)
+	if dictType != "" && !IsValidDictType(dictType) {
+		return nil, invalid("dict_type must be one of %v", AllDictTypes())
+	}
+	return repo.ListDictVersions(ctx, dictType)
+}
+
+// AddCodeDictVersion 追加一个字典版本（**仅 A**，R-109-6）。
+//
+// 三条校验，顺序不能换：
+//
+//	① 闭集与格式 —— dict_type 必须在五值闭集里，每个条目码必须合乎该类型的形状；
+//	② 重复 —— 基础字典 ∪ 全部历史版本（**含未生效**，见 DictCodeExists 的注释）；
+//	③ 乐观锁 —— expected_version 与当前最新不一致 → 409（两个 A 同时加版本时，
+//	   后到的那个必须知道"已经有人先加了一版"，否则会静默把别人的条目挤到上一版）。
+func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictVersionInput) (*mechops.CodeDictVersion, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	if !codeAdminAnywhere(sc) {
+		return nil, &codeForbiddenError{
+			Sentinel: ErrCodeApproveForbidden, Code: DenyNoKey,
+			TargetType: "code_dict_version",
+			Message:    "只有运维管理员（A）能新增编码字典版本",
+		}
+	}
+	dictType := strings.TrimSpace(in.DictType)
+	if !IsValidDictType(dictType) {
+		return nil, invalid("dict_type must be one of %v", AllDictTypes())
+	}
+	if len(in.AddedCodes) == 0 {
+		return nil, invalid("added_codes must contain at least one entry")
+	}
+	if len(in.AddedCodes) > 200 {
+		return nil, invalid("added_codes must not exceed 200 entries in one version")
+	}
+	remark := strings.TrimSpace(in.Remark)
+	if len(remark) > MaxRemarkLen {
+		return nil, invalid("remark is too long (max %d)", MaxRemarkLen)
+	}
+	existing, err := repo.ListDictVersions(ctx, dictType)
+	if err != nil {
+		return nil, err
+	}
+	// ② 重复：先查库内（含未生效版本），再查本次 payload 内部的自重复。
+	batch := make([]DictEntry, 0, len(in.AddedCodes))
+	seen := map[string]struct{}{}
+	for _, e := range in.AddedCodes {
+		code := strings.TrimSpace(e.Code)
+		name := strings.TrimSpace(e.Name)
+		if !ValidDictCode(dictType, code) {
+			return nil, invalid("code %q is not a valid %s code", code, dictType)
+		}
+		if name == "" {
+			return nil, invalid("name is required for code %q", code)
+		}
+		if len(name) > 128 {
+			return nil, invalid("name is too long for code %q (max 128)", code)
+		}
+		if _, dup := seen[code]; dup {
+			return nil, &codeDictDuplicateError{DictType: dictType, Code: code}
+		}
+		if DictCodeExists(dictType, code, existing) {
+			return nil, &codeDictDuplicateError{DictType: dictType, Code: code}
+		}
+		seen[code] = struct{}{}
+		batch = append(batch, DictEntry{Code: code, Name: name})
+	}
+	// ③ 乐观锁。
+	current, err := repo.MaxDictVersion(ctx, dictType)
+	if err != nil {
+		return nil, err
+	}
+	expected := strings.TrimSpace(in.ExpectedVersion)
+	if expected != "" && expected != current {
+		return nil, &codeDictVersionConflictError{DictType: dictType, Expected: expected, Current: current}
+	}
+	effectiveAt := time.Now()
+	if in.EffectiveAt != nil && !in.EffectiveAt.IsZero() {
+		effectiveAt = *in.EffectiveAt
+	}
+	ver := &mechops.CodeDictVersion{
+		DictType:       dictType,
+		Version:        NextDictVersion(current),
+		AddedCodesJSON: DictEntriesJSON(batch),
+		EffectiveAt:    effectiveAt,
+		OwnerID:        sc.UserID,
+		Owner:          sc.UserName,
+		Remark:         remark,
+	}
+	if err := repo.CreateDictVersion(ctx, ver); err != nil {
+		// 唯一键兜底：两个并发的新增版本都会算出同一个 v{n+1}，后到的那个撞索引
+		// → 翻译成版本冲突（而不是 mechops.conflict）：他能做的动作是"重新拉
+		// 最新版本再提交"，与乐观锁失败**完全同一件事**。
+		if isDuplicate(err) {
+			latest, lerr := repo.MaxDictVersion(ctx, dictType)
+			if lerr != nil {
+				latest = ""
+			}
+			return nil, &codeDictVersionConflictError{DictType: dictType, Expected: ver.Version, Current: latest}
+		}
+		return nil, err
+	}
+	return ver, nil
+}
+
+// ---------------------------------------------------------------------------
+// §九、用例：编码查询与导出
+// ---------------------------------------------------------------------------
+
+// QueryCodes 按 编码 / 名称 / 位置码（可选旧码）查询，带域过滤。**纯读**。
+//
+// 空关键字返回空列表（不是"全部"）：一个没敲任何字的查询框不该把整张台账
+// 拉回来；无命中返回**单行 exists=false**（见 CodeQueryRow 的注释）。
+func (s *Service) QueryCodes(ctx context.Context, sc Scope, in CodeQueryInput) ([]CodeQueryRow, error) {
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		return nil, err
+	}
+	keyword := strings.TrimSpace(in.Keyword)
+	if keyword == "" {
+		return []CodeQueryRow{}, nil
+	}
+	domains, restrict := s.codeQueryDomains(sc, strings.TrimSpace(in.Dom))
+	if restrict && len(domains) == 0 {
+		// 指定的 dom 不在授权范围 / 调用者没有任何中心 → 空集（fail-closed）。
+		return []CodeQueryRow{}, nil
+	}
+	rows, err := repo.QueryResourcesByCode(ctx, domains, keyword, in.IncludeLegacy, codeQueryRowLimit)
+	if err != nil {
+		return nil, err
+	}
+	siteNames := s.codeQuerySiteNames(ctx, domains)
+	if len(rows) == 0 {
+		return []CodeQueryRow{{
+			Code: keyword, FormatOK: ValidateProvinceCode(keyword), Exists: false,
+			Name: "—", TypeCode: "—", Dom: dashIfEmpty(strings.TrimSpace(in.Dom)),
+			LifecycleState: "", CodeState: "", SiteName: "—",
+		}}, nil
+	}
+	low := strings.ToLower(keyword)
+	out := make([]CodeQueryRow, 0, len(rows))
+	for _, r := range rows {
+		if r == nil {
+			continue
+		}
+		FillStdStatus(r)
+		codeState := r.CodeState
+		if codeState == "" {
+			codeState = CodeStateApproved
+		}
+		out = append(out, CodeQueryRow{
+			Code:           r.ResourceCode,
+			FormatOK:       ValidateProvinceCode(r.ResourceCode),
+			Exists:         true,
+			LegacyMatched:  legacyMatched(r, low),
+			ResourceID:     r.ID,
+			Name:           r.Name,
+			TypeCode:       r.ResourceType,
+			Dom:            r.Dom,
+			LifecycleState: r.LifecycleState,
+			CodeState:      codeState,
+			SiteName:       dashIfEmpty(siteNames[r.SiteID]),
+			StdStatus:      r.StdStatus,
+			LegacyCode:     r.LegacyCode,
+		})
+	}
+	return out, nil
+}
+
+// legacyMatched 判断这一行是不是"靠旧码命中的"：只有旧码包含关键字、而主码 /
+// 名称 / 位置码都不包含时才算 —— 两处都命中时它是"新码命中"，标成旧码命中
+// 会让过渡期的提示语误报（"已换码"而其实扫的就是新码）。
+func legacyMatched(r *mechops.Resource, lowKeyword string) bool {
+	if r.LegacyCode == "" || lowKeyword == "" {
+		return false
+	}
+	hit := func(s string) bool { return s != "" && strings.Contains(strings.ToLower(s), lowKeyword) }
+	if hit(r.ResourceCode) || hit(r.Name) || hit(r.EquipPositionCode) {
+		return false
+	}
+	return hit(r.LegacyCode)
+}
+
+// dashIfEmpty 把空串渲染成破折号（与演示工程的 CodeQueryRow 一致：
+// "—" 表示"这条没有值"，而空串在表格里看起来像"没加载出来"）。
+func dashIfEmpty(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "—"
+	}
+	return v
+}
+
+// codeQueryDomains 解析编码查询的域范围。
+//
+// 返回 (domains, restrict)：restrict=true 表示"已经有一个确定的中心集合"
+// （可能是空集合 = 匹配不到任何行）。Domains 为 nil 表示不限中心（超管）。
+func (s *Service) codeQueryDomains(sc Scope, dom string) ([]string, bool) {
+	if dom != "" {
+		if !domAllowed(sc, dom) {
+			return []string{}, true
+		}
+		return []string{dom}, true
+	}
+	domains, limited := domFilter(sc)
+	if limited {
+		return domains, true
+	}
+	return nil, false
+}
+
+// codeQuerySiteNames 取一次站点名映射（编码查询只回显站点名，不做导航）。
+// 站点端口没装配时返回空映射：站点名是展示增强，缺它不该让查询失败。
+func (s *Service) codeQuerySiteNames(ctx context.Context, domains []string) map[uint64]string {
+	out := map[uint64]string{}
+	if s.dep.Sites == nil {
+		return out
+	}
+	sites, err := s.dep.Sites.AllSites(ctx, domains)
+	if err != nil {
+		return out
+	}
+	for _, site := range sites {
+		if site != nil {
+			out[site.ID] = site.NameZh
+		}
+	}
+	return out
+}
+
+// ExportCodes 返回要导出的编码查询行（CSV 渲染与审计留痕在 adapter）。
+//
+// 导出权在用例里复核一次（CODE_EXPORT_FORBIDDEN）：路由守卫（resources:export）
+// 挡 HTTP 调用方，但用例也可能被脚本直接调用 —— 那时没有守卫。
+func (s *Service) ExportCodes(ctx context.Context, sc Scope, in CodeQueryInput) ([]CodeQueryRow, error) {
+	if !codeExportAllowed(sc) {
+		return nil, errCodeExportForbidden()
+	}
+	return s.QueryCodes(ctx, sc, in)
+}
+
+// ---------------------------------------------------------------------------
+// §十、存量回填的 dry-run 规划（T-66b 的纯逻辑一半）
+// ---------------------------------------------------------------------------
+
+// ProvinceCodePlanRow 是一条"旧码 → 新省标主码"的映射（dry-run 输出）。
+type ProvinceCodePlanRow struct {
+	ResourceID   uint64 `json:"resource_id"`
+	Dom          string `json:"dom"`
+	Name         string `json:"name"`
+	OldCode      string `json:"old_code"`
+	NewCode      string `json:"new_code"`
+	ConflictNote string `json:"conflict_note,omitempty"`
+}
+
+// PlanProvinceCodeAssignments 对一批存量资源 dry-run 出"如果现在按 PD-02 重赋
+// 主码，每一台会拿到什么号"。
+//
+// **不落库、不改任何 resource_code**（T-66 的边界：主码全量重赋是独立变更，
+// 先 dry-run 评审再按中心分批执行，见设计 §6.2 / R5）。这里只做纯计算，好让它
+// 可以在隔离库上反复跑、也可以在评审会上直接对着输出逐行核。
+//
+// 规则与 ApproveCodeRequest 完全一致（同前缀取最大序号 +1 顺延），所以
+// "dry-run 看到的号 = 真跑时的号"（前提是没有并发的新申请单在插号 —— 这也是
+// 重赋要按中心分批、每批一个事务的原因）。
+//
+// 跳过（不进计划）的行：
+//
+//	resource_code 已是合法省标主码      → 无需重赋，写进 SkippedExisting
+//	缺 system/equ/position 三段之一     → 算不出目标码，写进 SkippedMissing
+//	地址/资源类型无法定段（system 闭集外）→ 同上
+func PlanProvinceCodeAssignments(rows []*mechops.Resource, systemOf func(r *mechops.Resource) string) (plan []ProvinceCodePlanRow, skippedExisting, skippedMissing int) {
+	used := map[string]int{}
+	// 先收所有合法省标主码的当前最大序号，避免规划出来的号与既有码撞。
+	for _, r := range rows {
+		if r == nil {
+			continue
+		}
+		if ValidateProvinceCode(r.ResourceCode) {
+			if i := strings.LastIndex(r.ResourceCode, "-"); i > 0 {
+				prefix := r.ResourceCode[:i+1]
+				if n, ok := CodeSeqOf(prefix, r.ResourceCode); ok && n > used[prefix] {
+					used[prefix] = n
+				}
+			}
+		}
+	}
+	for _, r := range rows {
+		if r == nil {
+			continue
+		}
+		if ValidateProvinceCode(r.ResourceCode) {
+			skippedExisting++
+			continue
+		}
+		system := ""
+		if systemOf != nil {
+			system = systemOf(r)
+		}
+		equ, pos := strings.ToUpper(strings.TrimSpace(r.EquipNameCode)), strings.ToUpper(strings.TrimSpace(r.EquipPositionCode))
+		if !ValidSystemCode(system) || !ValidDictCode(DictTypeEquName, equ) || !ValidDictCode(DictTypeEquPosition, pos) {
+			skippedMissing++
+			continue
+		}
+		prefix := system + "-" + equ + "-" + pos + "-"
+		seq := used[prefix] + 1
+		if seq > MaxCodeSeq {
+			skippedMissing++
+			continue
+		}
+		used[prefix] = seq
+		newCode := fmt.Sprintf("%s%04d", prefix, seq)
+		plan = append(plan, ProvinceCodePlanRow{
+			ResourceID: r.ID, Dom: r.Dom, Name: r.Name,
+			OldCode: r.ResourceCode, NewCode: newCode,
+		})
+	}
+	sort.Slice(plan, func(i, j int) bool { return plan[i].ResourceID < plan[j].ResourceID })
+	return plan, skippedExisting, skippedMissing
+}

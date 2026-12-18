@@ -95,11 +95,18 @@ type Options struct {
 	Types     ResourceTypeRepo
 	Sites     SiteRepo
 	Resources ResourceRepo
-	Collect   CollectRepo
-	Status    StatusRepo
-	Alerts    AlertRepo
-	Orders    OrderRepo
-	Views     ViewRepo
+	// CodeRequests 拥有 FR-109 的两张表（mechops_code_requests 第 44 张、
+	// mechops_code_dict_versions 第 45 张）以及 FR-108 的赋码落库（T-63）。
+	//
+	// nil = 编码申请 / 字典 / 编码查询端点报 not-wired（501 mechops.not_wired），
+	// **不返回空列表**：空列表长得像"还没有任何申请单"，而真相是装配缺陷
+	// （同 Inspections / AIEval / Performance 的 nil 语义）。
+	CodeRequests CodeRequestRepo
+	Collect      CollectRepo
+	Status       StatusRepo
+	Alerts       AlertRepo
+	Orders       OrderRepo
+	Views        ViewRepo
 	// Contracts owns mechops_data_contracts (FR-101). nil = the FR-101 collection
 	// gate is skipped; production always wires it.
 	Contracts ContractRepo
@@ -565,6 +572,15 @@ func newService(opts Options) *Service {
 	if opts.SAMonthly == nil {
 		if sm, ok := opts.FA.(SAMonthlyRepo); ok {
 			opts.SAMonthly = sm
+		}
+	}
+	// FR-109：同一个 *store.Repo 同时实现 ResourceRepo 与 CodeRequestRepo，
+	// 漏写装配时这里自动接上（同 FR-703 的 SAMonthly）。测试里的资源替身只嵌
+	// ResourceRepo 接口、没有 CodeRequestRepo 的方法，断言不成立 → 保持 nil
+	// → 编码申请端点 501 not-wired（而不是空列表）。
+	if opts.CodeRequests == nil {
+		if cr, ok := opts.Resources.(CodeRequestRepo); ok {
+			opts.CodeRequests = cr
 		}
 	}
 	s := &Service{cfg: cfg, dep: opts, log: opts.Log.With(slog.String("comp", "mechops")), projectionTick: projectionTick, escalationTick: escalationTick, orderSLATick: orderSLATick, inspectionTick: inspectionTick, opsTTL: opsTTL, eval: newEvaluatorState(), quality: newQualityMeter(), collectHealth: newCollectHealthMeter()}

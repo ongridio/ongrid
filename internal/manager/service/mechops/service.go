@@ -170,6 +170,9 @@ func (s *Service) ResourceExportCSV(ctx context.Context, sc biz.Scope, q biz.Res
 			r.SiteCode, r.SectionCode, r.Dom, r.IP, r.Port, r.Protocol, r.Vendor, r.Model,
 			r.SerialNo, r.OwnerTeam, r.StakeNumber, r.MaintenanceVendor, r.Manufacturer,
 			r.InstallDate, r.WarrantyUntil, r.LabelsJSON, r.PropsJSON, r.CreatedAt, r.LastSeenAt,
+			// FR-108 省标列：追加在末尾，既有 25 列的名字与位置都不动。
+			r.LegacyCode, r.EquipNameCode, r.EquipPositionCode, r.EquipPosition,
+			r.StdStatus, r.CodeState,
 		})
 	}
 	return out, nil
@@ -181,11 +184,50 @@ func (s *Service) ResourceExportCSV(ctx context.Context, sc biz.Scope, q biz.Res
 // read-only section/dom/created_at/last_seen_at columns): a ledger CSV can be
 // edited and imported back without hand-mapping site_id or dropping warranty /
 // lifecycle fields. Keep this list and the frontend IMPORT_COLUMNS in sync.
+//
+// FR-108 追加 6 列（31 列）：legacy_code / equip_name_code / equip_position_code
+// / equip_position / std_status（派生）/ code_state。**追加在末尾**是契约：
+// 既有 25 列的名字与位置一个都没动，老脚本按列名或按序号读前 25 列都还对。
 var ResourceExportHeader = []string{
 	"resource_code", "name", "resource_type", "subtype", "status", "lifecycle_state",
 	"site_code", "section_code", "dom", "ip", "port", "protocol", "vendor", "model",
 	"serial_no", "owner_team", "stake_number", "maintenance_vendor", "manufacturer",
 	"install_date", "warranty_until", "labels_json", "props_json", "created_at", "last_seen_at",
+	"legacy_code", "equip_name_code", "equip_position_code", "equip_position",
+	"std_status", "code_state",
+}
+
+// CodeQueryExportHeader is the 13-column header of /code-query/export (FR-109).
+//
+// 与 biz.CodeQueryRow 的字段一一对应（顺序即 JSON 字段顺序），列名用 snake_case
+// 与其它导出（resources / audit / availability）一致。
+var CodeQueryExportHeader = []string{
+	"code", "format_ok", "exists", "legacy_matched", "resource_id", "name",
+	"type_code", "dom", "lifecycle_state", "code_state", "site_name", "std_status", "legacy_code",
+}
+
+// CodeQueryExportCSV renders /code-query/export's rows.
+//
+// 第二个返回值是**条数**：导出留痕（FR-109 验收原文「导出留痕」）的审计要记
+// 导出了多少行 —— 只写"谁导了"而不写"导走多少"，等于没记录影响面。
+func (s *Service) CodeQueryExportCSV(ctx context.Context, sc biz.Scope, in biz.CodeQueryInput) ([][]string, int, error) {
+	rows, err := s.domain.ExportCodes(ctx, sc, in)
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		id := ""
+		if r.ResourceID != 0 {
+			id = strconv.FormatUint(r.ResourceID, 10)
+		}
+		out = append(out, []string{
+			r.Code, strconv.FormatBool(r.FormatOK), strconv.FormatBool(r.Exists),
+			strconv.FormatBool(r.LegacyMatched), id, r.Name, r.TypeCode, r.Dom,
+			r.LifecycleState, r.CodeState, r.SiteName, r.StdStatus, r.LegacyCode,
+		})
+	}
+	return out, len(rows), nil
 }
 
 // AuditExportHeader is the 9-column header of /audit/export.
