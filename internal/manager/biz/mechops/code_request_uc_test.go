@@ -71,6 +71,12 @@ type codeRequestFakeRepo struct {
 	// 它钉的是 ③（草稿对齐）与 ④（ListCodeDrafts）之间那个窗口：竞争的另一个
 	// 请求正好在这一瞬把这张单批完（草稿随单一起 approved）—— 见 QA-R3-01。
 	onEnsure func(call int)
+	// ensureBefore 在每次 EnsureCodeDrafts 的**开头**被调用（call 从 1 起），
+	// 早于"已结束的单"守卫。它钉的是 r52 的孤儿窗口：竞争方在 ① 与 ③ 之间批完
+	// → 本请求的 Ensure 就会撞上守卫。
+	ensureBefore func(call int)
+	// ensureErrQueue 按调用顺序依次注入 EnsureCodeDrafts 的失败（占位码撞键）。
+	ensureErrQueue []error
 }
 
 func newCodeRequestFakeRepo() *codeRequestFakeRepo {
@@ -231,6 +237,22 @@ func (f *codeRequestFakeRepo) AssignCodesAndApprove(_ context.Context, req *mech
 
 func (f *codeRequestFakeRepo) EnsureCodeDrafts(_ context.Context, req *mechops.CodeRequest) ([]uint64, []string, error) {
 	f.ensureCalls++
+	if f.ensureBefore != nil {
+		f.ensureBefore(f.ensureCalls)
+	}
+	// 替身也照着 store 的新守卫走（r52 孤儿草稿）：**已结束的单不造也不删草稿**。
+	// 替身不照抄这条，biz 的"撞上守卫怎么收敛"就测不到。
+	if cur, ok := f.requests[req.ID]; ok &&
+		(cur.Status == CodeRequestApproved || cur.Status == CodeRequestCancelled) {
+		return nil, nil, fmt.Errorf("%w: code request %s is already %s", errs.ErrConflict, req.RequestNo, cur.Status)
+	}
+	if len(f.ensureErrQueue) > 0 {
+		err := f.ensureErrQueue[0]
+		f.ensureErrQueue = f.ensureErrQueue[1:]
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	var existing []*mechops.Resource
 	for _, r := range f.resources {
 		if r.CodeRequestID != nil && *r.CodeRequestID == req.ID && r.CodeState == CodeStatePending {
@@ -1966,5 +1988,163 @@ func TestCreateCodeRequestBackToBackRaceBothSucceed(t *testing.T) {
 			t.Errorf("库里有两张同号单：%q", r.RequestNo)
 		}
 		numbers[r.RequestNo] = true
+	}
+}
+
+// --- r52 孤儿草稿：EnsureCodeDrafts 撞上"已结束"守卫要收敛成 409 状态错 ---------
+
+// TestApproveEnsureRefusedForFinishedRequestConvergesToStateError 钉住 r52 压测
+// 查库查出来的那个孤儿在 biz 侧的收敛：
+//
+//	① 重读 → submitted
+//	   ↓ 竞争方在这一瞬批完（草稿转 approved、单 approved）
+//	③ EnsureCodeDrafts → store 的守卫拒绝（已 approved），**不造新草稿**
+//	   ↓ 旧行为：这被当成"占位码撞键"→ 白睡 4 轮退避再失败；或更早的版本：
+//	     照原逻辑重新造一批 → 孤儿 pending
+//
+// 期望：立刻（不重试）收敛成 `*codeRequestStateError{From: approved}`，一次赋值调用都没有。
+func TestApproveEnsureRefusedForFinishedRequestConvergesToStateError(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 2)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	pendingBefore := 0
+	for _, r := range h.repo.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
+			pendingBefore++
+		}
+	}
+	if pendingBefore != 2 {
+		t.Fatalf("提交后 pending 草稿 = %d 条, want 2", pendingBefore)
+	}
+	// 竞争方在 ①（重读）与 ③（EnsureCodeDrafts）之间批完：单 → approved，
+	// 草稿 → approved（占位码换成真码）。
+	h.repo.ensureBefore = func(int) {
+		h.repo.requests[draft.ID].Status = CodeRequestApproved
+		for _, r := range h.repo.resources {
+			if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
+				r.CodeState = CodeStateApproved
+			}
+		}
+	}
+
+	// 计数要从"进入审批"那一刻起算：建单与提交也各调过一次 EnsureCodeDrafts。
+	ensureBeforeApprove := h.repo.ensureCalls
+	start := time.Now()
+	_, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err == nil {
+		t.Fatal("ApproveCodeRequest = nil, want 409 状态错")
+	}
+	if errors.Is(err, errs.ErrInvalid) {
+		t.Fatalf("err = %v：并发失败方被报成 400", err)
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState（409 code_request_state_invalid）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v, want *codeRequestStateError", err)
+	}
+	if se.From != CodeRequestApproved {
+		t.Errorf("from = %q, want %q", se.From, CodeRequestApproved)
+	}
+	// 立刻收敛：只进了 1 轮（Ensure 撞守卫当轮就返回，没有白睡退避）。
+	if got := h.repo.ensureCalls - ensureBeforeApprove; got != 1 {
+		t.Errorf("审批期间 EnsureCodeDrafts 被调 %d 次, want 1（已结束的守卫该在当轮收敛）", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*approveRetryMinDelay {
+		t.Errorf("耗时 %v：撞上已结束守卫仍去睡了退避（该立刻返回）", elapsed)
+	}
+	if h.repo.assignCalls != 0 {
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want 0", h.repo.assignCalls)
+	}
+	// 无孤儿：一条新的 pending 草稿都没产生。
+	pendingAfter := 0
+	for _, r := range h.repo.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
+			pendingAfter++
+		}
+	}
+	if pendingAfter != 0 {
+		t.Errorf("已 approved 的单名下又冒出 %d 条 pending 草稿（r52 的孤儿）", pendingAfter)
+	}
+}
+
+// TestEnsureConflictWithoutStateChangeStillRetries 是上一条的对照：Ensure 的
+// ErrConflict 在"单还是 submitted"时仍然是**可重试**的（占位码被并发的另一单抢了）。
+//
+// 把两种 ErrConflict 分开的意义就在这一对用例上：一种立刻收敛 409 状态错，
+// 另一种重试（有界）。
+func TestEnsureConflictWithoutStateChangeStillRetries(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 1)
+	if _, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID); err != nil {
+		t.Fatalf("SubmitCodeRequest: %v", err)
+	}
+	// 第一次 Ensure 撞键（单仍 submitted），第二次放行。
+	h.repo.ensureErrQueue = []error{fmt.Errorf("%w: duplicate key", errs.ErrConflict)}
+	ensureBeforeApprove := h.repo.ensureCalls
+
+	out, err := h.svc.ApproveCodeRequest(ctx, h.admin, draft.ID)
+	if err != nil {
+		t.Fatalf("ApproveCodeRequest: %v（占位码撞键应重试成功）", err)
+	}
+	if got := h.repo.ensureCalls - ensureBeforeApprove; got != 2 {
+		t.Errorf("审批期间 EnsureCodeDrafts 被调 %d 次, want 2（撞键一次 + 成功一次）", got)
+	}
+	if out.Status != CodeRequestApproved {
+		t.Errorf("status = %q, want approved", out.Status)
+	}
+	if len(out.AssignedCodes) != 1 {
+		t.Errorf("assigned_codes = %v, want 1 个码", out.AssignedCodes)
+	}
+}
+
+// TestSubmitEnsureRefusedForCancelledRequestConvergesToStateError 是同一类窗口的
+// 对称面（submit vs cancel）：这条单刚被另一个人取消（cancel 先清草稿、再改
+// cancelled），本请求的对齐草稿撞上守卫。
+//
+// 期望：报准确的 409 状态错（From=cancelled），**不是**笼统的 mechops.conflict，
+// 更不是"把一张 cancelled 的单写回 submitted"（UpdateCodeRequest 没有状态谓词）。
+func TestSubmitEnsureRefusedForCancelledRequestConvergesToStateError(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	draft := h.newDraft(t, h.section, 2)
+	// 提交的对齐草稿那一步之前，另一个人把单取消了。
+	h.repo.ensureBefore = func(int) {
+		h.repo.requests[draft.ID].Status = CodeRequestCancelled
+		for id, r := range h.repo.resources {
+			if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
+				delete(h.repo.resources, id) // cancel 的 RemovePendingDrafts
+			}
+		}
+	}
+
+	_, err := h.svc.SubmitCodeRequest(ctx, h.section, draft.ID)
+	if err == nil {
+		t.Fatal("SubmitCodeRequest = nil, want 409 状态错")
+	}
+	if !errors.Is(err, ErrCodeRequestState) {
+		t.Fatalf("err = %v, want ErrCodeRequestState（409 code_request_state_invalid）", err)
+	}
+	var se *codeRequestStateError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v, want *codeRequestStateError", err)
+	}
+	if se.From != CodeRequestCancelled || se.To != CodeRequestSubmitted {
+		t.Errorf("迁移 = %s → %s, want cancelled → submitted", se.From, se.To)
+	}
+	// 单没有被写回 submitted（状态错是在改状态之前返回的）。
+	if got := h.repo.requests[draft.ID].Status; got != CodeRequestCancelled {
+		t.Errorf("库里状态 = %q, want cancelled（不能被失败方复活）", got)
+	}
+	// 也没造出新草稿。
+	for _, r := range h.repo.resources {
+		if r.CodeRequestID != nil && *r.CodeRequestID == draft.ID && r.CodeState == CodeStatePending {
+			t.Errorf("已 cancelled 的单名下冒出了 pending 草稿 %q", r.ResourceCode)
+		}
 	}
 }

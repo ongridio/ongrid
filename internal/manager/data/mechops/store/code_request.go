@@ -410,6 +410,32 @@ func (r *Repo) AssignCodesAndApprove(ctx context.Context, req *mechops.CodeReque
 // 取消）。
 //
 // 站点归属按位置码解析（见 siteForPosition）：位置码在本仓库就是站点编码。
+//
+// ⚠️ **已结束的单（approved / cancelled）不造、也不删草稿** —— 事务里先读一次
+// 申请单状态，`approved`/`cancelled` 直接返回 `errs.ErrConflict`。
+//
+// 为什么（r52 压测查库查出来的孤儿）：
+//
+//	失败方某轮 ① GetCodeRequest 读到 submitted
+//	  ↓ 胜者在这一瞬 AssignCodesAndApprove 提交（草稿全部 approved、单 approved）
+//	③ 失败方 EnsureCodeDrafts：只查 pending → 找到 0 条 → **按 qty 又造了一批**
+//	  ↓ 随后申请单的 CAS 失败 → 失败方拿 409 走人，但草稿已经在它自己那个
+//	    已提交的事务里落了库 → 孤儿 pending（r50 的 #12 单名下多出 2 条）
+//
+// 这条守卫在**事务内**读状态：MySQL 上带 `FOR UPDATE`，与 ApproveCodeRequest /
+// CancelCodeRequest 最后那条改申请单行的 UPDATE 串行（所以在 MySQL 上窗口是关死
+// 的）；SQLite 没有 `SELECT ... FOR UPDATE`（GORM 的 clause.Locking 会原样发出
+// 去直接语法错），那边只能靠事务串行 —— 也够，因为 SQLite 的写事务本来就是串行的。
+//
+// 为什么只拦 `{approved, cancelled}` 而不是"必须 ∈ {draft, rejected, submitted}"：
+// 状态列是 varchar，历史/脏数据里可能有没见过的取值；把未知值判成"已结束"会让
+// 整张台账的草稿对齐静默失败（那可是提交/审批的必经路径）。已结束的两个值是
+// 确定的、也是唯一会产出孤儿的两个。
+//
+// 调用方语义：`SubmitCodeRequest` 的 Ensure 发生在它把状态改成 submitted **之前**
+// （那时库里还是 draft/rejected），所以 Submit 不受影响；`ApproveCodeRequest`
+// 撞上这条守卫就是"竞争中方已经批完了" —— biz 那边会重读状态收敛成 409
+// `code_request_state_invalid`。
 func (r *Repo) EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) ([]uint64, []string, error) {
 	if req == nil || req.ID == 0 {
 		return nil, nil, fmt.Errorf("%w: code request id is required", errs.ErrInvalid)
@@ -421,6 +447,21 @@ func (r *Repo) EnsureCodeDrafts(ctx context.Context, req *mechops.CodeRequest) (
 	ids := make([]uint64, 0, qty)
 	codes := make([]string, 0, qty)
 	err := r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		// ① 先看这张单现在是什么状态（事务内读，MySQL 上加行锁）。
+		var cur struct{ Status string }
+		q := tx.Model(&mechops.CodeRequest{}).Select("status").
+			Where("id = ? AND delete_marker = 0", req.ID)
+		if tx.Dialector.Name() == "mysql" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Take(&cur).Error; err != nil {
+			// 单不存在（被硬删/传了个没落库的 req）：不替它造草稿，上抛 404 语义。
+			return notFoundOr(err, "code request")
+		}
+		if cur.Status == biz.CodeRequestApproved || cur.Status == biz.CodeRequestCancelled {
+			return fmt.Errorf("%w: code request %s is already %s (no draft is created or removed)",
+				errs.ErrConflict, req.RequestNo, cur.Status)
+		}
 		var existing []*mechops.Resource
 		if err := tx.Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
 			req.ID, biz.CodeStatePending).Order("id asc").Find(&existing).Error; err != nil {

@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"sync"
 	"testing"
 	"time"
 
@@ -763,4 +765,268 @@ func recodeRealUniqueViolation(t *testing.T, db *gorm.DB) error {
 		t.Fatal("第二次 Create 应该撞 uk_sites_code")
 	}
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// r52 孤儿草稿：已结束的单（approved / cancelled）不再造、也不再删草稿
+// ---------------------------------------------------------------------------
+
+// TestEnsureCodeDraftsRefusesFinishedRequest 钉住 r52 压测查库查出来的那个孤儿：
+// 失败方某轮 ① 读到 submitted → 胜者提交审批（草稿全 approved、单 approved）→
+// 失败方 ③ EnsureCodeDrafts 只查到 0 条 pending → **又按 qty 造了一批** → 随后
+// 申请单的 CAS 失败，但草稿已经落库 → 单已 approved 却挂着 pending 草稿。
+func TestEnsureCodeDraftsRefusesFinishedRequest(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-0020", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("草稿 = %d, want 2", len(ids))
+	}
+	// 场景 A（r50 #12 的真实形状）：胜者批完 —— 草稿转 approved（拿真码）、单转 approved。
+	if err := db.Model(&mechops.Resource{}).Where("id IN ?", ids).Updates(map[string]any{
+		"code_state":    biz.CodeStateApproved,
+		"resource_code": gorm.Expr("CONCAT('XT5-SB010-ST-T01-000', id % 10)"),
+	}).Error; err != nil {
+		// SQLite 没有 CONCAT：退回逐条更新（两条而已）。
+		for i, id := range ids {
+			if err := db.Model(&mechops.Resource{}).Where("id = ?", id).Updates(map[string]any{
+				"code_state":    biz.CodeStateApproved,
+				"resource_code": fmt.Sprintf("XT5-SB010-ST-T01-000%d", i+1),
+			}).Error; err != nil {
+				t.Fatalf("mark draft approved: %v", err)
+			}
+		}
+	}
+	if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).
+		Update("status", biz.CodeRequestApproved).Error; err != nil {
+		t.Fatalf("mark request approved: %v", err)
+	}
+
+	// 失败方现在再来对齐草稿：必须被拒，且**一条都不许造**。
+	again, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err == nil {
+		t.Fatalf("已 approved 的单仍被对齐出了 %d 条草稿（就是 r52 的孤儿）", len(again))
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want 命中 errs.ErrConflict（biz 据此收敛成 409 状态错）", err)
+	}
+	var pending int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		req.ID, biz.CodeStatePending).Count(&pending)
+	if pending != 0 {
+		t.Errorf("已 approved 的单名下还有 %d 条 pending 草稿（孤儿）", pending)
+	}
+	var approved int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		req.ID, biz.CodeStateApproved).Count(&approved)
+	if approved != 2 {
+		t.Errorf("已赋码草稿 = %d 条, want 2（守卫不该动已经落库的码）", approved)
+	}
+
+	// 场景 B：单是 approved 但草稿还挂着 pending（脏状态）—— 守卫必须**既不造也不删**。
+	req2 := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-0021", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req2); err != nil {
+		t.Fatalf("create request 2: %v", err)
+	}
+	if _, _, err := repo.EnsureCodeDrafts(ctx, req2); err != nil {
+		t.Fatalf("EnsureCodeDrafts 2: %v", err)
+	}
+	if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req2.ID).
+		Update("status", biz.CodeRequestApproved).Error; err != nil {
+		t.Fatalf("mark request 2 approved: %v", err)
+	}
+	if _, _, err := repo.EnsureCodeDrafts(ctx, req2); !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want errs.ErrConflict", err)
+	}
+	var stillPending int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		req2.ID, biz.CodeStatePending).Count(&stillPending)
+	if stillPending != 2 {
+		t.Errorf("pending 草稿 = %d 条, want 2（守卫既不该造新的，也不该删已有的）", stillPending)
+	}
+}
+
+// TestEnsureCodeDraftsRefusesCancelledRequest：取消掉的单同样不再造草稿。
+//
+// 这条同时挡住「submit vs cancel」那个对称窗口：cancel 已清掉草稿并把单改
+// cancelled，失败方的 submit 若照原逻辑对齐，会把 qty 条草稿重新造出来（而
+// 随后的 UpdateCodeRequest 没有状态谓词，还会把 cancelled 写回 submitted）。
+func TestEnsureCodeDraftsRefusesCancelledRequest(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-0022", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestDraft, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	// 取消：先清 pending 草稿，再把单改 cancelled（biz.CancelCodeRequest 的顺序）。
+	if n, err := repo.RemovePendingDrafts(ctx, req.ID); err != nil || n != 2 {
+		t.Fatalf("RemovePendingDrafts = (%d, %v), want (2, nil)", n, err)
+	}
+	if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).
+		Update("status", biz.CodeRequestCancelled).Error; err != nil {
+		t.Fatalf("mark request cancelled: %v", err)
+	}
+
+	ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err == nil {
+		t.Fatalf("已 cancelled 的单仍被对齐出了 %d 条草稿", len(ids))
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want errs.ErrConflict", err)
+	}
+	var pending int64
+	db.Model(&mechops.Resource{}).Where("code_request_id = ? AND code_state = ? AND delete_marker = 0",
+		req.ID, biz.CodeStatePending).Count(&pending)
+	if pending != 0 {
+		t.Errorf("已 cancelled 的单名下又冒出 %d 条 pending 草稿", pending)
+	}
+}
+
+// TestEnsureCodeDraftsStillWorksForOpenStatuses 是上面两条守卫的回归对照：
+// draft / rejected / submitted 三个"还活着"的状态**照原逻辑**（少补多删）。
+//
+// 尤其是 rejected：驳回后申请人改一改再提交走的就是这条路径，守卫一旦把 rejected
+// 也拦掉，整条"驳回 → 改 → 重提"的链路就断了。
+func TestEnsureCodeDraftsStillWorksForOpenStatuses(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	for i, status := range []string{
+		biz.CodeRequestDraft, biz.CodeRequestRejected, biz.CodeRequestSubmitted,
+	} {
+		req := &mechops.CodeRequest{
+			RequestNo: fmt.Sprintf("CR-20261218-003%d", i), ApplicantID: 1, Dom: "dom:1",
+			SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+			Qty: 2, Status: status, AssignedCodesJSON: "[]",
+		}
+		if err := repo.CreateCodeRequest(ctx, req); err != nil {
+			t.Fatalf("create request (%s): %v", status, err)
+		}
+		ids, codes, err := repo.EnsureCodeDrafts(ctx, req)
+		if err != nil {
+			t.Fatalf("状态 %s 的草稿对齐被拒了：%v（守卫只该拦 approved/cancelled）", status, err)
+		}
+		if len(ids) != 2 || len(codes) != 2 {
+			t.Fatalf("状态 %s：草稿 = %d 条 / 码 %d 个, want 2/2", status, len(ids), len(codes))
+		}
+		// 多删：qty 改成 1 → 从末尾删一条。
+		req.Qty = 1
+		ids2, _, err := repo.EnsureCodeDrafts(ctx, req)
+		if err != nil {
+			t.Fatalf("状态 %s 裁剪草稿失败：%v", status, err)
+		}
+		if len(ids2) != 1 {
+			t.Errorf("状态 %s：裁剪后草稿 = %d 条, want 1", status, len(ids2))
+		}
+	}
+}
+
+// TestEnsureCodeDraftsRaceWithApproveLeavesNoOrphan 是真库上的并发回归：
+// 两个 goroutine 同时走"对齐草稿 → 赋码通过"，多跑几轮，最后断言那条不变式 ——
+// **已 approved 的单名下不得有任何 pending 草稿**。
+//
+// 断言只看不变式、不看谁赢/谁报什么错：SQLite 的共享内存库在并发写时会给
+// SQLITE_BUSY / table locked，那些是"没成"而不是"坏了"，被容忍（打日志）。
+func TestEnsureCodeDraftsRaceWithApproveLeavesNoOrphan(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+
+	for round := 0; round < 8; round++ {
+		req := &mechops.CodeRequest{
+			RequestNo: fmt.Sprintf("CR-20261218-80%02d", round), ApplicantID: 1, Dom: "dom:1",
+			SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+			Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+		}
+		if err := repo.CreateCodeRequest(ctx, req); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 2; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				// g1 随机晚 0~4ms 才去对齐草稿 —— 这样它的 EnsureCodeDrafts 常常落在
+				// g0 已经批完（草稿转 approved、单 approved）**之后**，正是 r52 的那个
+				// 窗口。没有守卫时这一支就会造出孤儿（已验证：把守卫关掉本用例会红）。
+				if g == 1 {
+					time.Sleep(time.Duration(rand.IntN(5)) * time.Millisecond)
+				}
+				// 失败方的典型路径：先对齐草稿（这一步在旧实现里会造孤儿）。
+				if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+					t.Logf("round %d g%d EnsureCodeDrafts: %v（容忍：并发下的冲突/忙）", round, g, err)
+				}
+				approver := uint64(90 + g)
+				now := time.Now()
+				approved := *req
+				approved.Status = biz.CodeRequestApproved
+				approved.ApproverID = &approver
+				approved.Approver = fmt.Sprintf("审批人%d", g)
+				approved.ApprovedAt = &now
+				codes := []string{
+					fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*10+g*2+1),
+					fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*10+g*2+2),
+				}
+				approved.AssignedCodesJSON = mechops.MarshalStringList(codes)
+				drafts, err := repo.ListCodeDrafts(ctx, req.ID)
+				if err != nil || len(drafts) != 2 {
+					t.Logf("round %d g%d ListCodeDrafts = (%d, %v)（容忍）", round, g, len(drafts), err)
+					return
+				}
+				ids := []uint64{drafts[0].ID, drafts[1].ID}
+				approved.AssignedResourceIDsJSON = biz.MarshalUintList(ids)
+				err = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+					{ResourceID: ids[0], Code: codes[0], EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+					{ResourceID: ids[1], Code: codes[1], EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+				})
+				if err != nil {
+					t.Logf("round %d g%d AssignCodesAndApprove: %v（容忍：另一个赢了/忙）", round, g, err)
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		// 不变式：单已 approved ⇒ 名下 pending 草稿必须是 0。
+		var status string
+		if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).
+			Pluck("status", &status).Error; err != nil {
+			t.Fatalf("round %d: read status: %v", round, err)
+		}
+		var pending int64
+		db.Model(&mechops.Resource{}).
+			Where("code_request_id = ? AND code_state = ? AND delete_marker = 0", req.ID, biz.CodeStatePending).
+			Count(&pending)
+		if status == biz.CodeRequestApproved && pending != 0 {
+			t.Fatalf("round %d：单已 approved 却挂着 %d 条 pending 草稿（r52 的孤儿）", round, pending)
+		}
+	}
 }

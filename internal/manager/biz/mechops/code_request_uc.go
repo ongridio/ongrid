@@ -881,7 +881,20 @@ func (s *Service) SubmitCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 	}
 	// ⚠️ EnsureCodeDrafts 读的是 req.Qty / req.RequestNo，所以必须在改状态之前
 	// （草稿条数 = 申请数量，而不是"提交了几次"）。
+	//
+	// 并发下这条单可能已被别人**取消**掉了（cancel 清掉 pending 草稿并把状态改
+	// cancelled）—— EnsureCodeDrafts 的"已结束"守则会拒绝造草稿（否则又造出孤儿，
+	// 而且下面的 UpdateCodeRequest 没有状态谓词，会把一张 cancelled 的单写回
+	// submitted）。撞上守卫时重读一次状态，报准确的 409 状态错而不是笼统的
+	// mechops.conflict。
 	if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
+		if errors.Is(err, errs.ErrConflict) {
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil && again.Status != req.Status {
+				return nil, &codeRequestStateError{
+					RequestID: again.ID, From: again.Status, To: CodeRequestSubmitted,
+				}
+			}
+		}
 		return nil, err
 	}
 	req.Status = CodeRequestSubmitted
@@ -1059,10 +1072,22 @@ func (s *Service) ApproveCodeRequest(ctx context.Context, sc Scope, id uint64) (
 		}
 		// ③ 草稿对齐（幂等）：提交后草稿可能被删掉，或字典/数量改过。少补多删，
 		//    免得"批了 3 个号但只有 2 条草稿"。
-		//    它自己撞 `uk_res_code`（PENDING- 占位码）同样按"并发占了同一个号"
-		//    计入重试：下一轮就地复用既有草稿，不会重复建。
+		//
+		//    EnsureCodeDrafts 有两种 ErrConflict，必须分开：
+		//      ①「这张单已 approved / cancelled」—— store 的新守卫（r52 孤儿草稿的
+		//         修复）。这正是"竞争方已经批完了"，要的是**准确的 409 状态错**，
+		//         而不是再睡 4 轮退避重试；
+		//      ②「PENDING- 占位码被并发的另一单抢了」—— 可重试条件（下一轮就地
+		//         复用既有草稿，不会重复建）。
+		//    先复查状态把 ① 收敛掉，剩下的按 ② 重试（有界）。
 		if _, _, err := repo.EnsureCodeDrafts(ctx, req); err != nil {
-			if !errors.Is(err, errs.ErrConflict) || attempt == approveAssignAttempts {
+			if !errors.Is(err, errs.ErrConflict) {
+				return nil, err
+			}
+			if again, gerr := repo.GetCodeRequest(ctx, id); gerr == nil && again.Status != CodeRequestSubmitted {
+				return nil, &codeRequestStateError{RequestID: again.ID, From: again.Status, To: CodeRequestApproved}
+			}
+			if attempt == approveAssignAttempts {
 				return nil, err
 			}
 			s.log.Warn("mechops: code drafts collided, retrying",
