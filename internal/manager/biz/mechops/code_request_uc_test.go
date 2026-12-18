@@ -1578,8 +1578,9 @@ func TestApproveRetriesOnCodeSeqConflict(t *testing.T) {
 	}
 }
 
-// TestApproveGivesUpAfterThreeConflicts：连续 3 次撞键 → 返回 ErrCodeSeqConflict（409）。
-func TestApproveGivesUpAfterThreeConflicts(t *testing.T) {
+// TestApproveGivesUpAfterMaxAttempts：连续撞键 → 试满 approveAssignAttempts 后
+// 返回 ErrCodeSeqConflict（409）。次数从常量读，不写死（r51 定案是 5）。
+func TestApproveGivesUpAfterMaxAttempts(t *testing.T) {
 	h := newCodeRequestHarness(t)
 	ctx := context.Background()
 	draft := h.newDraft(t, h.section, 1)
@@ -1594,7 +1595,7 @@ func TestApproveGivesUpAfterThreeConflicts(t *testing.T) {
 		t.Fatalf("ApproveCodeRequest = %v, want 重试耗尽后返回错误", out)
 	}
 	if h.repo.assignCalls != approveAssignAttempts {
-		t.Errorf("AssignCodesAndApprove 被调 %d 次, want %d（首次 + 2 次重试）",
+		t.Errorf("AssignCodesAndApprove 被调 %d 次, want %d（首次 + 重试，常量 approveAssignAttempts）",
 			h.repo.assignCalls, approveAssignAttempts)
 	}
 	// 客户端语义：落到既有的 409 mechops.conflict（不新造错误码）。

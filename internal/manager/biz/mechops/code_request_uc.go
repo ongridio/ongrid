@@ -965,16 +965,22 @@ func (s *Service) CancelCodeRequest(ctx context.Context, sc Scope, id uint64) (*
 // §六、用例：审批 / 驳回
 // ---------------------------------------------------------------------------
 
-// 赋码重试的三个常量（设计 §5.2）。
+// 赋码重试的三个常量（设计 §5.2 / §8-3）。
 //
-// approveAssignAttempts = 3（首次 + 2 次重试）：压测 ①（同一单 8 并发）唯一能
-// 走到"撞键重试"的那一个是输掉竞争的单，绝大多数在第二轮就重读成 approved 收敛
-// 了。3 → 5 是**一处改动**，等 47 压测数据再定（设计 §8-3）。
+// approveAssignAttempts = 5（首次 + 4 次重试）—— 47 r51 压测定案（docs/15 §8-3
+// 的裁定）：8 并发审批同一张单，**取号在事务外**，所以撞 `uk_res_code` 的不止
+// "输掉竞争的那一个"——同一瞬间读同一个 MAX 的请求会算出同一批号。r51 实测
+// 5×200 + 3×409（3 个在 approveAssignAttempts=3 时就耗尽了重试）；提到 5 之后
+// 这些多出来的重试正好让它们重取号成功。退避 + 抖动不变（更宽只是在同一毫秒
+// 醒来的请求之间多铺开一点）。
+//
+// 再往上加之前先看数据：重试每多一次，失败路径就多睡 10–50ms，而"输掉竞争"
+// （单已被别人批过）在下一轮 ① 的重读就收敛了，不消耗重试。
 //
 // 退避 = approveRetryMinDelay + rand(0..approveRetryJitterMillis) 毫秒：抖动是
 // 为了让"同时撞键的两方"下一轮错开（都退避同一个固定值等于换了个时刻再撞一次）。
 const (
-	approveAssignAttempts    = 3
+	approveAssignAttempts    = 5
 	approveRetryMinDelay     = 10 * time.Millisecond
 	approveRetryJitterMillis = 40
 )
