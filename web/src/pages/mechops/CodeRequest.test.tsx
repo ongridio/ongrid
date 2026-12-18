@@ -7,6 +7,7 @@ import { server } from '@/test/msw-server';
 import { selectOption } from '@/test/select-option';
 import { useAuth } from '@/store/auth';
 import { clearMechopsPermissions } from '@/store/mechopsPermissions';
+import { setLocale } from '@/i18n/locale';
 import MeChopsResources from './Resources';
 
 // ---------------------------------------------------------------------------
@@ -285,6 +286,27 @@ describe('FR-109 页签与申请单列表', () => {
     const panel = screen.getByTestId('code-request-panel');
     await selectOption(within(panel).getByRole('combobox', { name: '状态' }), '待审批');
     await waitFor(() => expect(codeCalls.some((q) => q.get('status') === 'submitted')).toBe(true));
+  });
+
+  it('localizes the overdue badge in English on the list and in the detail (one shared pair)', async () => {
+    // QA Round 1 / D-1：详情里的徽标曾写成 tr(zh, zh)，英文界面下永远是中文。
+    // 这条把「列表与详情同源」钉住：两处都用 codeRequestText 的同一对文案。
+    wiring({
+      requests: [reqRow({
+        status: 'submitted', overdue: true,
+        allowed_next: ['approved', 'rejected', 'cancelled'],
+      })],
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    act(() => { setLocale('en-US'); });
+    await openCodeTab(user);
+
+    expect(await screen.findByTestId('code-request-overdue')).toHaveTextContent('Approval overdue (draft Q70)');
+    await act(async () => { await user.click(screen.getByText('CR-20261217-0001')); });
+    const detail = await screen.findByTestId('code-request-detail');
+    expect(within(detail).getByTestId('code-request-overdue-detail'))
+      .toHaveTextContent('Approval overdue (draft Q70)');
   });
 
   it('shows the overdue chip for a submitted request flagged overdue (draft Q70)', async () => {

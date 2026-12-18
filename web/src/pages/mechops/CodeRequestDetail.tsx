@@ -8,7 +8,7 @@ import {
 } from '@/api/mechops';
 import { errorText, formatTime } from './_shared';
 import {
-  canApproveNow, canCancelNow, canEditNow, canSubmitNow, codeRequestErrorText, codeRequestStatusText,
+  OVERDUE_TEXT, canApproveNow, canCancelNow, canEditNow, canSubmitNow, codeRequestErrorText, codeRequestStatusText,
 } from './codeRequestText';
 
 // ---------------------------------------------------------------------------
@@ -24,8 +24,6 @@ import {
 // 四眼在界面层也拦一次（申请人不显示审批按钮）：否则申请人点下去才吃 403，那是
 // "能点但不能做"，会让用户以为是系统故障。真正的裁决永远在后端。
 // ---------------------------------------------------------------------------
-
-const OVERDUE_TEXT = '待审批超时（建议稿 Q70）';
 
 export function CodeRequestDetail({
   req, canWrite, canApprove, isSelfApplicant, onClose, onEdit, onChanged,
@@ -102,7 +100,7 @@ export function CodeRequestDetail({
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <Chip tone={CODE_REQUEST_STATUS_TONE[req.status] ?? 'default'}>{codeRequestStatusText(req.status, tr)}</Chip>
           {req.overdue ? (
-            <Chip tone="danger" data-testid="code-request-overdue-detail">{tr(OVERDUE_TEXT, OVERDUE_TEXT)}</Chip>
+            <Chip tone="danger" data-testid="code-request-overdue-detail">{tr(OVERDUE_TEXT[0], OVERDUE_TEXT[1])}</Chip>
           ) : null}
           {req.pending_drafts ? (
             <span className="text-[11px] text-amber-300">

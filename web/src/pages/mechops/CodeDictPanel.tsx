@@ -193,6 +193,7 @@ function DictAddModal({
         <div data-testid="code-dict-add-type">
           <Label htmlFor="dict-type">{tr('字典类型', 'Dictionary')}</Label>
           <Select
+            id="dict-type"
             className="mt-1 w-full"
             value={dictType}
             onValueChange={(v) => setDictType(v as CodeDictType)}

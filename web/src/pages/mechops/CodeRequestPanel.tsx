@@ -10,6 +10,7 @@ import { useAuth } from '@/store/auth';
 import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 import { MeTable, StaleBanner, errorText } from './_shared';
 import { CodeRequestDetail } from './CodeRequestDetail';
+import { OVERDUE_TEXT } from './codeRequestText';
 import { CodeRequestForm } from './CodeRequestForm';
 import { CodeDictPanel } from './CodeDictPanel';
 import { CodeQueryPanel } from './CodeQueryPanel';
@@ -177,7 +178,7 @@ export function CodeRequestPanel() {
               <td className="whitespace-nowrap px-3 py-2">
                 {r.overdue ? (
                   <Chip tone="danger" dense data-testid="code-request-overdue">
-                    {tr('待审批超时（建议稿 Q70）', 'Approval overdue (draft Q70)')}
+                    {tr(OVERDUE_TEXT[0], OVERDUE_TEXT[1])}
                   </Chip>
                 ) : (
                   <span className="text-zinc-600">—</span>

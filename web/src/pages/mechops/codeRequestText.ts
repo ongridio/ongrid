@@ -10,6 +10,15 @@ import { CODE_REQUEST_ERROR_TEXT, type CodeRequestView, type CodeRequestStatus }
 
 export type Translator = (zh: string, en: string) => string;
 
+/**
+ * OVERDUE_TEXT 是「待审批超时」徽标的唯一一份文案（列表与详情共用）。
+ *
+ * 为什么收在这里：两处各写一份 tr(zh, en) 时，一处写成 tr(zh, zh) 也不会报错
+ * —— 英文界面下徽标就永远显示中文（QA Round 1 的 D-1 就是这么来的）。
+ * 口径是**建议稿 Q70**，所以文案里带着徽标字样，不写死成硬断言。
+ */
+export const OVERDUE_TEXT: [string, string] = ['待审批超时（建议稿 Q70）', 'Approval overdue (draft Q70)'];
+
 type ErrLike = { code?: string; message?: string; status?: number } | null | undefined;
 
 /** codeRequestErrorText 把后端业务码翻成句子（未收录的码返回空串）。 */

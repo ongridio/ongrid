@@ -125,6 +125,7 @@ export function CodeRequestForm({
         <div data-testid="code-request-field-system">
           <Label htmlFor="cr-system">{tr('系统码', 'System code')}</Label>
           <Select
+            id="cr-system"
             className="mt-1 w-full"
             value={systemCode}
             onValueChange={setSystemCode}
@@ -138,6 +139,7 @@ export function CodeRequestForm({
         <div data-testid="code-request-field-equ">
           <Label htmlFor="cr-equ">{tr('设备名称码（字典 equ_name）', 'Equipment name code (dict equ_name)')}</Label>
           <Select
+            id="cr-equ"
             className="mt-1 w-full"
             value={equCode}
             onValueChange={onEquChange}
@@ -160,6 +162,7 @@ export function CodeRequestForm({
         <div data-testid="code-request-field-position">
           <Label htmlFor="cr-position">{tr('安装位置码（字典 equ_position）', 'Installation position code (dict equ_position)')}</Label>
           <Select
+            id="cr-position"
             className="mt-1 w-full"
             value={posCode}
             onValueChange={setPosCode}
