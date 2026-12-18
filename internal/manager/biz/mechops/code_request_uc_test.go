@@ -52,7 +52,13 @@ type codeRequestFakeRepo struct {
 	// lastAssignments 留最后一次赋码的入参（断言"赋了什么码"）。
 	lastAssignments []CodeAssignment
 	ensureCalls     int
-	// assignErrQueue 是按调用顺序**依次**注入的失败（并发重试用例）：非空时先看
+	// createErr / createErrQueue 注入 CreateCodeRequest 的失败（建单取号重试）：
+	// 队列非空时先看队首（nil = 这一轮放行），空队列时退回 createErr 的老口径。
+	createErr      error
+	createErrQueue []error
+	// createCalls 是 CreateCodeRequest 被调用的次数（断言"只试了几次"）。
+	createCalls int
+	// assignErrQueue 是按调用顺序**依次**注入的失败（重试用例）：非空时先看
 	// 队首，nil 表示这一轮放行。空队列时退回 assignErr 的老口径。
 	assignErrQueue []error
 	// assignCalls 是 AssignCodesAndApprove 被调用的次数（断言"只调了一次"）。
@@ -77,6 +83,24 @@ func newCodeRequestFakeRepo() *codeRequestFakeRepo {
 }
 
 func (f *codeRequestFakeRepo) CreateCodeRequest(_ context.Context, r *mechops.CodeRequest) error {
+	f.createCalls++
+	if len(f.createErrQueue) > 0 {
+		err := f.createErrQueue[0]
+		f.createErrQueue = f.createErrQueue[1:]
+		if err != nil {
+			return err
+		}
+	}
+	if f.createErr != nil {
+		return f.createErr
+	}
+	// 单号唯一（真库上就是 uk_code_req_no；替身也挡一层，免得重试用例悄悄插出
+	// 两张同号单来"通过"）。
+	for _, cur := range f.requests {
+		if cur.RequestNo == r.RequestNo {
+			return fmt.Errorf("%w: duplicate key", errs.ErrConflict)
+		}
+	}
 	r.ID = f.nextReqID
 	f.nextReqID++
 	cp := *r
@@ -1774,5 +1798,172 @@ func TestApproveNoDraftsIsStillInvalid(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no pending draft") {
 		t.Errorf("err = %q, want 含 no pending draft", err.Error())
+	}
+}
+
+// --- 建单取号撞键 → 有界重试（r50 压测 S2） -----------------------------------
+
+// TestCreateCodeRequestRetriesOnRequestNoConflict：第一轮撞 `uk_code_req_no`（并发
+// 建单读出同一个 MAX）→ 第二轮重新取号成功，单号单调。
+func TestCreateCodeRequestRetriesOnRequestNoConflict(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	// 第一轮插 0001 撞键（"别人先插了 0001"），第二轮取号会拿到 0002。
+	h.repo.createErrQueue = []error{fmt.Errorf("%w: duplicate key", errs.ErrConflict)}
+
+	v, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Purpose: "隧道通风扩容",
+	})
+	if err != nil {
+		t.Fatalf("CreateCodeRequest: %v（撞键一次后应重取号成功）", err)
+	}
+	if h.repo.createCalls != 2 {
+		t.Errorf("CreateCodeRequest 被调 %d 次, want 2（撞键一次 + 成功一次）", h.repo.createCalls)
+	}
+	if !strings.HasSuffix(v.RequestNo, "-0002") {
+		t.Errorf("request_no = %q, want 以 -0002 结尾（重取号，不是拿旧号再撞一次）", v.RequestNo)
+	}
+	if len(h.repo.requests) != 1 {
+		t.Errorf("落库 %d 张单, want 1（失败的那次没写进去）", len(h.repo.requests))
+	}
+	if v.Status != CodeRequestDraft {
+		t.Errorf("status = %q, want draft", v.Status)
+	}
+	// 接着再建一张（不撞键）：拿到 0003 —— 单调递增。
+	second, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Purpose: "再建一张",
+	})
+	if err != nil {
+		t.Fatalf("第二次 CreateCodeRequest: %v", err)
+	}
+	if !strings.HasSuffix(second.RequestNo, "-0003") {
+		t.Errorf("第二张 request_no = %q, want 以 -0003 结尾", second.RequestNo)
+	}
+	if second.RequestNo == v.RequestNo {
+		t.Errorf("两张单号相同：%q", second.RequestNo)
+	}
+}
+
+// TestCreateCodeRequestGivesUpAfterAttempts：连续撞键 → 试满常量次数后把最后一次
+// 错误原样上抛（落既有的 409 mechops.conflict，不新造错误码）。
+func TestCreateCodeRequestGivesUpAfterAttempts(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	h.repo.createErr = fmt.Errorf("%w: duplicate key", errs.ErrConflict)
+
+	start := time.Now()
+	_, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Purpose: "隧道通风扩容",
+	})
+	if err == nil {
+		t.Fatal("CreateCodeRequest = nil, want 重试耗尽后返回错误")
+	}
+	if h.repo.createCalls != createRequestNoAttempts {
+		t.Errorf("CreateCodeRequest 被调 %d 次, want %d（首次 + 重试）",
+			h.repo.createCalls, createRequestNoAttempts)
+	}
+	if !errors.Is(err, errs.ErrConflict) {
+		t.Errorf("err = %v, want 命中 errs.ErrConflict（→ 409 mechops.conflict）", err)
+	}
+	if len(h.repo.requests) != 0 {
+		t.Errorf("重试耗尽后不该有单落库，got %d 张", len(h.repo.requests))
+	}
+	// 退避真的睡了（逐轮变宽，首轮下限就是 createRetryMinDelay）。
+	if elapsed := time.Since(start); elapsed < createRetryMinDelay*(createRequestNoAttempts-1) {
+		t.Errorf("耗时 %v，退避没有按轮次睡（至少 %v）",
+			elapsed, createRetryMinDelay*(createRequestNoAttempts-1))
+	}
+}
+
+// TestCreateCodeRequestDoesNotRetryNonConflict：非撞键错误**只试一次**。
+//
+// 校验类错误（400）和权限类错误（403）重试一百次也是同一个答案，而重试会把
+// 一次 400 拖成几百毫秒才回。
+func TestCreateCodeRequestDoesNotRetryNonConflict(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"DB 挂了（非冲突）", errors.New("database is locked")},
+		{"校验类", fmt.Errorf("%w: bad input", errs.ErrInvalid)},
+		{"权限类", fmt.Errorf("%w: forbidden", errs.ErrNotFound)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newCodeRequestHarness(t)
+			h.repo.createErr = c.err
+			if _, err := h.svc.CreateCodeRequest(context.Background(), h.section, CodeRequestInput{
+				SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+				EquPositionCode: "ST-T01", Purpose: "隧道通风扩容",
+			}); !errors.Is(err, c.err) {
+				t.Fatalf("err = %v, want %v 原样上抛", err, c.err)
+			}
+			if h.repo.createCalls != 1 {
+				t.Errorf("CreateCodeRequest 被调 %d 次, want 1（非撞键不重试）", h.repo.createCalls)
+			}
+		})
+	}
+}
+
+// TestCreateCodeRequestRetryRespectsContext：ctx 已取消 → 立刻返回 ctx.Err()。
+func TestCreateCodeRequestRetryRespectsContext(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	h.repo.createErr = fmt.Errorf("%w: duplicate key", errs.ErrConflict)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Purpose: "隧道通风扩容",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if h.repo.createCalls != 1 {
+		t.Errorf("CreateCodeRequest 被调 %d 次, want 1（ctx 取消了就别再插）", h.repo.createCalls)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("等了 %v：ctx 已取消时必须立刻返回（select 要选 ctx.Done）", elapsed)
+	}
+}
+
+// TestCreateCodeRequestBackToBackRaceBothSucceed：两张同号段的单"前后脚"落地 ——
+// 第二张第一次撞键、重取号后成功，两张都拿到**不同**的单号（r50 S2 的微缩版：
+// 8 并发里除了第一张，其余每张都要走这条重试路径）。
+func TestCreateCodeRequestBackToBackRaceBothSucceed(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	first, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Purpose: "第一张",
+	})
+	if err != nil {
+		t.Fatalf("第一张：%v", err)
+	}
+	// 第二张：取号拿到的号被别人抢了（替身注入一次撞键）→ 重取号。
+	h.repo.createErrQueue = []error{fmt.Errorf("%w: duplicate key", errs.ErrConflict)}
+	second, err := h.svc.CreateCodeRequest(ctx, h.section, CodeRequestInput{
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+		EquPositionCode: "ST-T01", Purpose: "第二张",
+	})
+	if err != nil {
+		t.Fatalf("第二张：%v（撞键后应重取号成功）", err)
+	}
+	if first.RequestNo == second.RequestNo {
+		t.Errorf("两张单号相同：%q（uk_code_req_no 的意义就是唯一）", first.RequestNo)
+	}
+	if len(h.repo.requests) != 2 {
+		t.Errorf("落库 %d 张, want 2", len(h.repo.requests))
+	}
+	numbers := map[string]bool{}
+	for _, r := range h.repo.requests {
+		if numbers[r.RequestNo] {
+			t.Errorf("库里有两张同号单：%q", r.RequestNo)
+		}
+		numbers[r.RequestNo] = true
 	}
 }

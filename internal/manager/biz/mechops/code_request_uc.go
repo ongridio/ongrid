@@ -647,29 +647,90 @@ func (s *Service) CreateCodeRequest(ctx context.Context, sc Scope, in CodeReques
 	}
 	now := time.Now()
 	dayPrefix := "CR-" + now.Format("20060102") + "-"
-	seq, err := repo.NextCodeRequestSeq(ctx, dayPrefix)
-	if err != nil {
-		return nil, err
+	// 取号与落库之间是一个窗口：`NextCodeRequestSeq` 读的是 `MAX(request_no)+1`
+	// （事务外），所以 N 个并发建单会算出同一个单号，只有一个能插进
+	// `uk_code_req_no`，其余全撞 409 mechops.conflict「duplicate key」——
+	// 47 的 r50 压测 S2（8 并发生成建单）实测 1×201 + 7×409，正是这条。
+	//
+	// 重试是安全的：撞键的行根本没写进去（INSERT 失败即回滚），下一轮只是换一个
+	// 单号再插一次，不会产生半张单。单号也不保证连续（谁先落库谁拿低位），这正是
+	// 唯一索引要保证的东西：**唯一**，不是连续。
+	//
+	// 判据用 `errors.Is(err, errs.ErrConflict)` 已经足够：`mechops_code_requests`
+	// 上只有一个唯一索引 `uk_code_req_no (request_no, delete_marker)`（
+	// model/mechops/code_request.go:47/94），store 的 CreateCodeRequest 只在
+	// uniqueViolation 时给 ErrConflict。哪天加了第二个唯一键，这里就必须换成
+	// store 侧的可识别哨兵（同 ErrCodeSeqConflict 的形状），否则会误重试。
+	var created *mechops.CodeRequest
+	for attempt := 1; attempt <= createRequestNoAttempts; attempt++ {
+		seq, serr := repo.NextCodeRequestSeq(ctx, dayPrefix)
+		if serr != nil {
+			return nil, serr
+		}
+		req := &mechops.CodeRequest{
+			RequestNo:         fmt.Sprintf("%s%04d", dayPrefix, seq),
+			ApplicantID:       sc.UserID,
+			Applicant:         sc.UserName,
+			SysOrg:            sysOrg,
+			Dom:               dom,
+			SystemCode:        systemCode,
+			EquCode:           equCode,
+			EquName:           equName,
+			EquPositionCode:   posCode,
+			Qty:               qty,
+			Purpose:           purpose,
+			Status:            CodeRequestDraft,
+			AssignedCodesJSON: "[]",
+		}
+		err = repo.CreateCodeRequest(ctx, req)
+		if err == nil {
+			created = req
+			break
+		}
+		if !errors.Is(err, errs.ErrConflict) || attempt == createRequestNoAttempts {
+			// 非撞键的错误（校验/权限/DB 挂了）不重试；重试耗尽也把最后一次的
+			// 错误原样上抛（落既有的 409 mechops.conflict，不新造错误码）。
+			return nil, err
+		}
+		s.log.Warn("mechops: code request no collided, retrying",
+			slog.String("request_no", req.RequestNo),
+			slog.Int("attempt", attempt))
+		if werr := s.waitCreateRetry(ctx, attempt-1); werr != nil {
+			return nil, werr
+		}
 	}
-	req := &mechops.CodeRequest{
-		RequestNo:         fmt.Sprintf("%s%04d", dayPrefix, seq),
-		ApplicantID:       sc.UserID,
-		Applicant:         sc.UserName,
-		SysOrg:            sysOrg,
-		Dom:               dom,
-		SystemCode:        systemCode,
-		EquCode:           equCode,
-		EquName:           equName,
-		EquPositionCode:   posCode,
-		Qty:               qty,
-		Purpose:           purpose,
-		Status:            CodeRequestDraft,
-		AssignedCodesJSON: "[]",
+	return s.codeRequestView(ctx, repo, created, now, true), nil
+}
+
+// 建单取号重试的三个常量。
+//
+// createRequestNoAttempts = 6（首次 + 5 次重试），比审批的 3 次宽：并发建单是
+// "N 个请求抢同一个号段"，每一轮只有落库窗口里错开的那几个能成 —— 8 并发时
+// 只有第 1 次能保证 1 个成功，剩下的要靠 jitter 在时间上散开（第 2、3 轮各清掉
+// 大部分）。r50 的 S2 是 8 并发：3 次仍可能留下 2~4 个 409，6 次在 jitter 铺开
+// 后基本清零。**只有一个常量要改**（压测数据说话）。
+//
+// 退避 = (10ms + rand(0..40ms)) + retry×20ms：窗口逐轮变宽，避免"同一毫秒醒来
+// 又撞一次"。retry 是 0 基的重试序号（0 = 第一次重试）。
+const (
+	createRequestNoAttempts = 6
+	createRetryMinDelay     = 10 * time.Millisecond
+	createRetryJitterMillis = 40
+	createRetryWidenStep    = 20 * time.Millisecond
+)
+
+// waitCreateRetry 睡一段带抖动、逐轮变宽的退避，**尊重 ctx**（超时/断开就立刻
+// 返回，不再往库里插第 N 次）。
+func (s *Service) waitCreateRetry(ctx context.Context, retry int) error {
+	jitter := time.Duration(rand.IntN(createRetryJitterMillis+1)) * time.Millisecond
+	timer := time.NewTimer(createRetryMinDelay + jitter + time.Duration(retry)*createRetryWidenStep)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-	if err := repo.CreateCodeRequest(ctx, req); err != nil {
-		return nil, err
-	}
-	return s.codeRequestView(ctx, repo, req, now, true), nil
 }
 
 // normalizeCodeRequestFields 做建/改共用的字段校验与归一（大写 + 去空白）。
