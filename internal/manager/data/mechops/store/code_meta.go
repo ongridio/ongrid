@@ -120,6 +120,11 @@ func (r *Repo) CodeMetaSiteNames(ctx context.Context, siteIDs []uint64) (map[uin
 //
 // 只取 live（delete_marker = 0）且 site_code 非空、且过 `ValidDictCode`
 // （超 16 字符 / 含非法字符的站点码不能进字典：字典条目本身必须是合法码）。
+//
+// ⚠️ **码统一 ToUpper**（QA-R4-01）：`biz.CodeMetaPosition` 写的
+// `equip_position_code` 是 `ToUpper(site_code)`，字典条目若留着站点表里的原始
+// 大小写，站点码存成 `acc-a-site-moc` 时补出来的码与字典条目对不上 →
+// 提交/审批路径判 `code_dict_missing`（补了码却"字典不认"）。两处必须同口径。
 func (r *Repo) ListSitePositionEntries(ctx context.Context) ([]biz.DictEntry, error) {
 	var rows []mechops.Site
 	if err := r.ctx(ctx).Model(&mechops.Site{}).
@@ -131,7 +136,8 @@ func (r *Repo) ListSitePositionEntries(ctx context.Context) ([]biz.DictEntry, er
 	}
 	out := make([]biz.DictEntry, 0, len(rows))
 	for _, s := range rows {
-		code := strings.TrimSpace(s.SiteCode)
+		// 顺序同 biz.CodeMetaPosition：先 TrimSpace 再 ToUpper，再校验形状。
+		code := strings.ToUpper(strings.TrimSpace(s.SiteCode))
 		if code == "" || !biz.ValidDictCode(biz.DictTypeEquPosition, code) {
 			continue
 		}
@@ -162,6 +168,14 @@ func (r *Repo) ListSitePositionEntries(ctx context.Context) ([]biz.DictEntry, er
 //
 // `UpdateColumns(map)` 而不是 `Updates`：不触发钩子、**不写 updated_at**（补登记
 // 信息不是业务编辑）、只写这三个列名（map 的键就是列白名单）。
+//
+// ⚠️ `equPos`（位置名）该不该写由**调用方**决定（biz.PlanCodeMeta 在"旧位置码
+// 非空"时不传名字）—— 见 QA-R4 N-2。这里**不能**用
+// `CASE WHEN equip_position_code = ” THEN ? ...` 自己判：MySQL 的单表 UPDATE
+// 赋值是**从左到右**求值的，SET 里 `equip_position_code` 一旦排在
+// `equip_position` 前面就会读到刚写进去的新值（条件恒假），而 GORM 的 map 赋值
+// 顺序是按 key 字母序排的（`equip_name_code` → `equip_position` →
+// `equip_position_code`）—— 靠字母序"恰好"对不是正确性。
 func (r *Repo) UpdateResourceCodeMeta(ctx context.Context, id uint64,
 	equNameCode, equPosCode, equPos string) (bool, error) {
 	if id == 0 {

@@ -216,6 +216,9 @@ func TestRollbackCodeMetaTargets(t *testing.T) {
 		{ID: 5, Status: codeMetaStatusPlanned, NewNameCode: "SB006", NewPosCode: "ACC-A-SITE-TN01"},
 		{ID: 6, Status: codeMetaStatusSkipped, Reason: bizmechops.CodeMetaReasonNoRule},
 		{ID: 7, Status: codeMetaStatusConflict, Reason: bizmechops.CodeMetaReasonCASMiss},
+		// QA-R4-04：回滚产物的 status 是 reverted（不是 applied）→ 拿回滚产出的
+		// CSV 再回滚，必须**不认**（否则回滚能被回滚成第三种状态）。
+		{ID: 8, Status: codeMetaStatusReverted, OldNameCode: "SB006", OldPosCode: "ACC-A-SITE-TN01"},
 	}
 	targets, skippedRows := rollbackCodeMetaTargets(rows)
 	if len(targets) != 1 || targets[0].ID != 1 {
@@ -225,8 +228,48 @@ func TestRollbackCodeMetaTargets(t *testing.T) {
 		t.Errorf("skippedRows = %v, want id=2/3/4（3 行回滚不了）", codeMetaRowIDs(skippedRows))
 	}
 	for _, s := range skippedRows {
-		if s.ID == 5 || s.ID == 6 || s.ID == 7 {
+		if s.ID == 5 || s.ID == 6 || s.ID == 7 || s.ID == 8 {
 			t.Errorf("非 applied 行 %d 被算进 skippedRows 了", s.ID)
+		}
+	}
+	// status 闭集：reverted 与 applied 必须是两个不同的词（写成同一个会让
+	// "哪份 CSV 是正向、哪份是反向"在一堆文件里分不出来）。
+	if codeMetaStatusReverted == codeMetaStatusApplied {
+		t.Error("codeMetaStatusReverted 与 codeMetaStatusApplied 撞名")
+	}
+}
+
+// QA-R4-03：dry-run 的 CSV 必须把跳过行写成 skipped + reason。
+//
+// 47 上实测过的那种错：循环里对 plan 全量写 `planned` → CSV 150 planned /
+// 0 skipped，与同一份摘要里的 `planned=133 skippedMissing=17` 对不上。
+func TestCodeMetaDryRunRowRespectsSkip(t *testing.T) {
+	planned := bizmechops.CodeMetaPlanRow{
+		ID: 1, Dom: "dom:1", ResourceType: "camera", Name: "验收摄像机001",
+		SiteCode: "ACC-A-SITE-TN01", NewNameCode: "SB006", NewPosCode: "ACC-A-SITE-TN01",
+		PosName: "验收隧道TN01", Rule: "camera.type_fallback",
+	}
+	row := codeMetaDryRunRow(planned)
+	if row.Status != codeMetaStatusPlanned || row.Reason != "" {
+		t.Errorf("非跳过行 ⇒ status/reason = %q/%q, want planned/空", row.Status, row.Reason)
+	}
+	if row.NewNameCode != "SB006" || row.NewPosCode != "ACC-A-SITE-TN01" || row.Rule == "" {
+		t.Errorf("非跳过行丢了内容：%+v", row)
+	}
+
+	for _, reason := range []string{
+		bizmechops.CodeMetaReasonNoRule, bizmechops.CodeMetaReasonNoSite,
+		bizmechops.CodeMetaReasonEmptySiteCode, bizmechops.CodeMetaReasonBadSiteCode,
+		bizmechops.CodeMetaReasonExisting,
+	} {
+		skip := bizmechops.CodeMetaPlanRow{ID: 2, Dom: "dom:1", Skip: true, Reason: reason}
+		got := codeMetaDryRunRow(skip)
+		if got.Status != codeMetaStatusSkipped {
+			t.Errorf("跳过行（%s）⇒ status = %q, want %q（dry-run 的 CSV 与摘要必须能对上）",
+				reason, got.Status, codeMetaStatusSkipped)
+		}
+		if got.Reason != reason {
+			t.Errorf("跳过行（%s）⇒ reason = %q, want 原样带过", reason, got.Reason)
 		}
 	}
 }

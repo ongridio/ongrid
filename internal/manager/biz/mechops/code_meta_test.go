@@ -552,6 +552,49 @@ func TestPlanCodeMetaExistingHalfFilledAndSiteBranches(t *testing.T) {
 	}
 }
 
+// ⑤ 附加（QA-R4 N-2）：位置名只在"位置码也是我们补的"时才派生。
+//
+// 半填行（`equip_position_code` 非空、`equip_position` 空）如果照旧按 site_id
+// 派生名字，落库就成了「位置码是别人填的 A、位置名是我们按站点派生的 B」——
+// 一行看起来位置齐全、实际两列讲的不是同一个位置。
+func TestPlanCodeMetaDoesNotDerivePositionNameOverExistingCode(t *testing.T) {
+	sites := map[uint64]string{1: "验收隧道TN01"}
+	rows := []CodeMetaRow{
+		// 半填：只有位置码（名字空）→ 只补名称码，**不写名字**
+		{ID: 1, ResourceType: "camera", Name: "摄像机1", SiteID: 1, SiteCode: "ACC-A-SITE-TN01",
+			EquipPositionCode: "ACC-OLD-SITE"},
+		// 两列全空 → 位置码 + 名字都写
+		{ID: 2, ResourceType: "camera", Name: "摄像机2", SiteID: 1, SiteCode: "ACC-A-SITE-TN01"},
+		// 半填：只有名称码（位置码空）→ 位置码与名字都写（位置码是我们补的）
+		{ID: 3, ResourceType: "camera", Name: "摄像机3", SiteID: 1, SiteCode: "ACC-A-SITE-TN01",
+			EquipNameCode: "SB006"},
+	}
+	plan, _ := PlanCodeMeta(rows, sites)
+	byID := map[uint64]CodeMetaPlanRow{}
+	for _, p := range plan {
+		byID[p.ID] = p
+	}
+	p1 := byID[1]
+	if p1.Skip {
+		t.Fatalf("id=1 被跳过了（半填行应当只补空列）：%+v", p1)
+	}
+	if p1.NewNameCode != "SB006" {
+		t.Errorf("id=1 NewNameCode = %q, want SB006（空的那列要补上）", p1.NewNameCode)
+	}
+	if p1.NewPosCode != "ACC-OLD-SITE" {
+		t.Errorf("id=1 NewPosCode = %q, want 保持 ACC-OLD-SITE（已有的列不许覆盖）", p1.NewPosCode)
+	}
+	if p1.PosName != "" {
+		t.Errorf("id=1 PosName = %q, want 空（位置码不是我们补的，派生名会与它错配）", p1.PosName)
+	}
+	for _, id := range []uint64{2, 3} {
+		p := byID[id]
+		if p.Skip || p.PosName != "验收隧道TN01" {
+			t.Errorf("id=%d（位置码由本次补）⇒ PosName=%q skip=%v, want 正常派生", id, p.PosName, p.Skip)
+		}
+	}
+}
+
 // ⑤ 附加：CodeMetaPlanRowsFor 只取非跳过行。
 func TestCodeMetaPlanRowsFor(t *testing.T) {
 	plan, _ := PlanCodeMeta(codeMeta47Rows(), codeMetaSites())

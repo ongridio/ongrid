@@ -95,15 +95,21 @@ const (
 	codeMetaExitConflict = 2 // 跑完但有冲突（或回滚有 cas_miss / 审计写失败）
 )
 
-// CSV 的 status 取值。
+// CSV 的 status 取值（闭集）。
 //
-// 与 recode 的差别：这里多一档 `skipped`（分类器判不到 / 位置码派生不出来）。
-// 这些行**不落库**，但要进 CSV —— 不然"为什么 150 行只补了 133 行"要靠人猜。
+// 与 recode 的差别：这里多两档 —— `skipped`（分类器判不到 / 位置码派生不出来）
+// 与 `reverted`（回滚成功；docs/17 的口径，QA-R4-04 之前错写成了 applied）。
+// 跳过行**不落库**，但要进 CSV —— 不然"为什么 150 行只补了 133 行"要靠人猜。
+//
+// ⚠️ `reverted` 只出现在 `--rollback` 产出的那份 CSV 里；`--rollback` **只认**
+// `status=applied` 的输入行（回滚产出的 CSV 再拿去回滚会因为没有 applied 行而
+// 直接报"没有可回滚的内容"—— 这是刻意的，回滚不该能被回滚成第三种状态）。
 const (
 	codeMetaStatusPlanned  = "planned"
 	codeMetaStatusApplied  = "applied"
 	codeMetaStatusSkipped  = "skipped"
 	codeMetaStatusConflict = "conflict"
+	codeMetaStatusReverted = "reverted"
 )
 
 // codeMetaCSVHeader 是 --out 的列（顺序即列序；rollback 按列名读，不按位置）。
@@ -407,8 +413,13 @@ func runCodeMetaPlan(ctx context.Context, db *gorm.DB, o codeMetaOptions) int {
 	conflicts := 0
 	if !o.Apply {
 		// dry-run：只写 CSV + 摘要。**不写库，也不写审计。**
+		//
+		// 跳过行在 dry-run 里也必须写 `status=skipped` + reason（QA-R4-03）：全写
+		// `planned` 的话 47 上 dry-run 的 CSV 会是 150 行 planned / 0 skipped，与
+		// 同一份摘要里的 `planned=133 skippedMissing=17` 直接对不上 —— 操作者按
+		// CSV 复核时第一件事就是数行，对不上会以为工具算错了。
 		for _, p := range plan {
-			if err := cw.write(codeMetaCSVRowOf(p, codeMetaStatusPlanned, "")); err != nil {
+			if err := cw.write(codeMetaDryRunRow(p)); err != nil {
 				fmt.Fprintf(os.Stderr, "%s: %v\n", codeMetaSubcommand, err)
 				return codeMetaExitFatal
 			}
@@ -530,6 +541,21 @@ func codeMetaCSVRowOf(p bizmechops.CodeMetaPlanRow, status, reason string) codeM
 		OldPosCode: p.OldPosCode, NewPosCode: p.NewPosCode,
 		Rule: p.Rule, Status: status, Reason: reason,
 	}
+}
+
+// codeMetaDryRunRow 是 dry-run 档对一行计划的 CSV 投影：非跳过行 `planned`，
+// 跳过行 `skipped` + 原因（QA-R4-03）。
+//
+// 抽成函数是为了能在没有 DB 的单测里钉住这条口径 —— 之前的写法在循环里全写
+// `planned`，47 上 dry-run 的 CSV 就成了"150 行 planned / 0 skipped"，与同一份
+// 摘要里的 `planned=133 skippedMissing=17` 对不上（那份 CSV 是操作者复核的第一
+// 手材料，数行数对不上会直接让人怀疑工具算错了）。
+func codeMetaDryRunRow(p bizmechops.CodeMetaPlanRow) codeMetaCSVRow {
+	row := codeMetaCSVRowOf(p, codeMetaStatusPlanned, "")
+	if p.Skip {
+		row.Status, row.Reason = codeMetaStatusSkipped, p.Reason
+	}
+	return row
 }
 
 // codeMetaIDRange 把一批的 id 区间渲染成审计的 resource_id（"ids:<first>-<last>"）。
@@ -663,7 +689,12 @@ func runCodeMetaRollback(ctx context.Context, db *gorm.DB, o codeMetaOptions) in
 				// 与 recode 的反向写法一致，读 CSV 的人一眼看出方向。
 				out.OldNameCode, out.OldPosCode = t.NewNameCode, t.NewPosCode
 				out.NewNameCode, out.NewPosCode = "", ""
-				out.Status, out.Reason = codeMetaStatusApplied, ""
+				// `reverted` 而不是 `applied`（docs/17 的口径，QA-R4-04）：
+				// 这份 CSV 里 `applied` 的意思是"补码写进库了"，回滚写成同一个词
+				// 会让两份文件混在一起时看不出哪份是正向、哪份是反向；而且
+				// `--rollback` 只认 `status=applied` 的输入行，回滚产物若也叫
+				// applied 就成了"可以被二次回滚"的假凭据。
+				out.Status, out.Reason = codeMetaStatusReverted, ""
 				batchRestored++
 				restored++
 			}

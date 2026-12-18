@@ -24,6 +24,8 @@ import (
 
 	"github.com/ongridio/ongrid/internal/manager/model/mechops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+
+	biz "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 )
 
 // codeMetaTestRepo 建一套迁移好的库 + Repo。
@@ -183,6 +185,42 @@ func TestUpdateResourceCodeMetaHalfFilledAndIdempotent(t *testing.T) {
 			t.Errorf("err = %v, want errors.Is errs.ErrInvalid", err)
 		}
 	})
+
+	// QA-R4 N-2：位置名只在"位置码也是我们补的"时才传（见 store 的注释）；
+	// 这里钉 store 侧的行为 —— 传空名进去，`equip_position` 就保持空。
+	t.Run("旧位置码非空 + 位置名空：不许把派生名写进去", func(t *testing.T) {
+		id := recodeSeed(t, r, &mechops.Resource{
+			ResourceCode: "R-N2", EquipPositionCode: "ACC-OLD-SITE", EquipPosition: "",
+		})
+		// 调用方（biz.PlanCodeMeta）在"旧位置码非空"时不传名字 → 第三个参数空串。
+		ok, err := r.UpdateResourceCodeMeta(ctx, id, "SB006", "ACC-A-SITE-TN01", "")
+		if err != nil || !ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		got := recodeLoad(t, r, id)
+		if got.EquipPosition != "" {
+			t.Errorf("equip_position = %q, want 保持空串（位置码是别人填的，名字不该由"+
+				" site_id 派生 —— 否则位置码 A、位置名 B 错配）", got.EquipPosition)
+		}
+		if got.EquipPositionCode != "ACC-OLD-SITE" {
+			t.Errorf("equip_position_code = %q, want 保持 ACC-OLD-SITE", got.EquipPositionCode)
+		}
+		if got.EquipNameCode != "SB006" {
+			t.Errorf("equip_name_code = %q, want 被补上 SB006", got.EquipNameCode)
+		}
+	})
+
+	t.Run("两列全空：位置名正常写", func(t *testing.T) {
+		id := recodeSeed(t, r, &mechops.Resource{ResourceCode: "R-N2B"})
+		ok, err := r.UpdateResourceCodeMeta(ctx, id, "SB006", "ACC-A-SITE-TN01", "验收隧道TN01")
+		if err != nil || !ok {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+		got := recodeLoad(t, r, id)
+		if got.EquipPosition != "验收隧道TN01" || got.EquipPositionCode != "ACC-A-SITE-TN01" {
+			t.Errorf("位置列 = (%q,%q), want 都被补上", got.EquipPositionCode, got.EquipPosition)
+		}
+	})
 }
 
 // ③ 取数：dom 过滤 / limit / id 升序 / 软删行不参与。
@@ -266,6 +304,10 @@ func TestListSitePositionEntries(t *testing.T) {
 	codeMetaSeedSite(t, r, "ACC-A-SITE-CAB01", "", mechops.SiteTypeCabinet, "dom:1")
 	codeMetaSeedSite(t, r, "ACC-A-SITE-CAB01X", "超 16 字符的站点码", mechops.SiteTypeCabinet, "dom:1")
 	codeMetaSeedSite(t, r, "", "没有站点码", mechops.SiteTypeTunnel, "dom:1")
+	// QA-R4-01：站点码存成小写也要进位字典成**大写**（与 biz.CodeMetaPosition 的
+	// ToUpper 同口径 —— 否则补出来的位置码是 ACC-…，字典里却是 acc-… →
+	// 提交/审批路径判 code_dict_missing）。
+	codeMetaSeedSite(t, r, "acc-b-sec1", "验收B-路段", mechops.SiteTypeSection, "dom:1")
 	gone := codeMetaSeedSite(t, r, "ACC-A-SITE-GONE", "已软删", mechops.SiteTypeTunnel, "dom:1")
 	if err := r.ctx(ctx).Where("id = ?", gone).Delete(&mechops.Site{}).Error; err != nil {
 		t.Fatalf("soft delete site: %v", err)
@@ -275,8 +317,8 @@ func TestListSitePositionEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSitePositionEntries: %v", err)
 	}
-	if len(entries) != 2 {
-		t.Fatalf("条目 = %v, want 2 条（超长码 / 空码 / 软删都要被过滤）", entries)
+	if len(entries) != 3 {
+		t.Fatalf("条目 = %v, want 3 条（超长码 / 空码 / 软删都要被过滤）", entries)
 	}
 	if entries[0].Code != "ACC-A-SITE-MOC" || entries[0].Name != "验收管理中心A" {
 		t.Errorf("首条 = %+v, want ACC-A-SITE-MOC / 验收管理中心A", entries[0])
@@ -284,6 +326,16 @@ func TestListSitePositionEntries(t *testing.T) {
 	// name_zh 为空 → 位置名回落站点码（字典条目不能有空名字）。
 	if entries[1].Code != "ACC-A-SITE-CAB01" || entries[1].Name != "ACC-A-SITE-CAB01" {
 		t.Errorf("次条 = %+v, want 名称回落成站点码", entries[1])
+	}
+	// 小写站点码 → 字典条目是大写（位置名保持原样，只有**码**归一大写）。
+	if entries[2].Code != "ACC-B-SEC1" || entries[2].Name != "验收B-路段" {
+		t.Errorf("小写站点码那条 = %+v, want Code=ACC-B-SEC1（大写）/ Name=验收B-路段", entries[2])
+	}
+	// 字典条目必须过 equ_position 的形状校验（大写后仍然合规）。
+	for _, e := range entries {
+		if !biz.ValidDictCode(biz.DictTypeEquPosition, e.Code) {
+			t.Errorf("条目 %+v 的码不是合法 equ_position 码（补出来会判 code_dict_missing）", e)
+		}
 	}
 }
 

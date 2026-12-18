@@ -439,7 +439,21 @@ func PlanCodeMeta(rows []CodeMetaRow, siteNames map[uint64]string) ([]CodeMetaPl
 		// `new_*` 必须是"落库后会是什么值"，否则操作者按 CSV 复核会对不上）。
 		out.NewNameCode = firstNonEmptyStr(out.OldNameCode, meta.EquNameCode)
 		out.NewPosCode = firstNonEmptyStr(out.OldPosCode, posCode)
-		out.PosName = posName
+		// 位置名**只在位置码也是我们补的（旧值为空）时才写**（QA-R4 N-2）。
+		//
+		// 否则会造出"位置码是别人填的 A、位置名是我们按 site_id 派生的 B"这种
+		// 错配 —— 半填行（`equip_position_code` 非空、`equip_position` 空）正是
+		// 这一档：那行看起来位置齐全，其实是名字缺了，而派生名属于**另一个**
+		// 位置语义（site_id 指向的站点）。位置码非空时那行的 position 该由人补。
+		//
+		// 判据放这里而不是 store 的 CASE 里，是因为 MySQL 的单表 UPDATE 赋值是
+		// **从左到右**求值：若在 `equip_position` 的 CASE 里判
+		// `equip_position_code = ''`，一旦 SET 里 `equip_position_code` 排在前面
+		// 就会读到新值（条件失配）。GORM 的 map 赋值目前按 key 排序恰好把
+		// `equip_position` 排在前面 —— 靠字母序的正确性不是正确性。
+		if out.OldPosCode == "" {
+			out.PosName = posName
+		}
 		out.Rule = meta.Rule
 		counts.Planned++
 		plan = append(plan, out)
