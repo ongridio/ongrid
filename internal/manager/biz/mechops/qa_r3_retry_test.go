@@ -64,8 +64,17 @@ type qaR3RetryRepo struct {
 	// 草稿"守卫之前）：模拟竞争方正好在业务层读到 submitted 之后、Ensure 之前把单
 	// 批完 / 取消（r52 孤儿草稿 QA-R3-02 的窗口）。
 	ensureBefore func(r *qaR3RetryRepo, call int)
-	// updateCalls 是 UpdateCodeRequest 被调用的次数（断言"没有盲写状态"）。
+	// updateCalls 是 UpdateCodeRequest（**盲写**）被调用的次数（断言"没有盲写状态"）。
 	updateCalls int
+	// updateIfStatusCalls / cancelAtomicCalls 是可选能力 CodeRequestStatusWriter
+	// （QA-R3-03 的 CAS 写）的调用次数 —— 断言"走的是 CAS 那条路"。
+	updateIfStatusCalls int
+	cancelAtomicCalls   int
+	// onBeforeCancelAtomic 在 CancelCodeRequestAtomic 的 CAS 判断**之前**触发
+	// （模拟"业务层读完状态之后、CAS 之前，别人把单批完了/取消了"）。
+	onBeforeCancelAtomic func(r *qaR3RetryRepo)
+	// onBeforeCASWrite 在 UpdateCodeRequestIfStatus 的 CAS 判断之前触发（同上）。
+	onBeforeCASWrite func(r *qaR3RetryRepo)
 	// nextDraftID 是 EnsureCodeDrafts 补造草稿时分配的新 id。
 	nextDraftID uint64
 	// getCalls 是 GetCodeRequest 的调用次数（断言"当轮收敛"而不是"再转一轮"）。
@@ -160,6 +169,63 @@ func (r *qaR3RetryRepo) EnsureCodeDrafts(_ context.Context, req *mechops.CodeReq
 		r.onEnsure(r, r.ensureCalls)
 	}
 	return ids, codes, nil
+}
+
+// CancelCodeRequestAtomic 复刻 store 的单事务 CAS 取消：状态不在 allowedFrom 里
+// → `errs.ErrConflict`（不删草稿）；否则改状态并软删 pending 草稿（一个事务）。
+func (r *qaR3RetryRepo) CancelCodeRequestAtomic(_ context.Context, id uint64, allowedFrom []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cancelAtomicCalls++
+	if r.onBeforeCancelAtomic != nil {
+		r.onBeforeCancelAtomic(r)
+	}
+	if r.req == nil || r.req.ID != id {
+		return fmt.Errorf("%w: code request %d", errs.ErrNotFound, id)
+	}
+	if !qaR3InSlice(r.req.Status, allowedFrom) {
+		return fmt.Errorf("%w: code request %d is %s, not cancellable", errs.ErrConflict, id, r.req.Status)
+	}
+	r.req.Status = CodeRequestCancelled
+	kept := make([]*mechops.Resource, 0, len(r.drafts))
+	for _, d := range r.drafts {
+		if d.CodeState == CodeStatePending {
+			continue // 软删 pending 草稿（同事务）
+		}
+		kept = append(kept, d)
+	}
+	r.drafts = kept
+	return nil
+}
+
+// UpdateCodeRequestIfStatus 复刻 store 的带谓词写入：谓词不成立 → ErrConflict
+// 且**一个字段都不写**。
+func (r *qaR3RetryRepo) UpdateCodeRequestIfStatus(_ context.Context, req *mechops.CodeRequest, allowedFrom []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.updateIfStatusCalls++
+	if r.onBeforeCASWrite != nil {
+		r.onBeforeCASWrite(r)
+	}
+	if r.req == nil || r.req.ID != req.ID {
+		return fmt.Errorf("%w: code request %d", errs.ErrNotFound, req.ID)
+	}
+	if !qaR3InSlice(r.req.Status, allowedFrom) {
+		return fmt.Errorf("%w: code request %s is no longer in %v", errs.ErrConflict, req.RequestNo, allowedFrom)
+	}
+	cp := *req
+	r.req = &cp
+	return nil
+}
+
+// qaR3InSlice 是"在不在这个名单里"的小工具。
+func qaR3InSlice(s string, list []string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateCodeRequest 只是记账 + 覆盖（断言"没有盲写状态"用）。

@@ -237,8 +237,12 @@ func TestQAR3OrphanSubmitHappyPathStillWorks(t *testing.T) {
 	if repo.req.Status != CodeRequestSubmitted {
 		t.Errorf("库里状态 = %q, want submitted", repo.req.Status)
 	}
-	if repo.updateCalls != 1 {
-		t.Errorf("UpdateCodeRequest 调用 %d 次, want 1", repo.updateCalls)
+	// 提交的状态写入走**带谓词的 CAS**（QA-R3-03 / e0418a75）：盲写计数必须是 0。
+	if repo.updateIfStatusCalls != 1 {
+		t.Errorf("UpdateCodeRequestIfStatus 调用 %d 次, want 1（走 CAS）", repo.updateIfStatusCalls)
+	}
+	if repo.updateCalls != 0 {
+		t.Errorf("UpdateCodeRequest（盲写）调用 %d 次, want 0", repo.updateCalls)
 	}
 	if repo.ensureCalls != 1 {
 		t.Errorf("EnsureCodeDrafts 调用 %d 次, want 1", repo.ensureCalls)
