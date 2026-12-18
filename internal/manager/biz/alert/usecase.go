@@ -742,6 +742,11 @@ func (u *Usecase) UpdateRule(ctx context.Context, id uint64, in RuleInput) (*mod
 	if err != nil {
 		return nil, err
 	}
+	// The editor locks the scope of built-ins. If a client omits it,
+	// applying the kind default could silently reroute notifications.
+	if existing.SourceType == model.RuleSourceBuiltin && in.ScopeType == "" {
+		in.ScopeType = existing.ScopeType
+	}
 	row, err := buildRuleRow(in, false)
 	if err != nil {
 		return nil, err
@@ -1114,13 +1119,14 @@ func buildConditionsJSON(kind string, in RuleInput) (string, error) {
 }
 
 // allowedScopesForKind enumerates which scopes make semantic sense for
-// each kind. The first element is the default. Kinds with a single entry
-// are scope-locked: the API rejects any other scope, the UI renders a
-// readonly badge. Kinds with multiple entries let the user choose.
+// each kind. The first element is the default. Keep these in sync with
+// RULE_KIND_DEFS in web/src/api/alerts.ts.
 //
 //   - metric_threshold : per-host evaluator → host only
 //   - metric_burn_rate / trace_* : aggregate → global only
-//   - metric_anomaly / metric_forecast / metric_raw / log_match / log_volume :
+//   - metric_raw : global or host, plus monitoring_pipeline for platform
+//     metrics such as scrape_down and prom_ingest_fail
+//   - metric_anomaly / metric_forecast / log_match / log_volume :
 //     PromQL/LogQL controls aggregation, user picks host vs global
 //   - log_search : backend-neutral aggregate count, global or per-host
 func allowedScopesForKind(kind string) []string {
@@ -1133,7 +1139,7 @@ func allowedScopesForKind(kind string) []string {
 	case model.RuleKindLogSearch:
 		return []string{model.RuleScopeGlobal, model.RuleScopeHost}
 	case model.RuleKindMetricRaw:
-		return []string{model.RuleScopeGlobal, model.RuleScopeHost}
+		return []string{model.RuleScopeGlobal, model.RuleScopeHost, model.RuleScopeMonitoringPipeline}
 	case model.RuleKindMetricAnomaly, model.RuleKindMetricForecast,
 		model.RuleKindLogMatch, model.RuleKindLogVolume:
 		return []string{model.RuleScopeHost, model.RuleScopeGlobal}

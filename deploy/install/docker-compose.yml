@@ -68,6 +68,10 @@ services:
       ONGRID_DB_MAX_OPEN_CONNS: ${ONGRID_DB_MAX_OPEN_CONNS:-50}
       ONGRID_DB_MAX_IDLE_CONNS: ${ONGRID_DB_MAX_IDLE_CONNS:-10}
       ONGRID_TOOL_RESULTS_MAX_BYTES: ${ONGRID_TOOL_RESULTS_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS: ${ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS:-180}
+      ONGRID_WEBSHELL_RECORDING_MAX_BYTES: ${ONGRID_WEBSHELL_RECORDING_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND: ${ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND:-8192}
+      ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS: ${ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS:-30}
       ONGRID_JWT_SECRET: ${ONGRID_JWT_SECRET:?ONGRID_JWT_SECRET is required in .env}
       # HLD-017 credential vault at-rest key (AES-256-GCM). Lives in .env
       # (outside the DB) so a DB dump alone yields no plaintext credentials.
@@ -145,6 +149,7 @@ services:
       # evaluators need real spans for traces_spanmetrics_* to populate).
       ONGRID_OTEL_ENDPOINT: ${ONGRID_OTEL_ENDPOINT:-tempo:4318}
       ONGRID_OTEL_SAMPLING_RATIO: ${ONGRID_OTEL_SAMPLING_RATIO:-1}
+      ONGRID_TEMPO_SPLIT_TENANTS: ${ONGRID_TEMPO_SPLIT_TENANTS:-true}
       # ADR-009: cloud-side Prometheus. Manager remote_writes open-set
       # samples here and the aiops query_promql tool reads from it.
       ONGRID_PROM_ENABLED: ${ONGRID_PROM_ENABLED:-true}
@@ -273,6 +278,7 @@ services:
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/packet-captures:/var/lib/ongrid/packet-captures
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/chat-attachments:/var/lib/ongrid/chat-attachments
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/tool-results:/var/lib/ongrid/tool-results
+      - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/webshell-recordings:/var/lib/ongrid/webshell-recordings
       - ${ONGRID_DATA_DIR:-/var/lib/ongrid}/pcap-parser/manager:/var/lib/ongrid/pcap-parser:ro
     logging:
       driver: json-file
@@ -306,6 +312,8 @@ services:
   nginx:
     image: docker.cnb.cool/ongridio/ongrid/ongrid-web:${ONGRID_VERSION}
     container_name: ongrid-nginx
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       ongrid:
@@ -423,6 +431,8 @@ services:
   tempo:
     image: docker.cnb.cool/ongridio/ongrid/tempo:2.10.0
     container_name: ongrid-tempo
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     environment:
       TEMPO_BLOCK_RETENTION: ${ONGRID_TEMPO_BLOCK_RETENTION:-168h}
@@ -446,6 +456,8 @@ services:
   profiles-gateway:
     image: docker.cnb.cool/ongridio/ongrid/opentelemetry-collector-contrib:0.157.0
     container_name: ongrid-profiles-gateway
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     command:
       - --config=/etc/otelcol/profiles-gateway.yaml
@@ -525,6 +537,8 @@ services:
   grafana:
     image: docker.cnb.cool/ongridio/ongrid/grafana-oss:11.1.4
     container_name: ongrid-grafana
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       - prometheus

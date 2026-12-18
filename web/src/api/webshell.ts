@@ -71,7 +71,8 @@ export type ShellControlFrameOut =
 // `ready` confirms the SSH session is up; `auth_error` is retryable and
 // top-level SSH `exit` leaves the terminal page.
 export type ShellControlFrameIn =
-  | { type: 'ready' }
+  | { type: 'ready'; recording?: boolean }
+  | { type: 'command_audit'; enabled: boolean }
   | { type: 'auth_error'; message: string }
   | { type: 'credential_save_error'; message: string }
   | { type: 'host_key_unknown'; fingerprint: string }
@@ -115,15 +116,26 @@ export type ShellSession = {
   exit_code: number;
   terminated_by?: WebshellTerminatedBy | string;
   is_active: boolean;
+  recording_available?: boolean;
+  command_audit?: 'bash' | 'partial' | 'unavailable';
 };
 
 export type ShellSessionListResp = {
   items: ShellSession[];
   total: number;
+  next_before?: string;
+  command_audit_enabled?: boolean;
 };
 
-export function listShellSessions(): Promise<ShellSessionListResp> {
-  return request<ShellSessionListResp>('GET', '/webshell/sessions');
+export function listShellSessions(before?: string): Promise<ShellSessionListResp> {
+  const query = before ? '?before=' + encodeURIComponent(before) : '';
+  return request<ShellSessionListResp>('GET', '/webshell/sessions' + query);
+}
+
+export function fetchShellRecording(id: string, signal: AbortSignal): Promise<string> {
+  return request<string>('GET', `/webshell/sessions/${encodeURIComponent(id)}/recording`, undefined, {
+    signal, headers: { Accept: 'application/x-asciicast' },
+  });
 }
 
 export function killShellSession(id: string): Promise<void> {
@@ -161,4 +173,21 @@ export function deleteShellCredential(deviceId: number | string, credentialId: n
 
 export function resetShellKnownHost(deviceId: number | string, port: number) {
   return request<void>('DELETE', `/devices/${encodeURIComponent(String(deviceId))}/shell/known-hosts/${port}`);
+}
+
+export type ShellCommand = {
+  id: number;
+  session_id: string;
+  ongrid_user_id: number;
+  ssh_user: string;
+  device_id: number;
+  occurred_at: string;
+  command: string;
+  occurrences?: number;
+};
+
+export function searchShellCommands(session: string | undefined, query: string, before: number, signal: AbortSignal) {
+  return request<{ items: ShellCommand[]; next_before?: number }>('POST', '/webshell/commands/search', {
+    session_id: session, query, before,
+  }, { signal });
 }

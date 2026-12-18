@@ -64,15 +64,17 @@ const (
 // the action filter sprawl. The current set collapses those to the
 // underlying verb + a payload that carries the specifics.
 const (
-	// Note 2026-05-21: auth_login / auth_logout / audit_view dropped.
-	// Operator flagged read-only / session-bookkeeping rows as drowning
-	// out the mutation signal. We keep auth_login_failed because a
-	// brute-force pattern still wants to be visible.
-	ActionAuthLoginFailed = "auth_login_failed"
-	ActionMCPCall         = "mcp_call"
-	ActionMCPTokenCreate  = "mcp_token_create"
-	ActionMCPTokenUpdate  = "mcp_token_update"
-	ActionMCPTokenDelete  = "mcp_token_delete"
+	// Record interactive sign-ins and revocations, never routine refreshes.
+	ActionAuthLogin        = "auth_login"
+	ActionAuthLogout       = "auth_logout"
+	ActionSessionRevoke    = "session_revoke"
+	ActionWebshellReplay   = "webshell_replay"
+	ActionWebshellCommands = "webshell_commands"
+	ActionAuthLoginFailed  = "auth_login_failed"
+	ActionMCPCall          = "mcp_call"
+	ActionMCPTokenCreate   = "mcp_token_create"
+	ActionMCPTokenUpdate   = "mcp_token_update"
+	ActionMCPTokenDelete   = "mcp_token_delete"
 
 	// User CRUD. role / password / profile field changes all surface as
 	// user_update — the payload field carries which field flipped.

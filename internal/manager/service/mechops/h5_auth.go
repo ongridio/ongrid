@@ -266,15 +266,20 @@ var _ bizmechops.H5IdentityPort = (*WeComOAuth)(nil)
 // 复用同一个签发器（团队裁决）：H5 拿到的是一枚普通 access token，只是
 // role=mechops_field、TTL 8 小时（一个班次）。这样 H5 与 PC 走同一套验证，
 // 不需要第二套密钥或第二套中间件逻辑。
+//
+// ⚠️ 用 `SignAccessWithTTL` 而不是 `SignWithTTL`：上游 `db537932` 起
+// `SignWithTTL` 签的是 `use="ticket"`（内部反代跳转用），而中间件按
+// `VerifyAccess` 校验、只认 `use=="access"` —— 用 SignWithTTL 签出来的 H5 令牌
+// 会被判 `invalid token`（合并 upstream 时实测过）。
 type SignerIssuer struct {
 	signer interface {
-		SignWithTTL(c auth.Claims, ttl time.Duration) (string, error)
+		SignAccessWithTTL(c auth.Claims, ttl time.Duration) (string, error)
 	}
 }
 
 // NewSignerIssuer wraps the platform signer.
 func NewSignerIssuer(signer interface {
-	SignWithTTL(c auth.Claims, ttl time.Duration) (string, error)
+	SignAccessWithTTL(c auth.Claims, ttl time.Duration) (string, error)
 }) *SignerIssuer {
 	return &SignerIssuer{signer: signer}
 }
@@ -286,7 +291,7 @@ func (s *SignerIssuer) IssueH5Token(_ context.Context, id *bizmechops.H5Identity
 	}
 	// Role 恒为 mechops_field：H5 会话不允许带 PC 角色进来，否则一个现场账号
 	// 可以拿这枚 token 去调 PC 端点。
-	return s.signer.SignWithTTL(auth.Claims{
+	return s.signer.SignAccessWithTTL(auth.Claims{
 		UserID:   id.UserID,
 		Email:    id.UserName,
 		Role:     bizmechops.RoleField,

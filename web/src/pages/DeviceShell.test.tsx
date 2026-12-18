@@ -78,7 +78,12 @@ describe('ConnectModal', () => {
     expect(first.send).toHaveBeenCalledTimes(1);
     expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 42, term: 'xterm-256color' }));
     terminalSize.rows = 38;
-    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready', recording: true, command_audit: true }) } as MessageEvent); });
+    expect(screen.getByText('已开启输出录制')).toBeInTheDocument();
+    // A legacy optimistic ready flag is insufficient. Wait for the actual Bash acknowledgement.
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'command_audit', enabled: true }) } as MessageEvent); });
+    expect(screen.getByText('已启用命令审计')).toBeInTheDocument();
     expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
 
     const requestFullscreen = vi.fn().mockRejectedValue(new Error('denied'));
@@ -96,6 +101,8 @@ describe('ConnectModal', () => {
     expect(second.send).toHaveBeenCalledTimes(1);
     expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 38, term: 'xterm-256color' }));
     await act(async () => { await second.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    expect(screen.queryByText('已开启输出录制')).not.toBeInTheDocument();
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
     expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
   });
 
@@ -237,6 +244,22 @@ describe('ConnectModal', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认' }));
     await waitFor(() => expect(tickets).toHaveLength(2));
     expect(tickets[1]).toMatchObject({ ssh_pass: 'secret', accept_host_key: 'SHA256:test' });
+  });
+
+  it('SSH 隧道异常断开时保留终端页并提示重新连接', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    const socket = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    openShellSocket.mockReturnValue(socket);
+    renderShell();
+    fireEvent.change(await screen.findByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledOnce());
+    await act(async () => { await socket.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    act(() => { socket.onclose?.({ code: 1011 } as CloseEvent); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('连接异常断开');
+    expect(screen.getByRole('button', { name: '连接' })).toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.queryByText('设备列表页')).not.toBeInTheDocument();
   });
 
   it('最外层 SSH 会话退出后离开终端页', async () => {

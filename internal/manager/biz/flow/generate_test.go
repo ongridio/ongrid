@@ -25,3 +25,12 @@ func TestGenSystemPrompt_WhenMessagingRequested_UsesSharedToolNodes(t *testing.T
 		t.Fatal("messaging tools must be listed as workflow tools")
 	}
 }
+
+func TestGenSystemPromptHostedReports(t *testing.T) {
+	rules, example, ok := strings.Cut(genSystemPrompt(nil), "## 示例")
+	for _, part := range []string{rules, example} {
+		if !ok || !strings.Contains(part, reportHTMLPrompt) {
+			t.Fatal("workflow rules and the sample LLM node must leave printing to the viewer")
+		}
+	}
+}

@@ -24,20 +24,52 @@ flowchart LR
     Query --> UI[Agent observability]
 ```
 
-The production ingestion path is unchanged. Agent telemetry does not pass through
-Manager Go handlers or the Kubernetes controller. OBI remains useful for network
-context; it cannot supply missing local tool calls, messages or conversation IDs.
+External SDK telemetry enters through the existing collectors. OBI provides
+network context. Local tool calls, messages and conversation IDs require SDK
+instrumentation.
 
 The new `internal/manager/biz/agenttrace` module uses the existing `tracequery`
 client. The server exposes authenticated GET APIs under
 `/api/v1/agent-observability`. External SDK telemetry retains the deployment-wide
 access model; SDK application/session filters do not identify an Ongrid user.
 Built-in Ongrid chat telemetry is private to its session owner, with the same
-admin read exception as the chat API. A shared querier enforces this boundary for
-Agent, Traces, APM and AI Trace tools before returning summaries or raw content.
-Every referenced built-in session must be authorized; mixed-owner traces are
+admin read exception as the chat API. Every referenced built-in session must
+be authorized. Mixed-owner traces are
 withheld as a whole. Unknown, deleted or unresolved built-in sessions fail closed
 for ordinary users. Background callers without a user identity cannot read them.
+
+## Tempo storage and upgrades
+
+The bundled stack enables `multitenancy_enabled` and
+`ONGRID_TEMPO_SPLIT_TENANTS=true`. These fixed partitions do not correspond
+to Ongrid organizations. Keep Tempo's query and ingest listeners internal.
+Any caller with direct network access can supply a tenant header.
+
+- Nginx overwrites the incoming OTLP tenant header with `business`. The
+  gateway, Grafana datasource and ordinary Manager spans also use `business`.
+- Manager sends its built-in Agent spans to `agent`, classifying each span
+  before export so detached model and tool spans are covered. The Agent API
+  authenticates session ownership on every read and includes external SDK
+  runs from `business`. An export failure never changes the destination.
+- Generic Traces, APM and AI Trace tools read `business`. Even an admin uses
+  the Agent API for private conversations. A full business page needs no
+  per-trace ownership reads. Tag suggestions cover the business dictionary.
+  For a shared trace ID each surface reads one partition at a time.
+- Historical blocks stay in Tempo's original `single-tenant` partition.
+  The old gateway can also write to `ongrid` during the upgrade window.
+  Searches with space left and detail lookups missing in current storage
+  check these two partitions. The generic API excludes traces with private spans.
+  The Agent API retains the session checks. Old blocks expire according to
+  the configured retention period. No data rewrite is required.
+
+Upgrade the managed Tempo configuration, gateway, Manager, Nginx and Grafana
+together. The Manager checks for an unauthenticated tenant rejection before
+using split reads. A backend that ignores tenant headers fails this check.
+Standalone Manager defaults to the original shared-store checks. Keep
+`ONGRID_TEMPO_SPLIT_TENANTS=false` for external single-tenant storage and
+retain its original ingress and datasource settings. To roll back, restore
+the matching configuration and binaries together. New tenant blocks remain
+on disk but a single-tenant reader cannot see them.
 
 ## Semantic contract
 
@@ -81,9 +113,9 @@ the tested versions; retained raw data makes future adapter changes possible.
 - Ownership filtering can return fewer results than the candidate limit. Agent
   metadata retains its partial flag when the upstream search reaches its bound
   or a candidate cannot be read, without returning unverified trace IDs.
-  Generic Trace search parameters, response fields and Tempo metrics stay as
-  before; unauthorized built-in Agent summaries are withheld. Ordinary Trace
-  tag dictionaries (including service and operation names) stay deployment-wide.
+  Generic Trace search parameters and response fields stay as before. Tempo
+  metrics describe the primary business query in split mode. In the original
+  shared-store mode ordinary tag dictionaries stay deployment-wide.
   Only built-in conversation/worker IDs, input/output, active skill prompts and
   Langfuse status/metadata content use authorized traces for suggestions, bounded
   to 50 recent candidates and 1,000 values of 1,024 bytes each. They are not a

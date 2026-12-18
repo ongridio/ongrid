@@ -55,6 +55,7 @@ describe('Sidebar configurable sections', () => {
     vi.stubGlobal('matchMedia', vi.fn(() => media));
     try {
       const view = render(<MemoryRouter><Sidebar /></MemoryRouter>);
+      expect(screen.queryByRole('link', { name: '设置' })).not.toBeInTheDocument();
       fireEvent.click(screen.getAllByRole('button', { name: '展开侧边栏' })[0]);
       expect(screen.getByRole('button', { name: '折叠侧边栏' })).toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: '折叠侧边栏' }));

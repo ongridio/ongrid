@@ -5,13 +5,10 @@
 //	Enforcer.Allow(ctx, userID, orgID, obj, act) bool
 //
 // Invariants:
-//   - Subjects are stringified user IDs ("42") in casbin g/p rows;
-//     domains are stringified org IDs ("7"). The model uses a "*"
-//     wildcard for domain-agnostic policies (today: only the legacy
-//     superuser-bypass route, which does NOT go through casbin at all).
-//   - Membership truth lives in iam.OrgMembership rows. Authorizer
-//     mirrors the truth into casbin g policies via SyncMembership /
-//     RevokeMembership / SyncMembershipsForOrg.
+//   - Memberships come from the shared database on every decision. The
+//     Casbin request carries the role and domain from the same row.
+//   - Grouping rows remain a compatibility mirror for older Managers.
+//     Their process-local copies can be stale and never authorize a request.
 //   - Role policies (p rows) are hardcoded in this package — three
 //     roles (org_admin / member / viewer), boot-time injected, never
 //     edited at runtime.
@@ -45,11 +42,16 @@ var modelConf []byte
 // Wildcard domain used by superuser policies.
 const DomainAny = "*"
 
+type MembershipSource interface {
+	CurrentGrants(context.Context, uint64) ([]iammodel.OrgMembership, error)
+}
+
 // Enforcer wraps casbin.SyncedEnforcer with our typed accessors.
 type Enforcer struct {
-	mu sync.Mutex
-	e  *casbin.SyncedEnforcer
-	l  *slog.Logger
+	memberships MembershipSource
+	mu          sync.Mutex
+	e           *casbin.SyncedEnforcer
+	l           *slog.Logger
 
 	// grantsMu guards grantsCache, the per-role expansion of the mechops p
 	// rows (T-51). It is a separate lock from mu so a cached read never queues
@@ -64,12 +66,15 @@ type Enforcer struct {
 //
 // Boot order (cmd/ongrid):
 //  1. iam Migrate(db) — creates users, orgs, org_memberships
-//  2. authz.New(db, log) — creates casbin_rule, loads policies
+//  2. authz.New(db, memberships, log) — creates casbin_rule, loads policies
 //  3. authz.Enforcer.SeedRolePolicies() — idempotent inject of the
 //     hardcoded role/policy matrix
 //  4. authz.Enforcer.HydrateMemberships(memberships) — reflect every
 //     OrgMembership row as a casbin g rule
-func New(db *gorm.DB, log *slog.Logger) (*Enforcer, error) {
+func New(db *gorm.DB, memberships MembershipSource, log *slog.Logger) (*Enforcer, error) {
+	if memberships == nil {
+		return nil, errors.New("authz: missing membership source")
+	}
 	if log == nil {
 		log = slog.Default()
 	}
@@ -88,13 +93,13 @@ func New(db *gorm.DB, log *slog.Logger) (*Enforcer, error) {
 	if err := e.LoadPolicy(); err != nil {
 		return nil, fmt.Errorf("authz: load policy: %w", err)
 	}
-	return &Enforcer{e: e, l: log}, nil
+	return &Enforcer{memberships: memberships, e: e, l: log}, nil
 }
 
 // rolePolicies is the hardcoded matrix injected at boot. Domains are
 // templated as "{dom}" — actually we use "*" so a single row covers
 // every domain. Per-domain policies are unnecessary because membership
-// already pins the user to a specific domain via g rules.
+// already pins the role to a specific domain.
 var rolePolicies = [][]string{
 	// org_admin: full inside their domain, plus member management.
 	{iammodel.MembershipRoleAdmin, "*", "org:*", "*"},
@@ -656,38 +661,34 @@ func (a *Enforcer) RevokeAllForUser(ctx context.Context, userID uint64) error {
 	return nil
 }
 
-// Allow runs the enforcer; returns true when the user is permitted
-// (obj, act) in the given org. Errors are logged + returned as deny.
+// Allow evaluates the current membership only in the requested organization.
 func (a *Enforcer) Allow(ctx context.Context, userID, orgID uint64, obj, act string) bool {
-	ok, err := a.e.Enforce(uidStr(userID), oidStr(orgID), obj, act)
-	if err != nil {
-		a.l.Warn("authz: enforce error",
-			slog.Uint64("user", userID),
-			slog.Uint64("org", orgID),
-			slog.String("obj", obj),
-			slog.String("act", act),
-			slog.Any("err", err))
-		return false
-	}
-	return ok
+	return orgID != 0 && a.allowIn(ctx, userID, orgID, obj, act)
 }
 
-// AllowAnyOrg runs Enforce against every org the user belongs to and
-// returns true on the first allow. Used by middleware when the request
-// doesn't carry an X-Active-Org header — Phase 1 default.
-//
-// Implementation note: we walk casbin's grouping policy filtered by the
-// user, extract the unique domains, and short-circuit on first allow.
+// AllowAnyOrg allows the action if any current membership permits it.
+// Resources that have an owning organization should use Allow instead.
 func (a *Enforcer) AllowAnyOrg(ctx context.Context, userID uint64, obj, act string) bool {
-	orgs, err := a.userDomains(userID)
+	return a.allowIn(ctx, userID, 0, obj, act)
+}
+
+func (a *Enforcer) allowIn(ctx context.Context, userID, orgID uint64, obj, act string) bool {
+	rows, err := a.memberships.CurrentGrants(ctx, userID)
 	if err != nil {
-		a.l.Warn("authz: list user domains", slog.Uint64("user", userID), slog.Any("err", err))
+		a.l.Warn("authz: read memberships", slog.Uint64("user", userID), slog.Any("err", err))
 		return false
 	}
-	for _, oidStr := range orgs {
-		ok, err := a.e.Enforce(uidStr(userID), oidStr, obj, act)
-		if err != nil {
+	for _, row := range rows {
+		if orgID != 0 && row.OrgID != orgID {
 			continue
+		}
+		if !iammodel.IsValidMembershipRole(row.Role) {
+			continue
+		}
+		ok, err := a.e.Enforce(row.Role, oidStr(row.OrgID), obj, act)
+		if err != nil {
+			a.l.Warn("authz: enforce", slog.Uint64("user", userID), slog.Uint64("org", row.OrgID), slog.Any("err", err))
+			return false
 		}
 		if ok {
 			return true
@@ -696,43 +697,19 @@ func (a *Enforcer) AllowAnyOrg(ctx context.Context, userID uint64, obj, act stri
 	return false
 }
 
-// UserOrgs returns every org id the user is a member of (resolved
-// from casbin g policies). Used by middleware default-domain logic.
+// UserOrgs uses the same membership snapshot as authorization.
 func (a *Enforcer) UserOrgs(ctx context.Context, userID uint64) ([]uint64, error) {
-	doms, err := a.userDomains(userID)
+	rows, err := a.memberships.CurrentGrants(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]uint64, 0, len(doms))
-	for _, d := range doms {
-		oid, err := strconv.ParseUint(d, 10, 64)
-		if err != nil {
-			continue
+	ids := make([]uint64, 0, len(rows))
+	for _, row := range rows {
+		if iammodel.IsValidMembershipRole(row.Role) {
+			ids = append(ids, row.OrgID)
 		}
-		out = append(out, oid)
 	}
-	return out, nil
-}
-
-func (a *Enforcer) userDomains(userID uint64) ([]string, error) {
-	groupings, err := a.e.GetFilteredGroupingPolicy(0, uidStr(userID))
-	if err != nil {
-		return nil, errors.Join(err, errors.New("authz: list groupings for user"))
-	}
-	seen := make(map[string]struct{}, len(groupings))
-	out := make([]string, 0, len(groupings))
-	for _, g := range groupings {
-		if len(g) < 3 {
-			continue
-		}
-		dom := g[2]
-		if _, ok := seen[dom]; ok {
-			continue
-		}
-		seen[dom] = struct{}{}
-		out = append(out, dom)
-	}
-	return out, nil
+	return ids, nil
 }
 
 // uidStr / oidStr keep the stringification convention central so we

@@ -45,9 +45,42 @@ type BaseURLResolver interface {
 // Client wraps Tempo's /api/search + /api/traces/<id>. Safe for concurrent
 // use.
 type Client struct {
+	tenant     string
 	base       BaseURLResolver
 	httpClient *http.Client
 	log        *slog.Logger
+}
+
+// ForTenant returns a separate client. Only wiring code selects a partition,
+// never a tenant header, user ID or query parameter from an incoming request.
+func (c *Client) ForTenant(tenant string) *Client {
+	clone := *c
+	clone.tenant = tenant
+	return &clone
+}
+
+// RequireTenancy checks Tempo's actual behavior on a bounded, empty window.
+// Single-tenant Tempo silently ignores even a valid tenant header. Do not
+// enable unchecked business reads against it, including during rollbacks.
+func (c *Client) RequireTenancy(ctx context.Context) error {
+	base, err := c.base.ResolveBaseURL(ctx)
+	if err != nil {
+		return fmt.Errorf("tracequery: resolve tenancy probe: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/search?start=1&end=2&limit=1", nil)
+	if err != nil {
+		return fmt.Errorf("tracequery: build tenancy probe: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("tracequery: tenancy probe: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || strings.TrimSpace(string(body)) != "no org id" {
+		return errors.New("tracequery: cannot verify Tempo tenant isolation")
+	}
+	return nil
 }
 
 // defaultTimeout caps a single Tempo round-trip. Tempo's search can be slow
@@ -237,6 +270,9 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) ([]byte, err
 		return nil, fmt.Errorf("tracequery: build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.tenant != "" {
+		req.Header.Set(oteltracing.TenantHeader, c.tenant)
+	}
 	req.Header.Set("User-Agent", "ongrid-tracequery/0.1")
 
 	resp, err := c.httpClient.Do(req)

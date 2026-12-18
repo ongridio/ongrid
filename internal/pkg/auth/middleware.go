@@ -17,7 +17,7 @@ import (
 //
 // On any failure it responds 401 and does NOT invoke next.
 //
-// No DB lookup is performed. Per-route role checks live in the
+// The production signer checks the session before dispatch. Role checks live in the
 // iam / manager HTTP handlers which have access to tenantctx.From.
 func Middleware(signer *Signer) func(http.Handler) http.Handler {
 	return MiddlewareWithOptions(signer, Options{})
@@ -97,7 +97,7 @@ func MiddlewareWithOptions(signer *Signer, opts Options) func(http.Handler) http
 				writeAuthError(w, jsonErrors, http.StatusUnauthorized, "missing bearer token", "mechops.unauthenticated")
 				return
 			}
-			claims, err := signer.Verify(tok)
+			claims, err := signer.VerifyAccess(r.Context(), tok)
 			if err != nil {
 				writeAuthError(w, jsonErrors, http.StatusUnauthorized, "invalid token", "mechops.unauthenticated")
 				return
@@ -118,6 +118,7 @@ func MiddlewareWithOptions(signer *Signer, opts Options) func(http.Handler) http
 			// an upgrade. Renewals will fill the explicit field.
 			isSuper := claims.IsSuperuser || claims.Role == "admin"
 			t := tenantctx.Tenant{
+				SessionID:   claims.SessionID,
 				UserID:      claims.UserID,
 				Email:       claims.Email,
 				Role:        claims.Role,

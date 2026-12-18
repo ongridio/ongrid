@@ -170,7 +170,8 @@ v0.7.45 起所有有状态服务（MySQL / Prometheus / Loki / Tempo / qdrant / 
 ├── loki/         # Loki chunks (uid 10001)
 ├── tempo/        # Tempo blocks (uid 10001)
 ├── qdrant/       # 向量 collection (root)
-└── grafana/      # Grafana SQLite + plugins (uid 472)
+├── grafana/      # Grafana SQLite + plugins (uid 472)
+└── webshell-recordings/  # WebSSH 终端录像 (uid 65532, 0700)
 
 /var/log/ongrid/  # manager slog 输出，可被宿主机 Collector / Vector / Fluent Bit 直接抓取
 ```
@@ -179,6 +180,25 @@ v0.7.45 起所有有状态服务（MySQL / Prometheus / Loki / Tempo / qdrant / 
 
 - 把 `ONGRID_DATA_DIR` 指向独立 SSD / NVMe / NFS 挂载点；
 - 关键卷（`mysql`、`prometheus`）单独走快速本地盘，`loki` / `tempo` 走容量盘。
+
+### WebSSH 命令审计与会话录像
+
+管理员打开「设备 → WebSSH 会话」，点击「命令审计」跨会话检索，或在已结束的会话行点击「命令」「回放」。升级前没有采集的内容无法补录。旧版 `.cast` 可继续回放，新录像保存为 `.cast.gz`，下载时返回解压后的 `.cast`。gzip 校验失败时不提供播放或下载。
+
+| Manager 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS` | `180` | 命令保留天数。设为 0 停止采集、查询和清理命令。 |
+| `ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS` | `30` | 录像保留天数。设为 0 停止录制、回放和清理录像。 |
+| `ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND` | `8192` | 单会话录制速率，单位为字节/秒。设为 0 取消速率限制，仍保留文件上限。 |
+| `ONGRID_WEBSHELL_RECORDING_MAX_BYTES` | `10737418240` | 录像目录配额，默认 10 GiB，最小 17 MiB。 |
+
+修改 `.env` 后重建 Manager 容器。两项保留期分别接受 0 到 3650 的整数。只需命令审计时，将 `ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS=0` 并保留命令配置。停用期间已有数据保留，重新开启后按当前保留期清理。
+
+- 命令来自交互式 Bash 的执行前事件。其他 Shell、嵌套会话、脚本内部操作，以及登录配置覆盖采集钩子的情况可能缺失。采集确认后才显示「已启用命令审计」。命令在数据库中加密，敏感参数尽量遮蔽。含 `<<` 或换行的命令会隐藏参数和多行正文。同一批中相同的脱敏文本合并显示次数。每会话最多保存 10,000 行或 4 MiB 命令正文，超限、写入持续失败或已确认采集的连接异常断开时会显示记录不完整。请保管好 Manager 的加密密钥和备份。
+- 录像只记录终端输出和窗口变化。两项功能都不采集原始按键。命令参数和远端回显仍可能含有密钥，gzip 文件可直接解压，请限制目录和备份的访问权限。
+- 大量刷屏时只省略超预算的录像片段，实时终端和命令审计继续运行。回放页面会提示省略量。每段录像最多 16 MiB（解压后）或 100,000 个事件，触顶则截断。
+- 录像保留天数是上限。启动及每小时清理过期文件，目录超过配额时按最后写入时间从旧到新删除已完成的录像。开新录像前也会检查配额和磁盘可用空间，预留在录会话所需的空间。若缓存显示空间不足，轮转前会重新核实目录用量，够用即停。若删除全部可清理录像仍不足，则保留未到期录像，跳过本次录制。命令记录和会话信息独立保存。
+- 降低配额可能立即触发清理。需要长期留存的录像请提前备份，已经清理的文件无法通过调高配额或回滚恢复。请监控磁盘空间和 Manager 日志中的 `webshell` 告警。
 
 ### 数据备份
 

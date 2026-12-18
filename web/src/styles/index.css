@@ -766,6 +766,27 @@ html.light .react-flow__minimap-mask {
    accent colours — the toned numbers / dots / bars are re-mapped to
    darker shades so they read on white. --- */
 @media print {
+  /* The hosted viewer also lives in a dialog portal. Drop the chrome
+     and its viewport/transform constraints for browser-menu printing. */
+  html:has(.hosted-page-frame),
+  body:has(.hosted-page-frame) {
+    color-scheme: light !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  body:has(.hosted-page-frame) :has(.hosted-page-frame) {
+    display: contents !important;
+  }
+  body:has(.hosted-page-frame) :not(:has(.hosted-page-frame), .hosted-page-frame) {
+    display: none !important;
+  }
+  iframe.hosted-page-frame {
+    display: block;
+    visibility: visible;
+    width: 100% !important;
+    margin: 0 !important;
+    border: 0;
+  }
   /* Hide everything, then reveal only the report content. */
   body * {
     visibility: hidden;

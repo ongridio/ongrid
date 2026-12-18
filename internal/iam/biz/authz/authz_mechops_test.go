@@ -16,6 +16,18 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
+// emptyMemberships 是测试用的最小 MembershipSource。
+//
+// 上游把 `New(db, log)` 改成 `New(db, memberships, log)`（OIDC/成员来源装配），
+// 而本文件与 qa_prd001_prune_test.go 只验策略矩阵（SeedRolePolicies /
+// PruneMechopsPolicies），压根不碰 grants/成员派生 —— 给一个"没有成员"的实现即可，
+// 不必为这两个用例造 org_memberships 行。
+type emptyMemberships struct{}
+
+func (emptyMemberships) CurrentGrants(context.Context, uint64) ([]iammodel.OrgMembership, error) {
+	return nil, nil
+}
+
 func newTestEnforcer(t *testing.T) *Enforcer {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open("file:authz_seed_test?mode=memory&cache=shared"), &gorm.Config{
@@ -31,7 +43,7 @@ func newTestEnforcer(t *testing.T) *Enforcer {
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	enf, err := New(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	enf, err := New(db, emptyMemberships{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("new enforcer: %v", err)
 	}
@@ -71,26 +83,26 @@ func TestSeedRolePoliciesIsIdempotent(t *testing.T) {
 }
 
 // TestMechopsRolePoliciesAuthorizeMatrix drives the seeded rows through casbin
-// end-to-end: assign the namespaced role to a user in one dom (g rule) and
-// check the matrix actually gates the calls.
+// end-to-end: check the matrix actually gates the calls.
 //
 // It stays as a regression test for `Enforce` on mechops objects even though the
 // mechops decision path no longer calls Enforce (T-51 §1.4): the rows are still
 // in the policy table, so "what casbin would say" must not quietly diverge from
 // the matrix.
+//
+// ⚠️ 合并 upstream 后 casbin 请求的第一段是**角色**而不是用户 id：上游把
+// model.conf 的 matcher 从 `g(r.sub, p.sub, r.dom) && …` 改成 `r.role == p.sub && …`
+// （`db537932`/`r = role, dom, obj, act`），成员关系改由 `MembershipSource` 每次
+// 读库解析（见 authz.go 的 allowIn：`e.Enforce(row.Role, orgID, obj, act)`）。
+// 所以这里直接拿角色名当 sub 传，不再造 g 行 —— g 行现在是"给旧 Manager 看的
+// 兼容镜像，永不参与授权"。
 func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 	enf := newTestEnforcer(t)
 	ctx := context.Background()
 	if err := enf.SeedRolePolicies(ctx); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	const user, dom = "42", "7"
-	assign := func(role string) {
-		t.Helper()
-		if _, err := enf.e.AddGroupingPolicy(user, role, dom); err != nil {
-			t.Fatalf("assign %s: %v", role, err)
-		}
-	}
+	const dom = "7"
 
 	cases := []struct {
 		role, obj, act string
@@ -143,13 +155,8 @@ func TestMechopsRolePoliciesAuthorizeMatrix(t *testing.T) {
 		{RoleMechopsField, "mechops:resources:write", "write", false},
 	}
 	for _, tc := range cases {
-		// Fresh grouping set per case: casbin unions policies across all g rows
-		// for the subject, so roles must not stack.
-		if _, err := enf.e.RemoveFilteredGroupingPolicy(0, user); err != nil {
-			t.Fatalf("clear grouping: %v", err)
-		}
-		assign(tc.role)
-		got, err := enf.e.Enforce(user, dom, tc.obj, tc.act)
+		// 一次只判一个角色（新模型下 Enforce 的第一段就是角色，天然不会叠加）。
+		got, err := enf.e.Enforce(tc.role, dom, tc.obj, tc.act)
 		if err != nil {
 			t.Fatalf("enforce: %v", err)
 		}

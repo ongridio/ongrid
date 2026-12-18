@@ -66,6 +66,10 @@ services:
       ONGRID_DB_MAX_OPEN_CONNS: ${ONGRID_DB_MAX_OPEN_CONNS:-50}
       ONGRID_DB_MAX_IDLE_CONNS: ${ONGRID_DB_MAX_IDLE_CONNS:-10}
       ONGRID_TOOL_RESULTS_MAX_BYTES: ${ONGRID_TOOL_RESULTS_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS: ${ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS:-180}
+      ONGRID_WEBSHELL_RECORDING_MAX_BYTES: ${ONGRID_WEBSHELL_RECORDING_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND: ${ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND:-8192}
+      ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS: ${ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS:-30}
       ONGRID_JWT_SECRET: ${ONGRID_JWT_SECRET:-change-me-to-a-long-random-string}
       # HLD-017 credential vault at-rest key (AES-256-GCM); set 32+ random chars.
       ONGRID_SECRET_KEY: ${ONGRID_SECRET_KEY:-}
@@ -91,6 +95,7 @@ services:
       # Root-span head sampling. Keep local development at 100%; production
       # can lower this without rebuilding the manager image.
       ONGRID_OTEL_SAMPLING_RATIO: ${ONGRID_OTEL_SAMPLING_RATIO:-1}
+      ONGRID_TEMPO_SPLIT_TENANTS: ${ONGRID_TEMPO_SPLIT_TENANTS:-true}
       # Knowledge base / RAG: local BGE embedding + qdrant. This mirrors
       # the install package default so the dev stack has KB search without
       # an external embedding API key.
@@ -185,6 +190,7 @@ services:
       - ../.cache/ongrid-packet-captures:/var/lib/ongrid/packet-captures
       - ../.cache/ongrid-chat-attachments:/var/lib/ongrid/chat-attachments
       - ../.cache/ongrid-tool-results:/var/lib/ongrid/tool-results
+      - ../.cache/ongrid-webshell-recordings:/var/lib/ongrid/webshell-recordings
     # ADR-008: HTTP API (8080) is no longer published to host in the
     # production-shape stack — nginx fronts it on 443/80. Metrics port
     # 9100 stays exposed for the host's Prometheus.
@@ -203,6 +209,8 @@ services:
         VERSION: ${VERSION:-dev}
     image: ongrid-web:${VERSION:-dev}
     container_name: ongrid-nginx
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       ongrid:
@@ -295,6 +303,8 @@ services:
   tempo:
     image: docker.cnb.cool/ongridio/ongrid/tempo:2.10.0
     container_name: ongrid-tempo
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     environment:
       TEMPO_BLOCK_RETENTION: ${ONGRID_TEMPO_BLOCK_RETENTION:-168h}
@@ -314,6 +324,8 @@ services:
   profiles-gateway:
     image: otel/opentelemetry-collector-contrib:0.157.0
     container_name: ongrid-profiles-gateway
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     command:
       - --config=/etc/otelcol/profiles-gateway.yaml
@@ -371,6 +383,8 @@ services:
   grafana:
     image: docker.cnb.cool/ongridio/ongrid/grafana-oss:11.1.4
     container_name: ongrid-grafana
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       - prometheus

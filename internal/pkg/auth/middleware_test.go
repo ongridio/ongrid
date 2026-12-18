@@ -34,7 +34,7 @@ func okHandler() http.Handler {
 
 func TestCookieIsOnlyAcceptedWhereAllowed(t *testing.T) {
 	signer := newTestSigner(t)
-	tok, err := signer.SignWithTTL(Claims{UserID: 42, Role: "mechops_field"}, 8*time.Hour)
+	tok, err := signer.SignAccessWithTTL(Claims{UserID: 42, Role: "mechops_field"}, 8*time.Hour)
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
@@ -164,13 +164,13 @@ func TestH5UnauthorizedUsesJSONEnvelopePCKeepsPlainText(t *testing.T) {
 // 无 claim 的令牌（旧版/脚本）保持放行，灰度不中断。
 func TestH5DeviceBindingRejectsMismatchedTerminal(t *testing.T) {
 	signer := newTestSigner(t)
-	bound, err := signer.SignWithTTL(Claims{
+	bound, err := signer.SignAccessWithTTL(Claims{
 		UserID: 42, Role: "mechops_field", DeviceID: "device-A",
 	}, 8*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := signer.SignWithTTL(Claims{UserID: 42, Role: "mechops_field"}, 8*time.Hour)
+	legacy, err := signer.SignAccessWithTTL(Claims{UserID: 42, Role: "mechops_field"}, 8*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

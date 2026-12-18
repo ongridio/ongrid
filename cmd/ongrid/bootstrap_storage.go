@@ -10,6 +10,7 @@ import (
 	iamdatatoken "github.com/ongridio/ongrid/internal/iam/data/integrationtoken"
 	iamdatamembership "github.com/ongridio/ongrid/internal/iam/data/membership/store"
 	iamdataorg "github.com/ongridio/ongrid/internal/iam/data/org/store"
+	iamdatasso "github.com/ongridio/ongrid/internal/iam/data/sso"
 	iamdatauser "github.com/ongridio/ongrid/internal/iam/data/user/sqlite"
 	managerbizsecret "github.com/ongridio/ongrid/internal/manager/biz/secret"
 	managerbizskill "github.com/ongridio/ongrid/internal/manager/biz/skill"
@@ -63,6 +64,7 @@ func bootstrapStorage(rootCtx context.Context, cfg *config.Config, log *slog.Log
 		iamdatatoken.Migrate,
 		iamdataorg.Migrate,
 		iamdatamembership.Migrate,
+		iamdatasso.Migrate,
 		manageralertdata.Migrate,
 		managerdevicedata.Migrate,
 		manageredgedata.Migrate,

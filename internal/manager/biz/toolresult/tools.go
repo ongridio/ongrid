@@ -48,6 +48,9 @@ type inlineResultTool struct{ basetool.BaseTool }
 func (t inlineResultTool) Info(ctx context.Context) (*basetool.ToolInfo, error) {
 	return t.BaseTool.Info(toolcapture.WithStorageMode(ctx, false))
 }
+func (t inlineResultTool) FullInfo(ctx context.Context) (*basetool.ToolInfo, error) {
+	return basetool.FullInfo(toolcapture.WithStorageMode(ctx, false), t.BaseTool)
+}
 func (t inlineResultTool) InvokableRun(ctx context.Context, args string, opts ...basetool.InvokeOption) (string, error) {
 	if basetool.ArtifactSourceFromContext(ctx) == "" {
 		ctx = basetool.WithArtifactSource(ctx, basetool.ArtifactSourceChat)
@@ -69,6 +72,10 @@ type capturedTool struct {
 	u          *Usecase
 	scope      Scope
 	pageSource *atomic.Pointer[string]
+}
+
+func (t *capturedTool) FullInfo(ctx context.Context) (*basetool.ToolInfo, error) {
+	return basetool.FullInfo(toolcapture.WithStorageMode(ctx, true), t.BaseTool)
 }
 
 func (t *capturedTool) InvokableRun(ctx context.Context, args string, opts ...basetool.InvokeOption) (string, error) {

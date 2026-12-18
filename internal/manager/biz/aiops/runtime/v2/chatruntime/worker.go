@@ -57,6 +57,7 @@ import (
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v2/graph"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v2/graph/callbacks"
+	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	aiopsmodel "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
@@ -509,6 +510,7 @@ func (rt *Runtime) runWorker(ctx context.Context, agentDef *Agent, sessID, userT
 	// resolved gate on context; absent wiring fails closed so a direct spawn
 	// cannot expose mutating tools unexpectedly.
 	workerTools := filterToolsForAgentRole(basetool.FilterWebSearch(ctx, rt.toolBagSnapshot()), agentDef, false, !basetool.AgentWriteAllowedFromContext(ctx))
+	rt.expandToolSchemas(workerTools)
 
 	// Thread the persona-filtered tool view onto ctx so ToolSearch
 	// (which runs inside the worker graph) only returns tools the
@@ -716,9 +718,8 @@ var alwaysAvailableTools = map[string]bool{
 // filterToolsForAgent applies the agent persona's whitelist + blacklist
 // against the runtime tool bag. Black wins :
 //
-//   - if Tools is empty, every tool is initially allowed (inherit from
-//     policy); otherwise only tools whose Info().Name appears in the
-//     whitelist are allowed.
+//   - An empty Tools list inherits the permitted catalog. ToolSearch remains
+//     available with a restricted list and only searches this turn's tools.
 //   - DisallowedTools is then subtracted. Pattern "*_skill" is a
 //     suffix wildcard supported for ergonomic blacklists (
 //     example).
@@ -795,9 +796,10 @@ func filterToolsForAgentRole(bag []basetool.BaseTool, agentDef *Agent, isCoordin
 					continue
 				}
 			}
-		} else if agentDef != nil && len(whitelist) > 0 && !whitelist[info.Name] {
+		} else if len(whitelist) > 0 && !whitelist[info.Name] && info.Name != aiopstools.ToolSearchToolName {
 			continue
 		}
+		// ToolSearch is available by default, but an explicit deny still wins.
 		if matchesAny(info.Name, blacklist) {
 			continue
 		}

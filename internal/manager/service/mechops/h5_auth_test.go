@@ -299,9 +299,15 @@ func TestSignerIssuerCarriesDeviceID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue: %v", err)
 	}
-	claims, err := signer.Verify(tok)
+	// VerifyAccess（上游把 Verify 拆成 VerifyAccess/VerifyTicket/VerifyRefresh，
+	// 按 `use` 声明分流）：H5 令牌必须是 access —— 用 SignWithTTL 签会变成
+	// ticket，这里就校验不过。该 signer 没挂 session store，所以不查会话。
+	claims, err := signer.VerifyAccess(context.Background(), tok)
 	if err != nil {
 		t.Fatalf("verify: %v", err)
+	}
+	if claims.Use != "access" {
+		t.Fatalf("token_use = %q, want access（H5 会话是 access 语义）", claims.Use)
 	}
 	if claims.DeviceID != "device-001" {
 		t.Fatalf("claims.DeviceID = %q, want device-001", claims.DeviceID)

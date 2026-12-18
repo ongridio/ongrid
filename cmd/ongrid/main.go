@@ -78,7 +78,7 @@ func run() (runErr error) {
 		}
 	}()
 
-	tracing := bootstrapTracing(rootCtx, log, &cleanup)
+	tracing := bootstrapTracing(rootCtx, log, &cleanup, cfg.Traces.SplitTenants)
 	storage, err := bootstrapStorage(rootCtx, cfg, log)
 	if err != nil {
 		return err

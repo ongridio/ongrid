@@ -50,6 +50,29 @@ func (t *runtimeTool) FullInfo(ctx context.Context) (*basetool.ToolInfo, error) 
 	return cloneToolInfo(t.fullInfo), nil
 }
 
+// expandToolSchemas 仅调整本轮过滤后的视图。ToolSearch 作为额外工具不计入阈值。
+// 小工具集或无法查询 Schema 的角色直接获取完整参数，保留原执行器和版本检查。
+func (rt *Runtime) expandToolSchemas(visible []basetool.BaseTool) {
+	rt.toolMu.RLock()
+	bag := rt.bag
+	rt.toolMu.RUnlock()
+	if bag != nil && len(visible)-1 > bag.Threshold() && hasTool(visible, aiopstools.ToolSearchToolName) {
+		return
+	}
+	for i, tool := range visible {
+		current, ok := tool.(*runtimeTool)
+		if !ok || len(current.info.ExecutionParameters) == 0 {
+			continue
+		}
+		view := *current
+		info := *current.info
+		info.Parameters = info.ExecutionParameters
+		info.ExecutionParameters = nil
+		view.info = &info
+		visible[i] = &view
+	}
+}
+
 // inspectToolBatch 在修改任何视图前校验整批元数据，错误不破坏现有工具。
 type toolBatch struct {
 	infos map[string]*basetool.ToolInfo

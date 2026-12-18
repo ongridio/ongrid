@@ -78,6 +78,8 @@ func stripCodeFences(s string) string {
 	return strings.TrimSpace(s)
 }
 
+const reportHTMLPrompt = "只输出 <!DOCTYPE html> 开头的静态 HTML 和 CSS，不要解释和代码围栏。产物查看器提供打印和 PDF 导出，不要生成脚本、事件处理器或打印导出按钮"
+
 func genSystemPrompt(tools []ToolMeta) string {
 	var b strings.Builder
 	b.WriteString(`你是 ongrid 工作流生成器。把用户的自然语言需求转成一个可运行的工作流图。
@@ -104,7 +106,7 @@ func genSystemPrompt(tools []ToolMeta) string {
 - set: 变量，config {"name":"...","value":"{{...}}"}
 
 ## 报告网页范式（用户要"生成报告/网页/可视化"时）
-最后用 serve_page：先用 llm 节点生成完整 HTML（system 写明"只输出 <!DOCTYPE html> 开头的 HTML、不要解释不要代码围栏"），再 tool serve_page，args {"html":"{{nodes.<llm_id>.output.answer}}","title":"..."}。
+最后用 serve_page：先用 llm 节点生成完整 HTML（system 写明"` + reportHTMLPrompt + `"），再 tool serve_page，args {"html":"{{nodes.<llm_id>.output.answer}}","title":"..."}。
 
 ## 可用工具（tool 节点的 tool 名 + 必填参数；只能用这里的名字）
 `)
@@ -128,7 +130,7 @@ func genSystemPrompt(tools []ToolMeta) string {
 	}
 	b.WriteString(`
 ## 示例（用户："巡检设备1的负载，生成网页报告"）
-{"name":"设备负载巡检报告","description":"取负载 → AI 生成 HTML → 托管网页","graph":{"nodes":[{"id":"t","type":"trigger.manual","name":"手动触发","config":{}},{"id":"a","type":"tool","name":"拉取设备负载","config":{"tool":"get_host_load","args":{"device_ids":[1]}}},{"id":"b","type":"llm","name":"生成报告HTML","config":{"system":"你是网页生成器，只输出完整HTML(<!DOCTYPE html>开头)，不要解释不要代码围栏","prompt":"根据负载数据生成一个报告网页：{{nodes.a.output.result}}"}},{"id":"c","type":"tool","name":"托管网页","config":{"tool":"serve_page","args":{"html":"{{nodes.b.output.answer}}","title":"设备负载报告"}}}],"edges":[{"id":"1","source":"t","target":"a"},{"id":"2","source":"a","target":"b"},{"id":"3","source":"b","target":"c"}]}}
+{"name":"设备负载巡检报告","description":"取负载 → AI 生成 HTML → 托管网页","graph":{"nodes":[{"id":"t","type":"trigger.manual","name":"手动触发","config":{}},{"id":"a","type":"tool","name":"拉取设备负载","config":{"tool":"get_host_load","args":{"device_ids":[1]}}},{"id":"b","type":"llm","name":"生成报告HTML","config":{"system":"` + reportHTMLPrompt + `","prompt":"根据负载数据生成一个报告网页：{{nodes.a.output.result}}"}},{"id":"c","type":"tool","name":"托管网页","config":{"tool":"serve_page","args":{"html":"{{nodes.b.output.answer}}","title":"设备负载报告"}}}],"edges":[{"id":"1","source":"t","target":"a"},{"id":"2","source":"a","target":"b"},{"id":"3","source":"b","target":"c"}]}}
 
 只输出 JSON。工具名必须用上面列出的，参数符合其 schema。`)
 	return b.String()

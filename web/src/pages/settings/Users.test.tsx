@@ -60,6 +60,38 @@ describe('SettingsUsers', () => {
     );
   });
 
+  it('applies a successful role change with an empty 204 response', async () => {
+    server.use(http.patch('/api/v1/users/2/role', () => new HttpResponse(null, { status: 204 })));
+    render(<SettingsUsers />);
+    const row = (await screen.findByText('Regular User')).closest('tr');
+    fireEvent.click(screen.getAllByRole('button', { name: '更多操作' })[1]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '设为 viewer' }));
+    expect(await screen.findByText('user@example.com 角色已改为 viewer')).toBeInTheDocument();
+    expect(row).toHaveTextContent('viewer');
+  });
+
+  it('explains the sign-in requirement and keeps the current role on conflict', async () => {
+    server.use(http.patch('/api/v1/users/2/role', () =>
+      HttpResponse.json({ code: 'admin_password_required' }, { status: 409 })));
+    render(<SettingsUsers />);
+    const row = (await screen.findByText('Regular User')).closest('tr');
+    fireEvent.click(screen.getAllByRole('button', { name: '更多操作' })[1]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '设为 admin' }));
+    expect(await screen.findByText(/请确认已设置本地密码/)).toBeInTheDocument();
+    expect(row).not.toHaveTextContent('admin');
+  });
+
+  it('keeps the account visible when the server protects the last local admin', async () => {
+    server.use(http.patch('/api/v1/users/2', () =>
+      HttpResponse.json({ code: 'last_local_admin' }, { status: 409 })));
+    render(<SettingsUsers />);
+    await screen.findByText('Regular User');
+    fireEvent.click(screen.getAllByRole('button', { name: '更多操作' })[1]);
+    fireEvent.click(await screen.findByRole('menuitem', { name: '停用账号' }));
+    expect(await screen.findByText(/请至少保留一位/)).toBeInTheDocument();
+    expect(screen.getByText('Regular User')).toBeVisible();
+  });
+
   it('regression: clearing an existing phone number sends empty string to PATCH /api/v1/users/:id', async () => {
     let patchPayload: { display_name?: string; phone?: string } | null = null;
     server.use(

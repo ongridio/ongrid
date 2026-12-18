@@ -46,7 +46,9 @@ func faAvailabilityMux(t *testing.T) (chi.Router, string) {
 		pc.Use(auth.Middleware(signer))
 		h.Register(pc)
 	})
-	token, err := signer.SignWithTTL(auth.Claims{UserID: 1, Role: "admin", IsSuperuser: true}, time.Hour)
+	// H5 会话令牌是 access 语义（用 SignWithTTL 签出来的是 ticket，会被
+	// 中间件的 VerifyAccess 判 invalid token）。
+	token, err := signer.SignAccessWithTTL(auth.Claims{UserID: 1, Role: "admin", IsSuperuser: true}, time.Hour)
 	if err != nil {
 		t.Fatalf("sign token: %v", err)
 	}

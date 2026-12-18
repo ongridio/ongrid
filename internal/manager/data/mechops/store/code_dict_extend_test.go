@@ -334,6 +334,12 @@ func TestEnsureCodeDictEntriesMakesCodesAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListDictVersions: %v", err)
 	}
+	// "写完之后"的 now 必须**重新取**：`DictHasCode` 会把 effective_at 严格晚于
+	// now 的版本当成"未生效"（`v.EffectiveAt.After(now)`），而 Ensure 写的是
+	// `effective_at = time.Now()` —— 拿写之前的 now 去查，只要这两次 time.Now()
+	// 落在不同的时钟刻度里，刚写进去的版本就会被判"未生效"。这条之前偶发红
+	// （单独跑几乎总是同刻度、撞上整包跑就会跨刻度）。
+	now = time.Now().Add(time.Second)
 	for _, e := range biz.CodeMetaNewEquNameEntries {
 		if !biz.DictHasCode(biz.DictTypeEquName, e.Code, versions, now) {
 			t.Errorf("码 %s 写完仍不可用（effective_at 没到？补出来的码会判 code_dict_missing）", e.Code)

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/time/rate"
 
+	"github.com/ongridio/ongrid/internal/iam/biz/user"
 	"github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/iam/service"
 	"github.com/ongridio/ongrid/internal/pkg/auditctx"
@@ -133,9 +135,10 @@ func clientIP(r *http.Request) string {
 
 // Handler bundles the Service with its logger and exposes chi routers.
 type Handler struct {
-	svc      *service.Service
-	log      *slog.Logger
-	throttle *loginThrottle
+	svc       *service.Service
+	log       *slog.Logger
+	throttle  *loginThrottle
+	ssoStarts *rate.Limiter
 }
 
 // NewHandler builds the iam HTTP handler bundle. Callers register routes
@@ -143,11 +146,16 @@ type Handler struct {
 // and protected endpoints can share the same URL prefix despite differing
 // middleware chains.
 func NewHandler(svc *service.Service, log *slog.Logger) *Handler {
-	return &Handler{svc: svc, log: log, throttle: newLoginThrottle()}
+	return &Handler{svc: svc, log: log, throttle: newLoginThrottle(), ssoStarts: rate.NewLimiter(10, 30)}
 }
 
 // RegisterPublic attaches routes that DO NOT require an auth token.
 func (h *Handler) RegisterPublic(r chi.Router) {
+	if h.svc.SSO() != nil {
+		r.Get("/v1/auth/sso/providers", h.publicSSO)
+		r.Post("/v1/auth/sso/{id}/start", h.startSSO)
+		r.Post("/v1/auth/sso/complete", h.completeSSO)
+	}
 	r.Post("/v1/auth/login", h.login)
 	r.Post("/v1/auth/refresh", h.refresh)
 }
@@ -155,6 +163,25 @@ func (h *Handler) RegisterPublic(r chi.Router) {
 // RegisterProtected attaches routes that require a valid JWT. Caller must
 // wrap r in the auth middleware.
 func (h *Handler) RegisterProtected(r chi.Router) {
+	if h.svc.SSO() != nil {
+		r.Post("/v1/auth/logout", h.sessions)
+		r.Get("/v1/me/sessions", h.sessions)
+		r.Delete("/v1/me/sessions/{session_id}", h.sessions)
+		r.Get("/v1/users/{id}/sessions", h.sessions)
+		r.Delete("/v1/users/{id}/sessions", h.sessions)
+		r.Delete("/v1/users/{id}/sessions/{session_id}", h.sessions)
+		r.Get("/v1/iam/sso/providers", h.manageSSO)
+		r.Post("/v1/iam/sso/providers", h.manageSSO)
+		r.Post("/v1/iam/sso/providers/{id}/test", h.testSSO)
+		r.Post("/v1/iam/sso/test/complete", h.completeTestSSO)
+		r.Get("/v1/iam/sso/providers/{id}/members", h.ssoMembers)
+		r.Put("/v1/iam/sso/providers/{id}/members/{user_id}", h.ssoMembers)
+		r.Get("/v1/me/identities", h.identities)
+		r.Post("/v1/me/identities/{id}/start", h.changeIdentity)
+		r.Post("/v1/me/identities/complete", h.completeIdentity)
+		r.Post("/v1/me/identities/confirm", h.confirmIdentity)
+		r.Delete("/v1/me/identities/{id}", h.changeIdentity)
+	}
 	r.Post("/v1/auth/register", h.register)
 	r.Get("/v1/self", h.self)
 	r.Get("/v1/me", h.me) // Phase-1: enriched self with memberships.
@@ -217,6 +244,7 @@ type setRoleReq struct {
 // ---- handlers ----
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var in loginReq
 	if err := decode(r, &in); err != nil {
 		writeErr(w, err)
@@ -225,39 +253,23 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	emailKey := strings.ToLower(strings.TrimSpace(in.Email))
 	if err := h.throttle.check(ip, emailKey); err != nil {
-		auditctx.SetAuditEvent(r, auditctx.Event{
-			Action:       auditctx.ActionAuthLoginFailed,
-			ResourceType: auditctx.ResourceAuth,
-			ResourceID:   emailKey,
-			UserEmail:    emailKey,
-			Status:       auditctx.StatusFailure,
-			ErrorMessage: "rate limited",
-		})
+		loginAudit(r, "password", 0, "", 0, emailKey, passwordFailure(err))
 		writeErr(w, err)
 		return
 	}
 	pair, err := h.svc.Login(r.Context(), in.Email, in.Password)
 	if err != nil {
 		h.throttle.recordFailure(ip, emailKey)
-		// HLD-010: record failed login. UserID stays nil; email comes
-		// from request body so we can spot password-spraying patterns.
-		auditctx.SetAuditEvent(r, auditctx.Event{
-			Action:       auditctx.ActionAuthLoginFailed,
-			ResourceType: auditctx.ResourceAuth,
-			ResourceID:   emailKey,
-			UserEmail:    emailKey,
-			Status:       auditctx.StatusFailure,
-			ErrorMessage: err.Error(),
-		})
+		loginAudit(r, "password", 0, "", 0, emailKey, passwordFailure(err))
+		if errors.Is(err, user.ErrOIDCRequired) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "oidc_required"})
+			return
+		}
 		writeErr(w, err)
 		return
 	}
 	h.throttle.recordSuccess(emailKey)
-	// Successful login no longer audited (operator flagged the row
-	// volume — auth_login_failed below stays for security). The
-	// resulting JWT carries user_id + email; subsequent mutating
-	// actions land audit rows attributed to the right caller via
-	// the tenantctx slot.
+	loginAudit(r, "password", 0, "", pair.UserID, emailKey, "")
 	writeJSON(w, http.StatusOK, loginResp{
 		AccessToken:  pair.AccessToken,
 		RefreshToken: pair.RefreshToken,
@@ -267,6 +279,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) refresh(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var in refreshReq
 	if err := decode(r, &in); err != nil {
 		writeErr(w, err)
@@ -377,6 +390,10 @@ func (h *Handler) setRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.svc.SetRole(r.Context(), id, in.Role); err != nil {
+		if errors.Is(err, user.ErrAdminPasswordRequired) {
+			writeJSON(w, http.StatusConflict, map[string]string{"code": "admin_password_required"})
+			return
+		}
 		writeErr(w, err)
 		return
 	}
@@ -431,5 +448,9 @@ func writeJSON(w http.ResponseWriter, code int, body any) {
 }
 
 func writeErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, user.ErrLastLocalAdmin) {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "last_local_admin"})
+		return
+	}
 	http.Error(w, err.Error(), errs.HTTPStatus(err))
 }

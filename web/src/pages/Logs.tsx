@@ -7,7 +7,7 @@ import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/compone
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs';
 import { Checkbox } from '@/components/ui/Checkbox';
 import { Select } from '@/components/ui/Select';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -228,14 +228,13 @@ function scopeValue(record: LogRecord, ...keys: string[]): string {
   return '';
 }
 
-function formatLogTime(timestamp: Date): string {
-  const base = timestamp.toLocaleTimeString(undefined, { hour12: false });
-  return `${base}.${String(timestamp.getMilliseconds()).padStart(3, '0')}`;
-}
+const logDate = new Intl.DateTimeFormat('sv-SE');
+const logTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false });
+const bucketTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
 
 function formatLogDateTime(timestamp: Date): string {
-  const date = timestamp.toLocaleDateString('sv-SE');
-  return `${date} ${formatLogTime(timestamp)}`;
+  if (!Number.isFinite(timestamp.getTime())) return '—';
+  return `${logDate.format(timestamp)} ${logTime.format(timestamp)}.${String(timestamp.getMilliseconds()).padStart(3, '0')}`;
 }
 
 function displayFieldValue(
@@ -599,7 +598,11 @@ export default function LogsPage() {
 
   useEffect(() => {
     if (!live) return;
-    const timer = window.setInterval(() => void runSearch(true), LIVE_INTERVAL_MS);
+    const timer = window.setInterval(() => {
+      // Only an explicit search should interrupt an outstanding page or histogram.
+      if (searchAbortRef.current || histogramAbortRef.current || pageAbortRef.current) return;
+      void runSearch(true);
+    }, LIVE_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [live, runSearch]);
 
@@ -687,15 +690,15 @@ export default function LogsPage() {
   const totalCount = histogram.reduce((sum, bucket) => sum + bucket.count, 0);
   const timeWindow = resolveWindow();
   const bucketInterval = histogramInterval(timeWindow?.duration ?? rangeToMs('1h'));
-  const chartData = histogram.map((bucket) => {
+  const chartData = useMemo(() => histogram.map((bucket) => {
     const start = new Date(bucket.start);
     return {
       start: bucket.start,
       count: bucket.count,
-      label: start.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false }),
+      label: Number.isFinite(start.getTime()) ? bucketTime.format(start) : '—',
       fullLabel: start.toLocaleString(),
     };
-  });
+  }), [histogram]);
   const activeFilters = useMemo(() => {
     const items: { label: string; value: string }[] = [];
     if (committedQuery) items.push({ label: tr('正文', 'Message'), value: committedQuery });
@@ -971,7 +974,7 @@ export default function LogsPage() {
                   <XAxis dataKey="label" minTickGap={48} tick={{ fill: '#71717a', fontSize: 10 }} tickLine={false} axisLine={{ stroke: '#3f3f46' }} />
                   <YAxis allowDecimals={false} width={44} tick={{ fill: '#71717a', fontSize: 10 }} tickLine={false} axisLine={false} />
                   <Tooltip cursor={{ fill: '#6366f1', opacity: 0.08 }} formatter={(value) => [Number(value).toLocaleString(), tr('日志数', 'Logs')]} contentStyle={chartTooltipStyle} labelStyle={chartTooltipLabelStyle} itemStyle={chartTooltipItemStyle} />
-                  <Bar dataKey="count" fill="#6366f1" radius={[2, 2, 0, 0]} minPointSize={2} />
+                  <Bar dataKey="count" fill="#6366f1" radius={[2, 2, 0, 0]} minPointSize={2} isAnimationActive={false} />
                 </BarChart>
               </ResponsiveContainer>
             )}
@@ -1089,7 +1092,7 @@ function FieldPanel({ fields, visibleFields, search, onSearch, onToggle, tr }: {
   );
 }
 
-function LogRow({ index, record, visibleFields, deviceLabels, clusterLabels, wrap, dense }: { index: number; record: LogRecord; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean }) {
+const LogRow = memo(function LogRow({ index, record, visibleFields, deviceLabels, clusterLabels, wrap, dense }: { index: number; record: LogRecord; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean }) {
   const timestamp = new Date(record.timestamp);
   const recordLevel = record.severity_text || scopeValue(record, 'level');
   const level = recordLevel.toLowerCase();
@@ -1107,9 +1110,9 @@ function LogRow({ index, record, visibleFields, deviceLabels, clusterLabels, wra
       </span>
     </div>
   );
-}
+});
 
-function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, dense, tr }: { records: LogRecord[]; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean; tr: (zh: string, en: string) => string }) {
+const LogTable = memo(function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, dense, tr }: { records: LogRecord[]; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean; tr: (zh: string, en: string) => string }) {
   return (
     <div className="min-w-full overflow-x-auto">
       <table className={cn('min-w-full border-collapse text-left font-mono text-[11px]', wrap ? 'w-full' : 'w-max')}>
@@ -1137,7 +1140,7 @@ function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, d
       </table>
     </div>
   );
-}
+});
 
 function LogFile({ path, tagged = false }: { path: string; tagged?: boolean }) {
   const { tr } = useI18n();

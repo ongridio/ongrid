@@ -19,6 +19,7 @@ import "context"
 // without an extra DB lookup (added 2026-05-21 after the audit_view
 // rows showed up with empty user fields).
 type Tenant struct {
+	SessionID   string `json:"-"`
 	UserID      uint64
 	Email       string
 	Role        string

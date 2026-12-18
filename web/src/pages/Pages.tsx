@@ -20,6 +20,7 @@ import { useI18n } from '@/i18n/locale';
 import { useAuth } from '@/store/auth';
 import { PageHeader, Button, EmptyStateCard, PaginationFooter } from '@/components/ui';
 import { Modal } from '@/components/Modal';
+import { HostedPageViewer } from '@/components/HostedPageViewer';
 import { ReportCards } from '@/components/ReportCards';
 import { fullDateTime, relativeTime } from '@/lib/format';
 
@@ -108,6 +109,7 @@ export default function PagesPage() {
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [preview, setPreview] = useState<HostedPage | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sharingId, setSharingId] = useState<string | null>(null);
@@ -152,9 +154,10 @@ export default function PagesPage() {
     }
     let alive = true;
     setPreviewHtml(null);
+    setPreviewFailed(false);
     fetchPageHTML(preview.id)
       .then((h) => alive && setPreviewHtml(h))
-      .catch(() => alive && setPreviewHtml('<!doctype html><body style="font-family:sans-serif;padding:2rem;color:#888">加载失败 / failed to load</body>'));
+      .catch(() => alive && setPreviewFailed(true));
     return () => {
       alive = false;
     };
@@ -377,33 +380,25 @@ export default function PagesPage() {
 
       {preview && (
         <Modal open onClose={closePreview} size="lg" title={preview.title || tr('页面预览', 'Page preview')}>
-          <div className="space-y-2">
-            <div className="flex items-center gap-3 text-[11px] text-zinc-500">
-              <span className="truncate font-mono">{preview.id}</span>
+          {previewFailed ? (
+            <div role="alert" className="py-8 text-center text-sm text-danger">{tr('页面加载失败', 'Failed to load page')}</div>
+          ) : previewHtml == null ? (
+            <div className="flex h-[60vh] w-full items-center justify-center rounded-md border border-zinc-800 bg-white text-xs text-zinc-400">
+              <Loader2 size={16} className="mr-2 animate-spin" /> {tr('加载中…', 'Loading…')}
+            </div>
+          ) : (
+            <HostedPageViewer key={preview.id} html={previewHtml} title={preview.title || 'page'} previewId={preview.id}>
               <Hint content={shareHint}><Button variant="subtle" size="sm"
                 type="button"
                 onClick={() => void onShare(preview)}
                 disabled={sharingId === preview.id}
-
-                className={`ml-auto inline-flex shrink-0 items-center gap-1 ${copiedId === preview.id ? 'text-emerald-400' : 'text-indigo-400 hover:text-indigo-300'}`}
+                className={`inline-flex shrink-0 items-center gap-1 ${copiedId === preview.id ? 'text-emerald-400' : 'text-indigo-400 hover:text-indigo-300'}`}
               >
                 {sharingId === preview.id ? <Loader2 size={11} className="animate-spin" /> : copiedId === preview.id ? <Check size={11} /> : <Share2 size={11} />}
                 {copiedId === preview.id ? tr('已复制公开链接', 'Public link copied') : tr('生成分享链接', 'Share link')}
               </Button></Hint>
-            </div>
-            {previewHtml == null ? (
-              <div className="flex h-[60vh] w-full items-center justify-center rounded-md border border-zinc-800 bg-white text-xs text-zinc-400">
-                <Loader2 size={16} className="mr-2 animate-spin" /> {tr('加载中…', 'Loading…')}
-              </div>
-            ) : (
-              <iframe
-                title={preview.title || 'page'}
-                srcDoc={previewHtml}
-                sandbox=""
-                className="h-[60vh] w-full rounded-md border border-zinc-800 bg-white"
-              />
-            )}
-          </div>
+            </HostedPageViewer>
+          )}
         </Modal>
       )}</TabsContent>
     </main></Tabs></>

@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { listDevices, type Device } from "@/api/devices";
+import { ApiError } from "@/api/client";
 import {
   deleteEdgeEnrollmentProfile,
   listEdgeUpgradeBundles,
@@ -106,7 +107,8 @@ export default function ClustersPage() {
           listAllNodes("cluster"),
           listDevices(),
           loadAllRelations({}),
-          loadAllEnrollmentProfiles(),
+          // Only the admin delete guard needs batch counts in the list.
+          isAdmin ? loadAllEnrollmentProfiles() : [],
         ]);
         setSummaries(
           buildClusterSummaries(
@@ -127,7 +129,7 @@ export default function ClustersPage() {
         setRefreshing(false);
       }
     },
-    [tr],
+    [isAdmin, tr],
   );
 
   useEffect(() => {
@@ -558,7 +560,7 @@ export function ClusterDetailPage() {
 export function DeviceClusterDetailPage() {
   const { confirmAction, dialog } = useDialogs();
   const { tr } = useI18n();
-  const { isAdmin } = usePermissions();
+  const { isAdmin, canMutate } = usePermissions();
   const navigate = useNavigate();
   const { clusterId = "" } = useParams();
   const numericClusterID = Number(clusterId);
@@ -570,7 +572,7 @@ export function DeviceClusterDetailPage() {
   const [allClusterRelations, setAllClusterRelations] = useState<
     TopologyRelation[]
   >([]);
-  const [profiles, setProfiles] = useState<EdgeEnrollmentProfile[]>([]);
+  const [profiles, setProfiles] = useState<EdgeEnrollmentProfile[] | null>(null);
   const [edgesByDeviceID, setEdgesByDeviceID] = useState<Map<number, Edge>>(
     new Map(),
   );
@@ -624,7 +626,12 @@ export function DeviceClusterDetailPage() {
           listAllNodes("cluster"),
           loadAllRelations({ type: "member_of" }),
           loadAllRelations({ src_or_dst_id: numericClusterID }),
-          loadAllEnrollmentProfiles(),
+          canMutate ? loadAllEnrollmentProfiles().catch((err: unknown) => {
+            // The platform role alone does not imply an organization write grant.
+            // Admin deletion must still fail closed if its preflight fails.
+            if (!isAdmin && err instanceof ApiError && err.status === 403) return null;
+            throw err;
+          }) : null,
           listEdges(),
           loadK8sEdgeAttachments(),
           getManagerVersion().catch(() => ({ manager_version: "" })),
@@ -698,11 +705,11 @@ export function DeviceClusterDetailPage() {
         setMemberRelations(members);
         setAllClusterRelations(relations);
         setProfiles(
-          allProfiles.filter(
+          allProfiles?.filter(
             (profile) =>
               profile.assignment_mode === "cluster" &&
               profile.cluster_node_id === node.id,
-          ),
+          ) ?? null,
         );
         setEligibleDevices(
           allDevices
@@ -731,7 +738,7 @@ export function DeviceClusterDetailPage() {
         setRefreshing(false);
       }
     },
-    [numericClusterID, tr],
+    [canMutate, isAdmin, numericClusterID, tr],
   );
 
   useEffect(() => {
@@ -765,7 +772,7 @@ export function DeviceClusterDetailPage() {
     try {
       await deleteEdgeEnrollmentProfile(profile.id);
       setProfiles((current) =>
-        current.filter((item) => item.id !== profile.id),
+        current?.filter((item) => item.id !== profile.id) ?? null,
       );
     } catch (err) {
       setError((err as Error).message || tr("删除失败", "Failed to delete"));
@@ -774,7 +781,8 @@ export function DeviceClusterDetailPage() {
     }
   }
 
-  const activeProfiles = profiles.filter(
+  const showProfiles = canMutate && profiles !== null;
+  const activeProfiles = (profiles ?? []).filter(
     (profile) => profile.status === "active",
   );
   const online = devices.filter((device) => device.online === true).length;
@@ -954,7 +962,7 @@ export function DeviceClusterDetailPage() {
 
           <Card
             compact
-            className="grid grid-cols-2 divide-x divide-zinc-800/60 p-0 sm:grid-cols-4"
+            className={`grid divide-x divide-zinc-800/60 p-0 ${showProfiles ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3"}`}
           >
             <SummaryMetric
               label={tr("成员", "Members")}
@@ -970,14 +978,16 @@ export function DeviceClusterDetailPage() {
               value={devices.length - online}
               tone={devices.length - online > 0 ? "warning" : "default"}
             />
-            <SummaryMetric
-              label={tr("有效安装批次", "Active batches")}
-              value={activeProfiles.length}
-              tone="accent"
-            />
+            {showProfiles && (
+              <SummaryMetric
+                label={tr("有效安装批次", "Active batches")}
+                value={activeProfiles.length}
+                tone="accent"
+              />
+            )}
           </Card>
 
-          <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+          <div className={showProfiles ? "grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]" : "grid grid-cols-1"}>
             <Card className="min-w-0 p-0">
               <div className="flex items-center justify-between border-b border-zinc-800/60 px-4 py-3">
                 <div>
@@ -1134,7 +1144,7 @@ export function DeviceClusterDetailPage() {
               )}
             </Card>
 
-            <div className="space-y-5">
+            {showProfiles && (
               <Card className="p-0">
                 <div className="flex items-center justify-between border-b border-zinc-800/60 px-4 py-3">
                   <div>
@@ -1208,8 +1218,7 @@ export function DeviceClusterDetailPage() {
                   </div>
                 )}
               </Card>
-
-            </div>
+            )}
           </div>
 
           <ClusterUpgradeHistory
@@ -1242,7 +1251,7 @@ export function DeviceClusterDetailPage() {
         open={enrollmentOpen}
         cluster={cluster}
         onClose={() => setEnrollmentOpen(false)}
-        onCreated={(profile) => setProfiles((current) => [profile, ...current])}
+        onCreated={(profile) => setProfiles((current) => [profile, ...(current ?? [])])}
       />
       <ClusterBatchUpgradeModal
         open={upgradeOpen}

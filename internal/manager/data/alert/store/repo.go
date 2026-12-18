@@ -605,23 +605,21 @@ func (r *Repo) ListRules(ctx context.Context, scopeType string) ([]*model.Rule, 
 	return out, nil
 }
 
-// UpdateRule replaces editable fields of an existing rule. SourceType,
-// CreatedAt, CreatedBy and the unique RuleKey are preserved — caller must
-// pass the row's existing RuleKey.
+// UpdateRule writes only fields exposed by RuleInput. In particular,
+// annotations are not editable and must survive a save from the editor.
 func (r *Repo) UpdateRule(ctx context.Context, id uint64, in *model.Rule) error {
 	if in == nil {
 		return errs.ErrInvalid
 	}
 	updates := map[string]any{
-		"name":             in.Name,
-		"scope_type":       in.ScopeType,
-		"join_mode":        in.JoinMode,
-		"severity":         in.Severity,
-		"enabled":          in.Enabled,
-		"conditions_json":  in.ConditionsJSON,
-		"labels_json":      in.LabelsJSON,
-		"annotations_json": in.AnnotationsJSON,
-		"runbook_url":      in.RunbookURL,
+		"name":            in.Name,
+		"scope_type":      in.ScopeType,
+		"join_mode":       in.JoinMode,
+		"severity":        in.Severity,
+		"enabled":         in.Enabled,
+		"conditions_json": in.ConditionsJSON,
+		"labels_json":     in.LabelsJSON,
+		"runbook_url":     in.RunbookURL,
 		// 发送策略 (send-policy): a map-based Updates only writes the keys
 		// listed here — omitting these three silently dropped every edit to
 		// the rule's dampening window / threshold / pinned channels.

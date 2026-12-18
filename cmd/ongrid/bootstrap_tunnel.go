@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"strconv"
+	"time"
 
 	managerbizoperatorrun "github.com/ongridio/ongrid/internal/manager/biz/operatorrun"
 	managerwebshellbiz "github.com/ongridio/ongrid/internal/manager/biz/webshell"
@@ -142,6 +145,36 @@ func bootstrapTunnel(rootCtx context.Context, cfg *config.Config, log *slog.Logg
 		log.With(slog.String("comp", "webshell")),
 	)
 	webshellHandler.SetAuthz(iam.authzMW)
+
+	commandDays, err := strconv.Atoi(firstNonEmpty(os.Getenv("ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS"), "180"))
+	if err != nil || commandDays < 0 || commandDays > 3650 {
+		return nil, fmt.Errorf("ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS must be between 0 and 3650")
+	}
+	if commandDays > 0 {
+		commands := managerwebshelldata.NewCommands(webshellAuditRepo, time.Duration(commandDays)*24*time.Hour)
+		webshellHandler.SetCommands(commands)
+		go commands.RunCleanup(rootCtx, log)
+	}
+	days, err := strconv.Atoi(firstNonEmpty(os.Getenv("ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS"), "30"))
+	if err != nil || days < 0 || days > 3650 {
+		return nil, fmt.Errorf("ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS must be between 0 and 3650")
+	}
+	if days > 0 {
+		dir := firstNonEmpty(os.Getenv("ONGRID_WEBSHELL_RECORDING_DIR"), "/var/lib/ongrid/webshell-recordings")
+		recordings := managerwebshelldata.NewRecordings(webshellAuditRepo, dir, time.Duration(days)*24*time.Hour)
+		rate, err := strconv.Atoi(firstNonEmpty(os.Getenv("ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND"), strconv.Itoa(managerwebshelldata.DefaultRecordingRate)))
+		if err != nil || rate < 0 || rate > 1<<30 {
+			return nil, fmt.Errorf("invalid ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND")
+		}
+		quota, err := strconv.ParseInt(firstNonEmpty(os.Getenv("ONGRID_WEBSHELL_RECORDING_MAX_BYTES"), strconv.FormatInt(managerwebshelldata.DefaultRecordingQuota, 10)), 10, 64)
+		if err != nil || quota < 17<<20 {
+			return nil, fmt.Errorf("ONGRID_WEBSHELL_RECORDING_MAX_BYTES must be at least 17 MiB")
+		}
+		recordings.SetQuota(quota)
+		recordings.SetRate(rate)
+		webshellHandler.SetRecordings(recordings)
+		go recordings.RunCleanup(rootCtx, log)
+	}
 
 	return &tunnelModule{
 		fbClient:        fbClient,

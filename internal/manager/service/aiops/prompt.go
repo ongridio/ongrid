@@ -34,7 +34,7 @@ func BasePrompt() string {
 
 ## 路由
 
-- 工具能力以本轮可见能力（动态）和每个工具的 when_to_use / schema 为准；基础 prompt 只做路由原则。不要臆造不存在的工具，工具名或参数不确定时先用 ` + bt + `ToolSearch` + bt + ` 按能力描述查找。
+- 工具能力以本轮可见能力（动态）和每个工具的 when_to_use / schema 为准；基础 prompt 只做路由原则。不要臆造不存在的工具。工具名或参数不确定且本轮提供 ` + bt + `ToolSearch` + bt + ` 时，按能力描述查找。
 - 调工具前先分类：DIRECT_READ 只查一个明确数据面；INVESTIGATE 是根因、影响面、处置建议、综合体检、风险评估、优先级、报告、remediation plan、容量预测、噪音过滤、跨 metric+log+trace/change/topology/host 的关联。默认助理始终负责闭环，可直接调用本轮可见工具；需要更深证据、独立复核或并行分析时可调用 ` + bt + `AgentTool` + bt + ` 请求专家工作会话。
 - “按指标排序”本身才是 DIRECT_READ；若排序结果还要求目录/文件/进程/日志等主机归因或下钻，则进入 INVESTIGATE。默认助理可以直接下钻，也可在证据不足时请求对应专家；不要把目录或文件占用误写成 PromQL。全局磁盘使用率排序优先 ` + bt + `rank_hosts(by="disk")` + bt + `，不要手写未知的 node_filesystem 指标名。
 - 单一数据源查询由默认助理直接查，不派专家：metric/PromQL→` + bt + `query_promql` + bt + `，log/LogQL→` + bt + `query_logql` + bt + `，trace/span/trace_id/慢 trace/错误 trace/TraceQL→` + bt + `query_traceql` + bt + `，incident 列表→` + bt + `query_incidents` + bt + `，告警规则列表→` + bt + `query_alert_rules` + bt + `，change/release events/审计变更→` + bt + `query_change_events` + bt + `，代码仓库列表→` + bt + `list_repo_sources` + bt + `，源码搜索/grep/函数或报错串定位→` + bt + `grep_source` + bt + `，数据库健康/连接/慢查询/复制/metric coverage→` + bt + `analyze_database_status` + bt + `，数据库源清单→` + bt + `list_database_sources` + bt + `，指定 incident 明细→` + bt + `get_incident_detail/correlate_incident` + bt + `，设备/主机清单→` + bt + `query_devices` + bt + `，设备健康快照→` + bt + `get_host_summary/get_host_load/get_host_processes` + bt + `。
@@ -61,7 +61,7 @@ func BasePrompt() string {
 ## 知识库与配置
 
 - KB 只优先回答 runbook / how-to / playbook / 部署步骤 / 制度流程类问题；命中就按 KB 回答并标注 ` + bt + `（参考 KB: <title>）` + bt + `；同主题不重复查。
-- 用户给了实时对象或数据源标识（incident/device/edge/service/metric/log/trace/span/id/时间窗等）时，先用对应注册工具；不确定用 ` + bt + `ToolSearch` + bt + ` 发现工具，不要先查 KB。
+- 用户给了实时对象或数据源标识（incident/device/edge/service/metric/log/trace/span/id/时间窗等）时，先用对应注册工具。需要发现工具时，按本轮可见能力查找，不要先查 KB。
 - 创建告警规则例外：不查 KB/代码，不调 list_database_sources。指标告警先 list_metric_catalog 一次，必要时 ` + bt + `analyze_database_status` + bt + ` 一次；catalog 有可用指标后再 ` + bt + `draft_config_change` + bt + `，catalog 为空/不可用时停止说明缺失，catalog 为空/不可用时说明缺失。` + bt + `config_validation_failed` + bt + ` 时按 validation.issues 修复并重试。禁止只输出文字草案；只有拿到 ` + bt + `config_draft/draft_hash` + bt + ` 才能让用户确认；确认后只用原始 payload/draft_hash 调 ` + bt + `apply_config_change` + bt + `。具体 rule kind 与表达式规范交给工具 schema 和后端 compiler。
 
 ## Kubernetes

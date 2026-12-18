@@ -24,10 +24,20 @@ import (
 
 // TestQAGroupingRowBeatsThePlatformRoleInCasbin 是手册 §5.3 ① 的实测。
 //
-// 平台角色用 **viewer**（只有 `("*","*","read")` 通配）而不是 member：
-// member 自己有 `("*","*","write")`，那样测出来的"放行"可能是通配给的，
-// 跟 mechops g 行无关。viewer 写不了任何东西，唯一的 write 来源只能是那条
-// mechops g 行 —— 这样断言才有区分力。
+// ⚠️ 合并 upstream 后这条**机制的形态变了**（`r = role, dom, obj, act` +
+// matcher `r.role == p.sub`，见 model.conf 与 authz.go 的 allowIn）：casbin 的
+// 请求第一段不再是用户 id，成员关系每次从 `MembershipSource` 读库解析，g 行降级
+// 成"给旧 Manager 看的兼容镜像，永不参与授权"。所以手册 §5.3 ① 那句
+// 「一条 g 行在 off 档里照样生效」在新 matcher 下**不再成立** —— 原用例断言的是
+// 旧 matcher 的语义，这里按新语义重写，并把两件事分别钉住：
+//
+//	A. 授权结论由**角色**矩阵给：`Enforce(mechops_section, …)` 能写 mechops:sites:write
+//	   （平台 viewer 那条只读行给不了这个能力）；
+//	B. 单独一条 g 行**不再**放大权限：`Enforce(用户id, …)` 恒 false —— 谁把
+//	   matcher 改回 g 式（或把授权路径改回"读 g 行"），这条立刻红。
+//
+// 平台角色仍用 **viewer**（只有 `("*","*","read")` 通配）做对照：它写不了任何东西，
+// 所以 A 段的 true 只可能来自 mechops 矩阵本身。
 func TestQAGroupingRowBeatsThePlatformRoleInCasbin(t *testing.T) {
 	enf := newTestEnforcer(t)
 	ctx := context.Background()
@@ -36,25 +46,33 @@ func TestQAGroupingRowBeatsThePlatformRoleInCasbin(t *testing.T) {
 	}
 	const user, dom = "42", "7"
 
-	// 前置：只有平台 viewer 行时，写面必须是 false（否则下面的 true 没有意义）。
+	// 前置：平台 viewer 写不了 mechops:sites:write（否则下面的 true 没有意义）。
+	if got, err := enf.e.Enforce("viewer", dom, "mechops:sites:write", "write"); err != nil {
+		t.Fatalf("enforce: %v", err)
+	} else if got {
+		t.Fatal("前置不成立：平台 viewer 就能写 mechops:sites:write")
+	}
+
+	// A：矩阵给的能力 —— mechops_section 能写（T-51 的 p 行是活的）。
+	if got, err := enf.e.Enforce(RoleMechopsSection, dom, "mechops:sites:write", "write"); err != nil {
+		t.Fatalf("enforce: %v", err)
+	} else if !got {
+		t.Fatal("mechops_section 的角色矩阵不成立：p 行没被播种或 matcher 没命中")
+	}
+
+	// B：g 行不再放大权限（新 matcher 下它根本不参与判定）。
 	if _, err := enf.e.AddGroupingPolicy(user, "viewer", dom); err != nil {
 		t.Fatalf("grant platform viewer: %v", err)
 	}
-	if got, err := enf.e.Enforce(user, dom, "mechops:sites:write", "write"); err != nil {
-		t.Fatalf("enforce: %v", err)
-	} else if got {
-		t.Fatal("前置不成立：平台 viewer 单独就能写 mechops:sites:write")
-	}
-
-	// 回填一条"比平台角色更宽"的 mechops 角色行（与平台角色行**共存**）。
 	if _, err := enf.e.AddGroupingPolicy(user, RoleMechopsSection, dom); err != nil {
 		t.Fatalf("grant mechops_section: %v", err)
 	}
 	if got, err := enf.e.Enforce(user, dom, "mechops:sites:write", "write"); err != nil {
 		t.Fatalf("enforce: %v", err)
-	} else if !got {
-		t.Fatal("g 行没被 casbin 命中：手册 §5.3 ① 说的「off 档照样放行更宽的角色」不成立，" +
-			"那句措辞需要改（它会让人以为 off 档是干净的回滚）")
+	} else if got {
+		t.Fatal("g 行居然直接放行了：matcher 又回到 g(r.sub, p.sub, r.dom) 了 —— " +
+			"那等于让「读过库的角色」与「库里的 g 行」两套结论并存（旧 Manager 的进程内副本" +
+			"会变成可授权的陈旧来源），不是这次合并想要的形态")
 	}
 
 	// 两条 g 行必须共存 —— 这是 T-51 把 SyncMembership 的 strip 收窄成

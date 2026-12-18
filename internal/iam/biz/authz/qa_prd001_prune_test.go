@@ -46,7 +46,7 @@ func qaPRD001Enforcer(t *testing.T) *Enforcer {
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	enf, err := New(db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	enf, err := New(db, emptyMemberships{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("new enforcer: %v", err)
 	}

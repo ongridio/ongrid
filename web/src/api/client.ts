@@ -22,7 +22,7 @@ type RequestOpts = {
 };
 
 const BASE = '/api/v1';
-let refreshInFlight: Promise<string | null> | null = null;
+let refreshInFlight: { key: string | null; work: Promise<string | null> } | null = null;
 
 function filenameFromDisposition(disposition: string | null): string | null {
   if (!disposition) return null;
@@ -60,17 +60,22 @@ export async function download(path: string, fallbackName: string, opts: Request
     return headers;
   };
   const url = path.startsWith('http') ? path : `${BASE}${path.startsWith('/') ? path : `/${path}`}`;
+  // 与 request() 同一口径：token 与 loginKey 成对取值（refreshAccessToken 要这两个
+  // 参数 —— 刷新是老 `loginKey` 时代的"单次使用"凭据，key 对不上就不能拿别人
+  // 轮换出来的新 token 继续用）。
+  const { token, loginKey } = useAuth.getState();
 
   let res: Response;
   try {
-    res = await fetch(url, { method: 'GET', headers: buildHeaders(getToken()), signal: opts.signal });
+    res = await fetch(url, { method: 'GET', headers: buildHeaders(token), signal: opts.signal });
   } catch (err) {
     if ((err as Error).name === 'AbortError') throw err;
     throw new ApiError((err as Error).message || 'Network error', 0);
   }
   if (res.status === 401 && !opts.noAuth) {
-    const nextToken = await refreshAccessToken();
-    if (nextToken) {
+    const nextToken = await refreshAccessToken(loginKey, token);
+    // 只有"还是同一个登录会话"才重试：期间被登出/换账号重试会把旧下载带回新会话。
+    if (nextToken && loginKey === useAuth.getState().loginKey) {
       res = await fetch(url, { method: 'GET', headers: buildHeaders(nextToken), signal: opts.signal });
     }
   }
@@ -109,10 +114,8 @@ export async function request<T = unknown>(
     ...(opts.headers ?? {}),
   };
 
-  if (!opts.noAuth) {
-    const token = getToken();
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-  }
+  const { token, loginKey } = useAuth.getState();
+  if (!opts.noAuth && token) headers['Authorization'] = `Bearer ${token}`;
 
   let payload: BodyInit | undefined;
   if (body !== undefined && body !== null) {
@@ -163,9 +166,9 @@ export async function request<T = unknown>(
       const text = parsed.trim();
       msg = `HTTP ${res.status}: ${text.length > 200 ? text.slice(0, 200) + '…' : text}`;
     }
-    if (res.status === 401 && !opts.noAuth) {
-      const nextToken = await refreshAccessToken();
-      if (nextToken && !opts._retryingAfterRefresh) {
+    if (res.status === 401 && !opts.noAuth && !opts._retryingAfterRefresh && loginKey === useAuth.getState().loginKey) {
+      const nextToken = await refreshAccessToken(loginKey, token);
+      if (nextToken && loginKey === useAuth.getState().loginKey) {
         return request<T>(method, path, body, { ...opts, _retryingAfterRefresh: true });
       }
       // Only force-logout when refresh itself failed — that's the
@@ -173,7 +176,7 @@ export async function request<T = unknown>(
       // 401s (with a fresh token) is some other server-side issue
       // (one buggy route, casbin policy mismatch, missing membership)
       // and should surface the error rather than booting the user.
-      if (!nextToken) {
+      if (!nextToken && loginKey === useAuth.getState().loginKey && token === getToken()) {
         useAuth.getState().logout();
       }
     }
@@ -183,10 +186,13 @@ export async function request<T = unknown>(
   return parsed as T;
 }
 
-async function refreshAccessToken(): Promise<string | null> {
-  if (refreshInFlight) return refreshInFlight;
-
-  refreshInFlight = (async () => {
+async function refreshAccessToken(key: string | null, failed: string | null): Promise<string | null> {
+  if (refreshInFlight?.key === key) return refreshInFlight.work;
+  const renew = async () => {
+    // The previous tab may already have rotated this single-use credential.
+    await useAuth.persist.rehydrate();
+    if (key !== useAuth.getState().loginKey) return null;
+    if (failed !== getToken()) return getToken();
     const refreshToken = getRefreshToken();
     if (!refreshToken) return null;
 
@@ -197,11 +203,14 @@ async function refreshAccessToken(): Promise<string | null> {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ refresh_token: refreshToken }),
+      signal: AbortSignal.timeout(12000),
     });
 
-    if (!res.ok) {
-      return null;
+    if (res.status === 401 || res.status === 403) {
+      await useAuth.persist.rehydrate();
+      return key === useAuth.getState().loginKey && refreshToken !== getRefreshToken() ? getToken() : null;
     }
+    if (!res.ok) throw new ApiError('Session refresh unavailable', res.status);
 
     const parsed = (await res.json()) as {
       access_token?: string;
@@ -214,18 +223,17 @@ async function refreshAccessToken(): Promise<string | null> {
     }
 
     const current = useAuth.getState();
+    if (key !== current.loginKey || refreshToken !== current.refreshToken) return null;
     current.setSession({
       access_token: parsed.access_token,
       refresh_token: parsed.refresh_token ?? refreshToken,
       role: parsed.role ?? current.role ?? 'user',
       email: current.email ?? '',
-    });
+    }, true);
     return parsed.access_token;
-  })()
-    .catch(() => null)
-    .finally(() => {
-      refreshInFlight = null;
-    });
-
-  return refreshInFlight;
+  };
+  const work = navigator.locks ? Promise.resolve(navigator.locks.request('ongrid.auth.refresh', renew)) : renew();
+  refreshInFlight = { key, work };
+  try { return await work; }
+  finally { if (refreshInFlight?.work === work) refreshInFlight = null; }
 }

@@ -14,6 +14,7 @@ import (
 	"gorm.io/gorm"
 
 	iamauthz "github.com/ongridio/ongrid/internal/iam/biz/authz"
+	iamdatamembership "github.com/ongridio/ongrid/internal/iam/data/membership/store"
 	bizmechops "github.com/ongridio/ongrid/internal/manager/biz/mechops"
 	mechopsdata "github.com/ongridio/ongrid/internal/manager/data/mechops/store"
 	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
@@ -196,7 +197,11 @@ func TestSRS81_63_SeedingDoesNotOverwrite(t *testing.T) {
 // 按 team-lead 裁定以实际设计为准，断言「行数稳定 + 无重复 + 每角色计数」。
 func TestSRS81_64_PermissionSeedingIsIdempotent(t *testing.T) {
 	db := fixtures.OpenSQLiteUnseeded(t)
-	enf, err := iamauthz.New(db, discardLoggerFor("authz"))
+	// 上游把 authz.New 改成 New(db, memberships, log)：成员关系每次从
+	// MembershipSource 读库解析（casbin 的请求第一段从"用户 id + g 行"改成
+	// "角色名"）。本用例只验播种幂等与策略行形状，不碰成员，所以给真实的
+	// membership repo（空库）即可 —— 它顺带满足"生产装配同形"。
+	enf, err := iamauthz.New(db, iamdatamembership.NewRepo(db), discardLoggerFor("authz"))
 	if err != nil {
 		t.Fatalf("new enforcer: %v", err)
 	}
