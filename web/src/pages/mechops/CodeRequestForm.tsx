@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Button, Input, Label, Select, Textarea } from '@/components/ui';
 import { Modal } from '@/components/Modal';
 import { useI18n } from '@/i18n/locale';
+import { useMechopsPermissions } from '@/store/mechopsPermissions';
 import {
   CODE_DICT_TYPE_LABELS, MAX_REQUEST_QTY, SYSTEM_CODES, SYSTEM_CODE_LABELS,
   createCodeRequest, parseDictEntries, updateCodeRequest,
@@ -21,7 +22,35 @@ import { codeRequestErrorText } from './codeRequestText';
 //
 // 名称码与名称**联动**：换码时把名称一起换掉（审批人第一眼看的是名称，两者对不上
 // 会让人以为选错了），但名称仍可手动微调（现场叫法常与字典不同）。
+//
+// 所属中心（dom）—— O-10 的修复点：表单原来**从不传 dom**，而后端建单要求
+// dom 可派生（resolveCodeRequestDom）。验收 S 的平台组织被授权两个中心、
+// mechops 角色只在一个中心上，浏览器建单必 400。所以表单自己带上 dom：
+//
+//	恰好 1 个可选中心  不显示选择器，自动带上（S 不必再手填，也不需要懂 dom）
+//	多于 1 个          显示必填 Select，未选时本地拦下（不替人选第一个）
+//	0 个 / 权限未加载   不显示也不带 —— 后端唯一角色中心派生兜底
+//	编辑               保留原单的 dom（中心是建单时定的事实，不随编辑改）
 // ---------------------------------------------------------------------------
+
+/**
+ * centreOptionsOf 摊出"本次建单可以落在哪些中心"。
+ *
+ * 两个来源的优先级是刻意的：`roles` 是**权威**（非空即代表"我在这些中心有
+ * mechops 角色"），`doms` 只是平台组织/中心的可见范围 —— 超管（A）没有
+ * mechops 角色，`/permissions/me` 的 `doms` 就是全部中心，此时必须让他选。
+ * 用 `doms` 作首选会把"我有两个中心的组织关系、但只在其中一个中心有角色"的 S
+ * 也变成多选，反而把 O-10 从"必 400"改成"多一步手选"。
+ */
+export function centreOptionsOf(view: {
+  roles?: Record<string, string>;
+  doms?: string[];
+} | null): string[] {
+  if (!view) return [];
+  const roleCentres = Object.keys(view.roles ?? {}).filter((d) => d.trim() !== '');
+  const source = roleCentres.length > 0 ? roleCentres : (view.doms ?? []);
+  return Array.from(new Set(source.filter((d) => d.trim() !== ''))).sort((a, b) => a.localeCompare(b));
+}
 
 /** dictOptions 把版本里的条目摊成下拉选项（同码去重，保留先出现的名称）。 */
 export function dictOptions(versions: CodeDictVersion[], dictType: string): { value: string; label: string }[] {
@@ -56,8 +85,10 @@ export function CodeRequestForm({
   onSaved(view: CodeRequestView): void;
 }) {
   const { tr } = useI18n();
+  const { view: permsView } = useMechopsPermissions();
   const equOptions = useMemo(() => dictOptions(versions, 'equ_name'), [versions]);
   const positionOptions = useMemo(() => dictOptions(versions, 'equ_position'), [versions]);
+  const centreOptions = useMemo(() => centreOptionsOf(permsView), [permsView]);
 
   const [systemCode, setSystemCode] = useState(request?.system_code ?? SYSTEM_CODES[0]);
   const [equCode, setEquCode] = useState(request?.equ_code ?? equOptions[0]?.value ?? '');
@@ -65,8 +96,19 @@ export function CodeRequestForm({
   const [posCode, setPosCode] = useState(request?.equ_position_code ?? positionOptions[0]?.value ?? '');
   const [qty, setQty] = useState(String(request?.qty ?? 1));
   const [purpose, setPurpose] = useState(request?.purpose ?? '');
+  const [pickedDom, setPickedDom] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  // 编辑：中心在建单那一刻就定了（PATCH 也不接受改 dom），原样保留。
+  const centreLocked = mode === 'edit' && Boolean(request?.dom);
+  const needsCentrePick = !centreLocked && centreOptions.length > 1;
+  const fixedCentre = centreLocked
+    ? (request?.dom ?? '')
+    : (centreOptions.length === 1 ? centreOptions[0] : '');
+  // 落库用的 dom：锁定 → 原值；单中心 → 自动带入；多中心 → 用户选的；
+  // 一个都没有 → 空串（不放进 payload，交给后端按角色中心派生）。
+  const dom = needsCentrePick ? pickedDom : fixedCentre;
 
   function onEquChange(next: string) {
     setEquCode(next);
@@ -80,9 +122,15 @@ export function CodeRequestForm({
       setError(tr(`申请数量需在 1~${MAX_REQUEST_QTY} 之间`, `Quantity must be 1–${MAX_REQUEST_QTY}`));
       return;
     }
+    // 多中心必须显式选：静默替他挑第一个 = 单子落到别的中心的读面上。
+    if (needsCentrePick && pickedDom === '') {
+      setError(tr('请选择所属中心', 'Pick the owning centre'));
+      return;
+    }
     setBusy(true);
     setError('');
     const payload: CodeRequestPayload = {
+      ...(dom ? { dom } : {}),
       system_code: systemCode, equ_code: equCode, equ_name: equName.trim(),
       equ_position_code: posCode, qty: n, purpose: purpose.trim(),
     };
@@ -122,6 +170,28 @@ export function CodeRequestForm({
             'Province code rule: {system}-{equ}-{position}-{seq4}. Submitting creates draft assets; the codes are assigned on approval.',
           )}
         </p>
+        {needsCentrePick ? (
+          <div data-testid="code-request-field-dom">
+            <Label htmlFor="cr-dom">{tr('所属中心', 'Owning centre')}</Label>
+            <Select
+              id="cr-dom"
+              className="mt-1 w-full"
+              value={pickedDom}
+              onValueChange={setPickedDom}
+              options={[
+                { value: '', label: tr('请选择所属中心', 'Pick the owning centre') },
+                ...centreOptions.map((centre) => ({ value: centre, label: centre })),
+              ]}
+              aria-label={tr('所属中心', 'Owning centre')}
+            />
+          </div>
+        ) : fixedCentre !== '' ? (
+          <p className="text-[11px] text-zinc-500" data-testid="code-request-field-dom-fixed">
+            {centreLocked
+              ? tr(`所属中心：${fixedCentre}（建单时确定，不可更改）`, `Owning centre: ${fixedCentre} (fixed when the request was created)`)
+              : tr(`所属中心：${fixedCentre}（由你的中心归属自动带入）`, `Owning centre: ${fixedCentre} (taken from your centre)`)}
+          </p>
+        ) : null}
         <div data-testid="code-request-field-system">
           <Label htmlFor="cr-system">{tr('系统码', 'System code')}</Label>
           <Select

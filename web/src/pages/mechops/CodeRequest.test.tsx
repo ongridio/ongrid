@@ -86,20 +86,26 @@ const VERSIONS = {
   total: 2,
 };
 
-function permissions(objs: string[]) {
+function permissions(objs: string[], centres: Centres = {}) {
   return {
-    doms: ['dom:G3'],
+    doms: centres.doms ?? ['dom:G3'],
     objs,
+    // roles 只在显式给了才出现（缺省 = 老后端/off 档的响应形状）。
+    ...(centres.roles ? { roles: centres.roles } : {}),
     menu: [
       { key: 'resources', path: '/mechops/resources', obj_act: 'mechops:resources:list', can_read: true, can_write: objs.includes('mechops:resources:write') },
     ],
   };
 }
 
+/** Centres 是 /permissions/me 里与"我能落哪些中心"有关的两条字段。 */
+type Centres = { doms?: string[]; roles?: Record<string, string> };
+
 type Wiring = {
   rows?: Row[];
   requests?: Req[];
   objs?: string[];
+  centres?: Centres;
   email?: string;
   onPost?: (url: string, body: Record<string, unknown>) => Response | undefined;
   onPatch?: (url: string, body: Record<string, unknown>) => Response | undefined;
@@ -116,7 +122,7 @@ function wiring(opts: Wiring = {}) {
   server.use(
     http.get(TYPES_URL, () => HttpResponse.json({ items: [], total: 0 })),
     http.get(TREE_URL, () => HttpResponse.json({ items: [] })),
-    http.get(PERMISSIONS_URL, () => HttpResponse.json(permissions(opts.objs ?? S_OBJS))),
+    http.get(PERMISSIONS_URL, () => HttpResponse.json(permissions(opts.objs ?? S_OBJS, opts.centres))),
     http.get(RESOURCES_URL, () => HttpResponse.json({ items: rows, total: rows.length })),
     http.get(`${RESOURCES_URL}/:id/changes`, () => HttpResponse.json({ items: [], total: 0 })),
     http.get('/api/v1/mechops/audit/resource/:id', ({ request }) => {
@@ -438,6 +444,9 @@ describe('FR-109 申请单全链路（S 建单 → 提交 → A 审批赋码）'
     await act(async () => { await user.click(within(detail).getByTestId('code-request-update')); });
 
     const drawer = await screen.findByTestId('code-request-drawer');
+    // 编辑不改中心：原单的 dom 只读展示，没有选择器（O-10）。
+    expect(within(drawer).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
+    expect(within(drawer).getByTestId('code-request-field-dom-fixed')).toHaveTextContent('dom:G3');
     const qty = within(drawer).getByTestId('code-request-field-qty');
     await act(async () => { await user.clear(qty); await user.type(qty, '1'); });
     // 保存按钮在 Modal 的 footer 里（三段式外壳），所以从 dialog 里找而不是 drawer。
@@ -446,7 +455,7 @@ describe('FR-109 申请单全链路（S 建单 → 提交 → A 审批赋码）'
 
     await waitFor(() => expect(patches).toHaveLength(1));
     expect(patches[0].url).toContain('/code-requests/1');
-    expect(patches[0].body).toMatchObject({ qty: 1, equ_code: 'SB010' });
+    expect(patches[0].body).toMatchObject({ qty: 1, equ_code: 'SB010', dom: 'dom:G3' });
 
     // 回到详情：rejected 单提供「修改后重提」。
     const detail2 = await screen.findByTestId('code-request-detail');
@@ -470,7 +479,77 @@ describe('FR-109 申请单全链路（S 建单 → 提交 → A 审批赋码）'
   });
 });
 
+// ---------------------------------------------------------------------------
+// UAT-07 B / O-10：建单必带 dom
+//
+// 后端建单要 dom（`resolveCodeRequestDom`），而表单原来**从不传** —— 验收 S 的
+// 组织被授权两个中心、mechops 角色只在一个中心上，浏览器新建必 400（API 显式
+// 带 dom 能建单，所以 UAT 的 API 口径把这个问题盖住了）。这里钉住三条：
+// 单中心自动带、多中心必须选、一个都没有就不带（后端按角色中心派生）。
+// ---------------------------------------------------------------------------
+
+describe('FR-109 所属中心（O-10）', () => {
+  it('auto-carries the single mechops-role centre and hides the picker', async () => {
+    // 生产形状：平台组织在 dom:G3 / dom:G5 两个中心，mechops 角色只在 dom:G3。
+    const { posts } = wiring({ centres: { roles: { 'dom:G3': 'mechops_section' }, doms: ['dom:G3', 'dom:G5'] } });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+    // 单中心：不显示选择器（S 不需要懂 dom），但有一行只读说明。
+    expect(within(form).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
+    expect(within(form).getByTestId('code-request-field-dom-fixed')).toHaveTextContent('dom:G3');
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toMatchObject({ dom: 'dom:G3' });
+  });
+
+  it('requires picking a centre when two role centres exist, then sends the picked one', async () => {
+    const { posts } = wiring({
+      centres: { roles: { 'dom:G3': 'mechops_section', 'dom:G4': 'mechops_operator' } },
+    });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+    const picker = within(form).getByTestId('code-request-field-dom');
+    const combo = within(picker).getByRole('combobox', { name: '所属中心' });
+
+    // 未选就保存：本地拦下（不调接口），也不替人默默挑第一个。
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('请选择所属中心');
+    expect(posts).toHaveLength(0);
+
+    await selectOption(combo, 'dom:G4');
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).toMatchObject({ dom: 'dom:G4' });
+  });
+
+  it('omits the centre when the permission view carries none (server infers it)', async () => {
+    const { posts } = wiring({ centres: { doms: [] } });
+    const user = userEvent.setup();
+    await renderPage();
+    await openCodeTab(user);
+
+    await act(async () => { await user.click(await screen.findByTestId('code-request-create')); });
+    const form = await screen.findByTestId('code-request-drawer');
+    expect(within(form).queryByTestId('code-request-field-dom')).not.toBeInTheDocument();
+    expect(within(form).queryByTestId('code-request-field-dom-fixed')).not.toBeInTheDocument();
+
+    await act(async () => { await user.click(screen.getByTestId('code-request-submit')); });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body.dom).toBeUndefined();
+  });
+});
+
 describe('FR-109 权限裁剪与四眼', () => {
+
   it('hides approve/reject for a non-admin (no types:write) and explains why', async () => {
     wiring({ objs: S_OBJS, requests: [reqRow({ status: 'submitted', allowed_next: ['approved', 'rejected', 'cancelled'] })] });
     const user = userEvent.setup();

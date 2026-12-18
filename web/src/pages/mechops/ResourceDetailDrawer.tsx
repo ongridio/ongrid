@@ -15,6 +15,7 @@ import {
 import { QrPrintBlock } from './QrPrintBlock';
 import { BindCollectDialog } from './BindCollectDialog';
 import { LifecycleChip, StatusChip, errorText, formatTime } from './_shared';
+import { hasObjAct, useMechopsPermissions } from '@/store/mechopsPermissions';
 
 // ---------------------------------------------------------------------------
 // ResourceDetailDrawer — 设备台账的右侧详情抽屉（FR-102 / FR-702）
@@ -26,7 +27,18 @@ import { LifecycleChip, StatusChip, errorText, formatTime } from './_shared';
 // 三个 tab 各自独立加载、独立失败：时间线依赖审计/指标（Prometheus），
 // 变更记录依赖 asset_changes 表，资产信息只用行数据；任何一块失败都不该
 // 把整张抽屉变成错误页。
+//
+// 审计留痕按权限裁剪（UAT-07 B / O-11）：`GET /audit/resource/{id}` 的守卫是
+// `mechops:audit:list`，S/V 按 PRD §2.4 不持有它 —— 抽屉却无条件去取，于是
+// 一打开详情就在「状态与变更」下渲染一行红色 forbidden。这不是错误，是权限
+// 事实，所以 canAudit=false 时**根本不发请求**、并改一行弱化说明；同一个
+// tab 里的趋势（metric-defs / status metrics）与「变更记录」
+// （resources:list）都照常。canAudit 用 hasObjAct 判（view=null 时 fail-open，
+// 与菜单/按钮同一口径：这一层只是省一次必然 403 的请求，真正的拦截在服务端）。
 // ---------------------------------------------------------------------------
+
+/** AUDIT_OBJ_ACT is the route guard key of GET /audit/resource/{id}. */
+const AUDIT_OBJ_ACT = 'mechops:audit:list';
 
 type Translator = (zh: string, en: string) => string;
 
@@ -167,6 +179,8 @@ export function ResourceDetailDrawer({
   onChanged,
 }: ResourceDetailDrawerProps) {
   const { tr } = useI18n();
+  const { view: permsView } = useMechopsPermissions();
+  const canAudit = hasObjAct(permsView, AUDIT_OBJ_ACT);
   const [current, setCurrent] = useState<MeResource>(resource);
 
   // Timeline + trend state
@@ -202,6 +216,10 @@ export function ResourceDetailDrawer({
   }, [resource]);
 
   // Load timeline + metric dictionary whenever the drawer points at a new asset.
+  //
+  // O-11: 没有 mechops:audit:list 时 auditByResource 直接不发（它必然 403，
+  // 而那一行的红色 forbidden 会被读成"系统坏了"）。指标词典与趋势不分权限：
+  // 它们的守卫是 resources:list / status:metrics，S/V 可用。
   useEffect(() => {
     let alive = true;
     setTimeline(null);
@@ -212,7 +230,7 @@ export function ResourceDetailDrawer({
     setTrend([]);
     setTrendError('');
     Promise.all([
-      auditByResource(current.id),
+      canAudit ? auditByResource(current.id) : Promise.resolve(null),
       listMetricDefs({ resource_type: current.resource_type, page: 1, page_size: 100 }).catch(() => null),
     ])
       .then(([tl, defs]) => {
@@ -225,7 +243,7 @@ export function ResourceDetailDrawer({
       .catch((err) => { if (alive) setTimelineError(err); })
       .finally(() => { if (alive) setTimelineLoading(false); });
     return () => { alive = false; };
-  }, [current.id, current.resource_type]);
+  }, [current.id, current.resource_type, canAudit]);
 
   // Trend: last 6 hours, 60s step. Failure only degrades the trend area.
   useEffect(() => {
@@ -486,7 +504,13 @@ export function ResourceDetailDrawer({
                 )}
 
                 <div className="mb-1 mt-4 text-xs text-zinc-500">{tr('状态与变更', 'Status and changes')}</div>
-                {timelineLoading ? (
+                {!canAudit ? (
+                  // 权限事实，不是错误：一行弱化说明，红色代价（forbidden）不出现。
+                  <p className="text-[11px] text-zinc-600" data-testid="timeline-audit-no-permission">
+                    {tr('当前账号没有审计查看权限（mechops:audit:list），状态时间线与变更留痕不展示。',
+                      'This account lacks mechops:audit:list; the timeline and audit history are hidden.')}
+                  </p>
+                ) : timelineLoading ? (
                   <p className="text-[11px] text-zinc-600">{tr('加载中…', 'Loading…')}</p>
                 ) : timelineError ? (
                   <p className="text-[11px] text-red-300">{errorText(timelineError)}</p>

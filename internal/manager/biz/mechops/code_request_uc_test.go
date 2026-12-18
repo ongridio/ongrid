@@ -749,6 +749,151 @@ func TestCodeRequestDomForbidden(t *testing.T) {
 	}
 }
 
+// --- O-10（UAT-07 B）：建单的 dom 派生 ----------------------------------------
+//
+// 47 灰度的实测形状：验收 S `acc.section@ongrid.local` 的平台组织被授权**两个**
+// 中心（dom:1 = member、dom:2 = mechops_section），而她的 mechops 角色只在前者
+// 之外的唯一一个中心上。resolveWriteDom 只认 singleCentre（len(Domains)==1），
+// 于是 Web 表单（从不传 dom）建单必 400。
+//
+// 这组用例把新的派生口径钉住，同时把三条**必须不变**的边界一起钉住：
+// 超管 / 多角色中心 / 角色中心越界 —— 三者仍 400，且文案还是 resolveWriteDom
+// 那一句（前端按文案兜底提示，不能换字）。
+
+func TestCreateCodeRequestDomResolution(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+
+	// 验收 S 的形状：Domains 两个中心，MechopsRoles 只有 dom:9 一个非空角色。
+	sectionTwoCentres := Scope{
+		UserID: 600, UserName: "验收 S", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomB: RoleSection},
+	}
+	// 超管：AllDomains（A 的平台 admin）。
+	superuser := Scope{
+		UserID: 1, UserName: "平台管理员", Role: RoleAdmin,
+		Domains: []string{crDomA, crDomB}, IsSuperuser: true,
+	}
+	// 两个中心都有 mechops 角色（不同角色）→ 派生不出。
+	mixedRoles := Scope{
+		UserID: 601, UserName: "混合角色", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomA: RoleSection, crDomB: RoleViewer},
+	}
+	// 角色值为空串 = 没有角色（手工造的 Scope 可能是脏的）。
+	emptyRole := Scope{
+		UserID: 602, UserName: "空角色", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomA: ""},
+	}
+	// 唯一的角色中心**不在**授权中心里：domAllowed 那条过滤让它派生不出
+	// （否则会派生出一个 requireCodeCentre 必然拒绝的中心 → 400 变 403）。
+	roleOutsideDomains := Scope{
+		UserID: 603, UserName: "角色中心未授权", Role: "member",
+		Domains:      []string{crDomA, crDomB, "dom:10"},
+		MechopsRoles: map[string]string{"dom:404": RoleSection},
+	}
+
+	cases := []struct {
+		name     string
+		sc       Scope
+		reqDom   string
+		wantDom  string
+		wantErr  error
+		wantText string
+	}{
+		{
+			name: "S 双中心授权但只有一个 mechops 角色中心 → 自动派生该中心",
+			sc:   sectionTwoCentres, reqDom: "", wantDom: crDomB,
+		},
+		{
+			name: "S 显式传本域中心 → 原样采用（显式路径一字未改）",
+			sc:   sectionTwoCentres, reqDom: crDomA, wantDom: crDomA,
+		},
+		{
+			name: "S 显式传越权中心 → 403（不因为没有别的中心就放行）",
+			sc:   sectionTwoCentres, reqDom: "dom:404", wantErr: errs.ErrForbidden,
+		},
+		{
+			name: "超管不带 dom → 仍 400（AllDomains 不参与派生）",
+			sc:   superuser, reqDom: "", wantErr: errs.ErrInvalid, wantText: "dom is required",
+		},
+		{
+			name: "多角色中心不带 dom → 仍 400（不替人挑一个）",
+			sc:   mixedRoles, reqDom: "", wantErr: errs.ErrInvalid, wantText: "dom is required",
+		},
+		{
+			name: "角色值为空串不算角色 → 仍 400",
+			sc:   emptyRole, reqDom: "", wantErr: errs.ErrInvalid, wantText: "dom is required",
+		},
+		{
+			name: "唯一角色中心不在授权范围内 → 仍 400（不是 403）",
+			sc:   roleOutsideDomains, reqDom: "", wantErr: errs.ErrInvalid, wantText: "dom is required",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			q := 1
+			v, err := h.svc.CreateCodeRequest(ctx, c.sc, CodeRequestInput{
+				Dom: c.reqDom, SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机",
+				EquPositionCode: "ST-T01", Qty: &q, Purpose: "隧道通风扩容",
+			})
+			if c.wantErr != nil {
+				if !errors.Is(err, c.wantErr) {
+					t.Fatalf("err = %v, want %v", err, c.wantErr)
+				}
+				if c.wantText != "" && !strings.Contains(err.Error(), c.wantText) {
+					t.Errorf("err 文案 = %q, 必须仍含 %q（前端按文案兜底提示）", err.Error(), c.wantText)
+				}
+				if v != nil {
+					t.Errorf("失败路径不该返回视图：%+v", v)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CreateCodeRequest: %v", err)
+			}
+			if v.Dom != c.wantDom {
+				t.Errorf("dom = %q, want %q", v.Dom, c.wantDom)
+			}
+			// sys_org 缺省跟 dom 走（派生出的中心必须一路写进单子，否则列表按
+			// 中心筛不出来）。
+			if v.SysOrg != c.wantDom {
+				t.Errorf("sys_org = %q, want %q", v.SysOrg, c.wantDom)
+			}
+		})
+	}
+}
+
+// TestCreateCodeRequestUpdateKeepsDom 确认"编辑不改中心"：
+// PATCH 不读请求体里的 dom（resolveCodeRequestDom 只在建单路径上），
+// 所以 S 在双中心组织下编辑自己中心的单不会被 400 拦下。
+func TestCreateCodeRequestUpdateKeepsDom(t *testing.T) {
+	h := newCodeRequestHarness(t)
+	ctx := context.Background()
+	sc := Scope{
+		UserID: 600, UserName: "验收 S", Role: "member",
+		Domains:      []string{crDomA, crDomB},
+		MechopsRoles: map[string]string{crDomB: RoleSection},
+	}
+	draft := h.newDraftInDom(t, sc, "", 1) // 不带 dom：由唯一角色中心派生
+	if draft.Dom != crDomB {
+		t.Fatalf("建单 dom = %q, want %q", draft.Dom, crDomB)
+	}
+	out, err := h.svc.UpdateCodeRequest(ctx, sc, draft.ID, CodeRequestInput{Purpose: "改用途"})
+	if err != nil {
+		t.Fatalf("UpdateCodeRequest: %v", err)
+	}
+	if out.Dom != crDomB {
+		t.Errorf("编辑后 dom = %q, want %q（中心是建单时的事实，不随编辑改）", out.Dom, crDomB)
+	}
+	if out.Purpose != "改用途" {
+		t.Errorf("编辑后 purpose = %q", out.Purpose)
+	}
+}
+
 // --- AC-109-5：字典 ---------------------------------------------------------
 
 func TestSubmitDictMissing(t *testing.T) {

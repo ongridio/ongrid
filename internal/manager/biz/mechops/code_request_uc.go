@@ -469,16 +469,98 @@ func (s *Service) codeRequestView(ctx context.Context, repo CodeRequestRepo, req
 // §五、用例：建 / 改 / 提交 / 取消
 // ---------------------------------------------------------------------------
 
+// resolveCodeRequestDom 解析建单要落库的 dom —— 编码申请**专用**的派生口径。
+//
+// 为什么不能直接用 resolveWriteDom（UAT-07 B / O-10 的根因）：
+//
+//	resolveWriteDom 在请求体没带 dom 时只认 singleCentre(sc)（Domains 长度恰好 1），
+//	而验收 S `acc.section@ongrid.local` 的平台组织 Domains 含两个中心
+//	（dom:1 作为 member、dom:2 作为 mechops 角色），len(Domains)=2 → 派生为空
+//	→ 400。于是她**从 Web 页面新建编码申请必败**（页面表单从不传 dom），
+//	而 UAT 用 API 显式带 dom 能建单，把这个问题盖住了。
+//
+// 编码申请比库位/巡检计划多一条信息：它的角色是**按中心**授的
+// （Scope.MechopsRoles）。"只在一个中心有 mechops 角色"就是"我属于这个中心"
+// 的同等强度证据，所以这里在 singleCentre 之后补一条派生路径：
+//
+//	① 请求体给了 dom：与 resolveWriteDom 完全一致（requireDomain，越界 403）；
+//	② 没给、singleCentre 派生得出：用它（原有行为，一字未改）；
+//	③ 没给、singleCentre 派生不出：MechopsRoles 里**非空角色**且调用者确实被
+//	   授权的中心恰好 1 个 → 用它；
+//	④ 其余（0 个 / 多个 / 超管 / 无角色）：仍然 400，且**沿用 resolveWriteDom
+//	   原文案**（不另写一条：前端有几处按文案兜底提示，且 O-10 之外的调用方
+//	   看到的字不能变）。
+//
+// 超管（AllDomains）刻意不走 ③：平台 admin 的"唯一 mechops 角色"不构成中心
+// 归属的答案（他是全域身份），多中心时必须显式传 dom——与 47 灰度前一致。
+//
+// 只改编码申请：resolveWriteDom / singleCentre 本体一字未改，库位与巡检计划
+// 的写路径语义完全不变（它们的 dom 直接决定资产在哪些中心的读面上可见，
+// 那条"派生不出就 400"的口径是 P1 有意为之）。
+func resolveCodeRequestDom(sc Scope, requested string) (string, error) {
+	dom, err := resolveWriteDom(sc, requested)
+	if err == nil {
+		return dom, nil
+	}
+	// ② 之前失败且是**显式传了 dom** 的那条路（403 out_of_center）：越界就是
+	// 越界，不做任何"换个中心试试"的兜底。
+	if trimSpaceASCII(requested) != "" {
+		return "", err
+	}
+	// ③ 唯一 mechops 角色中心。派生不出时把 resolveWriteDom 的原错误原样返回，
+	// 保证 ④ 的文案与状态码（400）逐字节不变。
+	if derived := singleRoleCentre(sc); derived != "" {
+		return derived, nil
+	}
+	return "", err
+}
+
+// singleRoleCentre 返回调用者"恰好一个"带 mechops 角色的中心（否则 ""）。
+//
+// 两个条件都要满足，且都在同一处判：
+//
+//	role != ""          空角色不是角色（permissionRoles 的同一口径：roles 里
+//	                    不会出现空值，但 Scope 是手工可造的，脏数据不能让
+//	                    "0 个中心有角色"被读成"1 个中心有角色"）；
+//	domAllowed(sc, dom) 必须在调用者的授权中心里。少了这一条，MechopsRoles
+//	                    与 Domains 不一致时会派生出一个 requireCodeCentre 必然
+//	                    拒绝的中心 —— 400 变成 403，把一个"你没说清哪个中心"
+//	                    的输入问题报成"你没权限"。多一行判定，错误语义更准。
+//
+// 多于一个 → ""（派生不出）：宁可让人显式选，也不替他挑一个——这正是
+// resolveWriteDom 里"不猜一个最近的"那条口径。
+func singleRoleCentre(sc Scope) string {
+	if sc.AllDomains() {
+		return ""
+	}
+	found := ""
+	for dom, role := range sc.MechopsRoles {
+		if trimSpaceASCII(role) == "" || trimSpaceASCII(dom) == "" {
+			continue
+		}
+		if !domAllowed(sc, dom) {
+			continue
+		}
+		if found != "" {
+			// 第二个就够了：不关心是哪两个，答案是"派生不出"。
+			return ""
+		}
+		found = dom
+	}
+	return found
+}
+
 // CreateCodeRequest 建一张草稿申请单。
 //
 // 单号 CR-YYYYMMDD-000N 由 store 按日取号（单调、不回收）；dom 由调用者的
 // 授权中心派生或显式给出（多中心/超管必须显式传，不猜一个"最近的"）。
+// 派生口径见 resolveCodeRequestDom（R-109 建单：唯一 mechops 角色中心可派生）。
 func (s *Service) CreateCodeRequest(ctx context.Context, sc Scope, in CodeRequestInput) (*CodeRequestView, error) {
 	repo, err := s.codeRequestRepo()
 	if err != nil {
 		return nil, err
 	}
-	dom, err := resolveWriteDom(sc, in.Dom)
+	dom, err := resolveCodeRequestDom(sc, in.Dom)
 	if err != nil {
 		return nil, err
 	}
