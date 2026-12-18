@@ -1354,3 +1354,126 @@ func TestCancelVsApproveRaceLeavesNoInconsistentRow(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// r54 的 1213 死锁：AssignCodesAndApprove 也要「先锁申请单行」再动草稿行
+// ---------------------------------------------------------------------------
+
+// TestAssignCodesAndApproveRefusesNonSubmittedRequest 钉住新加的"持锁状态下校验
+// 状态"这一步（SQLite 上没有 FOR UPDATE，所以这里验的是**逻辑**那一半：
+// 单已不是 submitted 时，赋值入口就必须拒绝，且**一个资源字段都不写**）。
+//
+// MySQL 上同一段代码还带 `SELECT … FOR UPDATE`，把加锁顺序统一成
+// 「申请单行 → 草稿行」——那是 1213（r54 的 500）的解法，锁本身只能在 47 上验。
+func TestAssignCodesAndApproveRefusesNonSubmittedRequest(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+
+	for i, st := range []string{biz.CodeRequestCancelled, biz.CodeRequestApproved, biz.CodeRequestDraft} {
+		req := &mechops.CodeRequest{
+			RequestNo: fmt.Sprintf("CR-20261218-43%02d", i), ApplicantID: 1, Dom: "dom:1",
+			SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+			Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+		}
+		if err := repo.CreateCodeRequest(ctx, req); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+		if err != nil {
+			t.Fatalf("EnsureCodeDrafts: %v", err)
+		}
+		// 把单改成"不是 submitted"（模拟并发取消/别的审批先落了库）。
+		if err := db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).
+			Update("status", st).Error; err != nil {
+			t.Fatalf("seed status %s: %v", st, err)
+		}
+
+		approver := uint64(99)
+		now := time.Now()
+		approved := *req
+		approved.Status = biz.CodeRequestApproved
+		approved.ApproverID = &approver
+		approved.Approver = "管理员"
+		approved.ApprovedAt = &now
+		approved.AssignedCodesJSON = mechops.MarshalStringList([]string{
+			fmt.Sprintf("XT5-SB010-ST-T01-%04d", 500+i*2+1),
+			fmt.Sprintf("XT5-SB010-ST-T01-%04d", 500+i*2+2),
+		})
+		approved.AssignedResourceIDsJSON = biz.MarshalUintList(ids)
+		err = repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+			{ResourceID: ids[0], Code: fmt.Sprintf("XT5-SB010-ST-T01-%04d", 500+i*2+1), EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+			{ResourceID: ids[1], Code: fmt.Sprintf("XT5-SB010-ST-T01-%04d", 500+i*2+2), EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+		})
+		if !errors.Is(err, errs.ErrConflict) {
+			t.Errorf("状态 %s 下赋值 err = %v, want errs.ErrConflict（biz 据此收敛成 409 状态错，不是 500）", st, err)
+		}
+		// 一个字节都没写：草稿还是 pending、还是占位码；单的状态也没被改成 approved。
+		var d0 mechops.Resource
+		if err := db.First(&d0, ids[0]).Error; err != nil {
+			t.Fatalf("read draft: %v", err)
+		}
+		if d0.CodeState != biz.CodeStatePending || d0.ResourceCode != biz.PendingCodeOf(req.RequestNo, 1) {
+			t.Errorf("状态 %s 下草稿被改动了：(%q, %q)", st, d0.CodeState, d0.ResourceCode)
+		}
+		var gotStatus string
+		db.Model(&mechops.CodeRequest{}).Where("id = ?", req.ID).Pluck("status", &gotStatus)
+		if gotStatus != st {
+			t.Errorf("申请单状态 = %q, want 保持 %q", gotStatus, st)
+		}
+	}
+
+	// 单不存在（软删/没落库）→ 404 语义，不写任何草稿。
+	ghost := &mechops.CodeRequest{ID: 999999, RequestNo: "CR-20261218-4399", Qty: 1}
+	err := repo.AssignCodesAndApprove(ctx, ghost, []biz.CodeAssignment{{ResourceID: 1, Code: "XT5-SB010-ST-T01-0999"}})
+	if !errors.Is(err, errs.ErrNotFound) {
+		t.Errorf("单不存在 err = %v, want errs.ErrNotFound", err)
+	}
+}
+
+// TestAssignCodesAndApproveKeepsLockOrderOnHappyPath 是回归：加了"持锁校验"之后
+// 正路径仍然一次成功（锁读 → 逐条赋码 → 申请单 CAS），别把正常审批弄坏。
+func TestAssignCodesAndApproveKeepsLockOrderOnHappyPath(t *testing.T) {
+	t.Parallel()
+	db := codeRequestTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	req := &mechops.CodeRequest{
+		RequestNo: "CR-20261218-4401", ApplicantID: 1, Dom: "dom:1",
+		SystemCode: "XT5", EquCode: "SB010", EquName: "射流风机", EquPositionCode: "ST-T01",
+		Qty: 2, Status: biz.CodeRequestSubmitted, AssignedCodesJSON: "[]",
+	}
+	if err := repo.CreateCodeRequest(ctx, req); err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	ids, _, err := repo.EnsureCodeDrafts(ctx, req)
+	if err != nil {
+		t.Fatalf("EnsureCodeDrafts: %v", err)
+	}
+	approver := uint64(99)
+	now := time.Now()
+	approved := *req
+	approved.Status = biz.CodeRequestApproved
+	approved.ApproverID = &approver
+	approved.Approver = "管理员"
+	approved.ApprovedAt = &now
+	approved.AssignedCodesJSON = `["XT5-SB010-ST-T01-0001","XT5-SB010-ST-T01-0002"]`
+	approved.AssignedResourceIDsJSON = biz.MarshalUintList(ids)
+	if err := repo.AssignCodesAndApprove(ctx, &approved, []biz.CodeAssignment{
+		{ResourceID: ids[0], Code: "XT5-SB010-ST-T01-0001", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+		{ResourceID: ids[1], Code: "XT5-SB010-ST-T01-0002", EquipNameCode: "SB010", EquipPositionCode: "ST-T01", EquipPosition: "蜀山隧道"},
+	}); err != nil {
+		t.Fatalf("正路径被锁序改动弄坏了：%v", err)
+	}
+	var got mechops.CodeRequest
+	db.First(&got, req.ID)
+	if got.Status != biz.CodeRequestApproved {
+		t.Errorf("status = %q, want approved", got.Status)
+	}
+	var d0 mechops.Resource
+	db.First(&d0, ids[0])
+	if d0.CodeState != biz.CodeStateApproved || d0.ResourceCode != "XT5-SB010-ST-T01-0001" {
+		t.Errorf("草稿 0 = (%q, %q), want (approved, XT5-SB010-ST-T01-0001)", d0.CodeState, d0.ResourceCode)
+	}
+}

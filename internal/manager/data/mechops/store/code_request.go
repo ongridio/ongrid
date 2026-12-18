@@ -447,6 +447,9 @@ func (r *Repo) SetResourceProvinceFields(ctx context.Context, id uint64, f biz.P
 //
 // 四步全在一个事务里，任一步失败整单回滚：
 //
+//	⓪ **先锁申请单行**（`SELECT … FOR UPDATE`，MySQL；SQLite 按方言跳过）并在持锁
+//	   状态下校验 `status = submitted` —— 这是全仓库的**统一加锁顺序**
+//	   「申请单行 → 草稿行」的起点（见下面的详细说明）
 //	① 每条草稿：写主码 + code_state=approved + 回填 equip_*（谓词带
 //	   `code_request_id = ? AND code_state = 'pending'` —— 这是一次 CAS，
 //	   草稿若已被别的路径改过就整单失败，而不是把别人的改动覆盖掉）
@@ -463,6 +466,37 @@ func (r *Repo) AssignCodesAndApprove(ctx context.Context, req *mechops.CodeReque
 		return fmt.Errorf("%w: no code assignment supplied", errs.ErrInvalid)
 	}
 	return r.ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		// ⓪ **先锁申请单行**，把全仓库的加锁顺序统一成「申请单行 → 草稿行」。
+		//
+		// 为什么必须在任何资源 UPDATE 之前（r54 在 47 上的 500，Error 1213 死锁）：
+		//   · `CancelCodeRequestAtomic` 与 `EnsureCodeDrafts` 都是**先**锁/改申请单
+		//     行、**后**动 resources 草稿行；
+		//   · 本事务原先的顺序**正好相反**：先逐条 UPDATE mechops_resources（草稿行），
+		//     最后才 UPDATE mechops_code_requests（申请单行）。
+		// 于是"同一张单的 approve 与 cancel 同时跑"就是一对反向持锁 → InnoDB 判死锁
+		// （1213），冒到 HTTP 层是 500 mechops.internal。锁序一致之后两者在同一行上
+		// 排队，死锁前提消失。
+		//
+		// MySQL 用 `SELECT … FOR UPDATE` 取行锁；**SQLite 没有这个语法**（GORM 的
+		// clause.Locking 会把 `FOR UPDATE` 原样发出去直接语法错），按方言跳过锁 ——
+		// 那边的写事务本来就是串行的，而且下面的两道 CAS 谓词照样是防线。
+		//
+		// 顺手把"这张单现在还是不是 submitted"在**持锁**状态下判掉：不是就直接
+		// 409 语义（biz 收敛成 `code_request_state_invalid`），不必等到下面 CAS
+		// 才落空，也绝不会往 resources 上写任何一个字节。
+		var cur struct{ Status string }
+		q := tx.Model(&mechops.CodeRequest{}).Select("status").
+			Where("id = ? AND delete_marker = 0", req.ID)
+		if tx.Dialector.Name() == "mysql" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Take(&cur).Error; err != nil {
+			return notFoundOr(err, "code request")
+		}
+		if cur.Status != biz.CodeRequestSubmitted {
+			return fmt.Errorf("%w: code request %s is %s, not submitted (nothing was assigned)",
+				errs.ErrConflict, req.RequestNo, cur.Status)
+		}
 		for _, a := range assignments {
 			res := tx.Model(&mechops.Resource{}).
 				Where("id = ? AND delete_marker = 0 AND code_request_id = ? AND code_state = ?",
@@ -538,10 +572,12 @@ func (r *Repo) AssignCodesAndApprove(ctx context.Context, req *mechops.CodeReque
 //	  ↓ 随后申请单的 CAS 失败 → 失败方拿 409 走人，但草稿已经在它自己那个
 //	    已提交的事务里落了库 → 孤儿 pending（r50 的 #12 单名下多出 2 条）
 //
-// 这条守卫在**事务内**读状态：MySQL 上带 `FOR UPDATE`，与 ApproveCodeRequest /
-// CancelCodeRequest 最后那条改申请单行的 UPDATE 串行（所以在 MySQL 上窗口是关死
-// 的）；SQLite 没有 `SELECT ... FOR UPDATE`（GORM 的 clause.Locking 会原样发出
-// 去直接语法错），那边只能靠事务串行 —— 也够，因为 SQLite 的写事务本来就是串行的。
+// 这条守卫在**事务内**读状态：MySQL 上带 `FOR UPDATE`（**先锁申请单行**，与
+// `AssignCodesAndApprove` / `CancelCodeRequestAtomic` 的加锁顺序一致 —— 三者都是
+// 「申请单行 → 草稿行」，顺序反过来就成了一对反向持锁，InnoDB 会判 1213 死锁，
+// r54 在 47 上正是这么踩的）；SQLite 没有 `SELECT ... FOR UPDATE`（GORM 的
+// clause.Locking 会原样发出去直接语法错），那边只能靠事务串行 —— 也够，因为
+// SQLite 的写事务本来就是串行的。
 //
 // 为什么只拦 `{approved, cancelled}` 而不是"必须 ∈ {draft, rejected, submitted}"：
 // 状态列是 varchar，历史/脏数据里可能有没见过的取值；把未知值判成"已结束"会让
