@@ -175,17 +175,52 @@ func (f *tierFakeCollect) UpdateTargetTier(_ context.Context, targetID uint64, t
 	return nil
 }
 
+// tierFakeEdgeConfig 记录"下发了几次 / 最后一次的 generation 与 spec"。
+//
+// ⚠️ **带锁**：`Dispatch` 会被后台 goroutine 调用（`RunDeepDiveSweepLoop` 的
+// 到期回收那一拍），而用例在主 goroutine 里读计数与 spec —— 裸字段就是一处
+// DATA RACE（`-race` 在 `TestDeepDiveSweepLoopReclaimsExpiredSession` 上报的就是
+// 它）。所有访问都必须走下面的访问器：`Calls()` / `Snapshot()` /
+// `LastSpec()`。改这个替身时**不要**再把字段拿出来直接读。
 type tierFakeEdgeConfig struct {
+	mu       sync.Mutex
 	calls    int
 	lastGen  int64
 	lastSpec string
 }
 
 func (f *tierFakeEdgeConfig) Dispatch(_ context.Context, _ uint64, generation int64, specJSON string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	f.lastGen = generation
 	f.lastSpec = specJSON
 	return nil
+}
+
+// Calls 返回下发次数（跨 goroutine 读点的唯一合法入口）。
+func (f *tierFakeEdgeConfig) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// LastSpec 返回最后一次下发的 spec（没下发过时是空串）。
+//
+// 单独给一个按值的访问器是为了让 `parseDispatchedSpec(t, edgeCfg.LastSpec())`
+// 这类读点保持一行：即使 goroutine 已经退出（happens-before 成立），也不留
+// "顺手直接读字段"的先例 —— 下一个复制这行的人不一定在 goroutine 退出之后。
+func (f *tierFakeEdgeConfig) LastSpec() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastSpec
+}
+
+// Snapshot 一次取齐三个字段（同一把锁下的自洽快照）。
+func (f *tierFakeEdgeConfig) Snapshot() (calls int, lastGen int64, lastSpec string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls, f.lastGen, f.lastSpec
 }
 
 func (f *tierFakeEdgeConfig) StageCredentials(context.Context, uint64, int64, map[string]string) error {
@@ -260,8 +295,8 @@ func TestDispatchSpecCarriesTierInterval(t *testing.T) {
 	if _, err := svc.ApplyEdgeTiers(ctx, 7, 0); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if edgeCfg.calls != 1 {
-		t.Fatalf("EdgeConfig.Dispatch 调了 %d 次, want 1", edgeCfg.calls)
+	if edgeCfg.Calls() != 1 {
+		t.Fatalf("EdgeConfig.Dispatch 调了 %d 次, want 1", edgeCfg.Calls())
 	}
 
 	var spec struct {
@@ -272,7 +307,7 @@ func TestDispatchSpecCarriesTierInterval(t *testing.T) {
 			Spec            map[string]any `json:"spec"`
 		} `json:"targets"`
 	}
-	if err := json.Unmarshal([]byte(edgeCfg.lastSpec), &spec); err != nil {
+	if err := json.Unmarshal([]byte(edgeCfg.LastSpec()), &spec); err != nil {
 		t.Fatalf("spec 不是合法 JSON: %v", err)
 	}
 	byID := map[string]int{}
@@ -357,8 +392,8 @@ func TestFATierOverrideWinsAndCanBeCleared(t *testing.T) {
 	if _, err := svc.ApplyEdgeTiers(ctx, 7, 0); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if !strings.Contains(edgeCfg.lastSpec, `"interval_seconds":120`) {
-		t.Fatalf("覆盖后 spec 里没有 120s 周期：%s", edgeCfg.lastSpec)
+	if !strings.Contains(edgeCfg.LastSpec(), `"interval_seconds":120`) {
+		t.Fatalf("覆盖后 spec 里没有 120s 周期：%s", edgeCfg.LastSpec())
 	}
 
 	// 清空覆盖（'auto'）→ 回落白名单 T1。

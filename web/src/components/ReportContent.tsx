@@ -4,11 +4,9 @@ import { cn } from '@/lib/cn';
 import { useI18n } from '@/i18n/locale';
 import type {
   ChangeFact,
-  HeroStat,
   KeyIncident,
   Paragraph,
   ReportContent as ReportContentT,
-  ResourceFacts,
 } from '@/api/reports';
 
 // ReportContent renders a ContentJSON report body as four colour-coded

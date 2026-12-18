@@ -1,9 +1,8 @@
 import { useAssistantPage } from '@/lib/assistantPage';
 import { Button } from '@/components/ui';
-import { Hint } from '@/components/ui/Tooltip';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ExternalLink, RotateCw } from 'lucide-react';
+import { RotateCw } from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -15,12 +14,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { StatusPill } from '@/components/StatusPill';
 import { Sparkline } from '@/components/Sparkline';
 import { cn } from '@/lib/cn';
 import { chartTooltipStyle } from '@/lib/chartTheme';
-import { openMetricDrilldown } from '@/lib/drilldown';
-import { formatNumber, relativeTime } from '@/lib/format';
+import { formatNumber } from '@/lib/format';
 import { usePoll } from '@/lib/usePoll';
 import { ApiError, request } from '@/api/client';
 import { listEdges, promQueryRange, type Edge } from '@/api/edges';
@@ -61,15 +58,17 @@ export default function DashboardPage() {
   const [onlineHistory, setOnlineHistory] = useState<number[]>([]);
   const [usageToday, setUsageToday] = useState<UsageToday | null>(null);
   const [sessionsThisWeek, setSessionsThisWeek] = useState<number | null>(null);
-  const [recentSessions, setRecentSessions] = useState<Array<{ id: string; title: string; created_at?: string }>>([]);
+  // 这三个 state 目前只用到 setter（本体的展示还没接）：写 `[, setX]` 而不是
+  // 留一个永不被读的值 —— 留着 lint 会一直报 no-unused-vars，删掉又会让 setter
+  // 变成未定义。等真正要展示时再把值取回来。
+  const [, setRecentSessions] = useState<Array<{ id: string; title: string; created_at?: string }>>([]);
   const [activeIncidents, setActiveIncidents] = useState<Incident[]>([]);
   const [activeIncidentsTotal, setActiveIncidentsTotal] = useState<number>(0);
   const [incidentsError, setIncidentsError] = useState<string | null>(null);
 
-  const [edgesError, setEdgesError] = useState<string | null>(null);
-  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [, setEdgesError] = useState<string | null>(null);
+  const [, setSessionsError] = useState<string | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
-  const [promErr, setPromErr] = useState<string | null>(null);
 
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -232,7 +231,9 @@ export default function DashboardPage() {
     setLastRefreshedAt(new Date());
     setRefreshing(false);
     setInitialLoading(false);
-  }, []);
+    // tr 来自 useI18n（useMemo([locale])）：身份只随语言变，进依赖安全 ——
+    // 切语言后下一次刷新会用新语言重算被缓存的错误文案。
+  }, [tr]);
 
   useEffect(() => {
     void loadAll();
@@ -292,26 +293,6 @@ export default function DashboardPage() {
   const tokenToday = usageToday?.total_tokens ?? null;
   const tokensAvailable = !usageError && tokenToday !== null;
 
-  const visibleRows = edgeRows.slice(0, TABLE_ROWS);
-
-  const openCPUDrilldown = useCallback(async (edge: Edge) => {
-    try {
-      // Prometheus series are labelled by device_id, not edge.id. Fall
-      // back to edge.id only when the host-device junction is missing (#96).
-      const deviceId = edge.device_id ?? edge.id;
-      await openMetricDrilldown({
-        expr: `100 * (1 - avg by (device_id) (rate(node_cpu_seconds_total{device_id="${deviceId}",mode="idle"}[5m])))`,
-        rangeInput: '1h',
-        stepInput: '30s',
-        title: `${edge.name} CPU`,
-        deviceId,
-      });
-      setPromErr(null);
-    } catch (err) {
-      setPromErr((err as Error).message || tr('打开图表失败', 'Failed to open chart'));
-    }
-  }, []);
-
   const lastRefreshedLabel = lastRefreshedAt
     ? formatRefreshedAgo(now.getTime() - lastRefreshedAt.getTime())
     : tr('尚未刷新', 'not refreshed yet');
@@ -349,14 +330,6 @@ export default function DashboardPage() {
         </header>
 
         <div className="flex-1 overflow-y-auto px-6 py-6">
-          {promErr ? (
-            <div
-              role="alert"
-              className="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-300"
-            >
-              {promErr}
-            </div>
-          ) : null}
           {/* Layout = three visual bands (stat strip → hero → issues).
               No section labels — grouping comes from card titles and
               whitespace, the way Vercel / Linear / Grafana NextGen do
@@ -470,45 +443,6 @@ export default function DashboardPage() {
         </div>
       </main>
   );
-}
-
-function MetricBadge({ label, value }: { label: string; value: number | null }) {
-  const display =
-    typeof value === 'number' && Number.isFinite(value)
-      ? `${value.toFixed(1)}%`
-      : '—';
-  return (
-    <span className="rounded-md border border-zinc-800 bg-zinc-950/40 px-2 py-1 text-right tabular-nums">
-      <span className="mr-1 text-[10px] uppercase tracking-wider text-zinc-600">
-        {label}
-      </span>
-      <span className="text-xs text-zinc-200">{display}</span>
-    </span>
-  );
-}
-
-function SeverityDot({ severity }: { severity: string }) {
-  const tone =
-    severity === 'critical'
-      ? 'bg-red-500'
-      : severity === 'warning'
-        ? 'bg-amber-400'
-        : 'bg-sky-400';
-  return (
-    <Hint content={severity}><span
-      aria-label={`severity ${severity}`}
-
-      className={cn('mt-1.5 inline-block h-2 w-2 shrink-0 rounded-full', tone)}
-    /></Hint>
-  );
-}
-
-function lastFinite(values: number[]): number | null {
-  for (let i = values.length - 1; i >= 0; i--) {
-    const value = values[i];
-    if (Number.isFinite(value)) return value;
-  }
-  return null;
 }
 
 // ClusterTrend renders an inline SVG line chart with up to 3 series:

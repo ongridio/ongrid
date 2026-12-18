@@ -37,12 +37,25 @@ import (
 // 夹具助手（全部走 HTTP / raw SQL，不碰 biz 的内部方法）
 // ---------------------------------------------------------------------------
 
-// vfyCreateOrder 建一张单并返回 id（incident 可复用：夹具的 fa_id / fault_family
-// 都是零值，判重按设计跳过，所以同一 incident 可以建多张单）。
+// vfyCreateOrder 建一张单并返回 id —— **本文件 14 处建单的唯一出处**。
+//
+// 为什么要带 `force`：夹具 incident 的 fa_id / fault_family 都是零值，于是 r44
+// 的**设备级门禁** `checkResourceOrderDedupe` 接管（`fa_id == 0 || fault_family
+// == ""` 时走它），它按「同设备 + 同来源类型」判还有没有在途单。本文件的复盘
+// 准入 / 知识候选 / 状态分桶用例要的是**同一台设备上连开 2~5 张单**（DomA 只有
+// 2 条 incident，换 incident 不够用；改 props_json 造不同 fault_type 又会往这些
+// 用例里塞无关语义），所以走 r44 为"这台还有别的单"设计的**正式出口**
+// `force + dedupe_bypass_reason` —— 门禁没有被绕过，只是显式声明"这是有意多单"。
+//
+// ⚠️ 门禁本身没有被削弱：见本文件末尾的反向哨兵
+// `TestVerifyDeviceDedupeStillBlocksWithoutForce`（同 incident 连开两张都不带
+// force → 第二张必须 409 mechops.order_duplicate）。
 func vfyCreateOrder(t *testing.T, h *harness, incidentID uint64, level string) uint64 {
 	t.Helper()
 	resp := h.do(http.MethodPost, "/v1/mechops/orders", map[string]any{
 		"incident_id": incidentID, "level_code": level, "title": "T-33 证伪工单",
+		"force":                true,
+		"dedupe_bypass_reason": "验收夹具：同设备多单（T-33 复盘准入 / 知识候选 / 状态分桶）",
 	}, super)
 	if resp.Status != http.StatusOK {
 		t.Fatalf("建单 status = %d（body %.300s）", resp.Status, resp.Body)
@@ -779,5 +792,49 @@ func TestVerifyReviewStateFilterPartitionOverHTTP(t *testing.T) {
 		if resp.Status != http.StatusBadRequest {
 			t.Fatalf("review_state=%q = %d, want 400（拼错的参数会变成「看全部单」）", bad, resp.Status)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ⑨ 反向哨兵：设备级门禁**没有**被这批夹具的 force 削弱
+// ---------------------------------------------------------------------------
+
+// TestVerifyDeviceDedupeStillBlocksWithoutForce 钉住"改的是夹具、不是门禁"。
+//
+// 上面 14 处 `vfyCreateOrder` 都带 `force`（同设备有意多单）。这条用例反着走一遍：
+// 同一个 incident（= 同一台设备、同一来源类型）连开两张**都不带 force** →
+// 第二张**必须** 409 `mechops.order_duplicate`，并且错误里带 existing_order /
+// related_count。门禁哪天被误删或放宽，这条立刻红。
+func TestVerifyDeviceDedupeStillBlocksWithoutForce(t *testing.T) {
+	h := newHarnessWith(t, fixtures.SectionABOptions())
+	inc := vfyFirstIncident(t, h)
+
+	body := func(title string) map[string]any {
+		return map[string]any{"incident_id": inc, "level_code": mechops.LevelP3, "title": title}
+	}
+	if resp := h.do(http.MethodPost, "/v1/mechops/orders", body("设备级门禁 第一张"), super); resp.Status != http.StatusOK {
+		t.Fatalf("第一张（不带 force）建单 status = %d（body %.300s）", resp.Status, resp.Body)
+	}
+
+	resp := h.do(http.MethodPost, "/v1/mechops/orders", body("设备级门禁 第二张"), super)
+	if resp.Status != http.StatusConflict {
+		t.Fatalf("同设备第二张（不带 force）status = %d, want 409（设备级门禁被削弱了？body %.300s）",
+			resp.Status, resp.Body)
+	}
+	var e verifyErrorBody
+	resp.JSON(t, &e)
+	if e.Code != "mechops.order_duplicate" {
+		t.Fatalf("code = %q, want mechops.order_duplicate", e.Code)
+	}
+	if !strings.Contains(e.Error, "already in flight") {
+		t.Fatalf("409 文案缺 'already in flight'（找不到在途单就说明走的不是门禁）：%s", e.Error)
+	}
+
+	// 带上合法出口（force + 理由）就能过 —— 门禁是"要理由"，不是"要绕过"。
+	bypass := body("设备级门禁 第三张（走 force 出口）")
+	bypass["force"] = true
+	bypass["dedupe_bypass_reason"] = "验收夹具：确认同设备有意多单"
+	if resp := h.do(http.MethodPost, "/v1/mechops/orders", bypass, super); resp.Status != http.StatusOK {
+		t.Fatalf("带 force 的第三张 status = %d, want 200（body %.300s）", resp.Status, resp.Body)
 	}
 }

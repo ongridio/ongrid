@@ -309,7 +309,16 @@ func TestQAResolutionGateAndSingleUpdate(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ② 24h 判重的窗口语义（架构师裁定：OPEN 永占位 / closed 自 closed_at 冷却 24h）
+// ② 判重占位的窗口语义（2026-12-16 PRD-001 严格验收 S-01 + r4 S-02b 收敛后）：
+//
+//	OPEN（pending/assigned/processing/escalated/resolved） 永占位，不看时间
+//	cancelled / closed                                    永不占位（闭环即让位）
+//
+// ⚠️ closed 的**24h 冷却窗已被用户严格验收 S-01 推翻**（PRD FR-401 的原文是
+// 「24 小时内**未闭环** → 409」），所以下面那个用例名里的 "CooldownWindow" 只是
+// 历史名（docs 与 -run 过滤器都在引用它）；断言已按 S-02b 翻转到同一口径：
+// SQL 谓词 `status NOT IN (cancelled, closed)` 与 Go 侧 `orderOccupiesDedupeSlot`
+// 一致（r4 之前这两处口径不一致，正是该用例红的根因）。
 // ---------------------------------------------------------------------------
 
 // TestQAOpenOrderOccupiesForever 是"创建后 24h 窗"错解的**唯一**必红用例：
@@ -328,30 +337,53 @@ func TestQAOpenOrderOccupiesForever(t *testing.T) {
 	}
 }
 
-// TestQAClosedCooldownWindow 量 closed 的两侧：23h 占位、25h 放行。
+// TestQAClosedCooldownWindow 量 closed 的两侧 —— **口径 = S-01 / S-02b**：
+//
+//	① 在途再建 → 409（这一半必须保留：判重门禁没有被削弱）
+//	② 关单后**立刻**再建 → 放行（闭环即让位；不再有 24h 冷却窗）
+//	③ 关单时间回写到 25 小时前 → 同样放行（占位与否与 closed_at 无关）
+//	④ 新单在途时再建 → 仍 409（每轮的"在途占位"都成立）
+//
+// 用例名保留 "CooldownWindow" 只为兼容 docs/r4 的 -run 过滤器；它断言的是
+// **冷却窗已被取消**（原断言 23h 占位 / 25h 放行是旧口径）。
 func TestQAClosedCooldownWindow(t *testing.T) {
 	t.Parallel()
 	q := newQAStack(t)
 	q.seedWorld(t)
 	first := q.mustCreate(t, qaIncID, mechops.LevelP3)
+
+	// ① 在途再建 → 409。
+	if _, err := q.create(t, qaIncID, mechops.LevelP3, biz.DedupeBypass{}); !errors.Is(err, biz.ErrOrderDuplicate) {
+		t.Fatalf("在途再建：err = %v, want ErrOrderDuplicate（判重门禁不许被削弱）", err)
+	}
+
+	// ② 关单（处置措施先进 resolved，再给三问标注，最后关单）。
 	q.advanceToResolved(t, first.ID)
 	q.label(t, qaIncID)
 	q.mustTransit(t, first.ID, mechops.OrderClosed, "已处置")
 
-	// 23 小时前关闭 → 仍在冷却期内，占位。
-	q.backdate(t, first.ID, "closed_at", time.Now().Add(-23*time.Hour))
-	if _, err := q.create(t, qaIncID, mechops.LevelP3, biz.DedupeBypass{}); !errors.Is(err, biz.ErrOrderDuplicate) {
-		t.Fatalf("23h 前关闭的单未占位：err = %v, want ErrOrderDuplicate", err)
-	}
-
-	// 25 小时前关闭 → 冷却结束，放行。
-	q.backdate(t, first.ID, "closed_at", time.Now().Add(-25*time.Hour))
+	// ③ 关单后**立刻**再建 → 放行（旧口径这里会 409，就是被 S-01 推翻的那条）。
 	second, err := q.create(t, qaIncID, mechops.LevelP3, biz.DedupeBypass{})
 	if err != nil {
-		t.Fatalf("25h 前关闭的单仍然拦住新建：err = %v（反复发作的故障不该被永久堵死）", err)
+		t.Fatalf("关单后立刻再建：err = %v, want 放行（closed 永不占位，S-01）", err)
 	}
 	if second.ID == first.ID {
 		t.Fatal("第二张单复用了第一张的 id")
+	}
+
+	// ④ 新单在途 → 再建仍 409（放行不等于取消门禁）。
+	if _, err := q.create(t, qaIncID, mechops.LevelP3, biz.DedupeBypass{}); !errors.Is(err, biz.ErrOrderDuplicate) {
+		t.Fatalf("新单在途再建：err = %v, want ErrOrderDuplicate", err)
+	}
+
+	// ⑤ 把第二张也关掉、并把 closed_at 回写到 25 小时前：结论与 fresh 一致
+	//    —— 占位与否不看 closed_at（旧口径 here 才算"冷却结束"）。
+	q.advanceToResolved(t, second.ID)
+	q.label(t, qaIncID) // UpsertLabel：重复标注是幂等的
+	q.mustTransit(t, second.ID, mechops.OrderClosed, "已处置")
+	q.backdate(t, second.ID, "closed_at", time.Now().Add(-25*time.Hour))
+	if _, err := q.create(t, qaIncID, mechops.LevelP3, biz.DedupeBypass{}); err != nil {
+		t.Fatalf("两张都已 closed（其中一张 25h 前）时建单失败：err = %v（应放行）", err)
 	}
 }
 

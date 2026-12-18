@@ -113,7 +113,8 @@ export default function SettingsMarketplace() {
         setInstalling(false);
       }
     },
-    [isAdmin, refresh],
+    // tr 来自 useI18n（useMemo([locale])）：身份只随语言变，进依赖安全。
+    [isAdmin, refresh, tr],
   );
 
   const handleUpload = useCallback(
@@ -133,7 +134,7 @@ export default function SettingsMarketplace() {
         setInstalling(false);
       }
     },
-    [isAdmin, refresh],
+    [isAdmin, refresh, tr],
   );
 
   const handleUninstall = useCallback(
@@ -152,7 +153,7 @@ export default function SettingsMarketplace() {
         setToast({ kind: 'err', text: errorToast(e, 'uninstall') });
       }
     },
-    [isAdmin, refresh],
+    [isAdmin, refresh, tr],
   );
 
   const toggleExpand = (packId: string) =>

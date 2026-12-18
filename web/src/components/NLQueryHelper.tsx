@@ -120,7 +120,8 @@ export function NLQueryHelper({ dialect, context, onAccept, children }: NLQueryH
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, submitting, dialect, context]);
+    // tr 来自 useI18n（useMemo([locale])）：身份只随语言变，进依赖安全。
+  }, [prompt, submitting, dialect, context, tr]);
 
   const onAcceptClick = useCallback(() => {
     if (!result) return;

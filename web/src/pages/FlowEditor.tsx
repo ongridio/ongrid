@@ -463,7 +463,6 @@ export default function FlowEditorPage() {
 
   const addNode = useCallback(
     (t: FlowNodeType, opts?: { label?: string; config?: Record<string, unknown> }) => {
-      const meta = NODE_META[t];
       const nid = `n${seq.current++}`;
       const pos = { x: 120 + nodes.length * 40, y: 120 + nodes.length * 30 };
       setNodes((ns) => [

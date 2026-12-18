@@ -413,13 +413,10 @@ func (f *fakeOrderRepo) ListOrders(_ context.Context, q ListOrdersQuery) ([]*mec
 		if q.IncidentID > 0 && (o.IncidentID == nil || *o.IncidentID != q.IncidentID) {
 			continue
 		}
-		// LiveSince 的谓词与 store/order.go 逐字对应（status<>cancelled AND
-		// (status<>closed OR closed_at>since)）。
+		// LiveSince 的谓词与 store/order.go 逐字对应：`status NOT IN
+		// (cancelled, closed)`（S-01 / S-02b：闭环即让位，closed 不再冷却 24h）。
 		if q.LiveSince != nil {
-			if o.Status == mechops.OrderCancelled {
-				continue
-			}
-			if o.Status == mechops.OrderClosed && (o.ClosedAt == nil || !o.ClosedAt.After(*q.LiveSince)) {
+			if o.Status == mechops.OrderCancelled || o.Status == mechops.OrderClosed {
 				continue
 			}
 		}

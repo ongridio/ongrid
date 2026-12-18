@@ -177,13 +177,23 @@ func (r *Repo) ListOrders(ctx context.Context, in biz.ListOrdersQuery) ([]*mecho
 	//
 	//	pending/assigned/processing/escalated/resolved  永占位（不看时间）
 	//	cancelled                                      永不占位
-	//	closed                                         自 closed_at 起冷却 24h
+	//	closed                                         永不占位（闭环即让位）
 	//
-	// 用 NOT IN (...) 的等价写法而不是把五个状态列出来：状态集合会增删，
-	// 而"取消的作废单不该拦住真单"是一条稳定的业务判断。
+	// ⚠️ 口径 = **2026-12-16 PRD-001 严格验收 S-01 修正后的**：已 closed 的单
+	// **不再**自 closed_at 起冷却 24h（那是 S-01 之前的口径，被用户判定与 PRD
+	// 「24 小时内未闭环 → 409」不符；47 上有复验记录：33/34 两张 closed 单存在时
+	// POST /orders → 200）。Go 侧同口径见 biz 的 `orderOccupiesDedupeSlot`。
+	//
+	// 这里曾经写过 `(status <> closed OR closed_at > LiveSince)` —— 它让 SQL 与
+	// Go 两侧占位口径不一致（预检说放行、提交 SQL 说占位），且 closed 候选会挤
+	// 占 ≤20 行的候选窗。r4 按主裁定的 S-02b 收敛成"NOT IN (cancelled, closed)"。
+	//
+	// LiveSince 字段名保留（判重查询的既有契约），但结论已与时间点无关：
+	// 它现在的语义是"只看仍未闭环且未作废的单"。保留 `!= nil` 判断是因为
+	// LiveSince 是**可选**谓词（症状转单反查 / "这张 FA 有哪些单"不传它，
+	// 那时不该做任何占位过滤）。
 	if in.LiveSince != nil {
-		q = q.Where("status <> ?", mechops.OrderCancelled).
-			Where("(status <> ? OR closed_at > ?)", mechops.OrderClosed, *in.LiveSince)
+		q = q.Where("status NOT IN ?", []string{mechops.OrderCancelled, mechops.OrderClosed})
 	}
 	// T-33 复盘状态过滤（`GET /orders?review_state=overdue`）。
 	//
@@ -261,9 +271,10 @@ func (r *Repo) OrderReviewRate(ctx context.Context, in biz.ListOrdersQuery, now 
 		if in.IncidentID > 0 {
 			q = q.Where("incident_id = ?", in.IncidentID)
 		}
+		// 占位谓词与 ListOrders 逐字同口径（S-01 / S-02b：closed 与 cancelled
+		// 都永不占位）—— 两处必须一起改，否则统计里的在途数与判重结论会打架。
 		if in.LiveSince != nil {
-			q = q.Where("status <> ?", mechops.OrderCancelled).
-				Where("(status <> ? OR closed_at > ?)", mechops.OrderClosed, *in.LiveSince)
+			q = q.Where("status NOT IN ?", []string{mechops.OrderCancelled, mechops.OrderClosed})
 		}
 		return q
 	}

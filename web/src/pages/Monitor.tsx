@@ -427,6 +427,10 @@ export default function MonitorPage() {
         expr: t.expr ? injectDeviceIDFilter(t.expr, filteredDeviceIDs) : t.expr,
       })),
     }));
+    // locale 是**多余但必需**的依赖：`buildMonitorPanels()` 返回的 panel 标题/
+    // 文案随语言变（它在模块级按当前 locale 生成），去掉 locale 会让切语言之后
+    // 面板文案停在旧语言 —— 所以这条 warning 是误报，保留依赖并显式豁免。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filteredDeviceIDs, locale]);
 
   // User-managed panels.

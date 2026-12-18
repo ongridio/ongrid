@@ -57,7 +57,7 @@ import {
 } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { usePermissions } from '@/store/me';
-import { tr as trInline, useI18n } from '@/i18n/locale';
+import { useI18n } from '@/i18n/locale';
 
 type ActionKind = 'ack' | 'resolve' | 'silence';
 
@@ -107,7 +107,8 @@ export default function IncidentDetailPage() {
         setRefreshing(false);
       }
     },
-    [incidentId]
+    // tr 来自 useI18n（useMemo([locale])）：身份只随语言变，进依赖安全。
+    [incidentId, tr]
   );
 
   useEffect(() => {
@@ -255,7 +256,8 @@ function Header({
       console.error('deep dive: createSession failed', e);
       setDeepDiveBusy(false);
     }
-  }, [incident, deepDiveBusy, navigate]);
+  // tr 同前：身份随语言变；onDeepDive 的标题/提示词都按当前语言生成。
+  }, [incident, deepDiveBusy, navigate, tr]);
 
   // The stored summary is the engine's `rule: <promql> ⇒ labels (value=…)`
   // string. Lead with the Chinese rule name + readable labels; the raw
@@ -945,7 +947,6 @@ function TimelineItem({ event, ruleName }: { event: IncidentEvent; ruleName?: st
 
   let primary = '';
   let secondary = '';
-  let expr = described.expr;
 
   if (notifyMessage) {
     primary = notifyMessage;
@@ -955,7 +956,6 @@ function TimelineItem({ event, ruleName }: { event: IncidentEvent; ruleName?: st
     secondary = [described.detail, reason].filter(Boolean).join(' · ');
   } else if (truncatedExpr && ruleName) {
     primary = ruleName;
-    expr = truncatedExpr;
   } else if (event.event_type === 'notification_sent' && reason) {
     // reason carries the channel name here, e.g. "Ongrid通知" — a bare
     // channel name reads like a system key, so phrase it as a sentence.

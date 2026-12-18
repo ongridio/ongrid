@@ -144,13 +144,14 @@ func TestOrderFaIDNullRoundTrip(t *testing.T) {
 
 // TestListOrdersLiveSincePredicate 是"哪些单还占着判重位"的 SQL 断言。
 //
-// 五行覆盖设计 §3.2 的三类：
+// 五行覆盖设计 §3.2 的三类（口径 = S-01 / r4 S-02b 收敛后）：
 //   - pending 且建于 3 天前 → **仍占位**（OPEN 不看时间：开了三天没关的单若
 //     失去占位资格，同一故障就会有两张在途单，MTTR 双计）
 //   - resolved 且建于 3 天前 → 仍占位
 //   - cancelled → 永不占位（取消的常见原因就是误报本身）
-//   - closed 且 closed_at 在 24h 内 → 占位（关完立刻重报多半是返修）
-//   - closed 且 closed_at 在 25h 前 → 放行（反复发作的故障不该被永久堵死）
+//   - closed 且 closed_at 在 1h 内 → **永不占位**（闭环即让位；S-01 推翻了旧的
+//     "自 closed_at 冷却 24h"）
+//   - closed 且 closed_at 在 25h 前 → 放行（与上一条同因：占位不看 closed_at）
 func TestListOrdersLiveSincePredicate(t *testing.T) {
 	t.Parallel()
 	// newIsolatedDB 而不是 testDB：testDB 是全进程共享的 `file::memory:` 库
@@ -204,19 +205,21 @@ func TestListOrdersLiveSincePredicate(t *testing.T) {
 	for _, r := range rows {
 		seen[r.ID] = true
 	}
-	for _, want := range []*mechops.WorkOrder{pending, resolved, closedFresh} {
+	for _, want := range []*mechops.WorkOrder{pending, resolved} {
 		if !seen[want.ID] {
 			t.Errorf("%s（%s）应当仍占判重位，却被 LiveSince 过滤掉了", want.OrderNo, want.Status)
 		}
 	}
-	for _, unwanted := range []*mechops.WorkOrder{cancelled, closedStale} {
+	// closedFresh 曾是 want —— S-01（PRD FR-401「24 小时内**未闭环** → 409」）
+	// 之后 closed 不论关得多近都不占位，r4 按 S-02b 把它移到 unwanted。
+	for _, unwanted := range []*mechops.WorkOrder{cancelled, closedFresh, closedStale} {
 		if seen[unwanted.ID] {
 			t.Errorf("%s（%s）不该占判重位，却出现在结果里", unwanted.OrderNo, unwanted.Status)
 		}
 	}
 
 	// 不带 LiveSince 时回到"纯过滤"语义（判重之外的两个调用方：症状转单反查、
-	// "这张 FA 有哪些单"），两条被排除的行必须重新出现。
+	// "这张 FA 有哪些单"），三条被排除的行必须重新出现。
 	rows, _, err = repo.ListOrders(ctx, biz.ListOrdersQuery{
 		Page: biz.Page{Page: 1, PageSize: 20},
 		FaID: faID, FaultFamily: "unreachable",

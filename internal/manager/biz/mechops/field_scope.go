@@ -216,7 +216,13 @@ type ListOrdersQuery struct {
 	FaultFamily string
 	// LiveSince 非空时只返回"仍占判重位"的单：
 	//
-	//	status <> 'cancelled' AND (status <> 'closed' OR closed_at > *LiveSince)
+	//	status NOT IN ('cancelled', 'closed')
+	//
+	// 口径 = 2026-12-16 PRD-001 严格验收 S-01 修正后（closed 永不占位，闭环即
+	// 让位）—— 早期版本这里写的是 `status <> 'cancelled' AND (status <> 'closed'
+	// OR closed_at > *LiveSince)`（closed 冷却 24h），已按 S-02b 收敛：SQL 侧与
+	// Go 侧 `orderOccupiesDedupeSlot` 必须逐条同口径，否则会出现"预检说放行、
+	// 提交说 409"的错位。字段名保留（判重查询的既有契约）。
 	//
 	// 把这条业务规则放进查询结构体是**有意的**：它是占位口径的唯一 SQL 落点。
 	// 摊成三个通用字段（Statuses + ClosedAfter + 排除 cancelled）会让调用方自己

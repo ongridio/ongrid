@@ -8,8 +8,12 @@ package store
 //	① 第一次建单（fa_id / fault_family 从 incident 继承）→ 成功，两列落库；
 //	② 同 FA 同族再建 → 409 mechops.order_duplicate（**真实 SQL 谓词**，不是
 //	   fake 里手写的过滤）；
-//	③ 关掉第一张 → 冷却期内再建仍然 409；
-//	④ 把 closed_at 回写到 25 小时前 → 放行。
+//	③ 关掉第一张 → **立刻**再建就放行（S-01：closed 永不占位，闭环即让位）；
+//	④ 把 closed_at 回写到 25 小时前 → 同样放行（占位与 closed_at 无关）。
+//
+// ③ 曾断言"冷却期内仍然 409"：那是 S-01 之前的口径（closed 自 closed_at 冷却
+// 24h），已被用户严格验收推翻，r4 按 S-02b 翻转到与 Go 侧 `orderOccupiesDedupeSlot`
+// 同一口径。
 //
 // ④ **不 sleep**：24h 冷却用"回写 closed_at"模拟。sleep 24 小时的测试等于
 // 没有测试 —— 它永远不会在 CI 里跑第二遍，而这条规则恰恰是最该被反复验证的。
@@ -157,22 +161,31 @@ func TestE2EDedupeCooldownLoop(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	// 冷却期内（刚关）→ 仍然 409：关完立刻重报多半是返修。
-	_, err = f.createOrder(t, biz.DedupeBypass{})
-	if !errors.Is(err, biz.ErrOrderDuplicate) {
-		t.Fatalf("关单后立刻再建：err = %v, want ErrOrderDuplicate（24h 冷却）", err)
-	}
-
-	// ④ 回写 closed_at 到 25 小时前 → 放行（不 sleep）。
-	if err := f.backdateClosedAt(first.ID, time.Now().Add(-25*time.Hour)); err != nil {
-		t.Fatalf("backdate closed_at: %v", err)
-	}
+	// 关单后**立刻**再建 → 放行（closed 永不占位，闭环即让位）。
+	//
+	// ⚠️ 口径 = 2026-12-16 PRD-001 严格验收 S-01（r4 S-02b 收敛）：PRD FR-401 的
+	// 原文是「同 FA + 同故障族 24 小时内**未闭环** → 409」，所以"刚关的单还在冷却
+	// 期里"这条旧断言被推翻了 —— 旧口径不仅与 PRD 冲突，还与 Go 侧
+	// `orderOccupiesDedupeSlot`（closed 不占位）不一致：SQL 说占位、Go 说放行。
 	second, err := f.createOrder(t, biz.DedupeBypass{})
 	if err != nil {
-		t.Fatalf("冷却结束后仍然建不出单：%v（反复发作的故障不该被永久堵死）", err)
+		t.Fatalf("关单后立刻再建：err = %v, want 放行（closed 永不占位）", err)
 	}
 	if second.ID == first.ID {
 		t.Fatal("第二张单复用了第一张的 id")
+	}
+
+	// ④ 回写 closed_at 到 25 小时前 → 仍然放行（占位与否与 closed_at 无关；
+	//    不 sleep：旧口径的 24h 冷却用"回写 closed_at"模拟）。
+	if err := f.backdateClosedAt(first.ID, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatalf("backdate closed_at: %v", err)
+	}
+	third, err := f.createOrder(t, biz.DedupeBypass{Force: true, Reason: "回写 closed_at 之后的再建验证"})
+	if err != nil {
+		t.Fatalf("closed_at 回写后建不出单：%v（反复发作的故障不该被堵死）", err)
+	}
+	if third.ID == second.ID {
+		t.Fatal("新单复用了上一张的 id")
 	}
 }
 

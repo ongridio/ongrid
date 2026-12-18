@@ -189,13 +189,6 @@ function clampPct(v: number | null): number {
   return Math.max(0, Math.min(100, v));
 }
 
-function fmtBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
-  const tb = bytes / 1e12;
-  if (tb >= 1) return `${tb.toFixed(1)}T`;
-  return `${(bytes / 1e9).toFixed(0)}G`;
-}
-
 function pad(n: number): string {
   return String(n).padStart(2, '0');
 }
@@ -372,7 +365,10 @@ export default function BigScreenPage() {
   }, [snapshot, deviceMap]);
 
   const adviceRows = useMemo(() => buildAdvice(snapshot?.reportAdvice ?? []), [snapshot]);
-  const groups = snapshot ? digitGroups(snapshot) : [];
+  // useMemo 而不是每次渲染新建数组：`groups` 是下游 useMemo（values）的依赖，
+  // 每次渲染换一个引用会让那个 useMemo 每次重算（lint 的 exhaustive-deps 报的
+  // 就是这个）。digitGroups 是纯函数，按 snapshot 记忆即可。
+  const groups = useMemo(() => (snapshot ? digitGroups(snapshot) : []), [snapshot]);
 
   const values = useMemo(() => {
     const s = snapshot;

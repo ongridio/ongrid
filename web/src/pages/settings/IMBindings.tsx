@@ -57,6 +57,10 @@ export function IMBindings({ apps }: { apps: IMApp[] }) {
   }
   timer = setTimeout(() => void poll(), 1000);
   return () => { cancelled = true; clearTimeout(timer); };
+  // challenge 是轮询里每轮 setChallenge({...old, ...r.data}) 出来的**新对象**，
+  // 补进依赖会让这个 3s 轮询的计时器每轮重启（等于把周期改掉）。
+  // [id, claimed, expires_at] 这三个标量才是真正该触发重启的条件，是刻意的。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
  }, [challenge?.id, challenge?.claimed, challenge?.expires_at]);
  async function action(fn:()=>Promise<void>) {
   if(gate.current)return;gate.current=true;setBusy(true);setError('');setNotice('');
