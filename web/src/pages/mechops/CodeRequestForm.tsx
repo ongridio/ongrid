@@ -17,8 +17,13 @@ import { codeRequestErrorText } from './codeRequestText';
 // 三个下拉的数据来源必须分清（混了就会出现"选了一个提交时被 400 拒绝的码"）：
 //
 //	系统码      闭集 XT1~XT5 / XT9（后端 ValidSystemCode）
-//	设备名称码  `GET /code-dict/versions?dict_type=equ_name` 的版本条目 ∪ 内置基线
+//	设备名称码  `GET /code-dict/versions?dict_type=equ_name` 的版本条目（**已生效**
+//	           且**未被停用**的那部分，见 dictOptions）
 //	安装位置码  同上（dict_type=equ_position）
+//
+// 注意这里没有"内置基线"的镜像：候选**只有版本行一个来源**（后端 SeededDict 也
+// 落成了 v1 版本行），所以"停用"在前端只需按版本行的 deprecated_codes_json 过滤
+// —— 判定与后端 DictCandidates 逐条对应（docs/22 §4.6 F1~F3）。
 //
 // 名称码与名称**联动**：换码时把名称一起换掉（审批人第一眼看的是名称，两者对不上
 // 会让人以为选错了），但名称仍可手动微调（现场叫法常与字典不同）。
@@ -84,19 +89,76 @@ function normalizeCentres(raw: string[]): string[] {
     .sort((a, b) => a.localeCompare(b));
 }
 
-/** dictOptions 把版本里的条目摊成下拉选项（同码去重，保留先出现的名称）。 */
-export function dictOptions(versions: CodeDictVersion[], dictType: string): { value: string; label: string }[] {
+/**
+ * dictVersionEffective 是后端 `DictHasCode` 生效判据的**逐条镜像**（docs/22 §4.6 F1）：
+ *
+ *   后端：`!v.EffectiveAt.IsZero() && v.EffectiveAt.After(now)` → 该版不可用
+ *   这里：`!v.effective_at` 或解析不出来 → 按**已生效**（与后端 IsZero() 当已生效一致，
+ *        不把脏行藏起来）；解析得出 → `<= now` 才生效。
+ */
+function dictVersionEffective(v: CodeDictVersion, now: number): boolean {
+  if (!v.effective_at) return true;
+  const at = Date.parse(v.effective_at);
+  if (Number.isNaN(at)) return true;
+  return at <= now;
+}
+
+/**
+ * dictDeprecatedCodes 是**已生效**版本里的停用集（F2）。
+ *
+ * 与后端 `DictDeprecatedSet` 同源：只算已生效版本 —— 排期未到的停用不生效
+ * （明天才生效的那一版今天选得到，提交时后端也不会拒）。
+ */
+export function dictDeprecatedCodes(
+  versions: CodeDictVersion[],
+  dictType: string,
+  now: number = Date.now(),
+): Set<string> {
+  const out = new Set<string>();
+  for (const v of versions) {
+    if (v.dict_type !== dictType) continue;
+    if (!dictVersionEffective(v, now)) continue;
+    for (const e of parseDictEntries(v.deprecated_codes_json)) out.add(e.code);
+  }
+  return out;
+}
+
+/**
+ * dictOptions 把版本里的条目摊成下拉选项（同码去重，保留先出现的名称）。
+ *
+ * F1→F3（docs/22 §4.6）：只看**已生效**版本、按版本顺序去重、**再剔除停用集** ——
+ * 与后端 `DictCandidates`（D5：顺序不变）是同一份结果。停用项或未生效项一旦进了
+ * 下拉，人选了它提交就是 400 `mechops.code_dict_missing`。
+ *
+ * `now` 可注入：vitest 直接喂一个时间点就能测三态（未生效 / 已生效 / 已停用），
+ * 不必依赖 fake timer。表单寿命是分钟级，组件里取渲染时的 Date.now() 就够。
+ */
+export function dictOptions(
+  versions: CodeDictVersion[],
+  dictType: string,
+  now: number = Date.now(),
+): { value: string; label: string }[] {
+  const deprecated = dictDeprecatedCodes(versions, dictType, now);
   const seen = new Map<string, string>();
   for (const v of versions) {
     if (v.dict_type !== dictType) continue;
+    if (!dictVersionEffective(v, now)) continue;
     for (const e of parseDictEntries(v.added_codes_json)) {
       if (!seen.has(e.code)) seen.set(e.code, e.name);
     }
   }
-  return Array.from(seen.entries()).map(([code, name]) => ({ value: code, label: `${code} · ${name}` }));
+  return Array.from(seen.entries())
+    .filter(([code]) => !deprecated.has(code))
+    .map(([code, name]) => ({ value: code, label: `${code} · ${name}` }));
 }
 
-/** dictNameOf 取某字典码的名称（找不到返回空串）。 */
+/**
+ * dictNameOf 取某字典码的名称（找不到返回空串）。
+ *
+ * F4：**搜全部版本（含未生效、含历史）的 added，再回落 deprecated**（停用当时的
+ * 名称）。名称不是"可选性" —— 已提交/在途单里选过的码（哪怕现在已被停用）必须
+ * 仍然显示得出名字，否则详情页会退化成裸码。
+ */
 export function dictNameOf(versions: CodeDictVersion[], dictType: string, code: string): string {
   for (const v of versions) {
     if (v.dict_type !== dictType) continue;
@@ -104,7 +166,37 @@ export function dictNameOf(versions: CodeDictVersion[], dictType: string, code: 
       if (e.code === code) return e.name;
     }
   }
+  for (const v of versions) {
+    if (v.dict_type !== dictType) continue;
+    for (const e of parseDictEntries(v.deprecated_codes_json)) {
+      if (e.code === code) return e.name;
+    }
+  }
   return '';
+}
+
+/**
+ * selectOptionsWithCurrent 保证"当前值"在下拉里**一定有一项**。
+ *
+ * 为什么要有它：编辑一张用了停用码的草稿时，那个码已经不在 dictOptions 里了，
+ * 而 Radix Select 对"当前值不在 options"的处置是**只显示裸 value**（见
+ * components/ui/Select.tsx 的 `options.find(...) ?? value`）—— 人会以为它仍是
+ * 可选值，提交后才被 400 拒。所以补一个合成选项（`码 · 名称`），并配一句"已停用"
+ * 提示（由调用方渲染）。
+ *
+ * 候选为空（干净库上该类字典还没有已生效版本）时保持既有的兜底文案，不猜第一个。
+ */
+export function selectOptionsWithCurrent(
+  options: { value: string; label: string }[],
+  current: string,
+  currentName: string,
+  emptyLabel: string,
+): { value: string; label: string }[] {
+  if (current !== '' && !options.some((o) => o.value === current)) {
+    return [...options, { value: current, label: currentName ? `${current} · ${currentName}` : current }];
+  }
+  if (options.length > 0) return options;
+  return [{ value: current, label: current || emptyLabel }];
 }
 
 export function CodeRequestForm({
@@ -120,6 +212,10 @@ export function CodeRequestForm({
   const { view: permsView } = useMechopsPermissions();
   const equOptions = useMemo(() => dictOptions(versions, 'equ_name'), [versions]);
   const positionOptions = useMemo(() => dictOptions(versions, 'equ_position'), [versions]);
+  // 停用集（F2）：编辑一张用了停用码的草稿时，当前值是停用的 → 下拉里没它 → 要
+  // 补合成选项 + 一句"已停用"提示（否则 Radix Select 只显示裸 value）。
+  const equStopped = useMemo(() => dictDeprecatedCodes(versions, 'equ_name'), [versions]);
+  const posStopped = useMemo(() => dictDeprecatedCodes(versions, 'equ_position'), [versions]);
   const permCentres = useMemo(() => centreOptionsOf(permsView), [permsView]);
 
   const [systemCode, setSystemCode] = useState(request?.system_code ?? SYSTEM_CODES[0]);
@@ -216,6 +312,18 @@ export function CodeRequestForm({
     }
   }
 
+  // 下拉的最终 options：当前值不在候选里（编辑一张用了停用码 / 未生效码的草稿）时
+  // 补一个合成项，并配一句提示（见 selectOptionsWithCurrent 的注释）。
+  const emptyDictLabel = tr('字典为空，请先维护字典版本', 'Dictionary is empty — add a version first');
+  const equSelectOptions = selectOptionsWithCurrent(
+    equOptions, equCode, dictNameOf(versions, 'equ_name', equCode), emptyDictLabel,
+  );
+  const posSelectOptions = selectOptionsWithCurrent(
+    positionOptions, posCode, dictNameOf(versions, 'equ_position', posCode), emptyDictLabel,
+  );
+  const equDeprecatedHint = equCode !== '' && equStopped.has(equCode);
+  const posDeprecatedHint = posCode !== '' && posStopped.has(posCode);
+
   return (
     <Modal
       open
@@ -283,11 +391,14 @@ export function CodeRequestForm({
             className="mt-1 w-full"
             value={equCode}
             onValueChange={onEquChange}
-            options={equOptions.length > 0
-              ? equOptions
-              : [{ value: equCode, label: equCode || tr('字典为空，请先维护字典版本', 'Dictionary is empty — add a version first') }]}
+            options={equSelectOptions}
             aria-label={tr('设备名称码', 'Equipment name code')}
           />
+          {equDeprecatedHint ? (
+            <p className="mt-1 text-[11px] text-amber-300" data-testid="code-request-deprecated-hint-equ">
+              {tr('该编码已停用，提交会被拒绝，请改选', 'This code is deprecated — submit will be refused, pick another')}
+            </p>
+          ) : null}
         </div>
         <div>
           <Label htmlFor="cr-name">{tr('设备名称（随名称码联动，可微调）', 'Equipment name (follows the code, editable)')}</Label>
@@ -306,11 +417,14 @@ export function CodeRequestForm({
             className="mt-1 w-full"
             value={posCode}
             onValueChange={setPosCode}
-            options={positionOptions.length > 0
-              ? positionOptions
-              : [{ value: posCode, label: posCode || tr('字典为空，请先维护字典版本', 'Dictionary is empty — add a version first') }]}
+            options={posSelectOptions}
             aria-label={tr('安装位置码', 'Installation position code')}
           />
+          {posDeprecatedHint ? (
+            <p className="mt-1 text-[11px] text-amber-300" data-testid="code-request-deprecated-hint-position">
+              {tr('该编码已停用，提交会被拒绝，请改选', 'This code is deprecated — submit will be refused, pick another')}
+            </p>
+          ) : null}
         </div>
         <div>
           <Label htmlFor="cr-qty">{tr(`申请数量（1~${MAX_REQUEST_QTY}）`, `Quantity (1–${MAX_REQUEST_QTY})`)}</Label>

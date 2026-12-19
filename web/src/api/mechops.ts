@@ -3342,6 +3342,14 @@ export type CodeDictVersion = {
   dict_type: CodeDictType;
   version: string;
   added_codes_json: string;
+  /**
+   * deprecated_codes_json 是本版**停用**的条目（docs/22 §4.1，形状同 added_codes_json）。
+   *
+   * 后端列为可空：加列之前写进去的旧行是 `null`（不是 `[]`）→ 前端一律走
+   * `parseDictEntries`（`null`/`undefined` → 空数组），不要直接 JSON.parse。
+   * 停用**不可逆**（没有重新启用的版本），且只对**已生效**版本生效（F1/F2）。
+   */
+  deprecated_codes_json?: string | null;
   effective_at: string;
   owner_id: number;
   owner: string;
@@ -3380,10 +3388,16 @@ export type CodeRequestPayload = {
   purpose?: string;
 };
 
-/** CodeDictVersionPayload 是新增字典版本的请求体。 */
+/**
+ * CodeDictVersionPayload 是新增字典版本的请求体。
+ *
+ * `added_codes` 与 `deprecated_codes` **至少给一个**（docs/22 §4.4 ②′）：只停用
+ * 一版时可以给 `added_codes: []` + `deprecated_codes: [...]`；两者都空 → 400。
+ */
 export type CodeDictVersionPayload = {
   dict_type: CodeDictType;
-  added_codes: CodeDictEntry[];
+  added_codes?: CodeDictEntry[];
+  deprecated_codes?: CodeDictEntry[];
   effective_at?: string;
   remark?: string;
   expected_version?: string;
