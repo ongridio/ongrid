@@ -111,8 +111,25 @@ type CodeDictVersion struct {
 	Version string `gorm:"column:version;size:16;not null;uniqueIndex:uk_code_dict_ver,priority:2" json:"version"`
 	// AddedCodesJSON 是本版**新增**的条目 `[{code,name}]`（不是全量快照：
 	// 全量快照会让每一版都抄一遍上一版，而"这一版加了什么"才是评审要看的东西）。
-	AddedCodesJSON string    `gorm:"column:added_codes_json;type:text;not null" json:"added_codes_json"`
-	EffectiveAt    time.Time `gorm:"column:effective_at;not null" json:"effective_at"`
+	AddedCodesJSON string `gorm:"column:added_codes_json;type:text;not null" json:"added_codes_json"`
+	// DeprecatedCodesJSON 是本版**停用**的条目 `[{code,name}]`（形状与
+	// added_codes_json 相同；name 取停用当时的名称，展示/审计不依赖 join）。
+	//
+	// 为什么**可空**（`*string`，没有 `not null`、也没有 `default:`）：
+	//
+	//	· MySQL 8 的 TEXT 不接受字面量 DEFAULT（Error 1101 会打挂 AutoMigrate，
+	//	  store 的 migrate_text_default_test 守着这条）；
+	//	· 这一列是**加列**而不是新建表：上一版进程（滚动发布还没换掉的实例）
+	//	  写版本行时根本不认识它 → 那些行该列是 NULL。读侧必须把 NULL / '' 都
+	//	  当空集（biz.DictVersionDeprecatedEntries 走 ParseDictEntries，两者都
+	//	  回空切片），写侧一律写 `"[]"`（见 biz.AddCodeDictVersion 与 store 的
+	//	  EnsureCodeDictEntries / ensureCodeDictV1 —— 三处写版本行的地方都写）。
+	//
+	// 判定口径（docs/22 §4.2 D1~D5）：停用集**只算已生效版本**，且**优先于基础
+	// 字典**（SeededDict 里的 `ST-*` 只有这条才停得掉）；停用不可逆（没有
+	// reactivated 列，也没有 UPDATE 路径）。
+	DeprecatedCodesJSON *string   `gorm:"column:deprecated_codes_json;type:text" json:"deprecated_codes_json"`
+	EffectiveAt         time.Time `gorm:"column:effective_at;not null" json:"effective_at"`
 	// OwnerID / Owner 是加这一版的人（只有 A 能加，审查时直接看这一列）。
 	OwnerID uint64 `gorm:"column:owner_id;not null" json:"owner_id"`
 	Owner   string `gorm:"column:owner;size:64;not null;default:''" json:"owner"`

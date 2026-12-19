@@ -363,6 +363,61 @@ func (s *Service) GetResourceByCode(ctx context.Context, sc Scope, code string) 
 	return detail, nil
 }
 
+// assertDictCodeUsable 拦住"已停用的字典码"写进台账的两列（docs/22 §4.9，Q-A 已定稿）。
+//
+// 口径三条（**不要放宽也不要收紧**）：
+//
+//  1. **只判"是否已被停用"**（DictDeprecatedSet = 已生效版本的停用集）——
+//     不是完整的可用性判定。形状合法的码即便不在字典里，台账历来也接受
+//     （ValidDictCode 只校形状；停用之前的 133 行全是这么进来的）。改成
+//     `!DictHasCode` 会把"字典里没有但形状合法"的老用法一起拦掉，超出 Q-A
+//     的授权范围。
+//  2. 失败**复用** 400 `mechops.code_dict_missing`（codeDictMissingError，带
+//     data.missing=[{field,value,candidates}]）—— 前端既有的候选回带与文案
+//     （web/src/api/mechops.ts 的 CODE_REQUEST_ERROR_TEXT）直接可用，**不新增
+//     错误码**（仍 9 个）。routes.go 的 mapError 已把它映成 400，0 行改动生效。
+//  3. 字典**读不到就放行**（fail-open）：ListDictVersions 出错（或编码端口没
+//     装配）→ 记一条 warn、返回 nil。台账写入不该被字典读失败拦住 —— 与
+//     codeDictName 的既有风格一致。
+//
+// 明确**不拦**的（Q-A 的红线，逐条有代码事实）：
+//
+//	· 存量行改其他字段（编码未变）—— UpdateResourceWithClear 的 patch.X != cur.X；
+//	· C2 回填/回滚与 CLI 补码（store 直写，不经这两个函数）；
+//	· 审批赋码写库（AssignCodesAndApprove，store 直写）；
+//	· 主码校验 / 列表 / 导出 / 查询（正则 + 表查询，不查字典）。
+//
+// CSV 导入**同拦不豁免**：ImportResources 逐行调 CreateResource，没有旁路
+// （带停用码的行进 ImportResult.Errors，其余行照常落库，见 §4.9.4）。
+func (s *Service) assertDictCodeUsable(ctx context.Context, dictType, field, code string) error {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil
+	}
+	repo, err := s.codeRequestRepo()
+	if err != nil {
+		// 编码端口没装配（dev / 极简装配）：放行 + 留痕（不走 501 —— 台账写入
+		// 不该因为字典端口缺失而失败，那会让整条台账路径不可用）。
+		s.log.Warn("mechops: dict deprecation check skipped (code request repo not wired)",
+			"dict_type", dictType, "field", field, "code", code)
+		return nil
+	}
+	versions, err := repo.ListDictVersions(ctx, dictType)
+	if err != nil {
+		s.log.Warn("mechops: dict deprecation check skipped (list dict versions failed)",
+			"dict_type", dictType, "field", field, "code", code, "err", err)
+		return nil
+	}
+	now := time.Now()
+	if _, bad := DictDeprecatedSet(dictType, versions, now)[code]; !bad {
+		return nil
+	}
+	return &codeDictMissingError{Missing: []CodeDictMissing{{
+		Field: field, Value: code,
+		Candidates: DictCandidates(dictType, versions, now),
+	}}}
+}
+
 // CreateResource validates the type, subtype, protocol and props schema, then
 // denormalises site_code / section_code / dom from the site row.
 func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Resource) (*mechops.Resource, error) {
@@ -427,8 +482,20 @@ func (s *Service) CreateResource(ctx context.Context, sc Scope, in *mechops.Reso
 	if in.EquipNameCode != "" && !ValidDictCode(DictTypeEquName, in.EquipNameCode) {
 		return nil, invalid("equip_name_code must look like SB000")
 	}
+	// 停用码拦截（docs/22 §4.9 / P1）：形状合法还不够，**已生效**的停用码不许
+	// 写进台账。空值不判（沿用上面那两处 != "" 的前置）。
+	if in.EquipNameCode != "" {
+		if err := s.assertDictCodeUsable(ctx, DictTypeEquName, "equip_name_code", in.EquipNameCode); err != nil {
+			return nil, err
+		}
+	}
 	if in.EquipPositionCode != "" && !ValidDictCode(DictTypeEquPosition, in.EquipPositionCode) {
 		return nil, invalid("equip_position_code must be an installation position code")
+	}
+	if in.EquipPositionCode != "" {
+		if err := s.assertDictCodeUsable(ctx, DictTypeEquPosition, "equip_position_code", in.EquipPositionCode); err != nil {
+			return nil, err
+		}
 	}
 	if in.Status == "" {
 		in.Status = mechops.StatusUnknown
@@ -617,11 +684,25 @@ func (s *Service) UpdateResourceWithClear(ctx context.Context, sc Scope, id uint
 		if !ValidDictCode(DictTypeEquName, patch.EquipNameCode) {
 			return nil, invalid("equip_name_code must look like SB000")
 		}
+		// 只在编码字段**真的被改**时才判停用（docs/22 §4.9 / P2）：存量行的其他
+		// 字段编辑（改 ip / owner_team / props…）一律不拦 —— 上面这层的
+		// `patch.X != ""` 已经把"没带这个字段"的 PATCH 挡在分支外了，这里再挡
+		// "带的值与当前值相同"（整表提交的表单会每次都带上两列）。
+		if patch.EquipNameCode != cur.EquipNameCode {
+			if err := s.assertDictCodeUsable(ctx, DictTypeEquName, "equip_name_code", patch.EquipNameCode); err != nil {
+				return nil, err
+			}
+		}
 		cur.EquipNameCode = patch.EquipNameCode
 	}
 	if patch.EquipPositionCode != "" {
 		if !ValidDictCode(DictTypeEquPosition, patch.EquipPositionCode) {
 			return nil, invalid("equip_position_code must be an installation position code")
+		}
+		if patch.EquipPositionCode != cur.EquipPositionCode {
+			if err := s.assertDictCodeUsable(ctx, DictTypeEquPosition, "equip_position_code", patch.EquipPositionCode); err != nil {
+				return nil, err
+			}
 		}
 		cur.EquipPositionCode = patch.EquipPositionCode
 	}

@@ -1111,6 +1111,11 @@ func (s *Service) waitApproveRetry(ctx context.Context) error {
 //
 // 赋码规则：`{system}-{equ}-{position}-{seq4}`，seq4 = 同前缀既有最大序号 +1
 // （4 位零填充）。同前缀的号段用尽（>9999）→ 400，绝不绕回 0001。
+//
+// ⚠️ **审批不校验字典**（docs/22 §4.3 第 2/5b 行）：本函数不调 DictHasCode、
+// 不调 assertDictCodeUsable，赋码是 store 直写（AssignCodesAndApprove）。
+// 这是刻意的 —— 字典条目停用（§4.2 D1）之后，停用**之前**已 submitted 的单
+// 必须仍能批完；若在这里加字典校验，那些单会永久批不下来。别"顺手"补校验。
 func (s *Service) ApproveCodeRequest(ctx context.Context, sc Scope, id uint64) (*CodeRequestView, error) {
 	repo, err := s.codeRequestRepo()
 	if err != nil {
@@ -1389,9 +1394,14 @@ func (s *Service) GetCodeRequest(ctx context.Context, sc Scope, id uint64) (*Cod
 // ---------------------------------------------------------------------------
 
 // CodeDictVersionInput is the body of POST /code-dict/versions.
+//
+// AddedCodes 与 DeprecatedCodes **至少一个非空**（docs/22 §4.4 的 ②′）：停用一版
+// 本来就可以没有新增（`equ_name v3` 就是 added=[] + deprecated=8 条基线）。
+// 两列都 ≤200 条；同一个码不能既在 added 又在 deprecated 里（②″）。
 type CodeDictVersionInput struct {
 	DictType        string      `json:"dict_type"`
 	AddedCodes      []DictEntry `json:"added_codes"`
+	DeprecatedCodes []DictEntry `json:"deprecated_codes,omitempty"`
 	EffectiveAt     *time.Time  `json:"effective_at,omitempty"`
 	Remark          string      `json:"remark"`
 	ExpectedVersion string      `json:"expected_version"`
@@ -1412,12 +1422,22 @@ func (s *Service) ListCodeDictVersions(ctx context.Context, sc Scope, dictType s
 
 // AddCodeDictVersion 追加一个字典版本（**仅 A**，R-109-6）。
 //
-// 三条校验，顺序不能换：
+// 校验顺序（docs/22 §4.4，**不要换**）：
 //
-//	① 闭集与格式 —— dict_type 必须在五值闭集里，每个条目码必须合乎该类型的形状；
-//	② 重复 —— 基础字典 ∪ 全部历史版本（**含未生效**，见 DictCodeExists 的注释）；
-//	③ 乐观锁 —— expected_version 与当前最新不一致 → 409（两个 A 同时加版本时，
-//	   后到的那个必须知道"已经有人先加了一版"，否则会静默把别人的条目挤到上一版）。
+//	①   闭集 —— dict_type 必须在五值闭集里；
+//	②′  两个清单至少一个非空、各自 ≤200（放宽了 R-109-6 那条"added_codes 必须
+//	    ≥1"：停用一版可以没有新增）；
+//	②″  同一个码不能在同一版里既新增又停用（400，自相矛盾）；
+//	③   逐条 added：形状 / name / 批内重复 / 库内重复（**含未生效版本**，见
+//	    DictCodeExists）+ ③″ added 的码**不得已停用**（D3：停用不可逆）；
+//	③′  逐条 deprecated：形状 / **必须已存在** / **不得已停用**（重复停用 → 409
+//	    mechops.code_dict_duplicate，不新增错误码）；
+//	④   乐观锁 —— expected_version 与当前最新不一致 → 409（两个 A 同时加版本时，
+//	    后到的那个必须知道"已经有人先加了一版"，否则会静默把别人的条目挤到上一版）。
+//
+// 停用为什么只能"停一次且不可逆"（§4.8）：版本表没有 UPDATE 路径、判定是集合
+// 运算、DictCodeExists 又看全历史 —— 一旦允许"停用后再 added"，同一个码就会同时
+// 躺在停用集与新增集里，"谁赢"变成一条隐式规则。
 func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictVersionInput) (*mechops.CodeDictVersion, error) {
 	repo, err := s.codeRequestRepo()
 	if err != nil {
@@ -1434,11 +1454,15 @@ func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictV
 	if !IsValidDictType(dictType) {
 		return nil, invalid("dict_type must be one of %v", AllDictTypes())
 	}
-	if len(in.AddedCodes) == 0 {
-		return nil, invalid("added_codes must contain at least one entry")
+	// ②′ 至少一个非空（放宽原「added_codes 必须 ≥1」）。
+	if len(in.AddedCodes) == 0 && len(in.DeprecatedCodes) == 0 {
+		return nil, invalid("added_codes or deprecated_codes must contain at least one entry")
 	}
 	if len(in.AddedCodes) > 200 {
 		return nil, invalid("added_codes must not exceed 200 entries in one version")
+	}
+	if len(in.DeprecatedCodes) > 200 {
+		return nil, invalid("deprecated_codes must not exceed 200 entries in one version")
 	}
 	remark := strings.TrimSpace(in.Remark)
 	if len(remark) > MaxRemarkLen {
@@ -1448,7 +1472,20 @@ func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictV
 	if err != nil {
 		return nil, err
 	}
-	// ② 重复：先查库内（含未生效版本），再查本次 payload 内部的自重复。
+	// ②″ 同一个码不能既新增又停用（先摊出本次的停用码集合，added 才查得动）。
+	deprecatedInPayload := make(map[string]struct{}, len(in.DeprecatedCodes))
+	for _, e := range in.DeprecatedCodes {
+		if code := strings.TrimSpace(e.Code); code != "" {
+			deprecatedInPayload[code] = struct{}{}
+		}
+	}
+	// 库内**已停用**的码（含未生效版本的停用：那一版明天生效，今天也不许 added，
+	// 否则明天开始这个码同时"被停用"又"被新增"）。
+	alreadyDeprecated := map[string]struct{}{}
+	for _, e := range DictDeprecatedAll(dictType, existing) {
+		alreadyDeprecated[e.Code] = struct{}{}
+	}
+	// ③ 重复：先查库内（含未生效版本），再查本次 payload 内部的自重复。
 	batch := make([]DictEntry, 0, len(in.AddedCodes))
 	seen := map[string]struct{}{}
 	for _, e := range in.AddedCodes {
@@ -1463,7 +1500,14 @@ func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictV
 		if len(name) > 128 {
 			return nil, invalid("name is too long for code %q (max 128)", code)
 		}
+		if _, both := deprecatedInPayload[code]; both {
+			return nil, invalid("code %q cannot be added and deprecated in the same version", code)
+		}
 		if _, dup := seen[code]; dup {
+			return nil, &codeDictDuplicateError{DictType: dictType, Code: code}
+		}
+		// ③″ D3：停用不可逆 —— 停用过的码不能靠一行新版本"复活"。
+		if _, stopped := alreadyDeprecated[code]; stopped {
 			return nil, &codeDictDuplicateError{DictType: dictType, Code: code}
 		}
 		if DictCodeExists(dictType, code, existing) {
@@ -1472,7 +1516,41 @@ func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictV
 		seen[code] = struct{}{}
 		batch = append(batch, DictEntry{Code: code, Name: name})
 	}
-	// ③ 乐观锁。
+	// ③′ 逐条 deprecated：形状 / 必须已存在 / 不得已停用。
+	deprecated := make([]DictEntry, 0, len(in.DeprecatedCodes))
+	stoppedSeen := map[string]struct{}{}
+	for _, e := range in.DeprecatedCodes {
+		code := strings.TrimSpace(e.Code)
+		if !ValidDictCode(dictType, code) {
+			return nil, invalid("code %q is not a valid %s code", code, dictType)
+		}
+		name := strings.TrimSpace(e.Name)
+		if name == "" {
+			// name 缺省从字典里派生：§4.1 要的"停用当时的名称"就是库里现在的名字
+			// （调用方只给 code 时不该因此失败 —— 它必须已存在，名字一定查得到）。
+			name = DictEntryNameOf(dictType, code, existing)
+		}
+		if name == "" {
+			return nil, invalid("name is required for code %q", code)
+		}
+		if len(name) > 128 {
+			return nil, invalid("name is too long for code %q (max 128)", code)
+		}
+		if _, dup := stoppedSeen[code]; dup {
+			return nil, &codeDictDuplicateError{DictType: dictType, Code: code}
+		}
+		if !DictCodeExists(dictType, code, existing) {
+			// 停一个字典里没有的码 = 记了一条永远不会生效的停用记录（且它永远
+			// 不可逆）→ 当场拒绝，让人回去核对清单。
+			return nil, invalid("code %q does not exist in the %s dictionary", code, dictType)
+		}
+		if _, stopped := alreadyDeprecated[code]; stopped {
+			return nil, &codeDictDuplicateError{DictType: dictType, Code: code}
+		}
+		stoppedSeen[code] = struct{}{}
+		deprecated = append(deprecated, DictEntry{Code: code, Name: name})
+	}
+	// ④ 乐观锁。
 	current, err := repo.MaxDictVersion(ctx, dictType)
 	if err != nil {
 		return nil, err
@@ -1485,14 +1563,18 @@ func (s *Service) AddCodeDictVersion(ctx context.Context, sc Scope, in CodeDictV
 	if in.EffectiveAt != nil && !in.EffectiveAt.IsZero() {
 		effectiveAt = *in.EffectiveAt
 	}
+	// 停用列写 "[]" 而不是 NULL：写侧一律给确定的空（§4.1 的写侧纪律，旧行才是
+	// NULL —— 那是加列之前写进去的行）。
+	deprecatedJSON := DictEntriesJSON(deprecated)
 	ver := &mechops.CodeDictVersion{
-		DictType:       dictType,
-		Version:        NextDictVersion(current),
-		AddedCodesJSON: DictEntriesJSON(batch),
-		EffectiveAt:    effectiveAt,
-		OwnerID:        sc.UserID,
-		Owner:          sc.UserName,
-		Remark:         remark,
+		DictType:            dictType,
+		Version:             NextDictVersion(current),
+		AddedCodesJSON:      DictEntriesJSON(batch),
+		DeprecatedCodesJSON: &deprecatedJSON,
+		EffectiveAt:         effectiveAt,
+		OwnerID:             sc.UserID,
+		Owner:               sc.UserName,
+		Remark:              remark,
 	}
 	if err := repo.CreateDictVersion(ctx, ver); err != nil {
 		// 唯一键兜底：两个并发的新增版本都会算出同一个 v{n+1}，后到的那个撞索引

@@ -294,8 +294,9 @@ func codeMetaDictSpecs(ctx context.Context, repo *mechopsdata.Repo) ([]codeMetaD
 // applyCodeMetaDicts 算（dry-run）或写（apply）两版字典，返回摘要里的 `dict:` 行。
 //
 // dry-run 也走 PlanDictEntries：**`pending` 段必须打出来** —— 字典版本是追加式
-// 的（AddedCodesJSON 没有停用开关、DictCodeExists 又把历史版本全算进去），
-// 一旦写入，这个码永久属于该字典；回滚只能清资源列、撤不掉字典条目。
+// 的（没有删除路径；docs/22 之后可以停用，但停用只是把码从"可选集合"里拿掉、
+// 不可逆，而 DictCodeExists 连停用的码也算"已存在" —— 一旦写入，这个码永久
+// 属于该字典；回滚只能清资源列、撤不掉字典条目）。
 func applyCodeMetaDicts(ctx context.Context, db *gorm.DB, repo *mechopsdata.Repo,
 	specs []codeMetaDictSpec, o codeMetaOptions) ([]bizmechops.CodeMetaDictLine, error) {
 	lines := make([]bizmechops.CodeMetaDictLine, 0, len(specs))

@@ -90,10 +90,13 @@ func ensureCodeDictV1(db *gorm.DB) error {
 			DictType:       dictType,
 			Version:        "v1",
 			AddedCodesJSON: biz.DictEntriesJSON(biz.SeededDict(dictType)),
-			EffectiveAt:    now,
-			OwnerID:        0,
-			Owner:          "system",
-			Remark:         "内置基线（Q17 建议稿；种子由启动迁移写入，未走变更流程）",
+			// 停用列写 "[]" 而不是 NULL（docs/22 §4.1 的写侧纪律）：基线版没有
+			// 停用条目，NULL 只留给"加列之前写进去的旧行"。
+			DeprecatedCodesJSON: codeDictEmptyDeprecatedJSON(),
+			EffectiveAt:         now,
+			OwnerID:             0,
+			Owner:               "system",
+			Remark:              "内置基线（Q17 建议稿；种子由启动迁移写入，未走变更流程）",
 		}
 		if err := db.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "dict_type"}, {Name: "version"}, {Name: "delete_marker"}},
@@ -431,6 +434,12 @@ func (r *Repo) MaxDictVersion(ctx context.Context, dictType string) (string, err
 // 覆盖会把并发编辑的 ip / owner_team 用调用方手上的旧值写回去（"看不见的
 // 覆盖"，联调不会复现）。code_state / code_request_id / legacy_code 不在这个
 // 白名单里 —— 它们是赋码流程与迁移的写面。
+//
+// ⚠️ 无生产调用方（全仓 grep 只有 ports 声明与测试夹具）。docs/22 §4.9 的台账
+// 停用码拦截（biz.Service.assertDictCodeUsable）落在 CreateResource /
+// UpdateResourceWithClear 上，**这条路绕过了它** —— 因此本函数当下不拦。
+// 将来若给它接上生产路径（例如让页面窄更新省标元数据），**必须先复用
+// biz.Service.assertDictCodeUsable**，否则等于开了一条能写停用码的旁路。
 func (r *Repo) SetResourceProvinceFields(ctx context.Context, id uint64, f biz.ProvinceFields) error {
 	updates := map[string]any{
 		"equip_name_code":     f.EquipNameCode,

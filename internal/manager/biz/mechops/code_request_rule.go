@@ -527,18 +527,64 @@ func ParseStringList(raw string) []string {
 	return out
 }
 
-// DictHasCode 判断 code 是否属于该字典类型当前**可用**的条目集合
-// （R-109-6 的验收原文：未生效版本里的码不可用）。
+// DictVersionDeprecatedEntries 读一版的停用集（`deprecated_codes_json`）。
 //
-// 集合 = 基础字典（SeededDict）∪ 已生效版本（effective_at <= now）。
-// 未来的版本（effective_at > now）**不算** —— 那正是"字典变更走版本、未走流程
-// 不可用"这条验收的落点。
-func DictHasCode(dictType, code string, versions []*mechops.CodeDictVersion, now time.Time) bool {
-	code = strings.TrimSpace(code)
-	for _, e := range SeededDict(dictType) {
-		if e.Code == code {
-			return true
+// 列是**可空**的（旧行 NULL —— 见 model 上这一列的注释）：nil 指针与 "" 都当
+// 空集，走 ParseDictEntries（脏值也不 panic）。所有读停用集的地方都从这里进，
+// 不要在别处直接解引用那个指针。
+func DictVersionDeprecatedEntries(v *mechops.CodeDictVersion) []DictEntry {
+	if v == nil || v.DeprecatedCodesJSON == nil {
+		return []DictEntry{}
+	}
+	return ParseDictEntries(*v.DeprecatedCodesJSON)
+}
+
+// DictSets 是一次字典求值的结果（可用集 + 停用集），只读快照。
+//
+// Available 可按 code 取到名称（展示/审计要 name）；Order 是 DictCandidates 的
+// 稳定顺序（**只是可用集的顺序**，停用项已经剔除，见 D5）。
+type DictSets struct {
+	Available  map[string]DictEntry
+	Order      []string
+	Deprecated map[string]struct{}
+}
+
+// DictSnapshot 求一次字典快照 —— **唯一判定处**（docs/22 §4.2 D1~D5）。
+//
+//	可用集 = SeededDict ∪ 已生效版本(added) − 停用集
+//	停用集 = 已生效版本(deprecated) 的并集
+//
+// 三条语义钉在这里，改之前先看 docs/22 §4.2：
+//
+//	**D1 停用优先于基础字典**：`code ∈ 停用集` → 不可用，即使它来自 SeededDict。
+//	   equ_position 的 11 条 `ST-*` 与 equ_name 的 8 条基线是**常量**，
+//	   只有这条才能停掉它们（"清版本表也清不掉"）。
+//	**D2 停用只算已生效版本**（`effective_at <= now`）：未生效版本里的停用不生效
+//	   —— 与"未生效版本里的 added 不可用"是同一口径。
+//	**D5 顺序不变**：基础字典在前、版本按调用方给的顺序、同码保留先出现的名称。
+//
+// 边界（与改动前的实现逐条对齐，别在这里"顺手修正"）：
+//
+//	· 空 effective_at（零值）**算已生效**（脏行不藏起来；DictHasCode 原来就这口径）；
+//	· 空 code 的条目直接跳过（SeededDict / 历史上都不可能有）。
+func DictSnapshot(dictType string, versions []*mechops.CodeDictVersion, now time.Time) DictSets {
+	sets := DictSets{
+		Available:  map[string]DictEntry{},
+		Order:      make([]string, 0, 16),
+		Deprecated: map[string]struct{}{},
+	}
+	add := func(e DictEntry) {
+		if e.Code == "" {
+			return
 		}
+		if _, ok := sets.Available[e.Code]; ok {
+			return
+		}
+		sets.Available[e.Code] = e
+		sets.Order = append(sets.Order, e.Code)
+	}
+	for _, e := range SeededDict(dictType) {
+		add(e)
 	}
 	for _, v := range versions {
 		if v == nil || v.DictType != dictType {
@@ -548,33 +594,65 @@ func DictHasCode(dictType, code string, versions []*mechops.CodeDictVersion, now
 			continue
 		}
 		for _, e := range ParseDictEntries(v.AddedCodesJSON) {
-			if e.Code == code {
-				return true
+			add(e)
+		}
+		// 停用集的收集必须在同一趟里（同一批生效版本之间没有先后之分：
+		// 停用是集合运算，不是"最后一版说了算"）。
+		for _, e := range DictVersionDeprecatedEntries(v) {
+			if e.Code == "" {
+				continue
 			}
+			sets.Deprecated[e.Code] = struct{}{}
 		}
 	}
-	return false
+	if len(sets.Deprecated) == 0 {
+		return sets
+	}
+	// D1：从可用集里剔除停用项。顺序由原 Order 决定（D5），不重排。
+	order := make([]string, 0, len(sets.Order))
+	for _, code := range sets.Order {
+		if _, bad := sets.Deprecated[code]; bad {
+			delete(sets.Available, code)
+			continue
+		}
+		order = append(order, code)
+	}
+	sets.Order = order
+	return sets
+}
+
+// DictHasCode 判断 code 是否属于该字典类型当前**可用**的条目集合
+// （R-109-6 的验收原文：未生效版本里的码不可用）。
+//
+// 集合 = 基础字典（SeededDict）∪ 已生效版本（effective_at <= now）− 停用集。
+// 未来的版本（effective_at > now）**不算** —— 那正是"字典变更走版本、未走流程
+// 不可用"这条验收的落点；**已生效版本的停用**同样不算可用（D1：停用优先于
+// 基础字典）。实现收在 DictSnapshot 一处（本函数只查 Available）。
+func DictHasCode(dictType, code string, versions []*mechops.CodeDictVersion, now time.Time) bool {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return false
+	}
+	_, ok := DictSnapshot(dictType, versions, now).Available[code]
+	return ok
 }
 
 // DictCandidates 返回该字典类型当前的候选码清单（400 CODE_DICT_MISSING 的
 // data.candidates 用它：只说"这个码不认"，人会去猜是拼错了还是字典没录；
 // 把候选一并回带，一次就能改对）。
+//
+// **只回可用集**：停用项已剔除（DictSnapshot 的 D1），顺序与停用前一致（D5）。
 func DictCandidates(dictType string, versions []*mechops.CodeDictVersion, now time.Time) []string {
-	out := make([]string, 0, 16)
+	return DictSnapshot(dictType, versions, now).Order
+}
+
+// DictDeprecated 返回该字典类型**已生效**的停用条目（按版本顺序，同码保留先出现
+// 的那条）。给展示与审计用：G3 要求"能看到这个码哪一版被停用的"。
+//
+// 与 DictDeprecatedSet 的区别：那个只要码（判定用），这个带 name（人看）。
+func DictDeprecated(dictType string, versions []*mechops.CodeDictVersion, now time.Time) []DictEntry {
+	out := make([]DictEntry, 0, 8)
 	seen := map[string]struct{}{}
-	add := func(code string) {
-		if code == "" {
-			return
-		}
-		if _, ok := seen[code]; ok {
-			return
-		}
-		seen[code] = struct{}{}
-		out = append(out, code)
-	}
-	for _, e := range SeededDict(dictType) {
-		add(e.Code)
-	}
 	for _, v := range versions {
 		if v == nil || v.DictType != dictType {
 			continue
@@ -582,11 +660,91 @@ func DictCandidates(dictType string, versions []*mechops.CodeDictVersion, now ti
 		if !v.EffectiveAt.IsZero() && v.EffectiveAt.After(now) {
 			continue
 		}
-		for _, e := range ParseDictEntries(v.AddedCodesJSON) {
-			add(e.Code)
+		for _, e := range DictVersionDeprecatedEntries(v) {
+			if e.Code == "" {
+				continue
+			}
+			if _, dup := seen[e.Code]; dup {
+				continue
+			}
+			seen[e.Code] = struct{}{}
+			out = append(out, e)
 		}
 	}
 	return out
+}
+
+// DictDeprecatedAll 是 DictDeprecated 的"**含未生效版本**"版本，给写入校验用
+// （"同一个码只能停一次"必须连未生效版本一起看，否则明天排期生效的那一版停用
+// 会被今天再停一次 —— 与 DictCodeExists 看全历史是同一个道理）。
+func DictDeprecatedAll(dictType string, versions []*mechops.CodeDictVersion) []DictEntry {
+	out := make([]DictEntry, 0, 8)
+	seen := map[string]struct{}{}
+	for _, v := range versions {
+		if v == nil || v.DictType != dictType {
+			continue
+		}
+		for _, e := range DictVersionDeprecatedEntries(v) {
+			if e.Code == "" {
+				continue
+			}
+			if _, dup := seen[e.Code]; dup {
+				continue
+			}
+			seen[e.Code] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// DictDeprecatedSet 返回**已生效**的停用集（码集合）。
+//
+// 三处共用同一个来源，不要各写一份：
+//
+//	① 台账写入的停用拦截（resource_uc.go 的 assertDictCodeUsable，docs/22 §4.9）；
+//	② 前端 CodeRequestForm 的 dictOptions 是它的镜像（F1~F3）；
+//	③ 判定（DictSnapshot 内部同一次集合运算）。
+//
+// 未生效版本里的停用**不在这里**（D2）。
+func DictDeprecatedSet(dictType string, versions []*mechops.CodeDictVersion, now time.Time) map[string]struct{} {
+	return DictSnapshot(dictType, versions, now).Deprecated
+}
+
+// DictEntryNameOf 在"基础字典 ∪ 全部版本（含未生效）的 added ∪ 全部版本的
+// deprecated"里找一个码的名称（找不到返回 ""）。
+//
+// 用途：写停用集时可以只给 code —— name 从字典里派生（docs/22 §4.1 要求 name
+// 取"停用当时的名称"，那就是库里当前的名字）。
+func DictEntryNameOf(dictType, code string, versions []*mechops.CodeDictVersion) string {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return ""
+	}
+	if name := SeededDictName(dictType, code); name != "" {
+		return name
+	}
+	for _, v := range versions {
+		if v == nil || v.DictType != dictType {
+			continue
+		}
+		for _, e := range ParseDictEntries(v.AddedCodesJSON) {
+			if e.Code == code {
+				return e.Name
+			}
+		}
+	}
+	for _, v := range versions {
+		if v == nil || v.DictType != dictType {
+			continue
+		}
+		for _, e := range DictVersionDeprecatedEntries(v) {
+			if e.Code == code {
+				return e.Name
+			}
+		}
+	}
+	return ""
 }
 
 // DictCodeExists 判断 code 是否已存在于"基础字典 ∪ 全部版本（含未生效、含历史）"
@@ -596,6 +754,10 @@ func DictCandidates(dictType string, versions []*mechops.CodeDictVersion, now ti
 // 一个"下月生效"的码、明天再录一次同码就能建出第二个条目（两个版本各写一遍
 // 同一个码），而"这个码什么时候开始可用"会变成两个答案。查**可用性**看生效
 // 时间，查**重复**不看 —— 两条判定不能合并成一个函数。
+//
+// **D4（docs/22 §4.2）：被停用的码同样算"已存在"**（v.DeprecatedCodesJSON 也看）。
+// 不这样，"停用"就会被一行新版本悄悄绕过：今天停掉 `ACC-1216-TUN`（它从此不可
+// 用），明天再 added 一次同码 → 它又活了，而停用是不可逆的（D3）。
 func DictCodeExists(dictType, code string, versions []*mechops.CodeDictVersion) bool {
 	code = strings.TrimSpace(code)
 	for _, e := range SeededDict(dictType) {
@@ -608,6 +770,11 @@ func DictCodeExists(dictType, code string, versions []*mechops.CodeDictVersion) 
 			continue
 		}
 		for _, e := range ParseDictEntries(v.AddedCodesJSON) {
+			if e.Code == code {
+				return true
+			}
+		}
+		for _, e := range DictVersionDeprecatedEntries(v) {
 			if e.Code == code {
 				return true
 			}

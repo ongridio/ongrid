@@ -26,10 +26,11 @@ package store
 //     撞键 → 重新 ListDictVersions 重算，最多 3 轮。三轮够了：并发方必然已
 //     写入一个包含同批码的新版本，第二轮就会算出 toAdd 为空 → no-op。
 //
-// ⚠️ **不可撤销性**：`mechops_code_dict_versions` 是追加式的，AddedCodesJSON
-// 没有删除/停用开关，DictCodeExists 又把历史版本全算进去 → **一旦写入，这个码
-// 永久属于该字典**。所以这里的条目必须是定稿值；CLI 的 dry-run 必须先核 `dict:`
-// 段（回滚只能清资源列，撤不掉字典条目）。
+// ⚠️ **不可撤销性**：`mechops_code_dict_versions` 是追加式的，没有删除路径；
+// docs/22 之后**可以停用**（新版本的 `deprecated_codes_json`），但停用只是把它
+// 从"可选集合"里拿掉、**不删行也不可逆**，而 `DictCodeExists` 连停用的码也算
+// "已存在" → **一旦写入，这个码永久属于该字典**。所以这里的条目必须是定稿值；
+// CLI 的 dry-run 必须先核 `dict:` 段（回滚只能清资源列，撤不掉字典条目）。
 // ---------------------------------------------------------------------------
 
 import (
@@ -55,6 +56,17 @@ const (
 	// `len(name) > 128` 一致；列宽 size:128 超了 MySQL 会报 1406）。
 	codeDictEntryNameMaxLen = 128
 )
+
+// codeDictEmptyDeprecatedJSON 是"这一版没有停用条目"的确定值（`"[]"`）。
+//
+// 为什么写 "[]" 而不是留 NULL（docs/22 §4.1 的写侧纪律）：`deprecated_codes_json`
+// 是**加列**，NULL 的含义只有一个 —— "这一行是在加列之前写进去的"。新行再写
+// NULL 就把那个含义冲掉了，排查时会当成漏迁移。读侧两种都当空集
+// （biz.DictVersionDeprecatedEntries），所以这里是"纪律"不是"正确性"。
+func codeDictEmptyDeprecatedJSON() *string {
+	empty := biz.DictEntriesJSON(nil) // "[]"
+	return &empty
+}
 
 // EnsureCodeDictEntries 把 entries 里"库里还没有的码"追加成 v{n+1}（幂等）。
 //
@@ -131,10 +143,13 @@ func (r *Repo) EnsureCodeDictEntries(ctx context.Context, dictType string,
 				DictType:       dictType,
 				Version:        next,
 				AddedCodesJSON: biz.DictEntriesJSON(chunk),
-				EffectiveAt:    now,
-				OwnerID:        ownerID,
-				Owner:          owner,
-				Remark:         remark,
+				// CLI 补码只**新增**条目，停用列是确定的空集（docs/22 §4.1 的
+				// 写侧纪律：新行不写 NULL）。
+				DeprecatedCodesJSON: codeDictEmptyDeprecatedJSON(),
+				EffectiveAt:         now,
+				OwnerID:             ownerID,
+				Owner:               owner,
+				Remark:              remark,
 			}
 			if cerr := r.CreateDictVersion(ctx, ver); cerr != nil {
 				if errors.Is(cerr, errs.ErrConflict) {
