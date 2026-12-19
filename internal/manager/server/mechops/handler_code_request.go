@@ -252,11 +252,27 @@ func (h *Handler) addCodeDictVersion(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	// 停用与新增共用同一个 action（docs/22 §4.7 / Q-B：物理上就是追加一版，
+	// 不新增常量 → 审计 action 仍 10 个），靠 payload 里的两个计数分辨：
+	// `added_count` 与 `deprecated_count`，前者为 0 就是"纯停用的一版"。
+	// `deprecated_codes` 只记前 20 条 code（一版最多 200 条，审计 payload 不该
+	// 被一份字典清单塞满；全量清单在版本行的 deprecated_codes_json 里）。
+	deprecated := biz.DictVersionDeprecatedEntries(out)
+	deprecatedCodes := make([]string, 0, len(deprecated))
+	for _, e := range deprecated {
+		deprecatedCodes = append(deprecatedCodes, e.Code)
+	}
+	const auditCodeSample = 20
+	if len(deprecatedCodes) > auditCodeSample {
+		deprecatedCodes = deprecatedCodes[:auditCodeSample]
+	}
 	auditSuccess(r, auditmodel.ActionMechopsCodeDictAddVersion, out.Version, out.DictType,
 		map[string]any{
 			"dict_type": out.DictType, "version": out.Version,
-			"added_count":  len(biz.ParseDictEntries(out.AddedCodesJSON)),
-			"effective_at": out.EffectiveAt, "owner": out.Owner,
+			"added_count":      len(biz.ParseDictEntries(out.AddedCodesJSON)),
+			"deprecated_count": len(deprecated),
+			"deprecated_codes": deprecatedCodes,
+			"effective_at":     out.EffectiveAt, "owner": out.Owner,
 		})
 	writeJSON(w, http.StatusCreated, out)
 }
