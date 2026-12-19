@@ -13,6 +13,7 @@ package mechops
 // ---------------------------------------------------------------------------
 
 import (
+	"regexp"
 	"testing"
 	"time"
 
@@ -70,6 +71,53 @@ func TestValidateProvinceCode(t *testing.T) {
 		if got := ValidateProvinceCode(tc.code); got != tc.want {
 			t.Errorf("ValidateProvinceCode(%q) = %v, want %v", tc.code, got, tc.want)
 		}
+	}
+}
+
+// TestProvinceCodeAzig6Pattern 钉住"未来收紧目标形态"的位数（2026-12-19 RFC Q-01
+// 裁定）：位置段是 `AZ` + **4 位数字**（共 6 字符，含 `AZ`），不是 AZ + 6 位数字。
+//
+// 为什么不走 ValidateProvinceCode：那条函数按**并集**（ProvinceCodePattern）校验，
+// AZ 形态与站点码形态都会被接受；这里断言的是**目标形态常量本身**。它一旦位写成
+// 6 位数字，等收紧（切 AZ-only）时合法的 AZ0114 码会全被拒 —— 那是在标签重打之后
+// 才发现的错，所以现在就用单测钉死。
+func TestProvinceCodeAzig6Pattern(t *testing.T) {
+	target := regexp.MustCompile(ProvinceCodeAzig6Pattern)
+	cases := []struct {
+		name string
+		code string
+		want bool
+	}{
+		// 省标原文示例 AZ0114 / AZ0599（AZ + 一级 2 位 + 二级 1 位 + 三级 1 位）。
+		{"省标示例 AZ0114", "XT1-SB001-AZ0114-0001", true},
+		{"省标示例 AZ0599", "XT9-SB001-AZ0599-0001", true},
+		// 6 位数字（8 字符）＝ 旧表述，必须**不**命中（AZ011401 多两位数字）。
+		{"旧口径 6 位数字", "XT1-SB001-AZ011401-0001", false},
+		// 站点码形态不在目标形态里（过渡期的并集才接受它）。
+		{"站点码 ACC 形态", "XT1-SB001-ACC-1216-TUN-0001", false},
+		{"站点码 ST-T01 形态", "XT5-SB010-ST-T01-0001", false},
+		// seq 必须 4 位。
+		{"序号 3 位", "XT1-SB001-AZ0114-001", false},
+		// 其余三段的形状（系统码闭集 / 名称码 3 位 / AZ 后必须 4 位数字）。
+		{"系统码闭集外", "XT6-SB001-AZ0114-0001", false},
+		{"名称码不足 3 位", "XT1-SB01-AZ0114-0001", false},
+		{"AZ 后只有 3 位数字", "XT1-SB001-AZ011-0001", false},
+		{"位置段不带 AZ 前缀", "XT1-SB001-A0114-0001", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := target.MatchString(tc.code); got != tc.want {
+				t.Errorf("ProvinceCodeAzig6Pattern.MatchString(%q) = %v, want %v", tc.code, got, tc.want)
+			}
+		})
+	}
+	// 并集口径不受本次订正影响：目标形态的码在过渡期校验里同样通过（收紧前后
+	// 都不会让已经赋过码的 AZ 码突然变非法）。
+	if !regexp.MustCompile(ProvinceCodePattern).MatchString("XT1-SB001-AZ0114-0001") {
+		t.Error("ProvinceCodePattern（并集）必须接受目标形态码 XT1-SB001-AZ0114-0001")
+	}
+	if !ValidateProvinceCode("XT1-SB001-AZ0114-0001") {
+		t.Error("ValidateProvinceCode 必须接受目标形态码 XT1-SB001-AZ0114-0001")
 	}
 }
 

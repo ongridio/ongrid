@@ -42,22 +42,26 @@ const (
 	// PROVINCE_CODE_PATTERN 已同式，两边都不要动。
 	//
 	// ⚠️ 与 Q16 原始建议的**唯一差异**（必须记在这里，别再抄一份到别处）：
-	// 建议/目标形态把位置码段写成 `AZ\d{6}`，而本仓库的待赋码字典（附录 B，
+	// 建议/目标形态的位置码段是省标 AZ 位置码，而本仓库的待赋码字典（附录 B，
 	// 与演示工程 app/src/store/seedCode.ts 逐条一致）用的是站点编码形态
 	// `ST-C01 / ST-01 / ST-T01`；演示工程自己的 RESOURCE_CODE_PATTERN 也是
-	// `[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*`。两者不一致时，若照抄 `AZ\d{6}`，
+	// `[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*`。两者不一致时，若直接切到 AZ-only，
 	// 种子字典产出的主码会**过不了自己的格式校验**（列表里 format_ok 全 false）。
 	//
 	// 因此这里有两条常量：
-	//   - ProvinceCodeAzig6Pattern 是**未来收紧目标形态**（AZ + 6 位数字），
+	//   - ProvinceCodeAzig6Pattern 是**未来收紧目标形态**：位置段是 `AZ` + **4 位
+	//     数字**（共 6 个字符，含 `AZ`；常量名保留 Azig6 指的是含 `AZ` 的总长度）。
+	//     依据省标原文「AZ + 2 位一级 + 1 位二级 + 1 位三级（共 6 位，硬性）」
+	//     与其示例 AZ0114 / AZ0599 —— 2026-12-19 的 RFC Q-01 裁定确认为 **4 位
+	//     数字**（旧表述把位数当成 6 位数字 = 8 字符，与原文自相矛盾，已订正）。
 	//     当前不被校验引用，只作为口径锚点保留；
-	//   - ProvinceCodePattern 是**并集**（alnum 段天然覆盖 AZ123456），
+	//   - ProvinceCodePattern 是**并集**（alnum 段天然覆盖 AZ0114 这类目标码），
 	//     校验函数 ValidateProvinceCode 用的是它。
 	//
 	// 收紧（切到 AZ-only）的前置条件见 docs/16 §2.4：C1 位置码字典出 AZ6 位版本
 	// 并停用 `ST-xx` → C2 T-66b 全量重赋完成 → C3 标签重打 / 过渡期结束。不设
 	// 截止日期。到那时要改的仍然只有这两行 —— 判据集中在此处的意义就是"改一处"。
-	ProvinceCodeAzig6Pattern = `^(?:XT[1-5]|XT9)-SB\d{3}-AZ\d{6}-\d{4}$`
+	ProvinceCodeAzig6Pattern = `^(?:XT[1-5]|XT9)-SB\d{3}-AZ\d{4}-\d{4}$`
 	ProvinceCodePattern      = `^(?:XT[1-5]|XT9)-SB\d{3}-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-\d{4}$`
 
 	// PendingCodePrefix 是"待赋码"占位主码前缀。占位码**绝不匹配**
