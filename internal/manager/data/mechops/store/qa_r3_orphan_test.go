@@ -295,14 +295,18 @@ func TestQAR3OrphanInvariantUnderApproveConcurrency(t *testing.T) {
 
 	const rounds = 12
 	checked := 0
-	for round := 0; round < rounds; round++ {
+	// -race + 全包并行时 SQLite 共享缓存库的写锁冲突会变密（r5 全包 -race 实测
+	// 10/12 轮被跳过 → checked 只有 2/12）。锁冲突轮不消耗轮次：重试到攒满
+	// rounds 个有效轮次或 attempt 到上限为止；codes 的序号用 attempt，避免重试
+	// 复用上一轮可能已落库的码。
+	for round, attempt := 0, 0; round < rounds && attempt < rounds*5; attempt++ {
 		req := qaR3OrphanReq(t, r, biz.CodeRequestSubmitted, 2)
 		if _, _, err := r.EnsureCodeDrafts(ctx, req); err != nil {
-			t.Fatalf("round %d: EnsureCodeDrafts: %v", round, err)
+			t.Fatalf("round %d (attempt %d): EnsureCodeDrafts: %v", round, attempt, err)
 		}
 		drafts := qaR3Drafts(t, r, req.ID)
 		if len(drafts) != 2 {
-			t.Fatalf("round %d: 草稿 %d 条, want 2", round, len(drafts))
+			t.Fatalf("round %d (attempt %d): 草稿 %d 条, want 2", round, attempt, len(drafts))
 		}
 
 		approver := uint64(70)
@@ -313,8 +317,8 @@ func TestQAR3OrphanInvariantUnderApproveConcurrency(t *testing.T) {
 		approved.Approver = "QA 审批人"
 		approved.ApprovedAt = &now
 		codes := []string{
-			fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*10+1),
-			fmt.Sprintf("XT5-SB010-ST-T01-%04d", round*10+2),
+			fmt.Sprintf("XT5-SB010-ST-T01-%04d", attempt*10+1),
+			fmt.Sprintf("XT5-SB010-ST-T01-%04d", attempt*10+2),
 		}
 		assignments := []biz.CodeAssignment{
 			{ResourceID: drafts[0].ID, Code: codes[0], EquipNameCode: "SB010", EquipPositionCode: "ST-T01"},
@@ -322,44 +326,51 @@ func TestQAR3OrphanInvariantUnderApproveConcurrency(t *testing.T) {
 		}
 
 		var wg sync.WaitGroup
-		var ensureErr error
+		var ensureErr, approveErr error
 		start := make(chan struct{})
 		wg.Add(2)
 		go func() { // 胜者：批完（单事务）
 			defer wg.Done()
 			<-start
-			_ = r.AssignCodesAndApprove(ctx, &approved, assignments)
+			approveErr = r.AssignCodesAndApprove(ctx, &approved, assignments)
 		}()
 		go func() { // 失败方：反复对齐草稿
 			defer wg.Done()
 			<-start
-			time.Sleep(time.Duration(round%4) * time.Millisecond)
+			time.Sleep(time.Duration(attempt%4) * time.Millisecond)
 			_, _, ensureErr = r.EnsureCodeDrafts(ctx, req)
 		}()
 		close(start)
 		wg.Wait()
 
 		// SQLite 的共享缓存库在并发写下可能报 "table is locked"：那是测试环境限制，
-		// 不是被测逻辑的失败。跳过该轮（不变式仍由其余轮次给出证据）。
+		// 不是被测逻辑的失败。该轮作废并重试（不变式由攒满的有效轮次给出证据）。
 		if ensureErr != nil && strings.Contains(strings.ToLower(ensureErr.Error()), "lock") {
-			t.Logf("round %d: sqlite lock contention: %v", round, ensureErr)
+			t.Logf("round %d (attempt %d): sqlite lock contention(ensure): %v（重试该轮）", round, attempt, ensureErr)
 			continue
 		}
 		if ensureErr != nil && !errors.Is(ensureErr, errs.ErrConflict) {
-			t.Fatalf("round %d: EnsureCodeDrafts 返回意料外的错误：%v", round, ensureErr)
+			t.Fatalf("round %d (attempt %d): EnsureCodeDrafts 返回意料外的错误：%v", round, attempt, ensureErr)
 		}
 
 		fresh, gerr := r.GetCodeRequest(ctx, req.ID)
 		if gerr != nil {
-			t.Fatalf("round %d: GetCodeRequest: %v", round, gerr)
+			t.Fatalf("round %d (attempt %d): GetCodeRequest: %v", round, attempt, gerr)
 		}
 		pending := qaR3Pending(t, r, req.ID)
 		if fresh.Status == biz.CodeRequestApproved && pending != 0 {
-			t.Fatalf("round %d: 单已 approved 却仍有 %d 条 pending 草稿（孤儿，QA-R3-02 复发）", round, pending)
+			t.Fatalf("round %d (attempt %d): 单已 approved 却仍有 %d 条 pending 草稿（孤儿，QA-R3-02 复发）", round, attempt, pending)
 		}
-		if fresh.Status == biz.CodeRequestApproved {
-			checked++
+		if fresh.Status != biz.CodeRequestApproved {
+			// 胜者侧同样可能撞 SQLite 写锁（approveErr 为锁冲突）而没走到
+			// approved：这一轮没有压到「approved 之后 pending=0」的不变式，
+			// 也重试该轮；若 approve 是对别的错误持续失败，attempts 用尽后
+			// checked < rounds/2 仍会红。
+			t.Logf("round %d (attempt %d): approve 未成功（approveErr=%v ensureErr=%v），重试该轮", round, attempt, approveErr, ensureErr)
+			continue
 		}
+		checked++
+		round++
 	}
 	// 至少要有几轮真的走到 approved（否则这条用例等于空转）。
 	if checked < rounds/2 {

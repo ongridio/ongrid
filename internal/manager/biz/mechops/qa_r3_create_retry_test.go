@@ -266,7 +266,11 @@ func TestQAR3CreateRetryRespectsContext(t *testing.T) {
 	if repo.insCalls != 1 {
 		t.Errorf("插入 %d 次, want 1（ctx 已取消就不再打库）", repo.insCalls)
 	}
-	if elapsed > createRetryMinDelay {
+	// 时间上限只用来兜底「真的睡完退避」（最短 10ms + 抖动）；`-race` 检测器 +
+	// 全包并行时调度开销可达十余毫秒（r5 全包 -race 实测 13.36ms），阈值放宽到
+	// 10×。真正的判据是上面的 err / insCalls：实现若无视 ctx 睡完再重试，第二次
+	// 插入会成功（insCalls=2、err=nil），照样红。
+	if elapsed > createRetryMinDelay*10 {
 		t.Errorf("耗时 %v：ctx 已取消时不该真的睡完退避", elapsed)
 	}
 }
