@@ -24,6 +24,10 @@ type PluginHealth struct {
 	UpdatedAt      time.Time            `json:"updated_at,omitempty"`  // edge-side update time
 	ReportedAt     time.Time            `json:"reported_at,omitempty"` // manager receive time
 	Targets        []PluginTargetHealth `json:"targets,omitempty"`
+	// BufferDepth / BufferOverflow mirror the edge-side S-14 ring buffer
+	// counters (mechops only). Zero values mean "plugin does not buffer".
+	BufferDepth    int  `json:"buffer_depth,omitempty"`
+	BufferOverflow bool `json:"buffer_overflow,omitempty"`
 }
 
 // PluginTargetHealth is a per-source health row for metric sub-plugins

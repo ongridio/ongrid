@@ -44,9 +44,26 @@ type Log struct {
 	Status       string    `gorm:"size:16;not null;index:idx_audit_status,priority:1"`
 	ErrorCode    string    `gorm:"size:64;not null"`
 	ErrorMessage string    `gorm:"size:512;not null"`
-	PayloadJSON  string    `gorm:"type:text"`
-	RequestID    string    `gorm:"size:64;not null"`
-	CreatedAt    time.Time `gorm:"autoCreateTime"`
+	// Center 是被拒绝对象所属中心（"dom:7"）。T-51 §4.4 加的列之一。
+	//
+	// 为什么必须成列：P2-1 要「按中心查越界」，而 SQL 里解析 payload_json 是
+	// 跨方言禁令。键级拒绝没有对象 → 空串（NOT NULL DEFAULT '' → 滚动发布
+	// 安全，老行自动为空串）；行级拒绝必填。
+	Center string `gorm:"size:64;not null;default:'';index:idx_audit_center"`
+	// DenyCode 是越界原因码闭集（5 值）。T-51 §4.4 加的列之二。
+	//
+	// 只在 status=denied 时有值且**不得为空**（空串与"没有这一行"无法区分）。
+	// 非 denied 的行是空串 —— 与加列之前逐字节等价。
+	DenyCode string `gorm:"size:32;not null;default:'';index:idx_audit_deny"`
+	// PrevHash / Hash 构成审计行防篡改哈希链（PRD FR-903「哈希链防篡改」：
+	// hash = sha256(prev_hash + 该行全部不可变字段的规范化编码)，写入在同一事务
+	// 内串行取前序 head（audit_chain_head 行锁）；校验由 VerifyChain 全表重算。
+	// 老库通过 AutoMigrate 加列后由 ensureChainReady 按 id 升序回填，老行默认 ''。
+	PrevHash    string    `gorm:"size:64;not null;default:''"`
+	Hash        string    `gorm:"size:64;not null;default:''"`
+	PayloadJSON string    `gorm:"type:text"`
+	RequestID   string    `gorm:"size:64;not null"`
+	CreatedAt   time.Time `gorm:"autoCreateTime"`
 }
 
 // TableName pins the table so a package rename doesn't silently create a
@@ -55,45 +72,165 @@ func (Log) TableName() string { return "audit_logs" }
 
 // 审计枚举沿用共享契约；兼容现有 Manager 调用方。
 const (
-	StatusSuccess         = auditctx.StatusSuccess
-	StatusFailure         = auditctx.StatusFailure
-	StatusDenied          = auditctx.StatusDenied
-	ActionAuthLoginFailed = auditctx.ActionAuthLoginFailed
-	ActionUserCreate      = auditctx.ActionUserCreate
-	ActionUserUpdate      = auditctx.ActionUserUpdate
-	ActionUserDelete      = auditctx.ActionUserDelete
-	ActionUserExport      = auditctx.ActionUserExport
-	ActionDeviceUpdate    = auditctx.ActionDeviceUpdate
-	ActionDeviceDelete    = auditctx.ActionDeviceDelete
-	ActionRuleCreate      = auditctx.ActionRuleCreate
-	ActionRuleUpdate      = auditctx.ActionRuleUpdate
-	ActionRuleDelete      = auditctx.ActionRuleDelete
-	ActionIncidentAck     = auditctx.ActionIncidentAck
-	ActionIncidentResolve = auditctx.ActionIncidentResolve
-	ActionIncidentSilence = auditctx.ActionIncidentSilence
-	ActionSettingUpdate   = auditctx.ActionSettingUpdate
-	ActionSettingDelete   = auditctx.ActionSettingDelete
-	ActionChannelCreate   = auditctx.ActionChannelCreate
-	ActionChannelUpdate   = auditctx.ActionChannelUpdate
-	ActionChannelDelete   = auditctx.ActionChannelDelete
-	ActionRepoCreate      = auditctx.ActionRepoCreate
-	ActionRepoUpdate      = auditctx.ActionRepoUpdate
-	ActionRepoDelete      = auditctx.ActionRepoDelete
-	ActionRepoSync        = auditctx.ActionRepoSync
-	ActionSkillInstall    = auditctx.ActionSkillInstall
-	ActionSkillUninstall  = auditctx.ActionSkillUninstall
-	ResourceUser          = auditctx.ResourceUser
-	ResourceDevice        = auditctx.ResourceDevice
-	ResourceIncident      = auditctx.ResourceIncident
-	ResourceSetting       = auditctx.ResourceSetting
-	ResourceRule          = auditctx.ResourceRule
-	ResourceChannel       = auditctx.ResourceChannel
-	ResourceRepo          = auditctx.ResourceRepo
-	ResourceSkill         = auditctx.ResourceSkill
-	ResourceLLM           = auditctx.ResourceLLM
-	ResourceGitKey        = auditctx.ResourceGitKey
-	ResourceGrafana       = auditctx.ResourceGrafana
-	ResourceRAG           = auditctx.ResourceRAG
-	ResourceAudit         = auditctx.ResourceAudit
-	ResourceAuth          = auditctx.ResourceAuth
+	StatusSuccess                        = auditctx.StatusSuccess
+	StatusFailure                        = auditctx.StatusFailure
+	StatusDenied                         = auditctx.StatusDenied
+	ActionAuthLoginFailed                = auditctx.ActionAuthLoginFailed
+	ActionUserCreate                     = auditctx.ActionUserCreate
+	ActionUserUpdate                     = auditctx.ActionUserUpdate
+	ActionUserDelete                     = auditctx.ActionUserDelete
+	ActionUserExport                     = auditctx.ActionUserExport
+	ActionDeviceUpdate                   = auditctx.ActionDeviceUpdate
+	ActionDeviceDelete                   = auditctx.ActionDeviceDelete
+	ActionRuleCreate                     = auditctx.ActionRuleCreate
+	ActionRuleUpdate                     = auditctx.ActionRuleUpdate
+	ActionRuleDelete                     = auditctx.ActionRuleDelete
+	ActionIncidentAck                    = auditctx.ActionIncidentAck
+	ActionIncidentResolve                = auditctx.ActionIncidentResolve
+	ActionIncidentSilence                = auditctx.ActionIncidentSilence
+	ActionSettingUpdate                  = auditctx.ActionSettingUpdate
+	ActionSettingDelete                  = auditctx.ActionSettingDelete
+	ActionChannelCreate                  = auditctx.ActionChannelCreate
+	ActionChannelUpdate                  = auditctx.ActionChannelUpdate
+	ActionChannelDelete                  = auditctx.ActionChannelDelete
+	ActionRepoCreate                     = auditctx.ActionRepoCreate
+	ActionRepoUpdate                     = auditctx.ActionRepoUpdate
+	ActionRepoDelete                     = auditctx.ActionRepoDelete
+	ActionRepoSync                       = auditctx.ActionRepoSync
+	ActionSkillInstall                   = auditctx.ActionSkillInstall
+	ActionSkillUninstall                 = auditctx.ActionSkillUninstall
+	ActionMechopsStatusExport            = auditctx.ActionMechopsStatusExport
+	ActionMechopsResourcesExport         = auditctx.ActionMechopsResourcesExport
+	ActionMechopsAuditExport             = auditctx.ActionMechopsAuditExport
+	ActionMechopsAlertAck                = auditctx.ActionMechopsAlertAck
+	ActionMechopsAlertSilence            = auditctx.ActionMechopsAlertSilence
+	ActionMechopsAlertEscalate           = auditctx.ActionMechopsAlertEscalate
+	ActionMechopsAlertResolve            = auditctx.ActionMechopsAlertResolve
+	ActionMechopsAlertExport             = auditctx.ActionMechopsAlertExport
+	ActionMechopsResourceQrPrint         = auditctx.ActionMechopsResourceQrPrint
+	ActionMechopsStatusManual            = auditctx.ActionMechopsStatusManual
+	ActionMechopsCollectDispatch         = auditctx.ActionMechopsCollectDispatch
+	ActionMechopsOrderCreate             = auditctx.ActionMechopsOrderCreate
+	ActionMechopsOrderTransition         = auditctx.ActionMechopsOrderTransition
+	ActionMechopsOrderReview             = auditctx.ActionMechopsOrderReview
+	ActionMechopsOrderAction             = auditctx.ActionMechopsOrderAction // 已下线（PRD-001 §2.3.2）
+	ActionMechopsResourceTypeCreate      = auditctx.ActionMechopsResourceTypeCreate
+	ActionMechopsResourceTypeUpdate      = auditctx.ActionMechopsResourceTypeUpdate
+	ActionMechopsMetricDefCreate         = auditctx.ActionMechopsMetricDefCreate
+	ActionMechopsSiteCreate              = auditctx.ActionMechopsSiteCreate
+	ActionMechopsSiteUpdate              = auditctx.ActionMechopsSiteUpdate
+	ActionMechopsSiteDelete              = auditctx.ActionMechopsSiteDelete
+	ActionMechopsResourceCreate          = auditctx.ActionMechopsResourceCreate
+	ActionMechopsResourceUpdate          = auditctx.ActionMechopsResourceUpdate
+	ActionMechopsResourceDelete          = auditctx.ActionMechopsResourceDelete
+	ActionMechopsResourceImport          = auditctx.ActionMechopsResourceImport
+	ActionMechopsResourcePromote         = auditctx.ActionMechopsResourcePromote // 已下线（PRD-001 §2.3.1）
+	ActionMechopsProfileCreate           = auditctx.ActionMechopsProfileCreate
+	ActionMechopsProfileUpdate           = auditctx.ActionMechopsProfileUpdate
+	ActionMechopsProfileDelete           = auditctx.ActionMechopsProfileDelete
+	ActionMechopsTargetCreate            = auditctx.ActionMechopsTargetCreate
+	ActionMechopsTargetUpdate            = auditctx.ActionMechopsTargetUpdate
+	ActionMechopsTargetDelete            = auditctx.ActionMechopsTargetDelete
+	ActionMechopsRuleTemplateCreate      = auditctx.ActionMechopsRuleTemplateCreate
+	ActionMechopsRuleTemplateUpdate      = auditctx.ActionMechopsRuleTemplateUpdate
+	ActionMechopsRuleTemplateDelete      = auditctx.ActionMechopsRuleTemplateDelete
+	ActionMechopsRuleTemplateInstantiate = auditctx.ActionMechopsRuleTemplateInstantiate
+	ActionMechopsViewTemplateCreate      = auditctx.ActionMechopsViewTemplateCreate
+	ActionMechopsViewTemplateUpdate      = auditctx.ActionMechopsViewTemplateUpdate
+	ActionMechopsContractCreate          = auditctx.ActionMechopsContractCreate
+	ActionMechopsContractUpdate          = auditctx.ActionMechopsContractUpdate
+	ActionMechopsContractTest            = auditctx.ActionMechopsContractTest
+	ActionMechopsResourceLifecycle       = auditctx.ActionMechopsResourceLifecycle
+	ActionMechopsAssetChangeCreate       = auditctx.ActionMechopsAssetChangeCreate
+	ActionMechopsFACreate                = auditctx.ActionMechopsFACreate
+	ActionMechopsFAUpdate                = auditctx.ActionMechopsFAUpdate
+	ActionMechopsFADelete                = auditctx.ActionMechopsFADelete
+	ActionMechopsFAConfirm               = auditctx.ActionMechopsFAConfirm
+	ActionMechopsFAMemberAdd             = auditctx.ActionMechopsFAMemberAdd
+	ActionMechopsFAMemberRemove          = auditctx.ActionMechopsFAMemberRemove
+	ActionMechopsFAInstantiate           = auditctx.ActionMechopsFAInstantiate
+	ActionMechopsLedgerCheckCreate       = auditctx.ActionMechopsLedgerCheckCreate
+	ActionMechopsLedgerCheckItem         = auditctx.ActionMechopsLedgerCheckItem
+	ActionMechopsLedgerCheckSubmit       = auditctx.ActionMechopsLedgerCheckSubmit
+	ActionMechopsLedgerCheckDelete       = auditctx.ActionMechopsLedgerCheckDelete
+	ActionMechopsPartIssue               = auditctx.ActionMechopsPartIssue
+	ActionMechopsAlertLabel              = auditctx.ActionMechopsAlertLabel
+	ActionMechopsTechnicianCreate        = auditctx.ActionMechopsTechnicianCreate
+	ActionMechopsTechnicianUpdate        = auditctx.ActionMechopsTechnicianUpdate
+	// T-34 巡检（计划 CRUD + 执行/补传）。
+	ActionMechopsInspectionPlanCreate = auditctx.ActionMechopsInspectionPlanCreate
+	ActionMechopsInspectionPlanUpdate = auditctx.ActionMechopsInspectionPlanUpdate
+	ActionMechopsInspectionRunSubmit  = auditctx.ActionMechopsInspectionRunSubmit
+	// T-36 备件主数据与关系表（3 个动作覆盖 9 个写端点，折叠规则见
+	// auditctx/event.go 的说明）。
+	ActionMechopsSparePartCreate = auditctx.ActionMechopsSparePartCreate
+	ActionMechopsSparePartUpdate = auditctx.ActionMechopsSparePartUpdate
+	ActionMechopsSpareRelation   = auditctx.ActionMechopsSpareRelation
+	// T-37 库存实物账（4 个动作覆盖 12 个写端点，折叠规则见
+	// auditctx/event.go 的说明）。领用沿用上面的 ActionMechopsPartIssue。
+	// T-38 盘点（建单/录入/重开 与 提交，2 个动作；见 auditctx 的折叠说明）。
+	ActionMechopsStocktakeCreate = auditctx.ActionMechopsStocktakeCreate
+	ActionMechopsStocktakeSubmit = auditctx.ActionMechopsStocktakeSubmit
+	// R-36-4 的换回登记（独立动作：领出去 vs 还回来是两个动词）。
+	ActionMechopsPartReplaceBack    = auditctx.ActionMechopsPartReplaceBack
+	ActionMechopsStockLocationWrite = auditctx.ActionMechopsStockLocationWrite
+	ActionMechopsStockLevelWrite    = auditctx.ActionMechopsStockLevelWrite
+	ActionMechopsStockReplenish     = auditctx.ActionMechopsStockReplenish
+	ActionMechopsStockRecount       = auditctx.ActionMechopsStockRecount
+	// T-52 系统设置（运行开关 / 通知 / 数据保留）与通知渠道测试。
+	ActionMechopsSettingsUpdate   = auditctx.ActionMechopsSettingsUpdate
+	ActionMechopsNotificationTest = auditctx.ActionMechopsNotificationTest
+	// T-44 知识条目（建 / 发布含驳回 / 归档 / 重建索引，4 个动作覆盖 9 个写端点）。
+	ActionMechopsKnowledgeCreate  = auditctx.ActionMechopsKnowledgeCreate
+	ActionMechopsKnowledgePublish = auditctx.ActionMechopsKnowledgePublish
+	ActionMechopsKnowledgeArchive = auditctx.ActionMechopsKnowledgeArchive
+	ActionMechopsKnowledgeReindex = auditctx.ActionMechopsKnowledgeReindex
+	// T-49 / T-50 绩效与周期报表（FR-704 / FR-705）。同样的别名，注释见 auditctx。
+	ActionMechopsPerformanceLock   = auditctx.ActionMechopsPerformanceLock
+	ActionMechopsPerformanceExport = auditctx.ActionMechopsPerformanceExport
+	ActionMechopsReportSchedule    = auditctx.ActionMechopsReportSchedule
+	ActionMechopsReportTrigger     = auditctx.ActionMechopsReportTrigger
+	ActionMechopsReportRedeliver   = auditctx.ActionMechopsReportRedeliver
+	// T-48 AI 评测台（金标集录入 / 证据卡 / 阶段迁移）。同样的别名，注释见 auditctx。
+	ActionMechopsAIEvalGoldenImport = auditctx.ActionMechopsAIEvalGoldenImport
+	ActionMechopsAIEvalEvidenceCard = auditctx.ActionMechopsAIEvalEvidenceCard
+	ActionMechopsAIEvalStage        = auditctx.ActionMechopsAIEvalStage
+	// FR-207 诊断深采（启动 / 结束）。同样的别名，注释见 auditctx。
+	ActionMechopsDeepDiveStart = auditctx.ActionMechopsDeepDiveStart
+	ActionMechopsDeepDiveStop  = auditctx.ActionMechopsDeepDiveStop
+	ResourceUser               = auditctx.ResourceUser
+	ResourceDevice             = auditctx.ResourceDevice
+	ResourceIncident           = auditctx.ResourceIncident
+	ResourceSetting            = auditctx.ResourceSetting
+	ResourceRule               = auditctx.ResourceRule
+	ResourceChannel            = auditctx.ResourceChannel
+	ResourceRepo               = auditctx.ResourceRepo
+	ResourceSkill              = auditctx.ResourceSkill
+	ResourceLLM                = auditctx.ResourceLLM
+	ResourceGitKey             = auditctx.ResourceGitKey
+	ResourceGrafana            = auditctx.ResourceGrafana
+	ResourceRAG                = auditctx.ResourceRAG
+	ResourceAudit              = auditctx.ResourceAudit
+	ResourceAuth               = auditctx.ResourceAuth
+	ResourceMechops            = auditctx.ResourceMechops
+
+	// FR-109 编码申请与审批（6 个动作覆盖 8 个写端点）+ 字典版本 + 导出。
+	// 同样的别名，注释见 auditctx。
+	//
+	// 单独一组（前面空一行）：它们的标识符比 Resource* 那组更长，混在一起
+	// 会让 gofmt 把 15 行 Resource 别名的对齐全部重排 —— 那是与本次改动无关的
+	// 噪音，而 diff 里看不出哪一行才是新的。
+	ActionMechopsCodeRequestCreate  = auditctx.ActionMechopsCodeRequestCreate
+	ActionMechopsCodeRequestUpdate  = auditctx.ActionMechopsCodeRequestUpdate
+	ActionMechopsCodeRequestSubmit  = auditctx.ActionMechopsCodeRequestSubmit
+	ActionMechopsCodeRequestCancel  = auditctx.ActionMechopsCodeRequestCancel
+	ActionMechopsCodeRequestApprove = auditctx.ActionMechopsCodeRequestApprove
+	ActionMechopsCodeRequestReject  = auditctx.ActionMechopsCodeRequestReject
+	ActionMechopsCodeDictAddVersion = auditctx.ActionMechopsCodeDictAddVersion
+	ActionMechopsCodeExport         = auditctx.ActionMechopsCodeExport
+	// T-66b 主码全量重赋（`recode-province-codes` 子命令）。计数 8 → 9 是本轮
+	// 唯一有意的变化（设计 §0 / §6.4 步骤 6）。
+	ActionMechopsCodeReassign = auditctx.ActionMechopsCodeReassign
+	// T-66c 存量补码（`backfill-code-meta` 子命令）。计数 9 → 10（设计 §E）。
+	ActionMechopsCodeMetaBackfill = auditctx.ActionMechopsCodeMetaBackfill
 )

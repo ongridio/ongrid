@@ -80,6 +80,8 @@
 | 部署或发布脚本 | 运行 Makefile 中对应的 Chart、安装包或发布脚本检查，说明未覆盖的平台与运行时验证 |
 | 纯文档 | 检查差异、链接、路径、命令与现有规则的一致性，并运行 `git diff --check`；无需构建或截图 |
 
+- **出验证结论前后各 5 分钟内，任何人不得改动工作树；确有改动先广播「改 N 处、约 X 分钟」，双向生效。** 验证者签字时所依据的必须是一个不再变化的树：跑前跑后比对 `sha1sum` 只能事后发现问题，不能替代冻结。实现者也不得直接编辑验证者编写的测试文件——发现问题时给出「失败现象 + 建议改法」，由验证者自己改，否则"独立验证"不再是独立证据。
+- **报告"某文件缺 X"之前先 `grep` 一次，并贴上实测输出。** 报告描述的是"报告人手上那份副本"，不是磁盘上的文件；在别的 worktree 里工作时尤其如此——那份文档可能根本不存在，或者拷贝之后已被改过，而 `grep` 对旧副本同样返回"缺 X"，从结果上看不出自己是旧版。
 - 沟通默认中文，已有文档和注释延续所在文件的语言。**PR 标题、commit 标题和正文必须使用英文；标题遵循 Conventional Commits。** 规则见 `CONTRIBUTING.md` 和 [.github/workflows/commit-policy.yml](.github/workflows/commit-policy.yml)。
 - 分支使用 `feat/...`、`fix/...`、`chore/...`，不加 `[codex]`；一个 PR 处理一个逻辑变更。所有变更通过 PR，不直接推送或 force push main/master。
 - PR 使用 [.github/pull_request_template.md](.github/pull_request_template.md)，原样保留 Author confirmation，由 PR 作者确认贡献条款，不代替其他作者勾选。

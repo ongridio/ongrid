@@ -126,6 +126,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Prom.QueryURL != "" {
 		t.Errorf("Prom.QueryURL default = %q, want empty", cfg.Prom.QueryURL)
 	}
+	if cfg.Prom.HighCardinalityFilter {
+		t.Errorf("Prom.HighCardinalityFilter default = true, want false (opt-in)")
+	}
 	if !cfg.Notification.Enabled {
 		t.Errorf("Notification.Enabled default = false, want true (notifications allowed by default; configured channels deliver)")
 	}
@@ -189,6 +192,7 @@ func TestLoadPromOverrides(t *testing.T) {
 	t.Setenv("ONGRID_PROM_URL", "http://prom-staging:9090")
 	t.Setenv("ONGRID_PROM_REMOTE_WRITE_URL", "http://victoriametrics:8428/api/v1/write")
 	t.Setenv("ONGRID_PROM_QUERY_URL", "http://thanos-query:9090")
+	t.Setenv("ONGRID_PROM_HIGH_CARDINALITY_FILTER", "true")
 
 	cfg, err := Load()
 	if err != nil {
@@ -205,6 +209,9 @@ func TestLoadPromOverrides(t *testing.T) {
 	}
 	if cfg.Prom.QueryURL != "http://thanos-query:9090" {
 		t.Errorf("Prom.QueryURL = %q", cfg.Prom.QueryURL)
+	}
+	if !cfg.Prom.HighCardinalityFilter {
+		t.Errorf("Prom.HighCardinalityFilter = false, want true from env")
 	}
 }
 
@@ -393,5 +400,103 @@ func TestLoadDBPool(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMechOpsStateThresholdDefaults 钉住状态机三个阈值的默认值（PRD-001 T-A7）。
+//
+// 说明书 FR-205 要求"去抖 2 分钟"、"超时判定 2 分钟"，且两条**不能叠加**；
+// FR-201 要求"T0 设备离线 ≤2 分钟发现"。判定链（workers.RunStatusLoop 每
+// StatusEvalIntervalSeconds 扫一次 → EvaluateState 要求
+// `failures >= DegradedConsecutiveFailures && now-offlineRef >= OfflineTimeout`）
+// 决定了 DegradedConsecutiveFailures 会把发现时间额外叠加 (N-1)×扫描拍，所以它
+// 必须是 1（见 internal/manager/biz/mechops/state.go 的判据）。
+//
+// B5-Q4：扫描拍本身也进了这条链 —— 发现延迟 = OfflineTimeout + 最多一拍。
+// 30s 的拍让 47 实测成 147.2s（超「2 分钟」27 秒），所以默认改成 1s；那条默认值
+// 由 TestMechOpsStatusEvalIntervalDefaultIsOneSecond 单独钉。
+//
+// 这三行数字被改回旧值（180/3/60）时本用例立刻红 —— 旧值下 T0 设备最坏
+// 120+90 = 210s 才判离线，"2 分钟内变 offline"直接失效。
+func TestMechOpsStateThresholdDefaults(t *testing.T) {
+	for _, k := range []string{
+		"ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS",
+		"ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS",
+		"ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES",
+	} {
+		t.Setenv(k, "")
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MechOps.OfflineTimeoutSeconds != 120 {
+		t.Errorf("MechOps.OfflineTimeoutSeconds default = %d, want 120（FR-205「超时判定 2 分钟」）",
+			cfg.MechOps.OfflineTimeoutSeconds)
+	}
+	if cfg.MechOps.StateDebounceSeconds != 120 {
+		t.Errorf("MechOps.StateDebounceSeconds default = %d, want 120（FR-205「去抖窗口 2 分钟」）",
+			cfg.MechOps.StateDebounceSeconds)
+	}
+	if cfg.MechOps.DegradedConsecutiveFailures != 1 {
+		t.Errorf("MechOps.DegradedConsecutiveFailures default = %d, want 1（要和超时窗相与而非叠加，"+
+			"N=3 会让最坏发现时间变成 120+90=210s）", cfg.MechOps.DegradedConsecutiveFailures)
+	}
+}
+
+// TestMechOpsStatusEvalIntervalDefaultIsOneSecond 钉住 B5-Q4 的默认扫描拍。
+//
+// 为什么是 1 而不是 30：offline 判据（OfflineTimeoutSeconds=120）只在一拍扫描
+// 里被兑现，发现延迟 = 120s + 最多一拍。30s 的拍 ⇒ 最坏 150s（47 实测 147.2s，
+// 超「2 分钟内变 offline」）；1s 的拍 ⇒ 最坏 121s。
+//
+// 这一行被改回 30 时本用例立刻红 —— 那意味着"断网 2 分钟内检测到"重新失效。
+func TestMechOpsStatusEvalIntervalDefaultIsOneSecond(t *testing.T) {
+	t.Setenv("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MechOps.StatusEvalIntervalSeconds != 1 {
+		t.Fatalf("MechOps.StatusEvalIntervalSeconds default = %d, want 1"+
+			"（offline 发现延迟 = 120s 判据 + 最多一拍；30s 的拍实测 147.2s）",
+			cfg.MechOps.StatusEvalIntervalSeconds)
+	}
+	// 显式配置仍然优先（默认值改动只影响未显式设置的部署）。
+	t.Setenv("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", "5")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MechOps.StatusEvalIntervalSeconds != 5 {
+		t.Fatalf("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS=5 覆盖失效：%d",
+			cfg.MechOps.StatusEvalIntervalSeconds)
+	}
+}
+
+// TestMechOpsStateThresholdEnvStillWins 确认 env 覆盖名没变、显式配置仍然生效
+// （默认值改动**只**影响未显式设置的部署，不能顺手把运维写死的值覆盖掉）。
+func TestMechOpsStateThresholdEnvStillWins(t *testing.T) {
+	t.Setenv("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS", "300")
+	t.Setenv("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS", "45")
+	t.Setenv("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES", "4")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MechOps.OfflineTimeoutSeconds != 300 {
+		t.Errorf("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS 覆盖失效：%d, want 300",
+			cfg.MechOps.OfflineTimeoutSeconds)
+	}
+	if cfg.MechOps.StateDebounceSeconds != 45 {
+		t.Errorf("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS 覆盖失效：%d, want 45",
+			cfg.MechOps.StateDebounceSeconds)
+	}
+	if cfg.MechOps.DegradedConsecutiveFailures != 4 {
+		t.Errorf("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES 覆盖失效：%d, want 4",
+			cfg.MechOps.DegradedConsecutiveFailures)
 	}
 }

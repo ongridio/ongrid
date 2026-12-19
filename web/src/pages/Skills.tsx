@@ -273,7 +273,9 @@ function CatalogTab() {
         (s.description ?? '').toLowerCase().includes(q)
       );
     });
-  }, [items, query, category, scope]);
+    // skillKey 是 useCallback(..., [])：身份恒定，进依赖既安全又必要（它被
+    // 下面的 filter 回调直接用）。
+  }, [items, query, category, scope, skillKey]);
 
   useAssistantPage('技能目录', 'Skill catalog', {
     category, scope, visible_skills: filtered.length, selected_skill: viewing?.name, loading,

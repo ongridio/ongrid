@@ -1,0 +1,66 @@
+%% PRD-001 机电运维 · 代码对齐 增量设计 v1.0 —— 时序图（/h5/sync、/h5/orders/{id}/result）
+%% 源文档：deliverables/PRD-001-机电运维-代码对齐-增量设计-v1.0.md 附录 A / 附录 B
+
+sequenceDiagram
+    participant H5 as H5 SPA (offlineQueue)
+    participant R as routes.go RegisterH5
+    participant G as guard(objAct="mechops:h5:use")
+    participant H as handler h5Sync
+    participant D as biz Service
+    participant DB as store
+
+    H5->>R: POST /v1/mechops/h5/sync {items[<=200]}
+    R->>G: 入口键校验（h5:use）
+    G->>D: AllowedReason(ctx, sc, "mechops:h5:use")
+    alt 无键
+        G-->>H5: 403 mechops.forbidden + 1 条 denied 审计
+    else 有键
+        R->>H:
+        H->>H: len(items)==0 或 >200 -> 400 invalid_argument
+        loop 每条 item
+            H->>D: AllowedReason(ctx, sc, itemKey)  %% report/order_result->orders:write, inspection_run->inspection:write
+            alt 无逐条键
+                H->>H: receipt{state:"forbidden"}
+            else kind=report
+                D->>DB: ReportFaultFromField(client_op_id 幂等, client_reported_at -> fault_started_at)
+                DB-->>H: created | replayed
+            else kind=inspection_run, run_id>0
+                D->>DB: MergeInspectionRunResults
+                DB-->>H: merged(skipped_codes)
+            else kind=inspection_run, run_id==0
+                D->>DB: CreateInspectionRun(source 强制 h5_offline, client_op_id)
+                DB-->>H: created | replayed
+            else 其它 kind
+                H->>H: receipt{state:"unsupported"}
+            end
+        end
+        H->>H: auditSuccess(ActionMechopsH5Sync, {items,synced,duplicated,failed,kinds})
+        H-->>H5: 200 {results[], synced, duplicated, failed}
+    end
+
+sequenceDiagram
+    participant H5 as H5 SPA
+    participant R as routes.go (orders:write)
+    participant H as handler h5OrderResult
+    participant B as biz SubmitOrderResult
+    participant O as biz TransitionOrder
+    participant DB as store
+
+    H5->>R: POST /h5/orders/{id}/result {to_status, resolution, note, client_op_id}
+    R->>H: 键校验 orders:write
+    H->>H: to_status 不在 {processing, resolved} -> 400
+    H->>B: SubmitOrderResult(sc, id, in)
+    B->>DB: GetOrder(id)
+    B->>B: requireDomain(sc, o.Dom) -> 跨中心 403
+    B->>B: requireOrderAccess(sc, o) -> F 非本人 403 out_of_assignee
+    alt client_op_id 命中已写事件 payload
+        B-->>H: detail, replayed=true
+    else
+        B->>O: TransitionOrder(sc, id, to_status, note, resolution)
+        O->>O: orderTransitions 合法性 -> 无此边 409 mechops.conflict
+        O->>DB: UpdateOrder + AppendEvent(payload{client_op_id})
+        O-->>B: OrderDetail
+        B-->>H: detail, replayed=false
+    end
+    H->>H: auditSuccess(mechops_order_transition, {to_status, resolution_written, channel:"h5"})
+    H-->>H5: 200 {order, events, replayed}

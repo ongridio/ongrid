@@ -3,6 +3,7 @@ package frontierbound
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,6 +13,8 @@ import (
 	edgebiz "github.com/ongridio/ongrid/internal/manager/biz/edge"
 	bizlogs "github.com/ongridio/ongrid/internal/manager/biz/logs"
 	metricbiz "github.com/ongridio/ongrid/internal/manager/biz/metric"
+	pkgpromwrite "github.com/ongridio/ongrid/internal/pkg/promwrite"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/tunnel"
 )
 
@@ -67,11 +70,39 @@ type EdgeAuthenticator interface {
 	Authenticate(ctx context.Context, accessKey, secretKey string) (tunnel.Session, error)
 }
 
+// TargetHealthSink receives one plugin's per-target health from a heartbeat.
+// Implemented in cmd/ongrid (adapter over the mechops domain).
+type TargetHealthSink interface {
+	IngestTargetHealth(ctx context.Context, edgeID uint64, plugin string, targets []edgebiz.PluginTargetHealth) error
+}
+
+// MechopsEventIngester consumes the Edge event-priority channel (FR-205):
+// link-state events the Edge noticed outside the collection loop (syslog
+// lines, SNMPv2c traps). Declared here, implemented in cmd/ongrid over
+// biz/mechops so this package stays free of the domain import.
+//
+// Optional: a nil value means the manager does not install
+// push_mechops_events at all, and an Edge that opens the channel gets the
+// "method not found" answer it would get from an older manager.
+type MechopsEventIngester interface {
+	IngestMechopsEvents(ctx context.Context, edgeID uint64, events []tunnel.MechopsEventItem) (accepted int, err error)
+}
+
 // Wiring is the set of biz dependencies the manager-side handlers need.
 // It is supplied by cmd/ongrid/main.go and consumed by Install.
 type Wiring struct {
 	EdgeAuthn      EdgeAuthenticator
 	EdgeUC         *edgebiz.Usecase
+	// TargetHealthSink is optional. When non-nil, the per-target plugin health
+	// piggybacked on the heartbeat is forwarded to the plugin's owning domain
+	// (mechops), so a restarted manager re-learns target state from the next
+	// heartbeat instead of waiting for a full collection round (D-21).
+	TargetHealthSink TargetHealthSink
+	// MechopsEventIngester is optional. When non-nil, Install registers
+	// MethodPushMechopsEvents so an Edge can report link-state events ahead of
+	// the sample path (FR-205). When nil the method is not registered and the
+	// sample-driven path stays the only one.
+	MechopsEventIngester MechopsEventIngester
 	MetricIngester metricbiz.IngestService
 	// PromIngester is optional — nil means Prom is disabled. When nil the
 	// push_prom_samples handler still installs but silently accepts and
@@ -119,6 +150,36 @@ type PluginSecretProvider interface {
 	MarkApplied(ctx context.Context, edgeID, generation uint64, probeID, applyErr string) error
 }
 
+// ResolveEdgeID turns the Meta JSON carried on an edge dial into a canonical
+// edge id, authenticating the access key on the way. It is the logic behind
+// frontier's GetEdgeID callback, exported so the "unregistered edge is
+// rejected" contract (SRS 8.1 #37) is assertable without a live frontier
+// service: any failure returns (0, err) — the manager never allocates an
+// anonymous id, and credential failures collapse to errs.ErrUnauthorized
+// inside AccessKeyAuthenticator so the caller cannot enumerate edges.
+func ResolveEdgeID(ctx context.Context, authn EdgeAuthenticator, meta []byte, log *slog.Logger) (uint64, error) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if authn == nil {
+		return 0, errs.ErrNotWiredYet
+	}
+	var m tunnel.Meta
+	if err := json.Unmarshal(meta, &m); err != nil {
+		log.Warn("frontierbound: GetEdgeID: bad meta", slog.Any("err", err))
+		return 0, fmt.Errorf("bad meta: %w", err)
+	}
+	sess, err := authn.Authenticate(ctx, m.AccessKey, m.SecretKey)
+	if err != nil {
+		// AccessKeyAuthenticator already collapses all failure paths to
+		// errs.ErrUnauthorized so we don't leak enumeration here.
+		log.Warn("frontierbound: edge authn failed", slog.Any("err", err))
+		return 0, err
+	}
+	log.Info("frontierbound: GetEdgeID: authn ok", slog.Uint64("edge_id", sess.EdgeID))
+	return sess.EdgeID, nil
+}
+
 // Install registers all manager-side reverse-call handlers and the three
 // lifecycle callbacks (GetEdgeID, EdgeOnline, EdgeOffline) on the client.
 //
@@ -150,31 +211,8 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 		return fmt.Errorf("frontierbound: Install: MetricIngester is required")
 	}
 
-	authenticateEdge := func(authCtx context.Context, accessKey, secretKey string) (uint64, error) {
-		sess, err := w.EdgeAuthn.Authenticate(authCtx, accessKey, secretKey)
-		if err != nil {
-			// AccessKeyAuthenticator already collapses all failure paths to
-			// errs.ErrUnauthorized so we don't leak enumeration here.
-			log.Warn("frontierbound: edge authn failed", slog.Any("err", err))
-			return 0, err
-		}
-		return sess.EdgeID, nil
-	}
-
 	resolveEdgeID := func(meta []byte) (uint64, error) {
-		var m tunnel.Meta
-		if err := json.Unmarshal(meta, &m); err != nil {
-			log.Warn("frontierbound: GetEdgeID: bad meta", slog.Any("err", err))
-			return 0, fmt.Errorf("bad meta: %w", err)
-		}
-		edgeID, err := authenticateEdge(ctx, m.AccessKey, m.SecretKey)
-		if err != nil {
-			return 0, err
-		}
-		log.Info("frontierbound: GetEdgeID: authn ok",
-			slog.Uint64("edge_id", edgeID),
-		)
-		return edgeID, nil
+		return ResolveEdgeID(ctx, w.EdgeAuthn, meta, log)
 	}
 
 	// Lifecycle: GetEdgeID parses the edge's Meta JSON, runs access-key
@@ -371,6 +409,11 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 						UpdatedAt:     unixOrZero(t.UpdatedAt),
 					})
 				}
+				if w.TargetHealthSink != nil && p.Name == "mechops" && len(targets) > 0 {
+					if err := w.TargetHealthSink.IngestTargetHealth(rpcCtx, canonicalEdgeID, p.Name, targets); err != nil {
+						log.Warn("frontierbound: mechops target health sink", slog.Any("err", err))
+					}
+				}
 				items = append(items, edgebiz.PluginHealth{
 					Candidates:     p.Candidates,
 					DiscoveryError: p.DiscoveryError,
@@ -382,6 +425,9 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 					StartedAt:      unixOrZero(p.StartedAt),
 					UpdatedAt:      unixOrZero(p.UpdatedAt),
 					Targets:        targets,
+					// S-14 edge ring buffer (mechops only; zero for the rest).
+					BufferDepth:    p.BufferDepth,
+					BufferOverflow: p.BufferOverflow,
 				})
 			}
 			w.EdgeUC.RecordPluginHealth(canonicalEdgeID, items)
@@ -470,6 +516,14 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 			return json.Marshal(tunnel.PushHostMetricsResponse{Accepted: 0})
 		}
 		if err := w.MetricIngester.Push(rpcCtx, deviceID, in.Points); err != nil {
+			// Defensive symmetry with push_prom_samples: today's
+			// MetricIngester (metric.IngestService / the no-op host
+			// ingester) never returns a remote_write error, but if it is
+			// ever backed by Prom again a permanent rejection must be
+			// confirmed-and-dropped instead of retried by the Edge.
+			if dropPermanentPromSamples(log, err, canonicalEdgeID, "host_metrics", len(in.Points)) {
+				return json.Marshal(tunnel.PushHostMetricsResponse{Accepted: uint32(len(in.Points))})
+			}
 			log.Warn("frontierbound: ingest push",
 				slog.Uint64("edge_id", canonicalEdgeID),
 				slog.Uint64("transport_edge_id", edgeID),
@@ -525,6 +579,9 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 				return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: 0})
 			}
 			if err := w.PromIngester.PushKubernetes(rpcCtx, clusterID, in.Source, in.Samples); err != nil {
+				if dropPermanentPromSamples(log, err, canonicalEdgeID, in.Source, n) {
+					return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: n})
+				}
 				log.Warn("frontierbound: k8s prom ingest push",
 					slog.Uint64("edge_id", canonicalEdgeID),
 					slog.Uint64("transport_edge_id", edgeID),
@@ -542,6 +599,9 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 			clusterID := lookupK8sControllerCluster(rpcCtx, w.K8sRegistry, canonicalEdgeID, log)
 			if clusterID != 0 {
 				if err := w.PromIngester.PushKubernetes(rpcCtx, clusterID, in.Source, in.Samples); err != nil {
+					if dropPermanentPromSamples(log, err, canonicalEdgeID, in.Source, n) {
+						return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: n})
+					}
 					log.Warn("frontierbound: k8s prom ingest push",
 						slog.Uint64("edge_id", canonicalEdgeID),
 						slog.Uint64("transport_edge_id", edgeID),
@@ -565,6 +625,9 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 			return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: 0})
 		}
 		if err := w.PromIngester.Push(rpcCtx, deviceID, in.Source, in.Samples); err != nil {
+			if dropPermanentPromSamples(log, err, canonicalEdgeID, in.Source, n) {
+				return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: n})
+			}
 			log.Warn("frontierbound: prom ingest push",
 				slog.Uint64("edge_id", canonicalEdgeID),
 				slog.Uint64("transport_edge_id", edgeID),
@@ -577,6 +640,47 @@ func Install(ctx context.Context, c *Client, w Wiring) error {
 		return json.Marshal(tunnel.PushPromSamplesResponse{Accepted: n})
 	}); err != nil {
 		return fmt.Errorf("frontierbound: register %q: %w", tunnel.MethodPushPromSamples, err)
+	}
+
+	// push_mechops_events: the event-priority channel (FR-205). Registered only
+	// when the mechops domain is wired — an installation without it keeps the
+	// pre-FR-205 surface instead of silently accepting events nobody applies.
+	if w.MechopsEventIngester != nil {
+		if err := c.Register(ctx, tunnel.MethodPushMechopsEvents, func(rpcCtx context.Context, edgeID uint64, body []byte) ([]byte, error) {
+			var in tunnel.PushMechopsEventsRequest
+			if err := json.Unmarshal(body, &in); err != nil {
+				return nil, fmt.Errorf("push_mechops_events: decode: %w", err)
+			}
+			canonicalEdgeID := c.canonicalizeEdgeID(edgeID)
+			// Same rule as push_prom_samples: the body's edge_id is a claim,
+			// the authenticated tunnel identity is the fact.
+			if in.EdgeID != 0 && canonicalEdgeID != 0 && in.EdgeID != canonicalEdgeID {
+				return nil, fmt.Errorf("push_mechops_events: edge id mismatch")
+			}
+			if canonicalEdgeID == 0 {
+				// Registration incomplete: acknowledge nothing so the Edge does
+				// not believe the event landed.
+				return json.Marshal(tunnel.PushMechopsEventsResponse{Accepted: 0})
+			}
+			accepted, err := w.MechopsEventIngester.IngestMechopsEvents(rpcCtx, canonicalEdgeID, in.Events)
+			if err != nil {
+				log.Warn("frontierbound: mechops event ingest",
+					slog.Uint64("edge_id", canonicalEdgeID),
+					slog.Uint64("transport_edge_id", edgeID),
+					slog.Int("n", len(in.Events)),
+					slog.Any("err", err),
+				)
+				return nil, fmt.Errorf("push_mechops_events: %w", err)
+			}
+			log.Info("frontierbound: mechops events ingested",
+				slog.Uint64("edge_id", canonicalEdgeID),
+				slog.Int("n", len(in.Events)),
+				slog.Int("accepted", accepted),
+			)
+			return json.Marshal(tunnel.PushMechopsEventsResponse{Accepted: accepted})
+		}); err != nil {
+			return fmt.Errorf("frontierbound: register %q: %w", tunnel.MethodPushMechopsEvents, err)
+		}
 	}
 
 	if err := c.Register(ctx, tunnel.MethodPushNetworkDiscovery, func(rpcCtx context.Context, edgeID uint64, body []byte) ([]byte, error) {
@@ -754,6 +858,42 @@ func isKubernetesControllerRole(role string) bool {
 	default:
 		return false
 	}
+}
+
+// dropPermanentPromSamples reports whether a failed ingest must be
+// confirmed-and-discarded rather than surfaced as an RPC error.
+//
+// Permanent rejections (4xx such as Prometheus 400 "out of order sample"
+// for samples older than storage.tsdb.out_of_order_time_window) can never
+// be satisfied by replaying the same bytes: the batch is already too old.
+// The Edge only advances its per-source snapshot cursor once the RPC
+// reports the batch as accepted, so returning an error here makes every
+// MetricsInterval re-encode and re-send the identical stale snapshot
+// forever. Accepting it with Accepted=n and a nil error is the same
+// contract the "Prom disabled" branch of push_prom_samples already relies
+// on ("Quiet drop, return Accepted=n so the edge does not retry"); the
+// difference is that this path discards real data, so it logs at WARN —
+// that WARN is the primary signal for the resulting data gap.
+//
+// Retryable failures (5xx, 408, 429, transport timeouts) are NOT dropped
+// here: callers keep the previous behaviour of returning the error so the
+// Edge retries on its next tick.
+//
+// The boolean is computed with errors.As rather than IsPermanent because
+// the WARN wants the structured status/body.
+func dropPermanentPromSamples(log *slog.Logger, err error, edgeID uint64, source string, n int) bool {
+	var perr *pkgpromwrite.PermanentError
+	if !errors.As(err, &perr) {
+		return false
+	}
+	log.Warn("frontierbound: prom samples dropped — permanent remote_write rejection (batch can never be accepted; confirm to the Edge to stop the replay loop)",
+		slog.Uint64("edge_id", edgeID),
+		slog.String("source", source),
+		slog.Int("n", n),
+		slog.Int("status", perr.Status),
+		slog.String("body", perr.Body),
+	)
+	return true
 }
 
 // NotifyPluginConfigsChanged pushes a reload notification to one edge.

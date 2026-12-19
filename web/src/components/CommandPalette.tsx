@@ -75,7 +75,8 @@ export function CommandPalette({ open, onClose }: Props) {
       .filter((x) => x.score >= 0);
     scored.sort((a, b) => b.score - a.score);
     return scored.map((x) => x.s);
-  }, [query, recent]);
+    // tr 的身份来自 useI18n（useMemo([locale])）：进依赖安全，切语言时重算一次。
+  }, [query, recent, tr]);
 
   // Flat list — routes first, then sessions — for keyboard nav.
   type FlatItem =

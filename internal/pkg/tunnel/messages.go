@@ -24,6 +24,17 @@ const (
 	MethodHeartbeat            = "heartbeat"
 	MethodPushHostMetrics      = "push_host_metrics"
 	MethodPushPromSamples      = "push_prom_samples"
+	// MethodWriteMechopsSecrets is the ONLY new tunnel method of the mechops
+	// domain. It is a manager→edge, batch, stage-then-swap credential write:
+	// one call carries every target credential of a single edge, because
+	// get_plugin_secret only addresses product-owned fixed slots.
+	MethodWriteMechopsSecrets = "write_mechops_secrets"
+	// MethodPushMechopsEvents (edge -> manager) is the event-priority channel
+	// of the mechops domain (FR-205). It carries link-state events observed by
+	// the Edge outside the collection loop (syslog lines, SNMPv2c traps) so a
+	// port going down is visible immediately instead of waiting for the next
+	// sample round and its debounce window.
+	MethodPushMechopsEvents = "push_mechops_events"
 	MethodPushNetworkDiscovery = "push_network_discovery"
 	MethodProbeNetworkSNMP     = "probe_network_snmp"
 	MethodPushK8sInventory     = "push_k8s_inventory"
@@ -388,6 +399,10 @@ type PluginHealthWire struct {
 	StartedAt      int64                    `json:"started_at,omitempty"` // unix sec, 0 if never started
 	UpdatedAt      int64                    `json:"updated_at,omitempty"` // unix sec
 	Targets        []PluginTargetHealthWire `json:"targets,omitempty"`
+	// BufferDepth / BufferOverflow carry the S-14 edge ring-buffer state of
+	// buffering plugins (mechops). Absent for every other plugin.
+	BufferDepth    int  `json:"buffer_depth,omitempty"`
+	BufferOverflow bool `json:"buffer_overflow,omitempty"`
 }
 
 // PluginTargetHealthWire is the source-level health carried inside a plugin
@@ -967,4 +982,64 @@ type ApplyPackageResponse struct {
 type Meta struct {
 	AccessKey string `json:"access_key"`
 	SecretKey string `json:"secret_key"`
+}
+
+// WriteMechopsSecretsRequest carries the batch credential payload of one edge.
+// Content is AES-GCM ciphertext produced by the manager secret store; the edge
+// never sees a plaintext credential in logs or spec_json.
+type WriteMechopsSecretsRequest struct {
+	Generation int64                       `json:"generation"`
+	Secrets    []WriteMechopsSecretRequest `json:"secrets"`
+}
+
+// WriteMechopsSecretRequest is one device credential slot.
+type WriteMechopsSecretRequest struct {
+	// ResourceCode is the ledger resource_code; the edge writes
+	// <secretDir>/mechops/<sanitised resource_code>.json
+	ResourceCode string `json:"resource_code"`
+	// Slot names the credential kind (snmp_community / onvif_account / ...).
+	Slot string `json:"slot"`
+	// Content is the encrypted payload. Ignored when Delete is true.
+	Content string `json:"content,omitempty"`
+	Delete  bool   `json:"delete,omitempty"`
+}
+
+// WriteMechopsSecretsResponse reports the staged batch result.
+type WriteMechopsSecretsResponse struct {
+	OK         bool  `json:"ok"`
+	Applied    int   `json:"applied"`
+	Generation int64 `json:"generation"`
+}
+
+// ---------------------------------------------------------------------
+// push_mechops_events (edge -> manager, FR-205 event-priority channel)
+// ---------------------------------------------------------------------
+
+// MechopsEventItem is one link-state event observed by the Edge outside the
+// collection loop. State is "offline" or "online"; Reason is the machine code
+// that explains where the event came from ("event_syslog" /
+// "event_snmp_trap"), which the manager records as the status reason so the
+// timeline shows WHY a resource flipped without a collection round in between.
+type MechopsEventItem struct {
+	ResourceID uint64 `json:"resource_id"`
+	Source     string `json:"source"`
+	State      string `json:"state"`
+	Reason     string `json:"reason"`
+	TsMs       int64  `json:"ts_ms"`
+}
+
+// PushMechopsEventsRequest carries the events of one Edge. EdgeID is the
+// canonical edge id the sender believes it has; the manager still rejects a
+// mismatch with the authenticated tunnel identity (same rule as
+// push_prom_samples).
+type PushMechopsEventsRequest struct {
+	EdgeID uint64             `json:"edge_id,omitempty"`
+	Events []MechopsEventItem `json:"events"`
+}
+
+// PushMechopsEventsResponse reports how many events the manager consumed. A
+// zero means "rejected/unsupported" — the Edge only logs it, it never replays
+// (a stale link-state event is worthless).
+type PushMechopsEventsResponse struct {
+	Accepted int `json:"accepted"`
 }

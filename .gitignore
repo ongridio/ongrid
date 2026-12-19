@@ -61,6 +61,14 @@ api/gen/
 /.playwright-cli/
 /output/
 
+# Versioned front-end builds kept locally only for rollback
+# (web/dist-v7, web/dist-v8, web/dist.bak.<tag>-<ts>) — never commit a build
+web/dist-*/
+web/dist.bak.*/
+# Front-end release tarballs uploaded to the production nginx container
+/bigscreen-*.tar.gz
+/ongrid-web-*.tar.gz
+
 # Local dev artifacts (deploy/)
 deploy/docker-compose.override.yml
 deploy/certs/
@@ -71,5 +79,36 @@ deploy/install/certs/
 .cache/
 .gstack/
 
+# WorkBuddy agent workspace (local memory, temp scripts, downloaded binaries)
+.workbuddy/
+
+# Batch edge deployment: large binaries and credentials must never be committed
+deploy-edge-batch/payload/
+deploy-edge-batch/credentials.json
+deploy-edge-batch/credentials-*.json
+deploy-edge-batch/*credentials*.json
+deploy-edge-batch/deploy-result.json
+deploy-edge-batch/deploy-result-*.json
+deploy-edge-batch/probe-result.json
+deploy-edge-batch/probe-result.*.json
+deploy-edge-batch/.deploy*.log
+# Timestamped backups (e.g. credentials.json.bak-202610301028) must never be committed
+deploy-edge-batch/*.bak-*
+# Upgrade toolchain: staging packages, downloaded assets and run logs
+deploy-edge-batch/upgrade/pkg/
+deploy-edge-batch/upgrade/cache/
+deploy-edge-batch/upgrade/*.log
+deploy-edge-batch/upgrade/*-result.json
+
 # Vite local build cache
 web/.vite/
+
+# Local Playwright verification scripts and their screenshots at web/ root.
+# These drive the production instance with hardcoded credentials and are
+# throwaway probes — never commit them. Real e2e specs live in web/e2e/.
+/web/*.mjs
+/web/*.png
+
+# Python bytecode from local deploy scripts
+__pycache__/
+*.pyc

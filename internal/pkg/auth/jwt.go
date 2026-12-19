@@ -29,6 +29,9 @@ type Claims struct {
 	Role          string `json:"role"`
 	IsSuperuser   bool   `json:"is_superuser,omitempty"`
 	OIDCBindingID uint64 `json:"oidc_binding_id,omitempty"`
+	// DeviceID 是 H5 会话签发时绑定的终端标识（DT-C-07）。只有 H5 登录会写它；
+	// PC 令牌为空。中间件在 H5 组里比对请求头与它，换终端重放 cookie 会被拒。
+	DeviceID string `json:"device_id,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -78,6 +81,21 @@ func (s *Signer) SignRefresh(c Claims) (string, error) {
 // short-lived internal tickets such as authenticated reverse-proxy hops.
 func (s *Signer) SignWithTTL(c Claims, ttl time.Duration) (string, error) {
 	return s.sign(c, ttl, "ticket")
+}
+
+// SignAccessWithTTL issues an **access** token with a caller-supplied ttl.
+//
+// 为什么需要它（合并 upstream 时的一致性问题）：`use` 声明（access / refresh /
+// ticket）是上游用来防跨用的 —— `VerifyAccess` 只认 `use=="access"`，
+// `VerifyTicket` 只认 `"ticket"`。而 `SignWithTTL` 自上游 `db537932` 起签的是
+// **ticket**。现场 H5 会话（一个班次 8h，> 平台的 access TTL）拿它签"普通
+// access token"就会被中间件判 `invalid token`。所以：
+//
+//	SignAccess        平台 access（TTL = accessTTL，会话截止更早则取更短）
+//	SignAccessWithTTL access 语义 + 调用方 TTL（H5 班次令牌）
+//	SignWithTTL       内部 ticket（反代跳转等），**不要**用它签会话令牌
+func (s *Signer) SignAccessWithTTL(c Claims, ttl time.Duration) (string, error) {
+	return s.sign(c, ttl, "access")
 }
 
 func (s *Signer) sign(c Claims, ttl time.Duration, use string) (string, error) {

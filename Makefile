@@ -113,7 +113,9 @@ test: ## 单元测试
 	go test ./...
 
 test-race: ## 单元测试 + race
-	go test -race ./...
+	# -timeout 30m：go test 的默认 600s 是按**包**算的，manager/data/mechops/store
+	# 一个包跑 -race 就要 630s，不显式给会以"超时"的形式假红。见 ci.yml 同名步骤。
+	go test -race -timeout 30m ./...
 
 .PHONY: test-k8s-capabilities
 test-k8s-capabilities: ## 隔离 Linux 环境验证节点 JVM attach 权限（需要 root/sudo）

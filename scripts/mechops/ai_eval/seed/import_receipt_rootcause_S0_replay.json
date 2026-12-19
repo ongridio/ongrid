@@ -1,0 +1,41 @@
+{
+  "tool": "import_golden.py",
+  "schema": "mechops.ai_eval.golden_import_receipt/v1",
+  "generated_at": "2026-12-15T22:46:16+0800",
+  "facet": "rootcause_cases",
+  "dry_run": false,
+  "source_file": "seed/golden_rootcause_cases_seed.csv",
+  "totals": {
+    "items": 8,
+    "validated": 8,
+    "batches": 1,
+    "written": 0,
+    "skipped": 8,
+    "duplicates": 8,
+    "idempotent": 0,
+    "single_endpoint": 0,
+    "unroutable": 0,
+    "filtered": 3
+  },
+  "batches": [
+    {
+      "index": 1,
+      "size": 8,
+      "elapsed_ms": 84,
+      "response": {
+        "facet": "rootcause_cases",
+        "written": 0,
+        "skipped": 8,
+        "duplicates": 8,
+        "next_seq": 441
+      }
+    }
+  ],
+  "single_results": [],
+  "unroutable": [],
+  "warnings": [],
+  "notes": [
+    "--only-confidence=rule_confirmable 筛掉 3 条（仍留在候选文件里，待人工复核）"
+  ],
+  "errors": []
+}

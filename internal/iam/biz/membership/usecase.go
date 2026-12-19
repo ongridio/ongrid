@@ -10,6 +10,7 @@ import (
 
 	"github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/mechopsperm"
 )
 
 // Repo is the narrow data contract.
@@ -27,6 +28,10 @@ type Repo interface {
 type CasbinHook interface {
 	SyncMembership(ctx context.Context, userID, orgID uint64, role string) error
 	RevokeMembership(ctx context.Context, userID, orgID uint64) error
+	// SetMechopsRole sets (or clears, role=="") the mechops role of ONE
+	// (user, org). It strips only that pair's mechops rows, so the platform
+	// role row coexists (T-51 §2.1).
+	SetMechopsRole(ctx context.Context, userID, orgID uint64, role string) error
 }
 
 // Service is the public usecase.
@@ -67,6 +72,54 @@ func (s *Service) Remove(ctx context.Context, userID, orgID uint64) error {
 		if err := s.authz.RevokeMembership(ctx, userID, orgID); err != nil {
 			return fmt.Errorf("revoke casbin: %w", err)
 		}
+	}
+	return nil
+}
+
+// SetMechopsRole sets or clears a user's mechops role in ONE centre
+// (role == "" clears it). This is the real grant entry point Q5/Q7 asked for;
+// it lives on the member surface because that surface already owns
+// "user × org × role" writes and is guarded platform-side.
+//
+// Validation is exactly three rules (design §2.1 ③):
+//  1. role ∈ the five namespaced role names, or "" to clear;
+//  2. the target org exists and the user is a member of it — the g row needs a
+//     domain to hang on, and a role without a domain grants nothing while
+//     looking granted;
+//  3. nothing else. Different roles in different centres are LEGAL (D-4);
+//     v1.0's `mechops.role_conflict` (409) is deleted with the constraint that
+//     produced it.
+//
+// Idempotent: re-setting the same (user, org, role) is a no-op.
+//
+// The write is per centre on purpose: with multi-centre roles, "set my role"
+// has no single answer, so (user, org, role) is the atomic unit and a bulk
+// grant is N calls by the caller.
+func (s *Service) SetMechopsRole(ctx context.Context, userID, orgID uint64, role string) error {
+	if role != "" && !mechopsperm.IsRole(role) {
+		return fmt.Errorf("%w: %q is not a mechops role", errs.ErrInvalid, role)
+	}
+	if s.authz == nil {
+		return fmt.Errorf("%w: authorization policy is not wired", errs.ErrNotWiredYet)
+	}
+	rows, err := s.repo.ListByUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	member := false
+	for _, m := range rows {
+		if m.OrgID == orgID {
+			member = true
+			break
+		}
+	}
+	if !member {
+		// 400 not 404: the caller's request body names an org the user does not
+		// belong to, which is a malformed grant, not a missing resource.
+		return fmt.Errorf("%w: user %d is not a member of org %d", errs.ErrInvalid, userID, orgID)
+	}
+	if err := s.authz.SetMechopsRole(ctx, userID, orgID, role); err != nil {
+		return fmt.Errorf("set mechops role: %w", err)
 	}
 	return nil
 }

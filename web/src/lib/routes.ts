@@ -10,7 +10,7 @@
 //   - group:   coarse grouping for display in the palette
 import { tr as trInline } from '@/i18n/locale';
 
-export type AppRouteGroup = '主页' | 'Agent' | '知识库' | '基础设施' | '监控告警' | '日常' | '设置' | '用户管理';
+export type AppRouteGroup = '主页' | 'Agent' | '知识库' | '基础设施' | '监控告警' | '机电运维' | '日常' | '设置' | '用户管理';
 
 export type AppRoute = {
   path: string;
@@ -38,11 +38,29 @@ const ROUTE_DEFS: RouteDef[] = [
   { path: '/devices?roles=network', zh: '设备 / 网络设备', en: 'Devices / Network', keywords: ['network', 'switch', 'router', 'wangluo'], group: '基础设施' },
 
   { path: '/monitor', zh: '监控', en: 'Monitor', keywords: ['monitor', 'metrics', 'jiankong'], group: '监控告警' },
+  { path: '/bigscreen', zh: '监控大屏', en: 'Big screen', keywords: ['bigscreen', 'screen', 'daping', 'wall', '大屏'], group: '监控告警' },
   { path: '/logs', zh: '日志', en: 'Logs', keywords: ['logs', 'rizhi'], group: '监控告警' },
   { path: '/apm', zh: '服务', en: 'Services', keywords: ['apm', 'services', 'performance', '应用性能'], group: '监控告警' },
   { path: '/traces', zh: '链路', en: 'Traces', keywords: ['traces', 'tracing', 'lianlu'], group: '监控告警' },
   { path: '/alerts', zh: '告警', en: 'Alerts', keywords: ['alerts', 'incidents', 'gaojing'], group: '监控告警' },
   { path: '/alerts/rules', zh: '告警规则', en: 'Alert rules', keywords: ['rules', 'guize'], group: '监控告警' },
+
+  // 机电运维（模块代号 mechops）— 严格等于 PRD-001 附录 C 的 14 个页面，
+  // 与侧栏（web/src/components/Sidebar.tsx 的 mechopsItems）同序同名。
+  { path: '/mechops/overview', zh: '机电运维 / 总览', en: 'MechOps / Overview', keywords: ['mechops', 'jidiao', '机电', 'overview', 'zonglan'], group: '机电运维' },
+  { path: '/mechops/screen', zh: '机电运维 / 一屏统管', en: 'MechOps / One-screen', keywords: ['mechops', 'screen', 'daping', '大屏', '一屏统管'], group: '机电运维' },
+  { path: '/mechops/resources', zh: '机电运维 / 设备台账', en: 'MechOps / Device ledger', keywords: ['mechops', 'assets', 'resources', '台账', '设备'], group: '机电运维' },
+  { path: '/mechops/fa', zh: '机电运维 / 功能体', en: 'MechOps / Functional assets', keywords: ['mechops', 'fa', 'functional', '功能体', '建模'], group: '机电运维' },
+  { path: '/mechops/sites', zh: '机电运维 / 点位', en: 'MechOps / Sites', keywords: ['mechops', 'sites', 'zhandian', '站点', '点位', '路段'], group: '机电运维' },
+  { path: '/mechops/collect', zh: '机电运维 / 采集', en: 'MechOps / Collection', keywords: ['mechops', 'collect', 'adapter', '采集'], group: '机电运维' },
+  { path: '/mechops/alerts', zh: '机电运维 / 告警与症状', en: 'MechOps / Alerts & symptoms', keywords: ['mechops', 'alerts', 'symptoms', '告警', '症状'], group: '机电运维' },
+  { path: '/mechops/orders', zh: '机电运维 / 工单', en: 'MechOps / Work orders', keywords: ['mechops', 'orders', '工单'], group: '机电运维' },
+  { path: '/mechops/inspection', zh: '机电运维 / 巡检', en: 'MechOps / Inspection', keywords: ['mechops', 'inspection', '巡检', '计划'], group: '机电运维' },
+  { path: '/mechops/spare', zh: '机电运维 / 备件与库存', en: 'MechOps / Spare & inventory', keywords: ['mechops', 'spare', 'stock', '备件', '库存'], group: '机电运维' },
+  { path: '/mechops/knowledge', zh: '机电运维 / 知识', en: 'MechOps / Knowledge', keywords: ['mechops', 'knowledge', '知识', '知识库'], group: '机电运维' },
+  { path: '/mechops/performance', zh: '机电运维 / 绩效', en: 'MechOps / Performance', keywords: ['mechops', 'performance', '绩效'], group: '机电运维' },
+  { path: '/mechops/reports', zh: '机电运维 / 报表', en: 'MechOps / Reports', keywords: ['mechops', 'reports', '报表'], group: '机电运维' },
+  { path: '/mechops/settings', zh: '机电运维 / 设置', en: 'MechOps / Settings', keywords: ['mechops', 'settings', '设置'], group: '机电运维' },
 
   { path: '/settings/integrations', zh: '设置 / 集成', en: 'Settings / Integrations', keywords: ['settings', 'integrations', 'shezhi'], group: '设置' },
   { path: '/settings/external-ai', zh: '设置 / MCP 访问', en: 'Settings / MCP access', keywords: ['mcp', 'pat', 'token', 'doubao', 'workbuddy'], group: '设置' },

@@ -71,7 +71,11 @@ func (u *Usecase) Emit(ctx context.Context, ev Event) {
 		Status:       ev.Status,
 		ErrorCode:    ev.ErrorCode,
 		ErrorMessage: truncate(ev.ErrorMessage, 512),
-		RequestID:    ev.RequestID,
+		// T-51 §4.4 的两行映射。**其余 BC 零改动**：它们不填这两个字段，
+		// 零值就是空串，与列默认值一致 —— 于是它们的审计行字节不变。
+		Center:    ev.Center,
+		DenyCode:  ev.DenyCode,
+		RequestID: ev.RequestID,
 	}
 	if ev.Payload != nil {
 		if b, err := json.Marshal(ev.Payload); err == nil {
@@ -100,7 +104,7 @@ func (u *Usecase) Record(ctx context.Context, ev Event) error {
 	if ev.Action == "" || (ev.Status != auditctx.StatusSuccess && ev.Status != auditctx.StatusFailure && ev.Status != auditctx.StatusDenied) {
 		return errs.ErrInvalid
 	}
-	row := &model.Log{OccurredAt: time.Now().UTC(), UserID: ev.UserID, UserEmail: ev.UserEmail, Role: ev.Role, IP: ev.IP, UserAgent: ev.UserAgent, Action: ev.Action, ResourceType: ev.ResourceType, ResourceID: ev.ResourceID, ResourceName: ev.ResourceName, Status: ev.Status, ErrorCode: ev.ErrorCode, ErrorMessage: truncate(ev.ErrorMessage, 512), RequestID: ev.RequestID}
+	row := &model.Log{OccurredAt: time.Now().UTC(), UserID: ev.UserID, UserEmail: ev.UserEmail, Role: ev.Role, IP: ev.IP, UserAgent: ev.UserAgent, Action: ev.Action, ResourceType: ev.ResourceType, ResourceID: ev.ResourceID, ResourceName: ev.ResourceName, Status: ev.Status, ErrorCode: ev.ErrorCode, ErrorMessage: truncate(ev.ErrorMessage, 512), Center: ev.Center, DenyCode: ev.DenyCode, RequestID: ev.RequestID}
 	if ev.Payload != nil {
 		b, err := json.Marshal(ev.Payload)
 		if err != nil {
@@ -117,6 +121,29 @@ func (u *Usecase) List(ctx context.Context, f ListFilters) ([]model.Log, int64, 
 		return nil, 0, nil
 	}
 	return u.repo.List(ctx, f)
+}
+
+// ChainVerification shares the model contract without importing the data layer
+// (biz only depends on the optional ChainVerifier seam).
+type ChainVerification = model.ChainVerification
+
+// ChainVerifier is implemented by the audit store when the hash chain is
+// available (PRD FR-903). It stays optional so existing fake repos in tests and
+// alternative backends keep compiling.
+type ChainVerifier interface {
+	VerifyChain(ctx context.Context) (*ChainVerification, error)
+}
+
+// VerifyChain recomputes the audit hash chain and reports tamper evidence.
+func (u *Usecase) VerifyChain(ctx context.Context) (*ChainVerification, error) {
+	if u == nil || u.repo == nil {
+		return nil, errs.ErrNotWiredYet
+	}
+	v, ok := u.repo.(ChainVerifier)
+	if !ok {
+		return nil, errs.ErrNotWiredYet
+	}
+	return v.VerifyChain(ctx)
 }
 
 // ListChanges is the RCA-facing convenience over List (HLD-013 Phase 2):

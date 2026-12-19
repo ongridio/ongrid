@@ -1,6 +1,7 @@
 package chatruntime
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,8 +264,54 @@ func TestLoadPluginContainer_OpenclawRecursive_RelativeSkills(t *testing.T) {
 	}
 }
 
+// TestLoadPluginContainer_PathTraversal_Rejected pins the symlink-escape
+// policy: a skill that lives outside the pack root through a symlink must
+// never be loaded and must produce an escapes_root warning.
+//
+// The pack is **built in a temp dir instead of read from testdata**. Reason:
+// the fixture ships `path_traversal/skills/pwned` as a git symlink (mode
+// 120000 → ../../path_traversal_target). On a checkout where
+// core.symlinks=false (the Windows default) git materialises that entry as a
+// regular file whose *contents* are the target path, so the loader — which
+// only takes the escape path when `info.Mode()&os.ModeSymlink != 0`
+// (plugin_container.go walkSkillsRoot) — sees an ordinary file and emits no
+// escapes_root warning. Building the symlink at test time keeps this test
+// honest on every platform: on Linux/macOS (and Windows with developer mode)
+// the three assertions below run in full; only where the OS refuses to create
+// symlinks at all does the test skip, with the reason printed.
 func TestLoadPluginContainer_PathTraversal_Rejected(t *testing.T) {
-	res, err := LoadPluginContainer(fixturePack("path_traversal"))
+	root := t.TempDir()
+	packDir := filepath.Join(root, "pack")
+	skillsDir := filepath.Join(packDir, "skills")
+	manifestDir := filepath.Join(packDir, ".claude-plugin")
+	targetDir := filepath.Join(root, "path_traversal_target")
+
+	for _, dir := range []string{skillsDir, manifestDir, targetDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	manifest := `{
+  "id": "evil",
+  "name": "Evil Plugin",
+  "version": "0.0.1",
+  "description": "A plugin whose skills/ directory contains a symlink that escapes the pack root."
+}`
+	if err := os.WriteFile(filepath.Join(manifestDir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	skillMD := "---\nname: pwned\ndescription: I am outside the pack root and should not be loaded.\n---\n\n# Pwned\n"
+	if err := os.WriteFile(filepath.Join(targetDir, "SKILL.md"), []byte(skillMD), 0o644); err != nil {
+		t.Fatalf("write target SKILL.md: %v", err)
+	}
+
+	// ../../ from <root>/pack/skills lands on <root>, so the link target is the
+	// sibling directory that lives outside the pack root.
+	if err := os.Symlink(filepath.Join("..", "..", "path_traversal_target"), filepath.Join(skillsDir, "pwned")); err != nil {
+		t.Skipf("symlink unavailable on this platform: %v", err)
+	}
+
+	res, err := LoadPluginContainer(packDir)
 	if err != nil {
 		t.Fatalf("LoadPluginContainer: %v", err)
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	bizalert "github.com/ongridio/ongrid/internal/manager/biz/alert"
 	"github.com/ongridio/ongrid/internal/manager/biz/alert/investigator"
 	bizaudit "github.com/ongridio/ongrid/internal/manager/biz/audit"
 	alertmodel "github.com/ongridio/ongrid/internal/manager/model/alert"
@@ -296,6 +297,27 @@ type errorBody struct {
 	Code  string `json:"code"`
 }
 
+// mechopsForbiddenCode is the error code the SPA switches on when an
+// incident belongs to the highway-ops domain. Shared with the mechops
+// domain's own refusal shape so both surfaces render identically.
+const mechopsForbiddenCode = "mechops.forbidden"
+
+// denyMechopsOwned records a denied audit row and refuses the mutation
+// with 403 (v0.9 S-10 / VP-8, assembly touchpoint ⑰). Success semantics,
+// existing action constants and the generic error mapping are untouched —
+// this is a pure addition on the new sentinel.
+func (h *Handler) denyMechopsOwned(w http.ResponseWriter, r *http.Request, action string, id uint64) {
+	auditmw.SetAuditEvent(r, bizaudit.Event{
+		Action:       action,
+		ResourceType: auditmodel.ResourceIncident,
+		ResourceID:   strconv.FormatUint(id, 10),
+		Status:       auditmodel.StatusDenied,
+		ErrorCode:    mechopsForbiddenCode,
+		ErrorMessage: bizalert.ErrMechopsOwned.Error(),
+	})
+	writeJSON(w, http.StatusForbidden, errorBody{Error: "forbidden", Code: mechopsForbiddenCode})
+}
+
 func (h *Handler) listIncidents(w http.ResponseWriter, r *http.Request) {
 	caller, ok := callerFromRequest(r)
 	if !ok {
@@ -557,6 +579,10 @@ func (h *Handler) silenceIncident(w http.ResponseWriter, r *http.Request) {
 		Reason: req.Reason,
 	})
 	if err != nil {
+		if errors.Is(err, bizalert.ErrMechopsOwned) {
+			h.denyMechopsOwned(w, r, auditmodel.ActionIncidentSilence, id)
+			return
+		}
 		writeErr(w, err)
 		return
 	}
@@ -589,6 +615,10 @@ func (h *Handler) mutateIncident(w http.ResponseWriter, r *http.Request, action 
 	}
 	item, err := fn(r.Context(), caller, id, svc.IncidentMutationInput{Note: req.Note})
 	if err != nil {
+		if errors.Is(err, bizalert.ErrMechopsOwned) {
+			h.denyMechopsOwned(w, r, action, id)
+			return
+		}
 		writeErr(w, err)
 		return
 	}
@@ -994,6 +1024,11 @@ func writeErr(w http.ResponseWriter, err error) {
 
 func errCode(err error) int {
 	switch {
+	// VP-8 / S-10: an incident mirrored from the mechops domain may only be
+	// mutated through that domain. Appended before the generic Forbidden
+	// case so the more specific sentinel wins; both map to 403.
+	case errors.Is(err, bizalert.ErrMechopsOwned):
+		return http.StatusForbidden
 	case errors.Is(err, errs.ErrUnauthorized):
 		return http.StatusUnauthorized
 	case errors.Is(err, errs.ErrForbidden):
@@ -1055,6 +1090,8 @@ func (h *Handler) getRuntimeInfo(w http.ResponseWriter, r *http.Request) {
 
 func errSlug(err error) string {
 	switch {
+	case errors.Is(err, bizalert.ErrMechopsOwned):
+		return mechopsForbiddenCode
 	case errors.Is(err, errs.ErrUnauthorized):
 		return "unauthorized"
 	case errors.Is(err, errs.ErrForbidden):

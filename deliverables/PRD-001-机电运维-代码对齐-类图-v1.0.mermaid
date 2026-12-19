@@ -1,0 +1,46 @@
+%% PRD-001 机电运维 · 代码对齐 增量设计 v1.0 —— 权限面类图（改动后）
+%% 源文档：deliverables/PRD-001-机电运维-代码对齐-增量设计-v1.0.md 附录 C
+
+classDiagram
+    class mechopsperm {
+        +Keys : []string (45)
+        +KeyCount : int = 45
+        +Grants : map[role][]key
+        +PendingEndpoints : map[key]owner (2)
+        +PendingEndpointsMax : int = 2
+        +KeysOf(role) []string
+        +ExpectedPolicies() [][4]string (130)
+        +ActOf(key) string
+        +Has(key) bool
+    }
+    class RoleGrants {
+        A 45 = all
+        D 27 (+inspection:write +knowledge:write +h5:use -audit:list -audit:export)
+        S 30 (+orders:action +h5:use -audit:list -audit:export)
+        V 15 (+h5:use -audit:list)
+        F 13 (+collect:list +status:list +alerts:list)
+    }
+    class authzEnforcer {
+        +SeedRolePolicies() error
+        +PruneMechopsPolicies() (int, error)
+        +MechopsGrantsOf(role) map[string]struct{}
+        +MechopsRoleOf(userID, dom) (string, bool, error)
+    }
+    class AllowedReason {
+        off -> allowedLegacy(casbin Enforce | roleAllows(matrix))
+        shadow -> both, legacy wins
+        enforce -> allowedByCentre(MechopsGrantsOf | roleAllows)
+    }
+    class FieldScope {
+        +fieldDoms() (doms, all)
+        +RoleIn(dom) string
+        +IsFieldScope() bool
+        +FieldVisibleResourceIDsClause
+        +FieldScopedResourceIDsSubquery (new)
+    }
+    mechopsperm --> authzEnforcer : ExpectedPolicies() 播种 + 收敛
+    authzEnforcer --> AllowedReason : p 行 / g 行
+    mechopsperm --> AllowedReason : 矩阵回落 roleFallback
+    FieldScope --> AllowedReason : sc.MechopsRoles (per-centre role)
+    AllowedReason --> routes_guard : 键级 403 / 放行
+    FieldScope --> store_predicates : 行级谓词（orders/resources/alerts/status/collect）

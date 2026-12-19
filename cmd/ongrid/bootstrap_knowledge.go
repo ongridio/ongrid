@@ -18,6 +18,18 @@ type knowledgeModule struct {
 	embErr      error
 	qdrantURL   string
 	knowledgeUC *managerbizknowledge.Usecase
+
+	// embedder / qdrantClient 是 T-45 的 mechops 知识索引要复用的**同一实例**。
+	//
+	// 为什么从这里借而不是让 mechops 自己 embedding.New：`local` provider 每个
+	// 实例加载一份 ONNX 模型（local.go："并发 Embed 用 mutex 串行"），两个实例
+	// 等于双份内存 + 双份加载时间，且两处各读一次同一组 env，配置必然漂。
+	//
+	// **embedder 为 nil 是有意义的状态**：embErr != nil（没配
+	// ONGRID_EMBEDDING_API_KEY）时它保持 nil，而这正好是 mechops 检索"降级到
+	// keyword + embedder_unconfigured"的信号 —— 复用既有 nil 语义，不新增标志位。
+	embedder     embedding.Embedder
+	qdrantClient *qdrantx.Client
 }
 
 func bootstrapKnowledge(rootCtx context.Context, cfg *config.Config, log *slog.Logger, storage *storageModule, settings *settingsModule, telemetry *telemetryModule, aiops *aiopsModule) *knowledgeModule {
@@ -60,8 +72,12 @@ func bootstrapKnowledge(rootCtx context.Context, cfg *config.Config, log *slog.L
 		qdrantURL = "http://qdrant:6333"
 	}
 	var knowledgeUC *managerbizknowledge.Usecase
+	// 三个变量提到块外：T-45 的 mechops 知识索引要在 main.go 里拿到同一个
+	// qdrant 客户端与同一个 embedder（见结构体注释）。
+	var qdrantClient *qdrantx.Client
+	var maybeEmbedder embedding.Embedder
 	{
-		qdrantClient := qdrantx.New(qdrantURL, log.With(slog.String("comp", "qdrant")))
+		qdrantClient = qdrantx.New(qdrantURL, log.With(slog.String("comp", "qdrant")))
 		// Build with a nil embedder when one isn't configured — the
 		// usecase exposes read paths (ListDocs/Repos/GetDoc/ListPaths)
 		// and gates write paths (CreateManualDoc/Sync/Search) on
@@ -69,7 +85,6 @@ func bootstrapKnowledge(rootCtx context.Context, cfg *config.Config, log *slog.L
 		// fresh install instead of 404'ing. Operator configures
 		// ONGRID_EMBEDDING_API_KEY later → writes unblock without
 		// restart-of-stack (only the manager needs the key on boot).
-		var maybeEmbedder embedding.Embedder
 		if embErr != nil {
 			log.Warn("knowledge: embedder unavailable — reads enabled, writes disabled",
 				slog.Any("err", embErr))
@@ -121,8 +136,10 @@ func bootstrapKnowledge(rootCtx context.Context, cfg *config.Config, log *slog.L
 	}
 
 	return &knowledgeModule{
-		embErr:      embErr,
-		qdrantURL:   qdrantURL,
-		knowledgeUC: knowledgeUC,
+		embErr:       embErr,
+		qdrantURL:    qdrantURL,
+		knowledgeUC:  knowledgeUC,
+		embedder:     maybeEmbedder,
+		qdrantClient: qdrantClient,
 	}
 }

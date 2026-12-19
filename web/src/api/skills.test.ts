@@ -6,6 +6,8 @@ import { server } from '@/test/msw-server';
 import { executeSkill } from './skills';
 
 describe('executeSkill', () => {
+  // host 作用域技能按设备寻址（device_id），由服务端反查该设备当前接入的
+  // edge——edge 会随重装/切换而变，前端不该持有 edge id。
   it('sends the selected device ID for host-scoped skills', async () => {
     let requestBody: unknown;
     server.use(

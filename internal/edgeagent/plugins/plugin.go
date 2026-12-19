@@ -95,6 +95,11 @@ type PluginHealth struct {
 	StartedAt      time.Time           `json:"started_at,omitempty"`
 	UpdatedAt      time.Time           `json:"updated_at"`
 	Targets        []TargetHealth      `json:"targets,omitempty"`
+	// BufferDepth / BufferOverflow are the S-14 edge ring-buffer counters.
+	// Only buffering plugins (mechops) set them; every other plugin leaves the
+	// zero values, so the shared struct stays backward compatible.
+	BufferDepth    int  `json:"buffer_depth,omitempty"`
+	BufferOverflow bool `json:"buffer_overflow,omitempty"`
 }
 
 // TargetHealth is the source-level runtime state reported by multi-target
