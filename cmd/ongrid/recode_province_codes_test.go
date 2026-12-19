@@ -8,6 +8,8 @@ package main
 //	① flag 解析的七个边界：缺省 dry-run / --apply / --apply+--dry-run /
 //	   --batch 越界 / --rollback 互斥 / --out 缺省值 / 多余位置参数
 //	② CSV 的读写往返 + 摘要字段齐全（47 上 dry-run 的结论就是这份文本）
+//	③ 回滚的 status 口径（O-R5-1）：回滚产物写 `reverted`，`--rollback` 只认
+//	   `applied` ⇒ 回滚产物再喂回滚时 targets=0（防二次回滚）
 //
 // 退出码与"真的写库"那半边只能在 47 上验（docs/15 §7.3）。
 // ---------------------------------------------------------------------------
@@ -179,6 +181,111 @@ func TestReadRecodeCSVNeedsColumns(t *testing.T) {
 	// 不存在文件也要报错（不是空切片）。
 	if _, err := readRecodeCSV(filepath.Join(dir, "nope.csv")); err == nil {
 		t.Fatal("文件不存在时 readRecodeCSV 应报错")
+	}
+}
+
+// recodeRowIDs 抽出回滚目标的 id，用于报错时看清是哪几行。
+func recodeRowIDs(rows []recodeCSVRow) []uint64 {
+	ids := make([]uint64, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	return ids
+}
+
+// TestRollbackRecodeTargetsOnlyApplied：`--rollback` **只消费** `status=applied`。
+//
+// O-R5-1（QA-R4-04 同源）：回滚产物的成功行写的是 `reverted`，所以拿回滚产物
+// 再喂一次 `--rollback` 时 targets 必须是 0 —— 调用方随即走"没有可回滚的内容"
+// 分支（rc=0、DB 不动）。这条断言就是防二次回滚的钉子。
+func TestRollbackRecodeTargetsOnlyApplied(t *testing.T) {
+	rows := []recodeCSVRow{
+		// 唯一可回滚：正向 apply 落库过的行
+		{ID: 1, Dom: "dom:2", ResourceType: "tunnel_device",
+			OldCode: "FAN-001", NewCode: "XT5-SB010-ST-T01-0001", Status: recodeStatusApplied},
+		// dry-run 的 planned：没写库，回滚它只会得到一堆 cas_miss
+		{ID: 2, Status: recodeStatusPlanned, OldCode: "FAN-002", NewCode: "XT5-SB010-ST-T01-0002"},
+		// conflict（reserved / cas_miss / duplicate）：码没改成，没什么可回滚
+		{ID: 3, Status: recodeStatusConflict, Reason: recodeReasonReserved},
+		{ID: 4, Status: recodeStatusConflict, Reason: recodeReasonCASMiss},
+		{ID: 5, Status: recodeStatusConflict, Reason: recodeReasonDuplicate},
+		// 上一轮回滚的产物（old/new 已互换）：绝不能被二次回滚
+		{ID: 6, Dom: "dom:2", ResourceType: "tunnel_device",
+			OldCode: "XT5-SB010-ST-T01-0001", NewCode: "FAN-001", Status: recodeStatusReverted},
+		// status 为空/手改过的值：同样不认（判据是字面相等，不做"像 applied 就算"
+		// 的模糊匹配；CSV 读入时那层已经 TrimSpace 过了）
+		{ID: 7, Status: ""},
+		{ID: 8, Status: "applied "},
+	}
+	targets := rollbackRecodeTargets(rows)
+	if len(targets) != 1 || targets[0].ID != 1 {
+		t.Fatalf("targets = %v, want 只有 id=1（只有 status=applied 可回滚）", recodeRowIDs(targets))
+	}
+	// status 闭集：reverted 与 applied 必须是两个不同的词 —— 写成同一个，回滚
+	// 产物就又成了"可以被二次回滚"的假凭据。
+	if recodeStatusReverted == recodeStatusApplied {
+		t.Error("recodeStatusReverted 与 recodeStatusApplied 撞名")
+	}
+	if recodeStatusReverted != "reverted" {
+		t.Errorf("recodeStatusReverted = %q, want reverted（与 T-66c 同词）", recodeStatusReverted)
+	}
+	// 空输入不该变成"全部可回滚"（nil 切片上做 filter 的经典坑）。
+	if got := rollbackRecodeTargets(nil); len(got) != 0 {
+		t.Errorf("空 CSV ⇒ targets = %v, want 空", recodeRowIDs(got))
+	}
+}
+
+// TestRecodeRollbackOutputNotReconsumable：把"回滚产物"这份 CSV 落盘再读回，
+// 走一遍真实的 CSV 往返 —— 成功行是 reverted、old/new 已互换，且 targets=0。
+func TestRecodeRollbackOutputNotReconsumable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, recodeSubcommand+"-rollback.csv")
+	w, err := newRecodeCSVWriter(path)
+	if err != nil {
+		t.Fatalf("newRecodeCSVWriter: %v", err)
+	}
+	// runRecodeRollback 成功分支写出的行就是这个形状（旧码是当前主码、新码是
+	// 要回去的码；status=reverted）。该分支要连 DB 才能跑到，本机只钉形状。
+	rows := []recodeCSVRow{
+		{ID: 12, Dom: "dom:2", ResourceType: "tunnel_device",
+			OldCode: "XT5-SB010-ST-T01-0001", NewCode: "FAN-001", Status: recodeStatusReverted},
+		{ID: 13, Dom: "dom:2", ResourceType: "tunnel_device",
+			OldCode: "XT5-SB010-ST-T01-0002", NewCode: "FAN-002", Status: recodeStatusReverted},
+		// 回滚时的 cas_miss 行仍是 conflict + reason（不变）
+		{ID: 14, Dom: "dom:2", ResourceType: "tunnel_device",
+			OldCode: "XT5-SB010-ST-T01-0003", NewCode: "FAN-003",
+			Status: recodeStatusConflict, Reason: recodeReasonCASMiss},
+	}
+	for _, r := range rows {
+		if err := w.write(r); err != nil {
+			t.Fatalf("write row: %v", err)
+		}
+	}
+	if err := w.closeErr(); err != nil {
+		t.Fatalf("closeErr: %v", err)
+	}
+	got, err := readRecodeCSV(path)
+	if err != nil {
+		t.Fatalf("readRecodeCSV: %v", err)
+	}
+	if len(got) != len(rows) {
+		t.Fatalf("读回 %d 行, want %d", len(got), len(rows))
+	}
+	for i, r := range got {
+		if r.Status != rows[i].Status || r.Reason != rows[i].Reason ||
+			r.OldCode != rows[i].OldCode || r.NewCode != rows[i].NewCode {
+			t.Errorf("第 %d 行往返不一致：\n got=%+v\nwant=%+v", i, r, rows[i])
+		}
+	}
+	// 关键断言：回滚产物再喂回滚 ⇒ targets=0 ⇒ "没有可回滚的内容"（rc=0、DB 不动）。
+	if targets := rollbackRecodeTargets(got); len(targets) != 0 {
+		t.Errorf("回滚产物再喂回滚 ⇒ targets = %v, want 空（防二次回滚）", recodeRowIDs(targets))
+	}
+	// 对照组：同一份 CSV 里的 applied 行才会被认（证明上面的 0 不是 filter 失灵）。
+	got = append(got, recodeCSVRow{ID: 99, Status: recodeStatusApplied,
+		OldCode: "FAN-009", NewCode: "XT5-SB010-ST-T01-0099"})
+	if targets := rollbackRecodeTargets(got); len(targets) != 1 || targets[0].ID != 99 {
+		t.Errorf("对照组 targets = %v, want 只有 id=99", recodeRowIDs(targets))
 	}
 }
 

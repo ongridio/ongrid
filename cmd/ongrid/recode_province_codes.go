@@ -87,16 +87,22 @@ const (
 	recodeExitConflict = 2 // 跑完但有冲突（或回滚有 cas_miss / 审计写失败）
 )
 
-// CSV 的 status 取值。
+// CSV 的 status 取值（闭集：planned / applied / conflict / reverted）。
 //
 // 为什么 dry-run 的行是 `planned` 而不是 `applied`：`--rollback=<csv>` 只认
 // `status=applied` 的行。dry-run 的 CSV 如果也写 applied，一次"看错文件"的
 // 回滚就会对着一批从没改过的行做反向 CAS —— 全是 cas_miss（无害但全是噪声），
 // 更糟的是操作者会以为自己回滚成功过。
+//
+// ⚠️ `reverted` 只出现在 `--rollback` 产出的那份 CSV 里；`--rollback` **只消费**
+// `status=applied` 的输入行。所以拿一份回滚产物再喂 `--rollback`，targets 会是 0
+// ——走"没有可回滚的内容"分支（rc=0、DB 不动）。这是刻意的：回滚产物若也叫
+// applied，它就成了"可以被二次回滚"的假凭据（与 T-66c / QA-R4-04 的口径一致）。
 const (
 	recodeStatusPlanned  = "planned"
 	recodeStatusApplied  = "applied"
 	recodeStatusConflict = "conflict"
+	recodeStatusReverted = "reverted"
 )
 
 // CSV 的 reason 取值（status=conflict 时才有意义）。
@@ -438,23 +444,40 @@ func recodeSample(plan []bizmechops.ProvinceCodePlanRow) []bizmechops.ProvinceCo
 // rollback
 // ---------------------------------------------------------------------------
 
-// runRecodeRollback 按 CSV 里 `status=applied` 的行做反向 CAS。
+// rollbackRecodeTargets 从 CSV 里挑出可回滚的行：**只认 `status=applied`**。
 //
-// 三条限制（设计 §6.4 回滚）：期间被改过码/被删的行 → cas_miss 跳过；
-// `legacy_code` 不回滚（回滚后 legacy_code == resource_code，双码查询仍命中
-// 主码）；期间新审批的单可能已占用新号段 → 回滚后必须重跑 dry-run 复核。
-func runRecodeRollback(ctx context.Context, db *gorm.DB, o recodeOptions) int {
-	rows, err := readRecodeCSV(o.Rollback)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", recodeSubcommand, err)
-		return recodeExitFatal
-	}
+// planned（dry-run 没写库）/ conflict（没改成）/ reverted（上一轮回滚的产物）
+// 都不在回滚范围里。特别是 reverted：回滚产物再喂 `--rollback` 时 targets=0，
+// 调用方走"没有可回滚的内容"分支 —— 这是防二次回滚的机制本身，别"顺手"把
+// reverted 也当成可回滚行。
+//
+// 抽成纯函数是为了在本机单测（cmd/ongrid 含 onnxruntime cgo，本机编不了）。
+func rollbackRecodeTargets(rows []recodeCSVRow) []recodeCSVRow {
 	targets := make([]recodeCSVRow, 0, len(rows))
 	for _, r := range rows {
 		if r.Status == recodeStatusApplied {
 			targets = append(targets, r)
 		}
 	}
+	return targets
+}
+
+// runRecodeRollback 按 CSV 里 `status=applied` 的行做反向 CAS。
+//
+// 三条限制（设计 §6.4 回滚）：期间被改过码/被删的行 → cas_miss 跳过；
+// `legacy_code` 不回滚（回滚后 legacy_code == resource_code，双码查询仍命中
+// 主码）；期间新审批的单可能已占用新号段 → 回滚后必须重跑 dry-run 复核。
+//
+// 产物 CSV 里成功行的 status 写 `reverted`（不是 `applied`）：这份 CSV 的方向是
+// 反向的（old_code / new_code 已互换），且 `--rollback` 只消费 `applied` 的行
+// —— 写成 applied 就等于发了一张"可以被二次回滚"的凭据（O-R5-1 / T-66c）。
+func runRecodeRollback(ctx context.Context, db *gorm.DB, o recodeOptions) int {
+	rows, err := readRecodeCSV(o.Rollback)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", recodeSubcommand, err)
+		return recodeExitFatal
+	}
+	targets := rollbackRecodeTargets(rows)
 	if len(targets) == 0 {
 		fmt.Fprintf(os.Stderr, "%s: %s 里没有 status=%s 的行，没有可回滚的内容\n",
 			recodeSubcommand, o.Rollback, recodeStatusApplied)
@@ -501,7 +524,10 @@ func runRecodeRollback(ctx context.Context, db *gorm.DB, o recodeOptions) int {
 				batchMiss++
 				casMiss++
 			default:
-				out.Status = recodeStatusApplied
+				// `reverted` 而不是 `applied`（O-R5-1 / T-66c）：这份 CSV 是反向的
+				// （上面 old/new 已互换），写成 applied 会让 `--rollback` 把它当成
+				// 一批"正向已落库"的行 —— 再喂一次就把码换回去了。
+				out.Status = recodeStatusReverted
 				batchRestored++
 				restored++
 			}
