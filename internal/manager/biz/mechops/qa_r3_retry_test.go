@@ -580,6 +580,9 @@ func TestQAR3ApproveConcurrentOnlyOneWins(t *testing.T) {
 	sc := qaR3ApproveScope()
 
 	const workers = 4
+	// 先取 id：goroutine 里直接读 repo.req.ID 会与胜者的 AssignCodesAndApprove
+	// 写 r.req（切指针）构成 DATA RACE（r5 全包 -race 抓到，qa_r3_retry_test.go:591）。
+	reqID := repo.req.ID
 	start := make(chan struct{})
 	errsCh := make(chan error, workers)
 	var wg sync.WaitGroup
@@ -588,7 +591,7 @@ func TestQAR3ApproveConcurrentOnlyOneWins(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, err := svc.ApproveCodeRequest(context.Background(), sc, repo.req.ID)
+			_, err := svc.ApproveCodeRequest(context.Background(), sc, reqID)
 			errsCh <- err
 		}()
 	}
