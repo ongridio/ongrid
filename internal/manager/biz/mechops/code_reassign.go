@@ -26,11 +26,13 @@ import (
 // XT2 收费 / XT3 通信 / XT4 供配电 / XT5 隧道机电 / XT9 其他），本表只回答
 // "这一类设备属于哪个系统"。
 //
-// **表里没有 `service_area_device`，这是有意的**：服务区设备属于哪个系统**尚未
-// 确认**（设计 §4.1「仍未确认」清单 + §6.3）。猜一个值等于把业务决策写死在一个
-// 映射表里 —— 猜错的后果是一批设备的主码印上标签之后才发现段位不对。所以它 /
-// 运营自建类型（表外）/ 空串一律返回 ""，由 CLI 记进 `unmapped_types` 交给
-// 用户确认（`SystemCodeOfResourceType` 返回 "" = 未映射 = 跳过）。
+// **`service_area_device`（服务区设备）默认落 XT9（其他）**：归属系统原在「仍未
+// 确认」清单里（设计 §4.1 + §6.3），2026-12-19 的 S0-1 裁定把它定为默认 XT9。
+// 这里只落"默认映射"这一半；服务区设备可按实际设备做单资源覆盖并留痕的口径属于
+// 后续项，覆盖/审计逻辑不在本表里实现。
+//
+// 仍然返回 "" 的只有：运营自建类型（表外）/ 空串 —— 由 CLI 记进 `unmapped_types`
+// 交给用户确认（`SystemCodeOfResourceType` 返回 "" = 未映射 = 跳过）。
 var systemCodeByResourceType = map[string]string{
 	// XT1 监控（视频类）
 	"camera": "XT1",
@@ -50,6 +52,8 @@ var systemCodeByResourceType = map[string]string{
 	"middleware":     SystemCodeOther,
 	"business_app":   SystemCodeOther,
 	"datacenter_env": SystemCodeOther,
+	// XT9 其他（服务区设备：S0-1 裁定的默认兜底，单资源覆盖留待后续）
+	"service_area_device": SystemCodeOther,
 }
 
 // SystemCodeOfResourceType 返回该资源类型的省标系统码（"" = 映射不到 → 跳过）。

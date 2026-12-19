@@ -186,10 +186,12 @@ func TestReadRecodeCSVNeedsColumns(t *testing.T) {
 func TestFormatRecodeRunSummary(t *testing.T) {
 	rows := []*mechopsmodel.Resource{
 		{ID: 1, ResourceType: "tunnel_device", Dom: "dom:2", ResourceCode: "XT5-SB010-ST-T01-0001"},
-		{ID: 2, ResourceType: "service_area_device", Dom: "dom:2", ResourceCode: "OLD-2"},
+		// 表外类型：service_area_device 已默认落 XT9（S0-1 裁定），要用表外类型才
+		// 能覆盖到 unmapped_types 这一行摘要。
+		{ID: 2, ResourceType: "custom_type", Dom: "dom:2", ResourceCode: "OLD-2"},
 	}
 	plan := []bizmechops.ProvinceCodePlanRow{{
-		ResourceID: 2, Dom: "dom:2", Name: "服务区摄像机",
+		ResourceID: 2, Dom: "dom:2", Name: "自定义设备",
 		OldCode: "OLD-2", NewCode: "XT5-SB010-ST-T01-0002",
 	}}
 	out := formatRecodeRunSummary("dry-run", recodeOptions{Out: "./out.csv"}, rows, plan,
@@ -201,7 +203,7 @@ func TestFormatRecodeRunSummary(t *testing.T) {
 		"XT5-SB010-ST-T01- 1 (0002-0002)",
 		"by_resource_type:",
 		"tunnel_device 1",
-		"unmapped_types: service_area_device",
+		"unmapped_types: custom_type",
 		"id=2 dom=dom:2 OLD-2 -> XT5-SB010-ST-T01-0002",
 		"out: ./out.csv",
 	} {
