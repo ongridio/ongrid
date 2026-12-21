@@ -43,6 +43,13 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == codeMetaSubcommand {
 		os.Exit(runBackfillCodeMeta(os.Args[2:]))
 	}
+	// C2（docs/21 §4.2）：存量主码"位置段二次重赋"（位置段 `ACC-*` → `AZ????`，
+	// 主码与位置码两列同改）。与上两个子命令并列，同样不开 bootstrapStorage；
+	// 退出码口径一致（0 完成无冲突 / 2 有冲突或审计失败 / 1 参数、映射表、DB
+	// 或取数失败，见 restage_province_codes.go 文件头九条纪律）。
+	if len(os.Args) >= 2 && os.Args[1] == restageSubcommand {
+		os.Exit(runRestageProvinceCodes(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}
