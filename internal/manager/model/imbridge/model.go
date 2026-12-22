@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	ProviderWeCom    = "wecom"
 	ProviderFeishu   = "feishu"
 	ProviderDingTalk = "dingtalk"
 	// ProviderTelegram is stream-only: the manager long-polls getUpdates
@@ -69,6 +70,7 @@ type ImApp struct {
 	// (a public bot with no allowlist is the exact "anyone can reach the
 	// platform" risk — see ADR-031, OpenClaw issue #73756). Unused by
 	// Feishu/DingTalk, which are gated by enterprise-tenant membership.
+	// WeCom additionally requires an allowed chat:<id> for group messages.
 	AllowFrom string `gorm:"column:allow_from;type:text"`
 	// IdleTimeoutSeconds is kept for legacy installs but is currently
 	// unused — sessions don't auto-rotate any more. Future "long

@@ -162,6 +162,11 @@ func (b *Bridge) HandleInbound(ctx context.Context, sender Sender, msg InboundMe
 		return errors.New("imbridge: app disabled")
 	}
 
+	if msg.Provider == model.ProviderWeCom {
+		if ok, checkErr := checkWeCom(ctx, app, sender, msg); !ok {
+			return checkErr
+		}
+	}
 	if strings.TrimSpace(msg.Text) == "/whoami" {
 		reply := "请在机器人私聊中查询你的审批身份。"
 		if msg.Private && msg.ConnectionIdentity == ConnectionIdentity(app) && msg.Subject.valid(app.Provider) {
@@ -282,7 +287,14 @@ func (b *Bridge) HandleInbound(ctx context.Context, sender Sender, msg InboundMe
 		editor.approvalReader, _ = b.agent.(ApprovalStatusReader)
 	}
 	editor.durableApprovals = b.approvalDelivery != nil
+	progress, _ := sender.(ProgressSender)
+	if progress != nil {
+		progress.Progress(ctx, "thinking", "", app.DefaultLocale)
+	}
 	emit := func(e chatprotocol.Event) {
+		if progress != nil && e.Type == chatprotocol.EventGenerationProgress && e.Progress != nil {
+			progress.Progress(ctx, e.Progress.Phase, e.Progress.Text, app.DefaultLocale)
+		}
 		editor.OnEvent(e)
 	}
 	userContent := msg.Text
