@@ -60,10 +60,28 @@ func checkWeCom(ctx context.Context, app *model.ImApp, sender Sender, msg Inboun
 		_, err := sender.SendText(ctx, msg.ChatID, msg.ReceiveIDType, info)
 		return false, err
 	}
+	return weComAllowed(app, msg), nil
+}
+
+func weComAllowed(app *model.ImApp, msg InboundMessage) bool {
 	userOK, groupOK := false, msg.Private
 	for _, entry := range strings.Split(app.AllowFrom, ",") {
 		userOK = userOK || entry == msg.OpenID
 		groupOK = groupOK || entry == "chat:"+msg.ChatID
 	}
-	return userOK && groupOK, nil
+	return userOK && groupOK
+}
+
+// CheckWeComDelivery revalidates a late reply against the original bot and
+// sender. A reconnect can outlive an access change or credential rotation.
+func (b *Bridge) CheckWeComDelivery(ctx context.Context, appID uint64, msg InboundMessage) error {
+	app, err := b.repo.GetAppByAppID(ctx, model.ProviderWeCom, msg.AppID)
+	if err != nil {
+		return fmt.Errorf("reload WeCom bot: %w", err)
+	}
+	if app.ID != appID || !app.Enabled || app.Mode != model.ModeStream ||
+		msg.ConnectionIdentity != ConnectionIdentity(app) || !weComAllowed(app, msg) {
+		return fmt.Errorf("wecom: reply destination no longer allowed")
+	}
+	return nil
 }

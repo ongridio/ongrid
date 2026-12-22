@@ -106,7 +106,9 @@ func newHarness(t *testing.T) *harness {
 	}))
 	t.Cleanup(server.Close)
 	h.p.url = "ws" + strings.TrimPrefix(server.URL, "http")
-	h.client, err = h.p.NewStream(&f.app, bridge.NewBridge(f, f, 1, nil))
+	// The supervisor and the repository hold independent snapshots.
+	app := f.app
+	h.client, err = h.p.NewStream(&app, bridge.NewBridge(f, f, 1, nil))
 	require.NoError(t, err)
 	return h
 }
@@ -243,6 +245,8 @@ func TestWeComConversation(t *testing.T) {
 	require.NoError(t, ws.WriteJSON(map[string]any{"cmd": "aibot_event_callback", "body": map[string]any{"event": map[string]string{"eventtype": "disconnected_event"}}}))
 	require.ErrorIs(t, stopped(t, done), errDisplaced)
 	require.ErrorIs(t, h.client.Run(t.Context()), errDisplaced)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	require.Equal(t, 5, h.turns)
 	require.Len(t, h.threads, 2)
 }

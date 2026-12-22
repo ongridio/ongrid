@@ -19,6 +19,8 @@ const maxStreamBytes = 20480
 
 type sender struct {
 	conn            *connection
+	client          *client
+	msg             bridge.InboundMessage
 	reqID, streamID string
 	mu              sync.Mutex
 	started, closed bool
@@ -26,6 +28,14 @@ type sender struct {
 	phase           string
 	partial         strings.Builder
 	english         bool
+	pending         *delivery
+}
+
+// A single reply can use both the callback stream and independent pushes.
+// Keep the exact unsent suffix for the bridge's final Flush after EventDone.
+type delivery struct {
+	chatID, text, id string
+	pages            []string
 }
 
 func (s *sender) respond(ctx context.Context, content string, final bool) error {
@@ -39,7 +49,7 @@ func (s *sender) respond(ctx context.Context, content string, final bool) error 
 func (s *sender) Progress(ctx context.Context, phase, text, locale string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.reqID == "" {
+	if s.closed || s.reqID == "" || s.conn.ctx.Err() != nil {
 		return
 	}
 	s.english = locale == "en"
@@ -89,48 +99,78 @@ func (s *sender) SendText(ctx context.Context, chatID, _, text string) (string, 
 	if strings.HasPrefix(text, "⚠ Assistant failed:") {
 		text = "⚠ Assistant failed. Please try again."
 	}
-	var id string
-	pages := []string{text}
-	if len(text) > maxStreamBytes || s.reqID == "" || s.closed {
-		pages = imformat.MarkdownPages(text, func(v string) bool { return len(v) <= 4096 })
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	if len(pages) == 0 {
-		return "", errors.New("wecom: no renderable message")
-	}
-	if s.reqID != "" && !s.closed {
+	d := s.pending
+	if d == nil || d.chatID != chatID || d.text != text {
+		d = &delivery{chatID: chatID, text: text, pages: []string{text}}
+		stream := s.reqID != "" && !s.closed && s.conn.ctx.Err() == nil
+		if len(text) > maxStreamBytes || !stream {
+			d.pages = imformat.MarkdownPages(text, func(v string) bool { return len(v) <= 4096 })
+		}
+		if len(d.pages) == 0 {
+			return "", errors.New("wecom: no renderable message")
+		}
+		s.pending = nil
 		s.closed = true
-		id = s.streamID
-		if err := s.respond(ctx, pages[0], true); err != nil {
-			return "", err
+		if stream {
+			if err := s.respond(ctx, d.pages[0], true); err != nil {
+				return "", err
+			}
+			d.id = s.streamID
+			d.pages = d.pages[1:]
 		}
-		pages = pages[1:]
 	}
-	for _, part := range pages {
-		rid := "aibot_send_msg_" + uuid.NewString()
-		if id == "" {
-			id = rid
+	s.pending = d
+	for len(d.pages) > 0 {
+		conn := s.conn
+		if s.client != nil {
+			var err error
+			conn, err = s.client.replyConnection(ctx, s.msg)
+			if err != nil {
+				return "", err
+			}
 		}
-		if err := s.conn.request(ctx, "aibot_send_msg", rid, map[string]any{
-			"chatid": chatID, "msgtype": "markdown", "markdown": map[string]string{"content": part},
+		rid := "aibot_send_msg_" + uuid.NewString()
+		if err := conn.request(ctx, "aibot_send_msg", rid, map[string]any{
+			"chatid": chatID, "msgtype": "markdown", "markdown": map[string]string{"content": d.pages[0]},
 		}); err != nil {
 			return "", err
 		}
+		if d.id == "" {
+			d.id = rid
+		}
+		d.pages = d.pages[1:]
 	}
-	return id, nil
+	s.pending = nil
+	return d.id, nil
 }
 
-// Handle a canceled or empty run without leaving a permanent spinner.
-// A denied, duplicate or malformed event must never generate a reply.
-func (s *sender) finish(ctx context.Context) {
+// Expiring the callback must not expire the agent turn or its delivery.
+// Only close streams we actually started, never answer a denied event.
+func (s *sender) endStream(ctx context.Context, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started && !s.closed && ctx.Err() == nil {
-		text := "本次没有生成回复，请稍后重试。"
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if !s.started || ctx.Err() != nil || s.conn.ctx.Err() != nil {
+		return
+	}
+	text := "本次没有生成回复，请稍后重试。"
+	if s.english {
+		text = "No reply was generated. Please retry."
+	}
+	if pending {
+		text = "仍在处理，完成后将另发结果。"
 		if s.english {
-			text = "No reply was generated. Please retry."
+			text = "Still working. The result will arrive in a separate message."
 		}
-		_ = s.respond(ctx, text, true)
-		s.closed = true
+	}
+	if err := s.respond(ctx, text, true); err != nil && s.client != nil {
+		s.client.provider.log.Warn("WeCom stream close failed", "app_id", s.client.app.ID, "err", err)
 	}
 }
 

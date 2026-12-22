@@ -25,6 +25,10 @@ const (
 	endpoint   = "wss://openws.work.weixin.qq.com"
 	ackTimeout = 5 * time.Second
 	heartbeat  = 30 * time.Second
+	// Leave time to finish the callback stream. Longer turns use a push.
+	streamWindow = 4 * time.Minute
+	// Covers a full supervisor backoff plus a fresh handshake.
+	reconnectWait = 80 * time.Second
 )
 
 type Provider struct {
@@ -45,6 +49,9 @@ type client struct {
 	provider  *Provider
 	app       *model.ImApp
 	bridge    *bridge.Bridge
+	turns     turnQueue // one ordered queue per bot, across socket attempts
+	window    time.Duration
+	changed   chan struct{} // guarded by provider.mu, as is displaced
 	displaced bool
 }
 
@@ -52,7 +59,7 @@ func (p *Provider) NewStream(app *model.ImApp, b *bridge.Bridge) (bridge.StreamC
 	if app == nil || app.AppID == "" || app.AppSecret == "" || b == nil {
 		return nil, errors.New("wecom: incomplete bot configuration")
 	}
-	return &client{provider: p, app: app, bridge: b}, nil
+	return &client{provider: p, app: app, bridge: b, window: streamWindow, changed: make(chan struct{})}, nil
 }
 
 func (c *client) ProviderName() string { return model.ProviderWeCom }
@@ -147,10 +154,43 @@ func (s *connection) ping(ctx context.Context) error {
 
 var errDisplaced = errors.New("wecom: another connection took over this bot, disable and re-enable after stopping it")
 
+// Wait for the same supervised bot, never a replacement. Only a final
+// delivery waits for the network. Reconnection never waits for a turn.
+func (c *client) replyConnection(ctx context.Context, msg bridge.InboundMessage) (*connection, error) {
+	ctx, cancel := context.WithTimeout(ctx, reconnectWait)
+	defer cancel()
+	p := c.provider
+	for {
+		p.mu.Lock()
+		s, changed, displaced := p.live[c.app.ID], c.changed, c.displaced
+		p.mu.Unlock()
+		if displaced {
+			return nil, errDisplaced
+		}
+		if s != nil && s.ctx.Err() == nil {
+			if s.identity != msg.ConnectionIdentity {
+				return nil, errors.New("wecom: bot identity changed")
+			}
+			if err := c.bridge.CheckWeComDelivery(ctx, c.app.ID, msg); err != nil {
+				return nil, err
+			}
+			return s, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
 func (c *client) Run(parent context.Context) error {
 	// Reconnecting after a deliberate takeover would kick the other client
 	// offline in a loop. The supervisor replaces this client on re-enable.
-	if c.displaced {
+	c.provider.mu.Lock()
+	displaced := c.displaced
+	c.provider.mu.Unlock()
+	if displaced {
 		return errDisplaced
 	}
 	secret, err := secretbox.Decrypt(c.app.AppSecret)
@@ -170,16 +210,16 @@ func (c *client) Run(parent context.Context) error {
 	s := &connection{ctx: ctx, ws: ws, identity: bridge.ConnectionIdentity(c.app), waiting: make(map[string]chan int)}
 	// Close unblocks a reader even when the peer disappears during auth.
 	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })
-	var wg sync.WaitGroup
+	var reader sync.WaitGroup
 	defer func() {
 		cancel()
 		stop()
 		_ = ws.Close()
-		wg.Wait()
+		reader.Wait()
 	}()
 	frames := make(chan frame, 32)
 	readErr := make(chan error, 1)
-	wg.Go(func() {
+	reader.Go(func() {
 		err := s.read(frames)
 		readErr <- err
 		cancel()
@@ -191,17 +231,18 @@ func (c *client) Run(parent context.Context) error {
 	p := c.provider
 	p.mu.Lock()
 	p.live[c.app.ID] = s
+	close(c.changed)
+	c.changed = make(chan struct{})
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		if p.live[c.app.ID] == s {
 			delete(p.live, c.app.ID)
 		}
+		close(c.changed)
+		c.changed = make(chan struct{})
 		p.mu.Unlock()
 	}()
-	// Keep a bounded number of turns in flight, in order within each chat.
-	// The reader must keep handling acknowledgements while agents run.
-	var turns turnQueue
 	tick := time.NewTicker(heartbeat)
 	defer tick.Stop()
 	for {
@@ -212,7 +253,9 @@ func (c *client) Run(parent context.Context) error {
 			}
 			err := <-readErr
 			if errors.Is(err, errDisplaced) {
+				p.mu.Lock()
 				c.displaced = true
+				p.mu.Unlock()
 			}
 			return err
 		case <-tick.C:
@@ -227,18 +270,27 @@ func (c *client) Run(parent context.Context) error {
 			if !ok {
 				continue
 			}
-			if !turns.start(&wg, msg.ThreadID+":"+msg.ChatID, func() {
-				if ctx.Err() != nil {
+			until := time.Now().Add(c.window)
+			if !c.turns.start(msg.ThreadID+":"+msg.ChatID, func() {
+				if parent.Err() != nil {
 					return
 				}
-				turnCtx, done := context.WithTimeout(ctx, 5*time.Minute)
+				// The supervisor context survives transport errors, but ends
+				// when this bot is stopped or its credentials are replaced.
+				turnCtx, done := context.WithCancel(parent)
 				defer done()
-				reply := &sender{conn: s, reqID: f.Headers.RequestID, streamID: uuid.NewString()}
+				reply := &sender{conn: s, reqID: f.Headers.RequestID, streamID: uuid.NewString(), client: c, msg: msg}
+				if remaining := time.Until(until); remaining > 0 {
+					timer := time.AfterFunc(remaining, func() { reply.endStream(turnCtx, true) })
+					defer timer.Stop()
+				} else {
+					reply.closed = true // the callback expired while queued
+				}
 				err := c.bridge.HandleInbound(turnCtx, reply, msg)
 				if err != nil {
 					p.log.Warn("WeCom turn failed", "app_id", c.app.ID, "canceled", turnCtx.Err() != nil)
 				}
-				reply.finish(ctx)
+				reply.endStream(turnCtx, false)
 			}) {
 				p.log.Warn("WeCom incoming queue full", "app_id", c.app.ID)
 			}
@@ -327,7 +379,7 @@ type turnQueue struct {
 	count int
 }
 
-func (q *turnQueue) start(wg *sync.WaitGroup, chat string, run func()) bool {
+func (q *turnQueue) start(chat string, run func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.count >= 16 {
@@ -340,7 +392,7 @@ func (q *turnQueue) start(wg *sync.WaitGroup, chat string, run func()) bool {
 	prev := q.tails[chat]
 	done := make(chan struct{})
 	q.tails[chat] = done
-	wg.Go(func() {
+	go func() {
 		defer func() {
 			q.mu.Lock()
 			if q.tails[chat] == done {
@@ -354,6 +406,6 @@ func (q *turnQueue) start(wg *sync.WaitGroup, chat string, run func()) bool {
 			<-prev
 		}
 		run()
-	})
+	}()
 	return true
 }
