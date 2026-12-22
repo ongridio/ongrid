@@ -68,3 +68,17 @@ func TestImAppSoftDeleteAllowsProviderAppIDReuse(t *testing.T) {
 		t.Fatalf("GetAppByAppID id = %d, want recreated id %d", got.ID, recreated.ID)
 	}
 }
+
+func TestWeComDisabledOnCreate(t *testing.T) {
+	repo := newIMBridgeTestRepo(t)
+	app := sampleApp()
+	app.Provider = model.ProviderWeCom
+	app.Enabled = false
+	if err := repo.CreateApp(t.Context(), app); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := repo.ListEnabledStreamApps(t.Context())
+	if err != nil || len(rows) != 0 || app.Enabled {
+		t.Fatalf("disabled bot active, %d rows, err %v", len(rows), err)
+	}
+}

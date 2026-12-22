@@ -53,11 +53,17 @@ type AppRepo interface {
 }
 
 type Handler struct {
+	wecomProbe  func(context.Context, *model.ImApp) error
 	interaction *bizbridge.Interaction
 	bridge      *bizbridge.Bridge
 	apps        AppRepo
 	uc          *bizbridge.UC
 	log         *slog.Logger
+}
+
+// SetWeComProbe checks the existing subscription. A second login would evict it.
+func (h *Handler) SetWeComProbe(probe func(context.Context, *model.ImApp) error) {
+	h.wecomProbe = probe
 }
 
 func NewHandler(bridge *bizbridge.Bridge, apps AppRepo, uc *bizbridge.UC, log *slog.Logger) *Handler {
@@ -524,7 +530,11 @@ func (h *Handler) testApp(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	started := time.Now()
-	err = probeApp(ctx, app)
+	if app.Provider == model.ProviderWeCom && h.wecomProbe != nil {
+		err = h.wecomProbe(ctx, app)
+	} else {
+		err = probeApp(ctx, app)
+	}
 	out := appTestResult{Accepted: err == nil, LatencyMS: time.Since(started).Milliseconds()}
 	if err != nil {
 		out.Message = err.Error()
@@ -569,6 +579,10 @@ func (h *Handler) revealAppSecret(w http.ResponseWriter, r *http.Request) {
 	app, err := h.uc.GetApp(r.Context(), id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if app.Provider == model.ProviderWeCom {
+		http.Error(w, "WeCom bot secrets are write-only", http.StatusForbidden)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"app_secret": app.AppSecret})

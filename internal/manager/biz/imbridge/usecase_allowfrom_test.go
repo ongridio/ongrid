@@ -107,3 +107,28 @@ func TestValidateSlackRequiresAllowFrom(t *testing.T) {
 		t.Error("slack webhook mode should be rejected")
 	}
 }
+
+func TestWeComAccess(t *testing.T) {
+	base := AppInput{Provider: "wecom", Mode: "stream", AppID: "bot", Name: "fixture"}
+	if err := base.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"*", "chat:", "chat:*", "chat:group:extra", "user:foo"} {
+		in := base
+		in.AllowFrom = bad
+		if err := in.validate(); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	in := base
+	in.Mode = "webhook"
+	in.EncryptKey = "key"
+	if err := in.validate(); err == nil {
+		t.Fatal("accepted webhook")
+	}
+	in = base
+	in.AllowFrom = "alice; bob\nchat:ops"
+	if err := in.validate(); err != nil || in.AllowFrom != "alice,bob,chat:ops" {
+		t.Fatalf("unexpected allowlist %q, %v", in.AllowFrom, err)
+	}
+}
