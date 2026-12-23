@@ -23,6 +23,8 @@ The quota counts compressed payload, index and manifest file sizes. It is not a 
 
 ## Upgrade
 
+On MySQL, the Manager widens `skill_executions.result_json` and `aiops_operations.result_json` to `LONGTEXT` at startup even when **Store large tool results** is off. The skill audit records the raw result before chat can replace it with a file reference. The external MCP operation size limit stays in effect.
+
 1. Back up the database and result directory together. For a consistent local backup, stop Manager writes while taking both copies. Also preserve the deployment's existing encryption/key configuration securely; never place secrets in this directory.
 2. Verify the result volume is persistent and writable before starting the upgraded Manager. Startup AutoMigrate adds result tables, nullable result associations and LONGTEXT capacity for the affected result fields and MCP tool catalog. On MySQL, assess large-table DDL and `max_allowed_packet` before the maintenance window; the MCP catalog can reach 16 MiB plus SQL framing. Production MySQL DDL has not been exercised by the local SQLite tests.
 3. Keep old Manager processes from running their TEXT-based AutoMigrate during the upgrade. Do not mix this schema change with an old process that may shrink columns.
@@ -122,9 +124,9 @@ Back up the result directory and SQL together, and validate a restore with check
 
 ## Roll back
 
-Keep the reference-aware code, result tables, LONGTEXT columns and volume so existing results can still be read. Result capture has no configuration switch.
+To return to direct delivery for new turns, turn off **Store large tool results**. Keep the result tables, `LONGTEXT` columns and volume so existing results can still be read.
 
-An arbitrary older binary is not a safe rollback target: it may not understand references and may run TEXT migrations. Do not shrink columns or delete the result volume as part of rollback. Returning to a version without reference support requires a separate data-conversion plan; results beyond its inline capacity cannot be restored losslessly to that format.
+Check the target Manager version before rolling back. Older versions can try to shrink skill results to `TEXT` and operation results to `MEDIUMTEXT` at startup. If any row exceeds the old limit, migration can fail. Versions without reference support also require a data conversion plan. Results beyond the old inline capacity cannot be restored losslessly to that format.
 
 ## Streaming result analysis
 
