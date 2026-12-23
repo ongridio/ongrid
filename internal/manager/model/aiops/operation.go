@@ -29,7 +29,7 @@ type Operation struct {
 	TokenID        *string        `gorm:"size:32;uniqueIndex:idx_operation_token_key,priority:1"`
 	IdempotencyKey *string        `gorm:"size:128;uniqueIndex:idx_operation_token_key,priority:2"`
 	RequestDigest  string         `gorm:"size:64"`
-	ResultJSON     string         `gorm:"type:mediumtext"`
+	ResultJSON     string         `gorm:"type:longtext"`
 	AuditPending   bool           `gorm:"not null;default:false;index"`
 	ApprovalID     string         `gorm:"size:36;index"`
 	LeaseUntil     *time.Time     `gorm:"index"`
