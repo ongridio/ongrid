@@ -1,9 +1,19 @@
+import { AgentSidePanel } from '@/components/AgentSidePanel';
+import { AssistantRoute } from '@/lib/assistantPage';
 import { lazy, type ReactNode } from 'react';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { loginDestination } from '@/lib/loginReturn';
 import { Layout } from '@/components/Layout';
+import { ChatLayout } from '@/components/ChatLayout';
 import { useAuth } from '@/store/auth';
 
-const LoginPage = lazy(() => import('@/pages/Login'));
+// Logging out replaces the authenticated layout synchronously. Both entry
+// pages must render without waiting for that layout's Suspense boundary.
+import LoginPage from '@/pages/Login';
+import OIDCCallback from '@/pages/OIDCCallback';
+
+const SignInMethods = lazy(() => import('@/pages/SignInMethods'));
+const AdminSSO = lazy(() => import('@/pages/settings/SSO'));
 const HomePage = lazy(() => import('@/pages/Home'));
 const ChatThreadPage = lazy(() => import('@/pages/ChatThread'));
 const EdgesPage = lazy(() => import('@/pages/Edges'));
@@ -15,6 +25,7 @@ const LogsPage = lazy(() => import('@/pages/Logs'));
 const ApmCapturePage = lazy(() => import('@/pages/ApmCapture'));
 const ApmPage = lazy(() => import('@/pages/Apm'));
 const TracesPage = lazy(() => import('@/pages/Traces'));
+const AgentObservabilityPage = lazy(() => import('@/pages/AgentObservability'));
 const KubernetesClusterDetailPage = lazy(() =>
   import('@/pages/Kubernetes').then((m) => ({ default: m.KubernetesClusterDetailPage })),
 );
@@ -30,6 +41,7 @@ const PagesPage = lazy(() => import('@/pages/Pages'));
 const PageViewPage = lazy(() => import('@/pages/PageView'));
 const SkillsPage = lazy(() => import('@/pages/Skills'));
 const ApprovalsPage = lazy(() => import('@/pages/Approvals'));
+const ApprovalDetailPage = lazy(() => import('@/pages/ApprovalDetail'));
 const SkillRunPage = lazy(() => import('@/pages/SkillRun'));
 const AgentsPage = lazy(() => import('@/pages/Agents'));
 const McpPage = lazy(() => import('@/pages/Mcp'));
@@ -54,8 +66,10 @@ const SettingsChannels = lazy(() => import('@/pages/settings/Channels'));
 const SettingsIntegrations = lazy(() => import('@/pages/settings/Integrations'));
 const SettingsGeneral = lazy(() => import('@/pages/settings/General'));
 const SettingsPreferences = lazy(() => import('@/pages/settings/Preferences'));
+const SettingsLabs = lazy(() => import('@/pages/settings/Labs'));
 const SettingsAgent = lazy(() => import('@/pages/settings/Agent'));
 const SettingsAbout = lazy(() => import('@/pages/settings/About'));
+const SettingsExternalAI = lazy(() => import('@/pages/settings/ExternalAI'));
 const SettingsSecrets = lazy(() => import('@/pages/settings/Secrets'));
 const SettingsHealth = lazy(() => import('@/pages/settings/Health'));
 const SettingsUpgrade = lazy(() => import('@/pages/settings/Upgrade'));
@@ -73,20 +87,24 @@ function RequireAuth({ children }: { children: ReactNode }) {
   const token = useAuth((s) => s.token);
   const location = useLocation();
   if (!token) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search + location.hash }} />;
   }
-  return <>{children}</>;
+  return <AssistantRoute.Provider value={location.key}>{children}<AgentSidePanel /></AssistantRoute.Provider>;
 }
 
 function PublicOnly({ children }: { children: ReactNode }) {
   const token = useAuth((s) => s.token);
-  if (token) return <Navigate to="/" replace />;
+  const role = useAuth((s) => s.role);
+  const location = useLocation();
+  if (token) return <Navigate to={loginDestination(location.state?.from, role)} replace />;
   return <>{children}</>;
 }
 
 export default function App() {
+  const location = useLocation();
   return (
     <Routes>
+      <Route path="/login/oidc" element={<OIDCCallback />} />
       <Route
         path="/login"
         element={
@@ -102,9 +120,12 @@ export default function App() {
           </RequireAuth>
         }
       >
-        <Route path="/" element={<HomePage />} />
+        <Route element={<ChatLayout />}>
+          <Route path="/" element={<HomePage key={location.key} />} />
+          <Route path="/chat/:sessionId" element={<ChatThreadPage />} />
+        </Route>
         <Route path="/dashboard" element={<DashboardPage />} />
-        <Route path="/chat/:sessionId" element={<ChatThreadPage />} />
+        <Route path="/account/identities" element={<SignInMethods />} />
         {/* /edges is the legacy route, kept as an alias to /devices for
             backward-compatible bookmarks; the canonical name post-split
             is /devices. */}
@@ -121,6 +142,7 @@ export default function App() {
         <Route path="/apm/capture/:kind/:id" element={<ApmCapturePage />} />
         <Route path="/apm/service" element={<ApmPage />} />
         <Route path="/traces" element={<TracesPage />} />
+        <Route path="/agent-observability" element={<AgentObservabilityPage />} />
         <Route path="/traces/:traceId" element={<TracesPage />} />
         <Route path="/kubernetes" element={<Navigate to="/clusters" replace />} />
         <Route path="/kubernetes/:clusterId" element={<KubernetesClusterDetailPage />} />
@@ -130,7 +152,7 @@ export default function App() {
         {/* 报告 folded into 产物's 报告 tab; schedules became 任务. Old links redirect. */}
         <Route path="/reports" element={<Navigate to="/pages?tab=reports" replace />} />
         <Route path="/reports/schedules" element={<Navigate to="/tasks" replace />} />
-        <Route path="/reports/:id" element={<ReportDetailPage />} />
+        <Route path="/reports/:id" element={<ReportDetailPage key={location.pathname} />} />
         <Route path="/tasks" element={<TasksPage />} />
         <Route path="/tasks/:id" element={<TasksPage />} />
         <Route path="/tools" element={<DailyToolsPage />} />
@@ -141,6 +163,7 @@ export default function App() {
         <Route path="/pages/:id" element={<PagesPage />} />
         <Route path="/skills" element={<SkillsPage />} />
         <Route path="/approvals" element={<ApprovalsPage />} />
+        <Route path="/approvals/:id" element={<ApprovalDetailPage key={location.pathname} />} />
         <Route path="/skills/:key" element={<SkillRunPage />} />
         <Route path="/agents" element={<AgentsPage />} />
         <Route path="/mcp" element={<McpPage />} />
@@ -180,6 +203,7 @@ export default function App() {
           <Route index element={<Navigate to="health" replace />} />
           <Route path="llm" element={<SettingsLLM />} />
           <Route path="secrets" element={<SettingsSecrets />} />
+<Route path="external-ai" element={<SettingsExternalAI />} />
           <Route path="notifications" element={<SettingsNotifications />} />
           <Route path="channels" element={<SettingsChannels />} />
           <Route path="integrations" element={<SettingsIntegrations />} />
@@ -192,6 +216,7 @@ export default function App() {
               Redirect kept for any operator-bookmarked old URL. */}
           <Route path="marketplace" element={<Navigate to="/skills?tab=install" replace />} />
           <Route path="agent" element={<SettingsAgent />} />
+          <Route path="labs" element={<SettingsLabs />} />
           <Route path="preferences" element={<SettingsPreferences />} />
           <Route path="about" element={<SettingsAbout />} />
         </Route>
@@ -199,6 +224,7 @@ export default function App() {
           <Route index element={<Navigate to="users" replace />} />
           <Route path="users" element={<AdminUsers />} />
           <Route path="orgs" element={<AdminOrgs />} />
+          <Route path="sso" element={<AdminSSO />} />
           <Route path="audit" element={<AdminAuditLog />} />
         </Route>
         {/* Audit log lives under the Admin (Users & Orgs) section — it's

@@ -1,22 +1,23 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router-dom';
 import { server } from '@/test/msw-server';
+import { useAuth } from '@/store/auth';
 import type { TopologyNode } from '@/api/topology';
 import TopologyPage from './Topology';
 
-vi.mock('@/store/auth', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@/store/auth')>(),
-  useAuth: () => 'admin',
-}));
 vi.mock('@/components/topology/Graph', () => ({
   TopologyGraph: ({ nodes, onSelect }: { nodes: TopologyNode[]; onSelect: (node: TopologyNode) => void }) =>
     <>{nodes.map((node) => <button key={node.id} onClick={() => onSelect(node)}>{node.name}</button>)}</>,
 }));
 
-beforeEach(() => localStorage.setItem('ongrid-locale', 'zh-CN'));
+beforeEach(() => {
+  useAuth.setState({ role: 'admin' });
+  localStorage.setItem('ongrid-locale', 'zh-CN');
+});
+afterEach(() => useAuth.getState().logout());
 
 it.each(['图谱', '节点 + 关系'])('%s keeps synced and cluster membership relations read-only from either endpoint', async (tab) => {
   const user = userEvent.setup();

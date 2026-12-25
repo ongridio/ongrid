@@ -7,23 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsMarketplace from './Marketplace';
 import { SignatureBadge } from '@/components/marketplace/SignatureBadge';
 import { server } from '@/test/msw-server';
+import { useAuth } from '@/store/auth';
 import {
   etcdCapabilities,
   etcdPack,
   registries,
 } from '@/test/fixtures/marketplace';
-
-// useAuth is mocked module-wide so individual tests can flip the role
-// (admin vs user) without touching zustand internals. The selector form
-// `useAuth((s) => s.role)` means the mock just needs to honour the
-// callback contract.
-let mockRole: string = 'admin';
-vi.mock('@/store/auth', () => ({
-  useAuth: <T,>(selector: (s: { role: string }) => T): T =>
-    selector({ role: mockRole }),
-  getToken: () => null,
-  getRefreshToken: () => null,
-}));
 
 const installedURL = '/api/v1/marketplace/installed';
 const installURL = '/api/v1/marketplace/install';
@@ -32,11 +21,12 @@ const installedItemURL = (id: string) =>
   `/api/v1/marketplace/installed/${encodeURIComponent(id)}`;
 
 beforeEach(() => {
-  mockRole = 'admin';
+  useAuth.setState({ role: 'admin' });
   localStorage.setItem('ongrid-locale', 'zh-CN');
 });
 
 afterEach(() => {
+  useAuth.getState().logout();
   vi.clearAllMocks();
 });
 
@@ -235,7 +225,7 @@ describe('SettingsMarketplace', () => {
   });
 
   it('non-admin sees install button disabled', async () => {
-    mockRole = 'user';
+    useAuth.setState({ role: 'user' });
     server.use(
       http.get(installedURL, () => HttpResponse.json({ items: [] })),
       http.get(registriesURL, () => HttpResponse.json({ items: registries })),

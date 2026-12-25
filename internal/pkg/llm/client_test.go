@@ -118,12 +118,17 @@ func TestChatRoundTrip(t *testing.T) {
 		}
 		raw, _ := io.ReadAll(r.Body)
 		var body struct {
-			Model    string           `json:"model"`
-			Messages []map[string]any `json:"messages"`
-			Tools    []map[string]any `json:"tools"`
+			Model               string           `json:"model"`
+			MaxTokens           json.RawMessage  `json:"max_tokens"`
+			MaxCompletionTokens json.RawMessage  `json:"max_completion_tokens"`
+			Messages            []map[string]any `json:"messages"`
+			Tools               []map[string]any `json:"tools"`
 		}
 		if err := json.Unmarshal(raw, &body); err != nil {
 			t.Fatalf("unmarshal request: %v", err)
+		}
+		if body.MaxTokens != nil || body.MaxCompletionTokens != nil {
+			t.Errorf("default request sent an output limit: max_tokens=%s max_completion_tokens=%s", body.MaxTokens, body.MaxCompletionTokens)
 		}
 		gotModel = body.Model
 		gotMsgCount = len(body.Messages)
@@ -152,6 +157,9 @@ func TestChatRoundTrip(t *testing.T) {
 
 	if gotModel != "gpt-4o" {
 		t.Errorf("request model = %q, want gpt-4o", gotModel)
+	}
+	if got := einoMessageFromChatResp(resp).ResponseMeta.FinishReason; got != "stop" {
+		t.Fatalf("lost provider finish reason: %q", got)
 	}
 	if gotMsgCount != 2 {
 		t.Errorf("request messages len = %d, want 2", gotMsgCount)

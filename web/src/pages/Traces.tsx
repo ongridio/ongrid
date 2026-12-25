@@ -1,3 +1,5 @@
+import { useAssistantPage } from '@/lib/assistantPage';
+import { EmptyStateCard } from '@/components/ui';
 import { TimeRangePicker } from '@/components/ui/TimeRangePicker';
 import { FilterField } from '@/components/ui/FilterField';
 import { Label, Input } from '@/components/ui';
@@ -179,8 +181,8 @@ export default function TracesPage() {
   const [selectedTrace, setSelectedTrace] = useState<TraceGetResponse | null>(null);
   const [selectedTraceLoading, setSelectedTraceLoading] = useState(false);
   const [selectedTraceErr, setSelectedTraceErr] = useState<string | null>(null);
-  const lastWindow = useRef<{ start: string; end: string } | null>(null);
-  const requestSeq = useRef(0);
+  const lastSearch = useRef<(typeof submitted & { start: string; end: string }) | null>(null);
+  const searchAbort = useRef<AbortController | null>(null);
   const detailRequestSeq = useRef(0);
 
   const resetTrace = useCallback(() => {
@@ -217,9 +219,10 @@ export default function TracesPage() {
 
   const openTrace = useCallback((row: TraceRow) => {
     const next = new URLSearchParams(searchParams);
-    const query = traceSearchQuery(submitted.traceQL, submitted.service, submitted.operation, submitted.peer, submitted.scope);
+    const filters = lastSearch.current ?? submitted;
+    const query = traceSearchQuery(filters.traceQL, filters.service, filters.operation, filters.peer, filters.scope, filters.quickFilter);
     next.set('q', query);
-    if (lastWindow.current) { next.set('start', lastWindow.current.start); next.set('end', lastWindow.current.end); }
+    if (lastSearch.current) { next.set('start', lastSearch.current.start); next.set('end', lastSearch.current.end); }
     if (searchParams.get('q') && query !== traceSearchQuery(searchParams.get('q')!, '', '', '', 'all')) {
       for (const key of ['service_name', 'service_namespace', 'environment', 'operation']) next.delete(key);
     }
@@ -252,7 +255,9 @@ export default function TracesPage() {
   }, [openTrace, traceIdInput]);
 
   const fetchTraces = useCallback(async () => {
-    const seq = ++requestSeq.current;
+    searchAbort.current?.abort();
+    const controller = new AbortController();
+    searchAbort.current = controller;
     setLoading(true);
     setErr(null);
     try {
@@ -265,56 +270,49 @@ export default function TracesPage() {
         start,
         end,
         limit: PAGE_LIMIT,
-      });
-      if (seq !== requestSeq.current) return;
-      lastWindow.current = { start, end };
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      lastSearch.current = {
+        start, end, range: submitted.range, traceQL: submitted.traceQL,
+        service: submitted.service, operation: submitted.operation, peer: submitted.peer,
+        scope: submitted.scope, quickFilter: submitted.quickFilter,
+      };
       const incoming = (resp.traces ?? []).map(normalizeRow);
       // Newest first by start time — Tempo usually returns this order
       // already but be defensive.
       incoming.sort((a, b) => b.startMs - a.startMs);
       setRows(incoming);
     } catch (e) {
-      if (seq !== requestSeq.current) return;
+      if (controller.signal.aborted) return;
       setErr(e instanceof ApiError ? e.message : (e as Error).message);
+      lastSearch.current = null;
       setRows([]);
     } finally {
-      if (seq === requestSeq.current) setLoading(false);
+      if (searchAbort.current === controller) {
+        searchAbort.current = null;
+        setLoading(false);
+      }
     }
-  }, [submitted.range, submitted.service, submitted.operation, submitted.peer, submitted.scope, submitted.traceQL, submitted.quickFilter, absoluteStart, absoluteEnd]);
+  }, [submitted, absoluteStart, absoluteEnd]);
 
   useEffect(() => {
     if (!hasSearched) return;
     void fetchTraces();
+    return () => {
+      searchAbort.current?.abort();
+      searchAbort.current = null;
+    };
   }, [hasSearched, fetchTraces]);
 
-  // Live mode acts as a one-click "search + auto-poll". Toggling it on
-  // immediately commits the current draft filters as `submitted` and
-  // fires fetchTraces — operators don't have to click 查询 first. Then
-  // re-poll every 5 s. Off by default; ticking off cancels both the
-  // interval and any in-flight request via the sequence guard.
+  // The submitted-filter effect owns the initial search. Never queue a
+  // second batch of trace access checks behind a slow live refresh.
   const [live, setLive] = useState(false);
   useEffect(() => {
     if (!live) return;
-    setSubmitted({
-      range,
-      service: serviceFilter,
-      operation: operationFilter,
-      peer: peerFilter,
-      scope,
-      traceQL,
-      quickFilter,
-    });
-    setHasSearched(true);
-    void fetchTraces();
     const id = window.setInterval(() => {
-      void fetchTraces();
+      if (!searchAbort.current) void fetchTraces();
     }, 5000);
     return () => window.clearInterval(id);
-    // Intentionally omit draft state (range / serviceFilter / etc.)
-    // from deps — switching live ON snapshots the current draft once,
-    // subsequent edits don't restart the interval until the operator
-    // toggles live OFF then ON (matches the Logs page Live pattern).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, fetchTraces]);
 
   // Populate service + operation dropdowns from Tempo tags (best-effort;
@@ -401,6 +399,25 @@ export default function TracesPage() {
     void openObservabilityUrl(url);
   }, [grafanaBaseUrl, grafanaOrgId, range, serviceFilter, operationFilter, peerFilter, scope, traceQL, quickFilter, absoluteStart, absoluteEnd]);
 
+  const applied = lastSearch.current;
+  const customQuery = Boolean(applied?.traceQL.trim());
+  useAssistantPage('链路查询', 'Traces', {
+    trace_id: routeTraceId || selectedRow?.traceId,
+    service: customQuery ? undefined : applied?.service,
+    operation: customQuery ? undefined : applied?.operation,
+    peer: customQuery ? undefined : applied?.peer,
+    scope: customQuery ? undefined : applied?.scope,
+    quick_filter: customQuery ? undefined : applied?.quickFilter,
+    range: applied?.range,
+    start: applied?.start,
+    end: applied?.end,
+    custom_query: customQuery,
+    partial: customQuery || undefined,
+    result_count: applied ? rows.length : undefined,
+    failed: Boolean(err) || undefined,
+    loading,
+  });
+
   return (
     <main className="anim-fade flex flex-1 flex-col overflow-hidden">
       <PageHeader
@@ -412,7 +429,12 @@ export default function TracesPage() {
         actions={(
           <>
             <Hint content={live ? tr('停止 5 秒自动刷新', 'Stop auto-refresh (5 s)') : tr('每 5 秒自动刷新', 'Auto-refresh every 5 s')}><Button
-              onClick={() => setLive((value) => !value)}
+              onClick={() => {
+                if (!live) {
+                  setSubmitted({ range, service: serviceFilter, operation: operationFilter, peer: peerFilter, scope, traceQL, quickFilter });
+                }
+                setLive(!live);
+              }}
 
               className={cn(live && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300')}
             >
@@ -479,9 +501,6 @@ export default function TracesPage() {
                 value={{ range, start: range === 'custom' ? absoluteStart : undefined, end: range === 'custom' ? absoluteEnd : undefined }}
                 presets={RANGE_PRESETS.map((option) => ({ value: option.value, label: tr(option.labelZh, option.labelEn), durationMs: rangeToMs(option.value) }))}
                 onChange={(selection) => {
-                  if (selection.range === submitted.range && (selection.range === 'custom'
-                    ? selection.start === absoluteStart && selection.end === absoluteEnd
-                    : !absoluteStart && !absoluteEnd)) void fetchTraces();
                   const next = new URLSearchParams(searchParams);
                   if (selection.range === 'custom') {
                     next.set('start', selection.start);
@@ -608,27 +627,16 @@ export default function TracesPage() {
           </div>
         )}
         {!selectedRow && !hasSearched && !loading && rows.length === 0 && !err && (
-          <div className="flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 px-4 py-12 text-center">
-            <SearchIcon size={26} className="text-zinc-600" />
-            <div className="text-sm text-zinc-500">{tr('设好上面的筛选再点查询；填了 trace_id 会直接返回那一条', 'Set the filters above and click Search; filling in a trace_id returns just that one trace.')}</div>
-            <div className="text-xs text-zinc-600">
-              {tr(
-                '默认不主动查询 — Tempo 搜索吃资源；也可以点上方"快捷"chip 一键运行常用 TraceQL',
-                'No query runs by default — Tempo search is expensive. Click a Quick chip above to run a common TraceQL.',
-              )}
-            </div>
-          </div>
+          <EmptyStateCard icon={SearchIcon}
+            title={tr('设好上面的筛选再点查询；填了 trace_id 会直接返回那一条', 'Set the filters above and click Search; filling in a trace_id returns just that one trace.')}
+            hint={tr('默认不主动查询 — Tempo 搜索吃资源；也可以点上方"快捷"chip 一键运行常用 TraceQL', 'No query runs by default — Tempo search is expensive. Click a Quick chip above to run a common TraceQL.')}
+          />
         )}
         {!selectedRow && hasSearched && !loading && rows.length === 0 && !err && (
-          <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 px-4 py-12 text-center">
-            <SearchIcon size={26} className="text-zinc-600" />
-            <div className="text-sm text-zinc-500">{tr('该时间窗内没有匹配的 trace', 'No traces matched this time window')}</div>
-            <div className="text-xs text-zinc-600">
-              {tr(
-                '试试以下任一项 — 多数情况下是时间窗或 TraceQL 收得太紧',
-                'Try one of the following — usually the time window or TraceQL is too tight',
-              )}
-            </div>
+          <EmptyStateCard icon={SearchIcon}
+            title={tr('该时间窗内没有匹配的 trace', 'No traces matched this time window')}
+            hint={tr('试试以下任一项 — 多数情况下是时间窗或 TraceQL 收得太紧', 'Try one of the following — usually the time window or TraceQL is too tight')}
+            action={
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
               <Button variant="outline" size="sm"
                 type="button"
@@ -668,7 +676,7 @@ export default function TracesPage() {
                 </Button>
               )}
             </div>
-          </div>
+            } />
         )}
         {!selectedRow && rows.length > 0 && (
           <div className="overflow-hidden rounded-xl border border-zinc-800/60 bg-zinc-900/40">

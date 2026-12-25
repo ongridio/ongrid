@@ -68,6 +68,18 @@ type APMSourceScope struct {
 }
 
 type Session struct {
+	ContextWindow     int                `gorm:"not null;default:0"`
+	ContextCheckpoint *ContextCheckpoint `gorm:"serializer:json;type:longtext" json:"-"`
+	ContextTurn       string             `gorm:"size:36" json:"-"`
+	ContextRevision   int64              `gorm:"not null;default:0" json:"-"`
+	ContextUsage      *ContextUsage      `gorm:"serializer:json;type:text"`
+	ReasoningEffort   string             `gorm:"size:32;column:reasoning_effort;not null;default:''"`
+	// RuntimeVersion pins execution policy. Empty means historical provenance
+	// has not been classified; migrations must not guess v2 versus v3.
+	RuntimeVersion string `gorm:"size:16;column:runtime_version"`
+
+	PageContext *PageContext `gorm:"serializer:json;type:text;column:page_context"`
+
 	APMSource *APMSourceScope `gorm:"serializer:json;type:text;column:apm_source"`
 
 	ID        string  `gorm:"primaryKey;type:char(36);column:id"`
@@ -167,10 +179,11 @@ func (s *Session) BeforeCreate(*gorm.DB) error {
 // without conflating empty-string with absent. ToolCallID / ToolName are
 // non-nil on role=tool messages.
 type Message struct {
+	ResultID      *string      `gorm:"type:char(36);column:result_id;index" json:"result_id,omitempty"`
 	ID            string       `gorm:"primaryKey;type:char(36);column:id"`
 	SessionID     string       `gorm:"index:idx_session_msg,priority:1;type:char(36);not null;column:session_id"`
 	Role          string       `gorm:"size:16;not null;check:role IN ('user','assistant','tool','system')"`
-	Content       *string      `gorm:"type:text"`
+	Content       *string      `gorm:"type:longtext"`
 	Attachments   []Attachment `gorm:"-" json:"attachments,omitempty"`
 	AttachmentIDs []string     `gorm:"-" json:"-"`
 	ToolCallID    *string      `gorm:"size:64;column:tool_call_id"`
@@ -195,7 +208,8 @@ type Message struct {
 	// orphan role=tool message and strict providers (DeepSeek v4+)
 	// reject the request with "tool must follow tool_calls". Transient:
 	// `gorm:"-"` keeps it out of the chat_messages schema.
-	ToolCalls []ToolCall `gorm:"-"`
+	ToolCalls     []ToolCall `gorm:"-"`
+	ToolExecution *ToolCall  `gorm:"-" json:"-"`
 }
 
 // Attachment stores metadata for a file uploaded to a chat session. The file
@@ -242,11 +256,12 @@ func (m *Message) BeforeCreate(*gorm.DB) error {
 // the underlying chat_tool_calls.device_id column matches the legacy
 // edge_id 1:1 because the migration reuses the integer.
 type ToolCall struct {
+	ResultID      *string `gorm:"type:char(36);column:result_id;index" json:"result_id,omitempty"`
 	ID            string  `gorm:"primaryKey;type:char(36);column:id"`
 	MessageID     string  `gorm:"index;type:char(36);not null;column:message_id"`
 	ToolName      string  `gorm:"size:64;not null;column:tool_name"`
-	ArgumentsJSON string  `gorm:"type:text;not null;column:arguments_json"`
-	ResultJSON    *string `gorm:"type:text;column:result_json"`
+	ArgumentsJSON string  `gorm:"type:longtext;not null;column:arguments_json"`
+	ResultJSON    *string `gorm:"type:longtext;column:result_json"`
 	Status        string  `gorm:"size:16;not null;default:pending;check:status IN ('pending','success','error','timeout')"`
 	Error         *string `gorm:"size:512;column:error"`
 	StartedAt     time.Time

@@ -170,7 +170,8 @@ v0.7.45 起所有有状态服务（MySQL / Prometheus / Loki / Tempo / qdrant / 
 ├── loki/         # Loki chunks (uid 10001)
 ├── tempo/        # Tempo blocks (uid 10001)
 ├── qdrant/       # 向量 collection (root)
-└── grafana/      # Grafana SQLite + plugins (uid 472)
+├── grafana/      # Grafana SQLite + plugins (uid 472)
+└── webshell-recordings/  # WebSSH 终端录像 (uid 65532, 0700)
 
 /var/log/ongrid/  # manager slog 输出，可被宿主机 Collector / Vector / Fluent Bit 直接抓取
 ```
@@ -189,7 +190,32 @@ ONGRID_DATA_DIR=/data/ongrid/data
 ONGRID_LOG_DIR=/data/ongrid/logs
 ```
 
-安装、升级日志打印最终目录；目录准备、镜像预检、启动和失败恢复都使用这些值。shell 环境变量只对本次执行生效，不会改写 `.env`；应确保与已有数据所在位置一致。回退此修复后若需使用旧脚本，请显式传入已有数据和日志目录，避免再次选中默认目录。
+安装和升级日志会打印最终目录。目录准备、镜像预检、启动和失败恢复都使用这些值。shell 环境变量只对本次执行生效，不会改写 `.env`。
+
+**从旧版本升级前，请核对实际挂载。** 旧脚本可能忽略仅写在 `.env` 中的目录。用以下命令查看当前 MySQL 数据源，确认它与准备使用的 `ONGRID_DATA_DIR/mysql` 一致。若不一致，请先将配置指向现有数据。升级不会自动搬迁已有的宿主机目录。回退到旧脚本时也要显式传入现有数据和日志目录。
+
+```bash
+sudo docker inspect ongrid-mysql --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Source}}{{end}}{{end}}'
+```
+
+### WebSSH 命令审计与会话录像
+
+管理员打开「设备 → WebSSH 会话」，点击「命令审计」跨会话检索，或在已结束的会话行点击「命令」「回放」。升级前没有采集的内容无法补录。旧版 `.cast` 可继续回放，新录像保存为 `.cast.gz`，下载时返回解压后的 `.cast`。gzip 校验失败时不提供播放或下载。
+
+| Manager 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS` | `180` | 命令保留天数。设为 0 停止采集、查询和清理命令。 |
+| `ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS` | `30` | 录像保留天数。设为 0 停止录制、回放和清理录像。 |
+| `ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND` | `8192` | 单会话录制速率，单位为字节/秒。设为 0 取消速率限制，仍保留文件上限。 |
+| `ONGRID_WEBSHELL_RECORDING_MAX_BYTES` | `10737418240` | 录像目录配额，默认 10 GiB，最小 17 MiB。 |
+
+修改 `.env` 后重建 Manager 容器。两项保留期分别接受 0 到 3650 的整数。只需命令审计时，将 `ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS=0` 并保留命令配置。停用期间已有数据保留，重新开启后按当前保留期清理。
+
+- 命令来自交互式 Bash 的执行前事件。其他 Shell、嵌套会话、脚本内部操作，以及登录配置覆盖采集钩子的情况可能缺失。采集确认后才显示「已启用命令审计」。命令在数据库中加密，敏感参数尽量遮蔽。含 `<<` 或换行的命令会隐藏参数和多行正文。同一批中相同的脱敏文本合并显示次数。每会话最多保存 10,000 行或 4 MiB 命令正文，超限、写入持续失败或已确认采集的连接异常断开时会显示记录不完整。请保管好 Manager 的加密密钥和备份。
+- 录像只记录终端输出和窗口变化。两项功能都不采集原始按键。命令参数和远端回显仍可能含有密钥，gzip 文件可直接解压，请限制目录和备份的访问权限。
+- 大量刷屏时只省略超预算的录像片段，实时终端和命令审计继续运行。回放页面会提示省略量。每段录像最多 16 MiB（解压后）或 100,000 个事件，触顶则截断。
+- 录像保留天数是上限。启动及每小时清理过期文件，目录超过配额时按最后写入时间从旧到新删除已完成的录像。开新录像前也会检查配额和磁盘可用空间，预留在录会话所需的空间。若缓存显示空间不足，轮转前会重新核实目录用量，够用即停。若删除全部可清理录像仍不足，则保留未到期录像，跳过本次录制。命令记录和会话信息独立保存。
+- 降低配额可能立即触发清理。需要长期留存的录像请提前备份，已经清理的文件无法通过调高配额或回滚恢复。请监控磁盘空间和 Manager 日志中的 `webshell` 告警。
 
 ### 数据备份
 
@@ -360,9 +386,9 @@ sudo ONGRID_CLOUD_ADDR=ongrid.example.com:40012 \
 脚本会：
 
 - 根据 `uname -s/-m` 挑选 `ongrid-edge-<os>-<arch>` 二进制，拷贝到 `/usr/local/bin/ongrid-edge`。
-- 创建系统用户 `ongrid-edge`、日志目录 `/var/log/ongrid-edge`。
+- 准备 `root:root` 所有的配置、状态和日志目录，不再创建专用系统用户；已有账户保持不变。
 - 渲染 `/etc/ongrid-edge/ongrid-edge.env` 并安装 systemd unit。
-- `systemctl enable --now ongrid-edge` 并打印状态与最近 20 行日志。
+- 执行 `systemctl enable ongrid-edge` 和 `systemctl restart ongrid-edge`，以 root 身份运行服务，并打印状态与最近 20 行日志。
 
 卸载：`sudo /path/to/install-edge.sh --uninstall`。
 
@@ -380,6 +406,7 @@ sudo ONGRID_CLOUD_ADDR=ongrid.example.com:40012 \
 - **`invalid IP address in add-host: "host-gateway"`**：目标机 Docker daemon 太旧，不支持 Docker 20.10 引入的 `host-gateway` 特殊值。新版 `install.sh` / `upgrade.sh` 会自动把 `.env` 里的 `ONGRID_HOST_GATEWAY` 写成 Docker bridge 网关 IP；已经遇到该错误的机器可直接重跑 `sudo ./install.sh`。如仍失败，手动执行 `ip -4 addr show docker0` 查网关（通常是 `172.17.0.1`），写入 `/opt/ongrid/.env`：`ONGRID_HOST_GATEWAY=<网关IP>` 后再 `cd /opt/ongrid && sudo docker compose --env-file .env up -d`。
 - **MySQL healthcheck 超时**：首次拉起冷启动慢，observe `docker logs ongrid-mysql`。安装脚本最多等 60 秒，ongrid 容器会一直等到 mysql healthy；如 60s 内没进入 healthy，手动看 MySQL 日志。
 - **`/healthz` 不通**：`docker logs ongrid -n 200`，常见是 `.env` 里 `ONGRID_JWT_SECRET` 为空或 `ONGRID_DB_DSN` 错误。
+- **MySQL `too many connections`**：检查[连接池预算、心跳退避与验证步骤](https://github.com/ongridio/ongrid/blob/main/docs/install/mysql-connection-pool.md)，不要仅提高数据库连接上限。
 - **AI Chat 接口 500**：`OPENAI_API_KEY` 没填。要么填 key，要么不调用 chat 接口。
 - **Edge 连不上**：检查云端 `ONGRID_TUNNEL_PORT`（默认 40012）防火墙；edge 侧 `journalctl -u ongrid-edge -n 100` 看 `dial tcp ... i/o timeout` 是否路径不通。
 
@@ -411,3 +438,9 @@ sudo docker exec ongrid-prometheus wget -qO- \
 `/opt/ongrid/prometheus.yml` 是 bind-mounted scrape config，改完跑 `docker compose restart prometheus` 或 `curl -XPOST http://prometheus:9090/-/reload`（`--web.enable-lifecycle` 已开）。
 
 **备份**已迁移到宿主机目录（v0.7.45+），见上文「数据存储 → 数据备份」小节，不再需要 `docker run --rm -v prometheus_data:/data`。
+
+### Agent runtime 迁移（统一 Graph）
+
+统一运行时版本仅使用 Graph/Eino。删除旧 `.env` 中的 `ONGRID_AGENT_KERNEL`；不再支持切换 legacy。手动设置旧变量的裸二进制部署会记录迁移告警并使用 Graph，Compose 不再向容器传递该变量。
+
+升级前验证联网搜索、诊断工具、专家任务、IM、审批和历史会话续聊。Graph 初始化失败时聊天返回明确的不可用错误，其他 Manager 功能继续运行；根据启动日志修复配置并重启，不再隐式回退旧循环。首次发布先金丝雀验证，不变更会话表结构。回滚恢复上一版 Manager 镜像和对应 Compose 配置。

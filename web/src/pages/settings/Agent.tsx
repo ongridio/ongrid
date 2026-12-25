@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { Label, Input } from '@/components/ui';
 import { Switch } from '@/components/ui/Switch';
 import { Select } from '@/components/ui/Select';
@@ -17,8 +18,10 @@ import { useI18n } from '@/i18n/locale';
 // server (fail-safe default), so we treat a missing row as OFF.
 const CATEGORY = 'agent';
 const KEY = 'write_enabled';
+const COMMAND_POLICY_APPROVAL_KEY = 'command_policy_approval_enabled';
 const LLM_TIMEOUT_KEY = 'llm_timeout_seconds';
 const OUTPUT_LOCALE_KEY = 'output_locale';
+const RUNTIME_VERSION_KEY = 'runtime_version';
 const DEFAULT_LLM_TIMEOUT_SECONDS = 120;
 const MIN_LLM_TIMEOUT_SECONDS = 30;
 const MAX_LLM_TIMEOUT_SECONDS = 900;
@@ -26,8 +29,15 @@ const MAX_LLM_TIMEOUT_SECONDS = 900;
 export default function SettingsAgent() {
   const { tr } = useI18n();
   const [writeEnabled, setWriteEnabled] = useState(false);
+  const [policyApprovalEnabled, setPolicyApprovalEnabled] = useState(false);
+  const [savingPolicyApproval, setSavingPolicyApproval] = useState(false);
   const [llmTimeoutSeconds, setLLMTimeoutSeconds] = useState(String(DEFAULT_LLM_TIMEOUT_SECONDS));
   const [outputLocale, setOutputLocale] = useState<'' | 'zh' | 'en'>('');
+  const [runtimeVersion, setRuntimeVersion] = useState('release');
+  const [savedRuntimeVersion, setSavedRuntimeVersion] = useState('release');
+  const [savingRuntime, setSavingRuntime] = useState(false);
+  const [runtimeSaved, setRuntimeSaved] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savingTimeout, setSavingTimeout] = useState(false);
@@ -39,14 +49,20 @@ export default function SettingsAgent() {
       const res = await listSettings(CATEGORY);
       const row = res.items.find((i) => i.key === KEY);
       const timeoutRow = res.items.find((i) => i.key === LLM_TIMEOUT_KEY);
+      const runtimeRow = res.items.find((i) => i.key === RUNTIME_VERSION_KEY);
+      setRuntimeVersion(runtimeRow?.value ?? 'release');
+      setSavedRuntimeVersion(runtimeRow?.value ?? 'release');
+      setLoadFailed(false);
       const localeRow = res.items.find((i) => i.key === OUTPUT_LOCALE_KEY);
       // Missing row → server default is DISABLED (fail-safe).
       setWriteEnabled(row ? row.value === 'true' : false);
+      setPolicyApprovalEnabled(res.items.some((i) => i.key === COMMAND_POLICY_APPROVAL_KEY && i.value === 'true'));
       // Missing timeout row → server and UI both use the stable 120s default.
       setLLMTimeoutSeconds(timeoutRow?.value || String(DEFAULT_LLM_TIMEOUT_SECONDS));
       setOutputLocale(localeRow?.value === 'zh' || localeRow?.value === 'en' ? localeRow.value : '');
       setErr(null);
     } catch (e) {
+      setLoadFailed(true);
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
@@ -98,6 +114,20 @@ export default function SettingsAgent() {
     }
   }, [llmTimeoutSeconds, tr]);
 
+  const onTogglePolicyApproval = async (next: boolean) => {
+    setSavingPolicyApproval(true);
+    setPolicyApprovalEnabled(next);
+    setErr(null);
+    try {
+      await setSetting(CATEGORY, COMMAND_POLICY_APPROVAL_KEY, next ? 'true' : 'false', false);
+    } catch (e) {
+      setPolicyApprovalEnabled(!next);
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingPolicyApproval(false);
+    }
+  };
+
   const onSaveLocale = useCallback(async () => {
     setSavingLocale(true);
     setErr(null);
@@ -109,6 +139,28 @@ export default function SettingsAgent() {
       setSavingLocale(false);
     }
   }, [outputLocale]);
+
+  const onSaveRuntime = async () => {
+    setSavingRuntime(true);
+    setRuntimeSaved(false);
+    setErr(null);
+    try {
+      await setSetting(CATEGORY, RUNTIME_VERSION_KEY, runtimeVersion, false);
+      setSavedRuntimeVersion(runtimeVersion);
+      setRuntimeSaved(true);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingRuntime(false);
+    }
+  };
+
+  useAssistantPage('Agent 设置', 'Agent settings', {
+    runtime: savedRuntimeVersion,
+    write_enabled: writeEnabled,
+    command_policy_approval_enabled: policyApprovalEnabled,
+    loading,
+  });
 
   return (
     <div className="space-y-4">
@@ -150,7 +202,7 @@ export default function SettingsAgent() {
                 </div>
               </div>
             </div>
-            <Switch checked={writeEnabled} disabled={saving} onCheckedChange={(next) => void onToggle(next)} aria-label={tr('允许 Agent 执行写操作', 'Allow Agent write actions')} />
+            <Switch checked={writeEnabled} disabled={saving || loadFailed} onCheckedChange={(next) => void onToggle(next)} aria-label={tr('允许 Agent 执行写操作', 'Allow Agent write actions')} />
           </div>
         )}
         <p className="mt-4 text-[11px] leading-relaxed text-zinc-600">
@@ -158,6 +210,80 @@ export default function SettingsAgent() {
             '提示：改动立即生效，对所有用户的新对话轮次生效，无需重启。已在进行中的工具调用不受影响。',
             'Note: takes effect immediately on the next chat turn for every user, no restart needed. Tool calls already in flight are unaffected.',
           )}
+        </p>
+      </Card>
+
+      <Card className="p-5">
+        <div className="mb-3 flex items-center gap-2">
+          <ShieldCheck size={14} className="text-zinc-400" />
+          <h2 className="text-sm font-medium text-zinc-100">{tr('受限命令人工确认', 'Approval for restricted commands')}</h2>
+        </div>
+        <p id="command-policy-approval-description" className="mb-4 text-xs leading-relaxed text-zinc-500">
+          {tr(
+            '开启后，被 Edge 命令白名单、参数、路径或网络策略拦截的主机命令会转为人工确认卡。批准后，仅对卡片中的命令和目标主机绕过命令策略执行；拒绝或确认过期则不执行。批量操作中已执行的主机不会重复执行。',
+            'When enabled, host commands blocked by Edge command, argument, path or network policies request human approval. Approval bypasses command policy only for the exact command and hosts on the card. Rejected or expired requests do not run. Hosts that already ran are not retried.',
+          )}
+        </p>
+        <div className="flex items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-zinc-950/40 px-4 py-3">
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-zinc-200">
+              {tr('允许通过人工确认绕过命令策略', 'Allow command policy bypass after approval')}
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">
+              {tr('默认关闭。需同时开启「允许 Agent 执行写操作」，按 Edge 进程权限执行。', 'Off by default. Also requires “Allow Agent write actions”. Commands run with the Edge process permissions.')}
+            </div>
+          </div>
+          <Switch
+            checked={policyApprovalEnabled}
+            disabled={loading || loadFailed || savingPolicyApproval}
+            onCheckedChange={(next) => void onTogglePolicyApproval(next)}
+            aria-label={tr('允许通过人工确认绕过命令策略', 'Allow command policy bypass after approval')}
+            aria-describedby="command-policy-approval-description"
+          />
+        </div>
+      </Card>
+
+      <Card className="p-5">
+        <div className="mb-3 flex items-center gap-2">
+          <Bot size={14} className="text-zinc-400" />
+          <h2 className="text-sm font-medium text-zinc-100">{tr('Agent 运行时版本', 'Agent runtime version')}</h2>
+        </div>
+        <p className="mb-4 text-xs leading-relaxed text-zinc-500">
+          {tr('选择所有用户新会话使用的 Agent 运行时。已有会话及其子任务继续使用原来的版本。',
+            'Choose the Agent runtime for new conversations for all users. Existing conversations and their workers retain their original runtime.')}
+        </p>
+        <Label className="mb-1 block text-xs text-zinc-400" htmlFor="agent-runtime-version">
+          {tr('运行时版本', 'Runtime version')}
+        </Label>
+        <Select
+          id="agent-runtime-version"
+          value={runtimeVersion}
+          onValueChange={(value) => { setRuntimeVersion(value); setRuntimeSaved(false); }}
+          disabled={loading || loadFailed || savingRuntime}
+          className="w-full max-w-sm"
+        >
+          <option value="release">{tr('跟随 Release 默认（当前 v3）', 'Follow release default (currently v3)')}</option>
+          <option value="v3">{tr('v3 · 固定版本', 'v3 · Pinned version')}</option>
+          <option value="v2">{tr('v2 · 固定版本', 'v2 · Pinned version')}</option>
+          <option value="v1" disabled>{tr('v1 · 不再支持', 'v1 · No longer supported')}</option>
+          {!['release', 'v1', 'v2', 'v3'].includes(runtimeVersion) && (
+            <option value={runtimeVersion} disabled>{tr('不支持的已保存版本', 'Unsupported saved version')}: {runtimeVersion}</option>
+          )}
+        </Select>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <Button variant="primary"
+            disabled={loading || loadFailed || savingRuntime || runtimeVersion === savedRuntimeVersion || !['release', 'v3', 'v2'].includes(runtimeVersion)}
+            onClick={() => void onSaveRuntime()}>
+            <Save size={14} />
+            {savingRuntime ? tr('保存中…', 'Saving…') : tr('保存版本', 'Save runtime')}
+          </Button>
+          <span role="status" className="text-xs text-zinc-500">
+            {runtimeSaved ? tr('已保存，对新会话生效', 'Saved. Applies to new conversations.') : tr('无需重启', 'No restart required')}
+          </span>
+        </div>
+        <p className="mt-4 text-[11px] leading-relaxed text-zinc-600">
+          {tr('可选择 v3 或切回 v2，新会话生效。v1 不再支持，源码保留归档。跟随 Release 默认会在升级后使用该发行版的默认运行时。',
+            'Choose v3 or switch back to v2 for new conversations. v1 is no longer supported; its source remains archived. Following the release default uses the default runtime shipped with each upgrade.')}
         </p>
       </Card>
 
@@ -219,8 +345,8 @@ export default function SettingsAgent() {
         </div>
         <p className="mb-4 text-xs leading-relaxed text-zinc-500">
           {tr(
-            '设置助理单次 LLM 请求的最长等待时间，也用作巡检报告的总生成窗口。默认 120 秒；工作流和工具的专用超时保持不变。',
-            'Sets the longest wait for one assistant LLM request and the total inspection-report generation window. Defaults to 120 seconds; workflow and tool-specific timeouts stay unchanged.',
+            '默认 120 秒。流式聊天等待首段输出和后续输出的最长空闲时间均使用此值。工作流 LLM 节点使用它作为请求超时，巡检报告使用它作为总生成时限。',
+            'Defaults to 120 seconds. Streaming chat uses this idle timeout for the first and subsequent output. Workflow LLM nodes use it as a request timeout and inspection reports as a total generation limit.',
           )}
         </p>
         {loading ? (

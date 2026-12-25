@@ -58,12 +58,28 @@ type Config struct {
 	// Defaults to 1.0 (sample everything) at our current scale; flip
 	// down to 0.1 if span volume becomes a problem.
 	SamplingRatio float64
+	// Route built-in conversation telemetry separately from business spans.
+	SplitTenants bool
 }
 
 // Shutdown gracefully drains the span buffer to the collector.
 type Shutdown func(context.Context) error
 
 type suppressHTTPClientTracingKey struct{}
+
+type modelCallbackSpanKey struct{}
+
+// WithModelCallbackSpan identifies the model span owned by Eino's callback.
+func WithModelCallbackSpan(ctx context.Context) context.Context {
+	return context.WithValue(ctx, modelCallbackSpanKey{}, trace.SpanContextFromContext(ctx).SpanID())
+}
+
+// ModelCallbackSpan prevents a second model span and duplicate token accounting.
+func ModelCallbackSpan(ctx context.Context) (trace.Span, bool) {
+	span := trace.SpanFromContext(ctx)
+	id, ok := ctx.Value(modelCallbackSpanKey{}).(trace.SpanID)
+	return span, ok && id.IsValid() && id == span.SpanContext().SpanID()
+}
 
 // WithoutHTTPClientTracing prevents InstrumentHTTPClient from creating a
 // client span for requests derived from ctx.
@@ -151,7 +167,7 @@ func Init(ctx context.Context, cfg Config) (Shutdown, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tracing: build resource: %w", err)
 	}
-	exporter, err := otlptracehttp.New(ctx, opts...)
+	exporter, err := newExporter(ctx, cfg.SplitTenants, opts)
 	if err != nil {
 		return nil, fmt.Errorf("tracing: build exporter: %w", err)
 	}

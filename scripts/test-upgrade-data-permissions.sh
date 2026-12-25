@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 permissions_lib="$repo_root/deploy/install/data-permissions.sh"
+install_script="$repo_root/deploy/install/install.sh"
 upgrade_script="$repo_root/deploy/install/upgrade.sh"
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -43,7 +44,7 @@ expected_owner_for_path() {
         "$data_dir/loki"|"$data_dir/tempo") printf '10001:10001\n' ;;
         "$data_dir/grafana") printf '472:472\n' ;;
         "$data_dir/embeddings"|"$data_dir/skills"|"$data_dir/pages"|"$data_dir/packet-captures"|\
-            "$data_dir/chat-attachments"|\
+            "$data_dir/chat-attachments"|"$data_dir/tool-results"|"$data_dir/webshell-recordings"|\
             "$data_dir/workspace"|"$data_dir/tools") printf '65532:65532\n' ;;
         *) printf '0:0\n' ;;
     esac
@@ -61,7 +62,7 @@ stat() {
             ;;
         %a|%Lp)
             case "$stat_mode_state" in
-                expected) printf '755\n' ;;
+                expected) if [[ "$path" == "$data_dir/webshell-recordings" ]]; then printf '700\n'; else printf '755\n'; fi ;;
                 wrong) printf '700\n' ;;
                 *) return 1 ;;
             esac
@@ -92,9 +93,72 @@ grep -Fqx "chown 65532:65532 $data_dir/packet-captures" "$command_log" \
     || fail "normal preparation did not set the packet capture root directory owner"
 grep -Fqx "chown 65532:65532 $data_dir/chat-attachments" "$command_log" \
     || fail "normal preparation did not set the chat attachment root directory owner"
+grep -Fqx "chown 65532:65532 $data_dir/tool-results" "$command_log" \
+    || fail "normal preparation did not set the tool result directory owner"
+[[ -d "$data_dir/tool-results" ]] || fail "tool result directory missing"
+[[ -d "$data_dir/webshell-recordings" ]] || fail "WebSSH recording directory missing"
+grep -Fqx "chown 65532:65532 $data_dir/webshell-recordings" "$command_log" || fail "recording owner"
+grep -Fqx "chmod 0700 $data_dir/webshell-recordings" "$command_log" || fail "recording directory mode"
 if grep -Eq '^(chown|chmod) -R ' "$command_log"; then
     fail "normal preparation recursively traversed a data directory"
 fi
+
+# Execute the installer's data setup without root or a running Docker daemon.
+install_setup="$tmp_dir/install-data-setup.sh"
+sed -n '/^# ---------- host data dirs /,/^# ---------- nginx config /p' \
+    "$install_script" >"$install_setup"
+grep -q '^# ---------- nginx config ' "$install_setup" || fail "could not extract install data setup"
+log_info() { :; }
+log_warn() { :; }
+log_error() { printf '%s\n' "$*" >&2; }
+ongrid_prepare_pcap_parser_auth() { :; }
+package_dir="$tmp_dir/package"
+model_dir="embeddings/fast-bge-small-zh-v1.5"
+mkdir -p "$package_dir/$model_dir"
+printf 'bundled model\n' >"$package_dir/$model_dir/model_optimized.onnx"
+
+for scenario in fresh reinstall owner-failure repair-failure; do
+    : >"$command_log"
+    chown_should_fail=0
+    stat_owner_state=expected
+    case "$scenario" in
+        owner-failure) chown_should_fail=1; stat_owner_state=wrong ;;
+        repair-failure) chown_should_fail=1 ;;
+    esac
+    # Do not put the subshell in an `if`: that disables the installer's errexit.
+    set +e
+    (
+        set -e
+        SCRIPT_DIR="$package_dir"
+        ONGRID_DATA_DIR="$tmp_dir/install data"
+        ONGRID_LOG_DIR="$tmp_dir/install log"
+        data_dir="$ONGRID_DATA_DIR"
+        source "$install_setup"
+    ) >"$tmp_dir/install-$scenario.log" 2>&1
+    install_rc=$?
+    set -e
+    if [[ "$scenario" == *-failure ]]; then
+        [[ "$install_rc" != 0 ]] || fail "install ignored $scenario"
+        case "$scenario" in
+            owner-failure) expected_error='could not set owner' ;;
+            repair-failure) expected_error='could not recursively set owner' ;;
+        esac
+        grep -Fq "$expected_error" "$tmp_dir/install-$scenario.log" \
+            || fail "install failed for an unexpected reason: $scenario"
+        continue
+    fi
+    [[ "$install_rc" == 0 ]] || fail "install data setup failed: $scenario"
+    [[ -d "$tmp_dir/install data/chat-attachments" ]] \
+        || fail "install did not create the chat attachment directory"
+    grep -Fqx "chown 65532:65532 $tmp_dir/install data/chat-attachments" "$command_log" \
+        || fail "install did not initialize the chat attachment owner"
+    grep -Fqx "chown -R 65532:65532 $tmp_dir/install data/chat-attachments" "$command_log" \
+        || fail "install did not repair existing chat attachments"
+    grep -Fqx "chown -R 65532:65532 $tmp_dir/install data/embeddings" "$command_log" \
+        || fail "install did not repair the staged embedding model owner"
+    grep -Fqx 'bundled model' "$tmp_dir/install data/$model_dir/model_optimized.onnx" \
+        || fail "install did not preserve the bundled embedding model"
+done
 
 chown_should_fail=1
 stat_owner_state=expected
@@ -266,7 +330,7 @@ grep -Fq '"$INSTALL_DIR"/ongrid-v*-linux.tar.xz' "$upgrade_script" \
     || fail "upgrade.sh does not include universal xz release packages in retention cleanup"
 grep -Fq '"$INSTALL_DIR"/ongrid-v*-linux-*.tar.xz' "$upgrade_script" \
     || fail "upgrade.sh no longer includes legacy architecture-specific xz packages in cleanup"
-for persistent_dir in mysql prometheus loki tempo grafana skills pages packet-captures chat-attachments workspace tools; do
+for persistent_dir in mysql prometheus loki tempo grafana skills pages packet-captures chat-attachments tool-results webshell-recordings workspace tools; do
     if grep -Eq "chown -R .*ONGRID_DATA_DIR/${persistent_dir}" "$upgrade_script"; then
         fail "upgrade.sh directly recurses through $persistent_dir outside the repair helper"
     fi

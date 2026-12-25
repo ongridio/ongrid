@@ -1,3 +1,5 @@
+import { useAssistantPage } from '@/lib/assistantPage';
+import { IMBindings } from './IMBindings';
 import { Input, Label } from '@/components/ui';
 import { Hint } from '@/components/ui/Tooltip';
 import { Checkbox } from '@/components/ui/Checkbox';
@@ -25,6 +27,7 @@ import {
   type IMAppTestResult,
   type IMMode,
   type IMProvider,
+  type IMStreamHealth,
 } from '@/api/imbridge';
 import { SettingsProviderPicker } from '@/components/SettingsProviderPicker';
 import { Button, Card, Chip } from '@/components/ui';
@@ -45,6 +48,12 @@ const PROVIDER_META: Record<IMProvider, { labelZh: string; labelEn: string; hint
     hintZh: '钉钉企业内部应用，支持 stream 长连接。',
     hintEn: 'DingTalk enterprise app with stream connection support.',
   },
+  wecom: {
+    labelZh: '企业微信',
+    labelEn: 'WeCom',
+    hintZh: '在企业微信「智能机器人」中选择 API 模式创建，使用长连接。复制 Bot ID 和 Secret，每个机器人只连接一个 Manager。',
+    hintEn: 'Create an intelligent bot in WeCom using API mode and a long connection. Copy the Bot ID and Secret. Connect each bot to one Manager only.',
+  },
   telegram: {
     labelZh: 'Telegram',
     labelEn: 'Telegram',
@@ -59,7 +68,7 @@ const PROVIDER_META: Record<IMProvider, { labelZh: string; labelEn: string; hint
   },
 };
 
-const IM_PROVIDERS: IMProvider[] = ['feishu', 'dingtalk', 'telegram', 'slack'];
+const IM_PROVIDERS: IMProvider[] = ['feishu', 'dingtalk', 'wecom', 'telegram', 'slack'];
 
 type IMEditorState =
   | { mode: 'create'; provider: IMProvider }
@@ -92,7 +101,17 @@ export default function SettingsChannels() {
     void fetchAll();
   }, [fetchAll]);
 
+  const watchWeCom = items.some(app => app.provider === 'wecom' && app.enabled);
+  useEffect(() => {
+    if (!watchWeCom || editor || deleting) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchAll(true);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [watchWeCom, editor, deleting, fetchAll]);
+
   const onSaved = async () => {
+    setTestResult(null);
     setEditor(null);
     await fetchAll(true);
   };
@@ -122,17 +141,24 @@ export default function SettingsChannels() {
     }
   }, []);
 
+  useAssistantPage('IM 渠道', 'IM channels', {
+    configured_count: items.length,
+    providers: configuredProviders.join(", "),
+    loading,
+  });
+
   return (
     <>
       <div className="space-y-4">
+        <IMBindings apps={items} />
         <div className="rounded-lg border border-zinc-800/60 bg-zinc-900/30 px-4 py-3 text-[12px] text-zinc-400">
           <div className="mb-1 flex items-center gap-2 text-zinc-200">
             <MessagesSquare size={14} className="text-zinc-400" />
             <span className="font-medium">{tr('IM — 双向聊天', 'Channels — two-way chat')}</span>
           </div>
           {tr(
-            '配置飞书 / 钉钉 / Telegram / Slack 机器人，群里 @bot 或私聊就能开多轮会话。推荐 ',
-            'Configure Larksuite / DingTalk / Telegram / Slack bots so users can @bot in a group (or DM) and get multi-turn conversations. ',
+            '配置飞书 / 钉钉 / 企业微信 / Telegram / Slack 机器人，群里 @bot 或私聊就能开多轮会话。推荐 ',
+            'Configure Larksuite / DingTalk / WeCom / Telegram / Slack bots so users can @bot in a group (or DM) and get multi-turn conversations. ',
           )}
           <b>{tr('stream 模式', 'Stream mode')}</b>
           {tr(
@@ -211,6 +237,40 @@ export default function SettingsChannels() {
   );
 }
 
+// StreamStateBadge shows what the manager's stream supervisor last observed for
+// this app's long connection. "running" is the expected state, so it stays a
+// quiet dot; only a client that keeps failing earns colour. An app the
+// supervisor has not observed yet renders nothing — claiming "stopped" there
+// would raise a false alarm on every manager restart.
+function StreamStateBadge({ health }: { health?: IMStreamHealth }) {
+  const { tr } = useI18n();
+  if (!health) return null;
+
+  switch (health.state) {
+    case 'running':
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+          {tr('运行中', 'Running')}
+        </span>
+      );
+    case 'retrying': {
+      const reason = health.last_error || tr('正在重连', 'Reconnecting');
+      // Hint renders its trigger *as* the child, so the child must forward a
+      // ref: Chip is a plain function component, hence the span wrapper.
+      return (
+        <Hint content={reason}>
+          <span className="inline-flex">
+            <Chip tone="warning">{tr('重连中', 'Retrying')}</Chip>
+          </span>
+        </Hint>
+      );
+    }
+    default:
+      return <Chip tone="default">{tr('已停止', 'Stopped')}</Chip>;
+  }
+}
+
 function IMProviderCard({
   provider,
   apps,
@@ -253,13 +313,16 @@ function IMProviderCard({
                     {app.enabled ? tr('已启用', 'Enabled') : tr('已停用', 'Disabled')}
                   </Chip>
                   <Chip tone={app.mode === 'stream' ? 'info' : 'warning'}>{app.mode}</Chip>
+                  <StreamStateBadge health={app.stream} />
                   {!app.has_secret && <Chip tone="warning">{tr('缺凭证', 'No secret')}</Chip>}
                 </div>
                 <div className="mt-1 truncate font-mono text-[11px] text-zinc-500">{app.app_id}</div>
                 {testResult?.id === app.id && (
                   <div className={`mt-1.5 text-[11px] ${testResult.result.accepted ? 'text-emerald-400' : 'text-red-300'}`}>
                     {testResult.result.accepted
-                      ? tr(`凭证有效 · ${testResult.result.latency_ms} ms`, `Credentials valid · ${testResult.result.latency_ms} ms`)
+                      ? app.provider === 'wecom'
+                        ? tr(`连接正常 · ${testResult.result.latency_ms} ms`, `Connected · ${testResult.result.latency_ms} ms`)
+                        : tr(`凭证有效 · ${testResult.result.latency_ms} ms`, `Credentials valid · ${testResult.result.latency_ms} ms`)
                       : tr(`测试失败：${testResult.result.message ?? '未知错误'}`, `Test failed: ${testResult.result.message ?? 'unknown error'}`)}
                   </div>
                 )}
@@ -296,6 +359,10 @@ function IMProviderCard({
   );
 }
 
+function splitIDs(raw: string) {
+  return [...new Set(raw.split(/[,，;；\s]+/).filter(Boolean))];
+}
+
 function IMAppEditor({
   target,
   provider,
@@ -314,6 +381,7 @@ function IMAppEditor({
   const [name, setName] = useState(target?.name ?? '');
   const [appID, setAppID] = useState(target?.app_id ?? '');
   const [appSecret, setAppSecret] = useState('');
+ const [approvalTemplate, setApprovalTemplate] = useState(target?.approval_template_id ?? '');
   // Slack needs two tokens (app_token = xapp-…, bot_token = xoxb-…); the
   // backend stores them together as JSON in the single app_secret column.
   // Kept as separate UI state so the operator pastes each into its own
@@ -322,7 +390,11 @@ function IMAppEditor({
   const [slackBotToken, setSlackBotToken] = useState('');
   const [verifyToken, setVerifyToken] = useState(target?.verify_token ?? '');
   const [encryptKey, setEncryptKey] = useState(target?.encrypt_key ?? '');
-  const [allowFrom, setAllowFrom] = useState(target?.allow_from ?? '');
+  const wecom = provider === 'wecom';
+  const entries = target?.allow_from?.split(',') ?? [];
+  const [allowFrom, setAllowFrom] = useState(wecom
+    ? entries.filter(id => !id.startsWith('chat:')).join(', ') : target?.allow_from ?? '');
+  const [groups, setGroups] = useState(() => entries.filter(id => id.startsWith('chat:')).map(id => id.slice(5)).join(', '));
   const [defaultLocale, setDefaultLocale] = useState<'' | 'en' | 'zh'>(target?.default_locale ?? '');
   const [enabled, setEnabled] = useState(target?.enabled ?? true);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
@@ -371,7 +443,20 @@ function IMAppEditor({
     setErr(null);
     setBusy(true);
     try {
+      let wecomAllow = '';
+      if (wecom) {
+        const members = splitIDs(allowFrom);
+        const chats = splitIDs(groups);
+        if (!name.trim() || !appID.trim() || (isCreate && !appSecret.trim())) {
+          throw new Error(tr('请填写名称、Bot ID 和 Secret。', 'Enter a name, Bot ID and Secret.'));
+        }
+        if ([...members, ...chats].some(id => /[:*]/.test(id) || id.length > 128)) {
+          throw new Error(tr('请填写原始 ID，不含前缀或通配符。', 'Enter IDs without prefixes or wildcards.'));
+        }
+        wecomAllow = [...members, ...chats.map(id => 'chat:' + id)].join(',');
+      }
       const payload: IMAppPayload = {
+ approval_template_id: approvalTemplate.trim(),
         provider,
         mode,
         name: name.trim(),
@@ -380,7 +465,7 @@ function IMAppEditor({
         app_secret: serializeSecret(),
         verify_token: verifyToken.trim() || undefined,
         encrypt_key: encryptKey.trim() || undefined,
-        allow_from: provider === 'telegram' || provider === 'slack' ? allowFrom.trim() || undefined : undefined,
+        allow_from: wecom ? wecomAllow : provider === 'telegram' || provider === 'slack' ? allowFrom.trim() || undefined : undefined,
         default_locale: defaultLocale || undefined,
         enabled,
       };
@@ -426,6 +511,8 @@ function IMAppEditor({
       }
     >
       <div className="space-y-4 text-sm">
+ {provider === 'dingtalk' && <Field label={tr('审批卡片模板 ID', 'Approval card template ID')} hint={tr('可选。使用 Ongrid 审批变量和按钮回传契约配置模板；留空时使用 Web 审批链接。', 'Optional. Configure the template with Ongrid approval variables and callbacks; leave empty for Web approval links.')}><Input value={approvalTemplate} onChange={e => setApprovalTemplate(e.target.value)} maxLength={128} /></Field>}
+
         {err && (
           <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">{err}</div>
         )}
@@ -446,7 +533,7 @@ function IMAppEditor({
               className="w-full"
             >
               <option value="stream">{tr('stream（推荐）', 'stream (recommended)')}</option>
-              {provider !== 'telegram' && provider !== 'slack' && <option value="webhook">webhook</option>}
+              {!wecom && provider !== 'telegram' && provider !== 'slack' && <option value="webhook">webhook</option>}
             </Select>
           </Field>
         </div>
@@ -464,11 +551,13 @@ function IMAppEditor({
           />
         </Field>
 
-        <Field label="app_id" hint={tr('飞书 app_id (cli_xxx) / 钉钉 AppKey / Telegram bot 用户名 / Slack workspace team_id (T…)', 'Larksuite app_id (cli_xxx) / DingTalk AppKey / Telegram bot username / Slack workspace team_id (T…)')}>
+        <Field label={wecom ? 'Bot ID' : 'app_id'} hint={wecom ? undefined : tr('飞书 app_id (cli_xxx) / 钉钉 AppKey / Telegram bot 用户名 / Slack workspace team_id (T…)', 'Larksuite app_id (cli_xxx) / DingTalk AppKey / Telegram bot username / Slack workspace team_id (T…)')}>
           <Input
             value={appID}
             onChange={(e) => setAppID(e.target.value)}
-            placeholder="cli_a1b2c3d4e5f6"
+            placeholder={wecom ? 'Bot ID' : 'cli_a1b2c3d4e5f6'}
+            disabled={wecom && !isCreate}
+            aria-label={wecom ? 'Bot ID' : 'app_id'}
             className="w-full font-mono"
           />
         </Field>
@@ -521,18 +610,22 @@ function IMAppEditor({
             </Field>
           </>
         ) : (
-          <Field label="app_secret" hint={isCreate
+          <Field label={wecom ? 'Secret' : 'app_secret'} hint={wecom
+            ? tr('加密保存，不能回显。编辑时留空可保留原值。', 'Encrypted and write-only. Leave blank when editing to keep the current secret.')
+            : isCreate
             ? tr('从平台开放后台拷贝（Telegram 填 BotFather 的 token）', 'Copy from the platform admin (Telegram: the BotFather token)')
             : tr('留空 = 保留现值；填了 = 覆盖', 'Empty = keep existing; filled = overwrite')}>
             <div className="flex items-center gap-2">
               <Input
                 type={revealedSecret ? 'text' : 'password'}
+                aria-label={wecom ? 'Secret' : 'app_secret'}
+                autoComplete="new-password"
                 value={appSecret}
                 onChange={(e) => setAppSecret(e.target.value)}
                 placeholder={isCreate ? tr('必填', 'Required') : tr('留空保留现值', 'Leave blank to keep current')}
                 className="flex-1 font-mono"
               />
-              {!isCreate && (
+              {!isCreate && !wecom && (
                 <Hint content={revealedSecret ? tr('清空', 'Clear') : tr('查看', 'Reveal')}><Button variant="outline" size="sm"
                   type="button"
                   onClick={revealedSecret ? () => { setRevealedSecret(null); setAppSecret(''); } : reveal}
@@ -544,6 +637,23 @@ function IMAppEditor({
               )}
             </div>
           </Field>
+        )}
+
+        {wecom && (
+          <>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <Field label={tr('成员白名单', 'Allowed members')} hint={tr('私聊发送 /whoami 获取 User ID。', 'Send /whoami in a direct message for your User ID.')}>
+                <Input value={allowFrom} onChange={e => setAllowFrom(e.target.value)} aria-label={tr('成员白名单', 'Allowed members')} placeholder="User ID, User ID" />
+              </Field>
+              <Field label={tr('群聊白名单', 'Allowed groups')} hint={tr('在群里 @机器人 发送 /whoami 获取 Chat ID。', 'Mention the bot with /whoami for the group Chat ID.')}>
+                <Input value={groups} onChange={e => setGroups(e.target.value)} aria-label={tr('群聊白名单', 'Allowed groups')} placeholder="Chat ID, Chat ID" />
+              </Field>
+            </div>
+            <p className="text-xs leading-relaxed text-text-muted">
+              {tr('多个 ID 用逗号分隔。可先留空保存，此时只能查询 ID。仅白名单成员能对话，群聊还需授权该群，回复对全群可见。',
+                'Separate IDs with commas. Save empty lists to allow ID lookup only. Only listed members can chat. Groups must also be listed and replies are visible to everyone in the group.')}
+            </p>
+          </>
         )}
 
         {(provider === 'telegram' || provider === 'slack') && (
@@ -563,7 +673,7 @@ function IMAppEditor({
             <Input
               value={allowFrom}
               onChange={(e) => setAllowFrom(e.target.value)}
-              placeholder={provider === 'telegram' ? '8211893274, 123456789' : 'U0ABCD1234, U0EFGH5678'}
+              placeholder={provider === 'telegram' ? '123456789, 987654321' : 'U0ABCD1234, U0EFGH5678'}
               className="w-full font-mono"
             />
           </Field>

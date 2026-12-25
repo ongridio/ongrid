@@ -1,3 +1,5 @@
+import { useAssistantPage } from '@/lib/assistantPage';
+import { EmptyStateCard } from '@/components/ui';
 import { CommunicationProviderIcon } from '@/components/icons/Provider';
 import { Button, Input, Label, Textarea } from '@/components/ui';
 import { useDialogs } from '@/components/ui/useDialogs';
@@ -259,6 +261,13 @@ export default function AlertRulesPage() {
     return { total: items.length, enabled, builtin, byKind };
   }, [items]);
 
+  useAssistantPage('告警规则', 'Alert rules', {
+    rule_count: items.length,
+    sample_rules: items.slice(0, 6).map(item => item.rule_key).join(', '),
+    enabled_count: items.filter(item => item.enabled).length,
+    loading,
+  });
+
   return (
     <>{dialog}<>
       <main className="anim-fade flex flex-1 flex-col overflow-hidden">
@@ -339,8 +348,7 @@ export default function AlertRulesPage() {
           {loading ? (
             <div className="flex h-40 items-center justify-center text-sm text-zinc-500">{tr('加载中…', 'Loading…')}</div>
           ) : items.length === 0 ? (
-            <div className="flex h-60 flex-col items-center justify-center gap-2">
-              <div className="text-sm text-zinc-500">{tr('还没有规则', 'No rules yet')}</div>
+            <EmptyStateCard className="mx-6 my-4" title={tr('还没有规则', 'No rules yet')} hint={!isAdmin ? tr('请联系管理员创建告警规则。', 'Ask an admin to create alert rules.') : undefined} action={isAdmin &&
               <Hint content={adminTip}><Button variant="primary" size="sm"
                 type="button"
                 onClick={() => setEditing({ mode: 'create' })}
@@ -350,7 +358,7 @@ export default function AlertRulesPage() {
               >
                 <Plus size={12} /> {tr('创建第一条规则', 'Create your first rule')}
               </Button></Hint>
-            </div>
+            } />
           ) : (
             <table className="w-full text-sm">
               <thead className="sticky top-0 border-b border-zinc-800/60 bg-zinc-950/40 text-left text-[11px] uppercase tracking-wider text-zinc-500">
@@ -676,6 +684,13 @@ function RuleEditorModal(props: {
   return <RuleEditorModalInner {...props} />;
 }
 
+function conditionsForKind(kind: RuleKind, existing?: RuleCondition[]): RuleCondition[] | undefined {
+  if (kind !== 'metric_threshold') return undefined;
+  return existing?.length
+    ? existing.map((c) => ({ ...c }))
+    : [{ metric: 'cpu_pct', operator: '>=', threshold: 90, aggregator: 'last' }];
+}
+
 function RuleEditorModalInner({
   mode,
   rule,
@@ -695,18 +710,18 @@ function RuleEditorModalInner({
   const isBuiltin = rule?.source_type === 'ongrid_builtin';
 
   const [form, setForm] = useState<RuleInput>(() => {
+    const kind = rule?.kind ?? seed?.kind ?? 'metric_threshold';
     const base: RuleInput = {
       rule_key: rule?.rule_key ?? '',
-      kind: rule?.kind ?? 'metric_threshold',
+      kind,
       name: rule?.name ?? '',
       scope_type: rule?.scope_type ?? 'host',
       join_mode: rule?.join_mode ?? 'all',
       severity: rule?.severity ?? 'warning',
       enabled: rule?.enabled ?? true,
-      conditions: rule?.conditions?.length
-        ? rule.conditions.map((c) => ({ ...c }))
-        : [{ metric: 'cpu_pct', operator: '>=', threshold: 90, aggregator: 'last' }],
+      conditions: conditionsForKind(kind, rule?.conditions),
       spec: rule?.spec ?? {},
+      labels: rule?.labels,
       runbook_url: rule?.runbook_url ?? '',
       notify_channel_ids: rule?.notify_channel_ids ?? [],
       notify_window_seconds: rule?.notify_window_seconds ?? 0,
@@ -789,13 +804,7 @@ function RuleEditorModalInner({
       ...f,
       kind: next,
       scope_type: defaultScopeForKind(next),
-      // 切换到不需要 conditions 的 kind 时清空，避免后端校验报错
-      conditions:
-        next === 'metric_threshold'
-          ? f.conditions?.length
-            ? f.conditions
-            : [{ metric: 'cpu_pct', operator: '>=', threshold: 90, aggregator: 'last' }]
-          : [],
+      conditions: conditionsForKind(next, f.conditions),
     }));
   };
 

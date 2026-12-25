@@ -1,3 +1,6 @@
+import { modelSelectionForCatalog } from '@/api/chat';
+import { GenerationStatus, useGenerationPhase } from '@/components/GenerationStatus';
+import { useAssistantPage } from '@/lib/assistantPage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
 import { ChatInput, type ModelSelection, type SubmitPayload } from '@/components/ChatInput';
@@ -12,6 +15,7 @@ import {
 import { AgentBadge } from '@/components/AgentBadge';
 import { PageHeader } from '@/components/ui';
 import {
+  getSessionContext, type ContextUsage,
   getMessages,
   listModels,
   stopSession,
@@ -30,11 +34,12 @@ import { useI18n } from '@/i18n/locale';
 import { buildConfigDraftConfirmMessage, configDraftApplyTool } from '@/lib/configDraftConfirmation';
 import {
   getChatTurnController,
+  subscribeChatTurns,
   registerChatTurnController,
   unregisterChatTurnController,
 } from '@/lib/chatTurnRegistry';
 
-type LocationState = { initialPrompt?: string; initialAttachments?: File[] } | null;
+type LocationState = { initialPrompt?: string; initialAttachments?: File[]; initialWebSearchEnabled?: boolean } | null;
 
 export default function ChatThreadPage() {
   const { tr, locale } = useI18n();
@@ -46,10 +51,13 @@ export default function ChatThreadPage() {
 
   const sessions = useChatSessions((s) => s.sessions);
   const sessionMeta = sessions.find((s) => String(s.id) === String(sessionId));
+  const [meter, setMeter] = useState<{id:string; usage?:ContextUsage}>();
   const sessionTitle = sessionMeta?.title;
   const sessionAgentID = sessionMeta?.agent_id;
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [progress, setProgress] = useGenerationPhase();
+  const [partial, setPartial] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -58,6 +66,7 @@ export default function ChatThreadPage() {
   // abortRef holds the in-flight turn's AbortController so Esc can cancel the
   // stream client-side (instant UI) alongside the server-side stop call.
   const abortRef = useRef<AbortController | null>(null);
+  const localStreams = useRef(new WeakSet<AbortController>());
   // React Router reuses this page between /chat/:sessionId routes. Keep the
   // visible session explicit so callbacks from an older stream cannot mutate it.
   const activeSessionRef = useRef(sessionId);
@@ -86,15 +95,17 @@ export default function ChatThreadPage() {
   // route use the live server catalog default.
   const [catalogDefault, setCatalogDefault] = useState<ModelSelection | null>(null);
   const persistedSessionModel = sessionMeta?.provider && sessionMeta?.model
-    ? { provider: sessionMeta.provider, model: sessionMeta.model }
+    ? { provider: sessionMeta.provider, model: sessionMeta.model, reasoning_effort: sessionMeta.reasoning_effort, context_window_tokens:sessionMeta.context_window_tokens }
     : null;
   const [pendingSessionModel, setPendingSessionModel] = useState<ModelSelection | null>(null);
-  const selectedModel = pendingSessionModel ?? persistedSessionModel ?? catalogDefault;
+  const selectedModel = modelSelectionForCatalog(pendingSessionModel ?? persistedSessionModel ?? catalogDefault, providers);
   // Web-search toggle is per-thread (not per-message): once a user
   // enables it for a topic, every follow-up turn until they disable it
   // also exposes the skill. Defaults ON because SearXNG (default provider)
   // is zero-key zero-quota inside our compose stack — no cost to expose.
-  const [webSearchEnabled, setWebSearchEnabled] = useState(true);
+  const initialWebSearchEnabled = (location.state as LocationState)?.initialWebSearchEnabled ?? true;
+  const [webSearchEnabled, setWebSearchEnabled] = useState(initialWebSearchEnabled);
+  useEffect(() => setWebSearchEnabled(initialWebSearchEnabled), [sessionId, initialWebSearchEnabled]);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,7 +114,7 @@ export default function ChatThreadPage() {
         if (cancelled) return;
         setProviders(cat.providers ?? []);
         if (cat.default && cat.default.provider) {
-          setCatalogDefault({ provider: cat.default.provider, model: cat.default.model || '' });
+          setCatalogDefault({ ...cat.default, reasoning_effort: cat.default.reasoning_effort || '' });
         }
       })
       .catch(() => {
@@ -116,11 +127,17 @@ export default function ChatThreadPage() {
 
   useEffect(() => {
     setPendingSessionModel(null);
-  }, [sessionId]);
+    if (!sessionId || sessionMeta?.runtime_version !== 'v3') return;
+    const controller = new AbortController();
+    getSessionContext(sessionId,controller.signal).then(result => {
+      if (!controller.signal.aborted) setMeter(prev => prev?.id === sessionId ? prev : {id:sessionId,usage:result.context_usage});
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [sessionId, sessionMeta?.runtime_version]);
 
   useEffect(() => {
     if (!pendingSessionModel || !persistedSessionModel) return;
-    if (pendingSessionModel.provider === persistedSessionModel.provider && pendingSessionModel.model === persistedSessionModel.model) {
+    if (pendingSessionModel.provider === persistedSessionModel.provider && pendingSessionModel.model === persistedSessionModel.model && (pendingSessionModel.reasoning_effort || '') === (persistedSessionModel.reasoning_effort || '') && (pendingSessionModel.context_window_tokens || 0) === (persistedSessionModel.context_window_tokens || 0)) {
       setPendingSessionModel(null);
     }
   }, [pendingSessionModel, persistedSessionModel]);
@@ -128,7 +145,7 @@ export default function ChatThreadPage() {
   async function handleSessionModelChange(selection: ModelSelection) {
     setPendingSessionModel(selection);
     try {
-      await updateSessionModel(sessionId, selection.provider, selection.model);
+      await updateSessionModel(sessionId, selection.provider, selection.model, selection.reasoning_effort, selection.context_window_tokens);
       invalidateChatSessions();
     } catch (err) {
       setPendingSessionModel(null);
@@ -151,13 +168,15 @@ export default function ChatThreadPage() {
     abortRef.current = controller;
     const sessionSubmitting = controller !== null;
     submittingRef.current = sessionSubmitting;
+    setProgress(undefined);
+    setPartial('');
     setSubmitting(sessionSubmitting);
     setError(null);
     setMessages([]);
     setLoading(true);
     sentInitialRef.current = false;
     stickToBottomRef.current = true;
-  }, [sessionId]);
+  }, [sessionId, setProgress]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -171,7 +190,15 @@ export default function ChatThreadPage() {
     // Fingerprint the response and skip setMessages when nothing
     // actually changed.
     const fingerprintRef = { current: '' };
+    // Other views own their SSE callbacks. Keep polling their messages and pending approvals.
+    const ownsStream = () => {
+      const controller = getChatTurnController(sessionId);
+      return controller !== null && localStreams.current.has(controller);
+    };
+    let nextRequest = 0;
+    let lastApplied = 0;
     const refetch = (initial: boolean) => {
+      const request = ++nextRequest;
       if (initial) setLoading(true);
       Promise.all([
         getMessages(sessionId),
@@ -184,8 +211,8 @@ export default function ChatThreadPage() {
         listApprovals('pending').catch(() => ({ items: [] as Approval[] })),
       ])
         .then(([r, ap]) => {
-          if (cancelled) return;
-          if (!initial && submittingRef.current) return;
+          if (cancelled || request < lastApplied || ownsStream()) return;
+          lastApplied = request;
           const items = r.items ?? [];
           const pending = (ap.items ?? []).filter((a) => a.session_id === sessionId);
           const merged = pending.length
@@ -204,7 +231,7 @@ export default function ChatThreadPage() {
           setMessages(merged);
         })
         .catch(() => {
-          if (cancelled || !initial) return;
+          if (cancelled || request < lastApplied || !initial || ownsStream()) return;
           setMessages([]);
         })
         .finally(() => {
@@ -216,12 +243,21 @@ export default function ChatThreadPage() {
     const tick = () => {
       if (cancelled) return;
       if (document.visibilityState !== 'visible') return;
-      if (submittingRef.current) return;
+      if (ownsStream()) return;
       refetch(false);
     };
+    const unsubscribe = subscribeChatTurns(id => {
+      if (id !== sessionId) return;
+      const controller = getChatTurnController(id);
+      abortRef.current = controller;
+      submittingRef.current = controller !== null;
+      setSubmitting(controller !== null);
+      if (!controller) refetch(false);
+    });
     const intervalID = window.setInterval(tick, 5000);
     return () => {
       cancelled = true;
+      unsubscribe();
       window.clearInterval(intervalID);
     };
   }, [sessionId]);
@@ -253,7 +289,7 @@ export default function ChatThreadPage() {
     if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, partial]);
 
   // onScrollerScroll updates stickToBottomRef from the user's actual
   // position. 120px slack tolerates "almost at bottom" without losing
@@ -272,12 +308,13 @@ export default function ChatThreadPage() {
     mentions: Mention[],
     opts: { expectedTool?: string; displayContent?: string; attachments?: File[] } = {},
   ): Promise<boolean> {
-    if (!sessionId || (!content.trim() && !opts.attachments?.length)) return false;
+    if (!sessionId || getChatTurnController(sessionId) || (!content.trim() && !opts.attachments?.length)) return false;
     const turnSessionID = sessionId;
     setError(null);
     setSubmitting(true);
     const ac = new AbortController();
     abortRef.current = ac;
+    localStreams.current.add(ac);
     registerChatTurnController(turnSessionID, ac);
 
     let uploadedAttachments: ImageAttachment[] = [];
@@ -309,8 +346,16 @@ export default function ChatThreadPage() {
         sessionId,
         content,
         {
+          onContextUsage: usage => setMeter({id:sessionId, usage}),
+          onProgress: (event) => {
+            if (activeSessionRef.current !== turnSessionID || ac.signal.aborted) return;
+            setProgress(event);
+            if (event.text) setPartial(text => text + event.text);
+          },
           onAssistant: (e) => {
             if (activeSessionRef.current !== turnSessionID) return;
+            setProgress(undefined);
+            setPartial('');
             // Tool-only turn (no text, agent is just dispatching tools);
             // suppress the bubble entirely.
             if (!e.content || e.content.length === 0) return;
@@ -342,10 +387,12 @@ export default function ChatThreadPage() {
           },
           onToolStart: (t) => {
             if (activeSessionRef.current !== turnSessionID) return;
+            setProgress(undefined);
             const card: ChatMessage = {
               id: toolCardId(t.tool_call_id),
               role: 'tool',
               kind: 'tool_card',
+              created_at: t.started_at,
               tool_call: {
                 id: t.tool_call_id,
                 name: t.name,
@@ -369,6 +416,7 @@ export default function ChatThreadPage() {
                 m.id === targetId
                   ? {
                       ...m,
+                      created_at: t.ended_at,
                       tool_call: {
                         id: t.tool_call_id,
                         name: t.name,
@@ -447,6 +495,7 @@ export default function ChatThreadPage() {
           },
           onDone: () => {
             if (activeSessionRef.current !== turnSessionID) return;
+            setProgress(undefined);
             invalidateChatSessions();
           },
           onError: (err) => {
@@ -458,6 +507,7 @@ export default function ChatThreadPage() {
           mentions,
           provider: selectedModel?.provider,
           model: selectedModel?.model,
+          reasoning_effort: selectedModel?.reasoning_effort,
           attachmentIds: uploadedAttachments.map((attachment) => attachment.id),
           webSearchEnabled,
           locale,
@@ -489,6 +539,8 @@ export default function ChatThreadPage() {
       unregisterChatTurnController(turnSessionID, ac);
       if (activeSessionRef.current === turnSessionID) {
         submittingRef.current = false;
+        setProgress(undefined);
+        setPartial('');
         setSubmitting(false);
       }
       if (abortRef.current === ac) abortRef.current = null;
@@ -502,6 +554,7 @@ export default function ChatThreadPage() {
   // normal behavior (closing menus, blurring inputs).
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('[data-placement="assistant"]'))) return;
       if (e.key !== 'Escape' || !submittingRef.current || !sessionId) return;
       void stopSession(sessionId).catch(() => {});
       abortRef.current?.abort();
@@ -520,18 +573,18 @@ export default function ChatThreadPage() {
     });
   }
 
-  function ThinkingIndicator() {
+  function renderThinkingIndicator() {
     return (
-      <div className="flex items-center gap-2 text-[11px] text-zinc-600">
+      <div className="flex items-center gap-2 text-[11px] text-text-muted">
         <span className="inline-flex gap-0.5">
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0s' }} />
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0.2s' }} />
           <span className="inline-block h-1 w-1 animate-pulse-dot rounded-full bg-zinc-500" style={{ animationDelay: '0.4s' }} />
         </span>
-        <span>{tr('正在分析…', 'Analyzing…')}</span>
-        <span className="text-zinc-700">·</span>
-        <kbd className="rounded border border-zinc-700 px-1 text-[10px] text-zinc-500">Esc</kbd>
-        <span className="text-zinc-600">{tr('停止', 'stop')}</span>
+        {progress ? <GenerationStatus progress={progress} /> : <span>{tr('正在分析…', 'Analyzing…')}</span>}
+        <span className="text-text-muted">·</span>
+        <kbd className="rounded border border-border px-1 text-[10px] text-text-muted">Esc</kbd>
+        <span className="text-text-muted">{tr('停止', 'stop')}</span>
       </div>
     );
   }
@@ -615,6 +668,13 @@ export default function ChatThreadPage() {
     });
   }, []);
 
+  useAssistantPage('完整会话', 'Conversation', {
+    session_id: sessionId,
+    agent: sessionAgentID,
+    message_count: messages.length,
+    generating: submitting,
+  });
+
   return (
     <main className="flex flex-1 flex-col overflow-hidden">
         <PageHeader
@@ -639,12 +699,14 @@ export default function ChatThreadPage() {
                 <MessageBubble
                   key={m.id}
                   message={m}
+                  messages={messages}
                   sessionId={sessionId}
                   onConfirmConfigDraft={isViewer ? undefined : confirmConfigDraft}
                   hideActiveOperations
                 />
               ))
             )}
+            {submitting && partial && <div className="whitespace-pre-wrap break-words text-sm">{partial}</div>}
             {submitting &&
               (awaitingApproval ? (
                 // HLD-021: cloud_bash blocks server-side while it waits for the
@@ -655,7 +717,7 @@ export default function ChatThreadPage() {
                   <span>{tr('等待你确认…', 'Waiting for your confirmation…')}</span>
                 </div>
               ) : (
-                <ThinkingIndicator />
+                renderThinkingIndicator()
               ))}
             {error && (
               <div
@@ -682,8 +744,8 @@ export default function ChatThreadPage() {
           </div>
         </div>
 
-        <div className="bg-zinc-950/80 px-6 py-4">
-          <div className="mx-auto w-full max-w-3xl space-y-2">
+        <div className="bg-zinc-950/80 px-2 py-4 sm:px-6">
+          <div className="og-thread-composer mx-auto w-full max-w-3xl space-y-2">
             {isViewer && (
               <div
                 role="status"
@@ -696,12 +758,14 @@ export default function ChatThreadPage() {
               </div>
             )}
             <ChatInput
+              key={sessionId}
               onSubmit={(p: SubmitPayload) => void send(p.text, p.mentions, { attachments: p.attachments })}
               allowAttachments
               disabled={submitting}
               autoFocus
               placeholder={tr('继续聊…  Shift+Enter 换行', 'Continue the conversation… Shift+Enter for newline')}
               providers={providers}
+              contextEnabled={sessionMeta?.runtime_version === 'v3'} contextUsage={meter?.id === sessionId ? meter.usage : sessionMeta?.context_usage}
               selectedModel={selectedModel}
               onModelChange={(model) => void handleSessionModelChange(model)}
               webSearchEnabled={webSearchEnabled}

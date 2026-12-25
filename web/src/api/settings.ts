@@ -142,6 +142,10 @@ export type WebSearchProbeResult = {
 };
 
 export type WebSearchConfigurationProbeInput = {
+  fallback_provider?: string;
+  searxng_engines?: string;
+  request_timeout_seconds?: string;
+  total_timeout_seconds?: string;
   provider: string;
   searxng_url: string;
   tavily_api_key: string;
@@ -163,11 +167,15 @@ export function invalidateLLMRouter(): Promise<{ status: string }> {
 
 export function fetchLLMModels(
   input: LLMConfigurationProbeInput,
-): Promise<{ models: string[]; truncated: boolean }> {
-  return request<{ models: string[]; truncated: boolean }>('POST', '/integrations/llm/models', input);
+): Promise<{ models: string[]; truncated: boolean; reasoning_capabilities?: Record<string, import('./chat').ReasoningCapability> }> {
+  return request('POST', '/integrations/llm/models', input);
 }
 
+export type ReasoningOverride = { levels: string[]; mode?: string };
+
 export type LLMConfigurationProbeInput = {
+  context_windows?: Record<string, number>;
+  reasoning_overrides?: Record<string, ReasoningOverride>;
   tls_insecure?: boolean;
   provider: string;
   api_key: string;
@@ -202,4 +210,12 @@ export function saveLLMConfiguration(
   input: LLMConfigurationProbeInput,
 ): Promise<LLMConfigurationProbeResult> {
   return request<LLMConfigurationProbeResult>('POST', '/integrations/llm/validate-and-save', input);
+}
+
+export function saveWebSearchConfiguration(input: WebSearchConfigurationProbeInput): Promise<WebSearchProbeResult> {
+  return request<WebSearchProbeResult>('POST', '/integrations/websearch/validate-and-save', input);
+}
+
+export function saveLLMDefault(selection: import('./chat').ModelSelection) {
+  return request<import('./chat').ModelSelection>('PUT', '/integrations/llm/default', { ...selection, reasoning_effort: selection.reasoning_effort || '' });
 }

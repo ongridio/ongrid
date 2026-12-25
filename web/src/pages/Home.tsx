@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useAssistantPage } from '@/lib/assistantPage';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Activity,
@@ -21,7 +22,8 @@ import { useModelSelection } from '@/store/modelSelection';
 import { PromptCard } from '@/components/PromptCard';
 import { StatusRow } from '@/components/StatusRow';
 import { createSession, listModels, type LLMProvider } from '@/api/chat';
-import { setSetting, invalidateLLMRouter } from '@/api/settings';
+import { saveLLMDefault } from '@/api/settings';
+import { usePermissions } from '@/store/me';
 import { listDevices } from '@/api/devices';
 import { useI18n } from '@/i18n/locale';
 
@@ -144,16 +146,19 @@ function samplePrompts(n: number): typeof PROMPT_POOL {
 export default function HomePage() {
   const { tr } = useI18n();
   const navigate = useNavigate();
+  const { isAdmin } = usePermissions();
+  const [savingModel, setSavingModel] = useState(false);
+  const savingModelRef = useRef(false);
+  const [loadingModels, setLoadingModels] = useState(true);
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deviceTotal, setDeviceTotal] = useState<number | null>(null);
   const [providers, setProviders] = useState<LLMProvider[]>([]);
-  // Model selection lives in a persisted store (shared with ChatThread), so a
-  // pick survives navigation + reload and the launched session inherits it.
-  // selected==null → fall back to the live catalog default.
+  // The browser store holds the current draft; each visit reloads the saved server default.
   const storeModel = useModelSelection((s) => s.selected);
   const setStoreModel = useModelSelection((s) => s.setSelected);
+  const [contextEnabled,setContextEnabled] = useState(false);
   const [catalogDefault, setCatalogDefault] = useState<ModelSelection | null>(null);
   const selectedModel = storeModel ?? catalogDefault;
   // SearXNG ships zero-key zero-quota in our compose stack — leave on by default.
@@ -179,52 +184,51 @@ export default function HomePage() {
       .then((cat) => {
         if (cancelled) return;
         setProviders(cat.providers ?? []);
+        setContextEnabled(cat.runtime_version === 'v3');
         if (cat.default && cat.default.provider) {
-          const d: ModelSelection = { provider: cat.default.provider, model: cat.default.model || '' };
+          const d: ModelSelection = { ...cat.default, reasoning_effort: cat.default.reasoning_effort || '' };
           setCatalogDefault(d);
-          // The server default (default_provider + <provider>_default_model) is
-          // authoritative. A persisted pick can go stale — the default was
-          // changed in Settings, or the settings were reseeded — and would
-          // otherwise pin an outdated model both here and in the launched
-          // session (which inherits the store). Reconcile a stale/absent store
-          // to the server default; an in-session pick still wins (it updates
-          // the store after this mount-time effect has run).
-          const cur = useModelSelection.getState().selected;
-          if (!cur || cur.provider !== d.provider || cur.model !== d.model) {
-            setStoreModel(d);
-          }
+          // The server default includes effort; browser-local preferences may be stale.
+          const previous = useModelSelection.getState().selected;
+          if (cat.runtime_version === 'v3' && previous?.provider === d.provider && previous.model === d.model && previous.context_window_tokens &&
+              cat.providers.find(p => p.id === d.provider)?.context_windows?.[d.model]?.options?.includes(previous.context_window_tokens))
+            d.context_window_tokens = previous.context_window_tokens;
+          setStoreModel(d);
         }
       })
       .catch(() => {
         if (!cancelled) setProviders([]);
-      });
+      })
+      .finally(() => { if (!cancelled) setLoadingModels(false); });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setStoreModel]);
 
-  // Persist a home-page pick as the GLOBAL default (default_provider +
-  // <provider>_default_model) so every server-side LLM consumer that doesn't
-  // pin a model — the RCA investigator worker, query_translate — and the chat
-  // default all use the same model shown here. The pick also rides the shared
-  // store so the launched chat session inherits it. Per-message overrides
-  // inside a chat thread stay transient (ChatThread never writes the default).
+  // Administrators save the shared default; other users can choose for their next chat.
   async function handleModelChange(sel: ModelSelection | null) {
+    if (!sel || savingModelRef.current || loadingModels) return;
+    const previous = useModelSelection.getState().selected;
+    if (previous?.provider === sel.provider && previous.model === sel.model && (previous.reasoning_effort || '') === (sel.reasoning_effort || '')) { setStoreModel(sel); return; }
     setStoreModel(sel);
-    if (!sel?.provider) return;
+    if (!isAdmin) return;
+    savingModelRef.current = true;
+    setSavingModel(true);
+    setError(null);
     try {
-      await setSetting('llm', 'default_provider', sel.provider, false);
-      if (sel.model) {
-        await setSetting('llm', `${sel.provider}_default_model`, sel.model, false);
-      }
-      await invalidateLLMRouter();
-    } catch {
-      /* non-fatal — the pick still rides the per-session store */
+      const { context_window_tokens, ...route } = sel;
+      setStoreModel({...await saveLLMDefault(route),context_window_tokens});
+    } catch (err) {
+      setStoreModel(previous);
+      setError((err as Error).message || tr('保存默认模型失败', 'Failed to save the default model'));
+    } finally {
+      savingModelRef.current = false;
+      setSavingModel(false);
     }
   }
 
   async function startSession(content: string, attachments: File[] = []) {
-    if ((!content.trim() && attachments.length === 0) || submitting) return;
+    if ((!content.trim() && attachments.length === 0) || submitting || savingModelRef.current || loadingModels) return;
     setError(null);
     setSubmitting(true);
     try {
@@ -237,12 +241,14 @@ export default function HomePage() {
         agent_id: 'default',
         provider: selectedModel?.provider,
         model: selectedModel?.model,
+        reasoning_effort: selectedModel?.reasoning_effort,
+        context_window_tokens: contextEnabled ? selectedModel?.context_window_tokens : undefined,
       });
       // Don't post here — ChatThread takes the initialPrompt and runs it
       // through the SSE streamMessage path so the user sees tool cards and
       // the assistant reply incrementally. The picked model is already stored
       // on the new session, so every browser inherits the same route.
-      navigate(`/chat/${session.id}`, { state: { initialPrompt: content, initialAttachments: attachments } });
+      navigate(`/chat/${session.id}`, { state: { initialPrompt: content, initialAttachments: attachments, initialWebSearchEnabled: webSearchEnabled } });
     } catch (err) {
       setError((err as Error).message || tr('创建会话失败', 'Failed to create session'));
       setSubmitting(false);
@@ -251,17 +257,23 @@ export default function HomePage() {
 
   const showEmptyState = deviceTotal === 0;
 
+  useAssistantPage('首页', 'Home', {
+    device_count: deviceTotal,
+    model: selectedModel?.model,
+    web_search: webSearchEnabled,
+  });
+
   return (
-    <main className="flex flex-1 flex-col overflow-hidden">
-      <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-4xl flex-col items-stretch px-6 pb-16 pt-16 sm:pt-20">
+    <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex flex-1 flex-col overflow-y-auto px-0 py-8 sm:pb-[10vh] sm:pt-8">
+        <div className="mx-auto my-auto flex w-full max-w-4xl shrink-0 flex-col items-stretch px-6">
           <StatusRow />
 
           <h1 className="mb-8 mt-8 text-center text-3xl font-semibold tracking-tight text-zinc-100">
             {greeting}
           </h1>
 
-          <ChatInput
+          <ChatInput contextEnabled={contextEnabled}
             value={draft}
             onChange={setDraft}
             onSubmit={(p) => {
@@ -269,7 +281,7 @@ export default function HomePage() {
               void startSession(p.text, p.attachments);
             }}
             allowAttachments
-            disabled={submitting}
+            disabled={submitting || savingModel || loadingModels}
             autoFocus
             providers={providers}
             selectedModel={selectedModel}

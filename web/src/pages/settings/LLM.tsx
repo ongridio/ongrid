@@ -1,4 +1,7 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { Input, Label } from '@/components/ui';
+import { listModels, type ReasoningCapability } from '@/api/chat';
+import { ReasoningSettings } from './ReasoningSettings';
 // LLM 模型配置页 — 每个 provider 一张子卡，含 API key / Base URL /
 // 模型列表 / 默认模型。改完保存自动让 manager 失效缓存（≤1 秒生效）。
 //
@@ -16,6 +19,7 @@ import {
   testLLMConfiguration,
   type LLMConfigurationProbeResult,
   type SystemSetting,
+  type ReasoningOverride,
 } from '@/api/settings';
 import { Button, Card, Chip } from '@/components/ui';
 import { ProviderIcon } from '@/components/icons/Provider';
@@ -26,6 +30,8 @@ import { useI18n } from '@/i18n/locale';
 type LLMProviderID = 'openai' | 'anthropic' | 'zhipu' | 'gemini' | 'deepseek' | 'kimi' | 'minimax' | 'xiaomi' | 'custom';
 
 type LLMProviderForm = {
+  context_windows: Record<string,number>;
+  reasoning_overrides: Record<string, ReasoningOverride>;
   tls_insecure: boolean;
   api_key: string;
   base_url: string;
@@ -211,6 +217,8 @@ function orderedProviders(locale: string): LLMProviderMeta[] {
 }
 
 const emptyLLMForm: LLMProviderForm = {
+  context_windows: {},
+  reasoning_overrides: {},
   tls_insecure: false,
   api_key: '',
   base_url: '',
@@ -250,6 +258,11 @@ export default function SettingsLLM() {
 
   const visibleProviders = providers.filter((meta) => visibleProviderIDs.includes(meta.id));
   const availableProviders = providers.filter((meta) => !visibleProviderIDs.includes(meta.id));
+
+  useAssistantPage('模型配置', 'Model settings', {
+    visible_providers: visibleProviderIDs.join(", "),
+    provider_count: providers.length,
+  });
 
   return (
     <div className="space-y-4">
@@ -315,6 +328,8 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
   const [savedOk, setSavedOk] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [newModel, setNewModel] = useState('');
+  const [capabilities, setCapabilities] = useState<Record<string, ReasoningCapability>>({});
+  const [capabilityError, setCapabilityError] = useState(false);
   const [modelListTouched, setModelListTouched] = useState(false);
   const [probe, setProbe] = useState<LLMProbeState>({ kind: 'idle' });
   const probeVersion = useRef(0);
@@ -324,8 +339,10 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
     setErr(null);
     try {
       const items = initial ?? (await listSettings('llm')).items as SystemSetting[];
-      const next: LLMProviderForm = { ...emptyLLMForm, models: [] };
+      const next: LLMProviderForm = { ...emptyLLMForm, models: [], reasoning_overrides: {} };
       for (const it of items) {
+        if (it.key === `${meta.id}_context_windows` && it.value) next.context_windows = JSON.parse(it.value);
+        if (it.key === `${meta.id}_reasoning_overrides` && it.value) next.reasoning_overrides = JSON.parse(it.value);
         if (meta.custom && it.key === 'custom_tls_insecure') next.tls_insecure = it.value === 'true';
         if (it.key === meta.keyBaseURL) next.base_url = it.value ?? '';
         if (it.key === meta.keyDefaultModel) next.default_model = it.value ?? '';
@@ -371,7 +388,9 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
     draft.api_key !== server.api_key ||
     draft.base_url !== server.base_url ||
     draft.default_model !== server.default_model ||
-    JSON.stringify(draft.models) !== JSON.stringify(server.models);
+    JSON.stringify(draft.models) !== JSON.stringify(server.models) ||
+    JSON.stringify(draft.context_windows) !== JSON.stringify(server.context_windows) ||
+    JSON.stringify(draft.reasoning_overrides) !== JSON.stringify(server.reasoning_overrides);
 
   const update = <K extends keyof LLMProviderForm>(k: K, v: LLMProviderForm[K]) => {
     setSavedOk(false);
@@ -420,6 +439,7 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
   };
 
   const signatureFor = (form: LLMProviderForm) => JSON.stringify([
+    form.context_windows, form.reasoning_overrides,
     form.tls_insecure,
     meta.id,
     form.api_key,
@@ -442,10 +462,14 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
         base_url: draft.base_url.trim(),
         default_model: draft.default_model.trim(),
         models: draft.models,
+        ...(Object.keys(draft.context_windows).length || Object.keys(server.context_windows).length ? { context_windows: draft.context_windows } : {}),
+        reasoning_overrides: draft.reasoning_overrides,
         ...(meta.custom ? { tls_insecure: draft.tls_insecure } : {}),
       });
       // Do not let an older request overwrite edits made while it was running.
       if (probeVersion.current !== requestVersion) return;
+      setCapabilities(result.reasoning_capabilities ?? {});
+      setCapabilityError(false);
       if (result.models.length === 0) {
         setModelFetchMessage(tr('服务未返回任何模型，已保留原列表。', 'The provider returned no models; the existing list is unchanged.'));
         return;
@@ -482,6 +506,8 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
         base_url: draft.base_url.trim(),
         default_model: draft.default_model.trim(),
         models: draft.models,
+        ...(Object.keys(draft.context_windows).length || Object.keys(server.context_windows).length ? { context_windows: draft.context_windows } : {}),
+        reasoning_overrides: draft.reasoning_overrides,
         ...(meta.custom ? { tls_insecure: draft.tls_insecure } : {}),
       });
       if (probeVersion.current !== requestVersion) return null;
@@ -523,6 +549,8 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
         base_url: snapshot.base_url.trim(),
         default_model: snapshot.default_model.trim(),
         models: snapshot.models,
+        ...(Object.keys(snapshot.context_windows).length || Object.keys(server.context_windows).length ? { context_windows: snapshot.context_windows } : {}),
+        reasoning_overrides: snapshot.reasoning_overrides,
         ...(meta.custom ? { tls_insecure: snapshot.tls_insecure } : {}),
       });
       if (probeVersion.current !== requestVersion) return;
@@ -616,6 +644,28 @@ function LLMProviderCard({ meta, initialSettings }: { meta: LLMProviderMeta; ini
               </div>
             </details>
           )}
+
+          {draft.models.length > 0 && <details className="text-xs">
+            <summary className="cursor-pointer">{tr('部署上下文上限', 'Deployment context limits')}</summary>
+            <p className="my-2 text-text-muted">{tr('按模型填写此部署实际支持的 token 数，留空时自动识别。', 'Enter the token capacity of each deployment. Leave blank for automatic detection.')}</p>
+            {draft.models.map(id => <label key={id} className="mb-2 flex items-center justify-between gap-2">
+              <span>{tr(`${id} 上限`, `${id} limit`)}</span><Input className="w-32" type="number" min={1024} max={16777216} step={1} placeholder={tr('自动', 'Auto')} value={draft.context_windows[id] ?? ''}
+                onChange={e => { const limits = {...draft.context_windows}; if(e.target.value) limits[id] = Number(e.target.value); else delete limits[id]; update('context_windows',limits); }}/>
+            </label>)}
+          </details>}
+          <ReasoningSettings
+            models={draft.models}
+            overrides={draft.reasoning_overrides}
+            capabilities={capabilities}
+            loadError={capabilityError}
+            onOpen={() => {
+              void listModels().then((catalog) => {
+                setCapabilities(catalog.providers.find((provider) => provider.id === meta.id)?.reasoning_capabilities ?? {});
+                setCapabilityError(false);
+              }).catch(() => setCapabilityError(true));
+            }}
+            onChange={(value) => update('reasoning_overrides', value)}
+          />
 
           <div>
             <div className="mb-2 flex items-center justify-between gap-2">

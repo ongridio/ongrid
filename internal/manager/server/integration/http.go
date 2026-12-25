@@ -69,6 +69,7 @@ type LLMRouterInvalidator interface {
 // biz/setting implementation performs one minimal upstream completion and
 // returns stable, secret-free failure codes.
 type LLMConfigProbe interface {
+	SaveDefault(context.Context, bizsetting.LLMDefaultSelection) (bizsetting.LLMDefaultSelection, error)
 	FetchModels(ctx context.Context, in bizsetting.LLMProbeInput) (bizsetting.LLMModelsResult, error)
 	Probe(ctx context.Context, in bizsetting.LLMProbeInput) (bizsetting.LLMProbeResult, error)
 	Save(ctx context.Context, in bizsetting.LLMProbeInput) (bizsetting.LLMProbeResult, error)
@@ -124,10 +125,12 @@ func (h *Handler) Register(r chi.Router) {
 	r.Post("/v1/integrations/loki/test", h.testLoki)
 	r.Post("/v1/integrations/tempo/test", h.testTempo)
 	r.Post("/v1/integrations/websearch/test", h.testWebSearch)
+	r.Post("/v1/integrations/websearch/validate-and-save", h.saveWebSearch)
 	r.Post("/v1/integrations/llm/test", h.testLLMConfiguration)
 	r.Post("/v1/integrations/llm/models", h.fetchLLMModels)
 	r.Post("/v1/integrations/llm/validate-and-save", h.validateAndSaveLLMConfiguration)
 	r.Post("/v1/integrations/llm/invalidate", h.invalidateLLM)
+	r.Put("/v1/integrations/llm/default", h.saveLLMDefault)
 	r.Get("/v1/observability/dashboards/{uid}", h.fetchDashboard)
 }
 
@@ -579,4 +582,33 @@ func writeErr(w http.ResponseWriter, err error) {
 		status, slug = http.StatusBadGateway, "upstream"
 	}
 	writeJSON(w, status, errorBody{Error: err.Error(), Code: slug})
+}
+
+// @Summary Validate and atomically save search providers (admin only)
+// @Router /api/v1/integrations/websearch/validate-and-save [post]
+// @Accept json
+// @Produce json
+// @Param body body bizsetting.WebSearchProbeInput true "Complete search configuration"
+// @Success 200 {object} map[string]string
+func (h *Handler) saveWebSearch(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
+		return
+	}
+	saver, ok := h.webSearch.(interface {
+		ValidateAndSaveConfiguration(context.Context, bizsetting.WebSearchProbeInput) (string, string, error)
+	})
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "search settings not wired", Code: "websearch-disabled"})
+		return
+	}
+	in, ok := decodeDraft[bizsetting.WebSearchProbeInput](w, r)
+	if !ok {
+		return
+	}
+	provider, sample, err := saver.ValidateAndSaveConfiguration(r.Context(), in)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved", "provider": provider, "sample": sample})
 }

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/k8s"
+	"github.com/ongridio/ongrid/internal/pkg/autoapm"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/k8sredact"
 	"github.com/ongridio/ongrid/internal/pkg/passwd"
@@ -71,6 +72,7 @@ type Repository interface {
 	UpsertNode(ctx context.Context, n *model.Node) error
 	DeleteDuplicateNodesByName(ctx context.Context, clusterID uint64, nodeName, keepUID string) error
 	UpdateNodeEdge(ctx context.Context, nodeID, edgeID uint64, deviceID *uint64, lastSeen time.Time) error
+	MigrateNodeHostFingerprint(ctx context.Context, nodeID, edgeID uint64, nodeUID string) error
 	UpsertWorkloads(ctx context.Context, items []*model.Workload) error
 	UpsertPods(ctx context.Context, items []*model.Pod) error
 	UpsertEvents(ctx context.Context, items []*model.Event) error
@@ -1329,6 +1331,7 @@ func (u *Usecase) deleteClusterEdges(ctx context.Context, edgeIDs []uint64) erro
 }
 
 type EnrollInput struct {
+	CachedEdgeID   uint64
 	BootstrapToken string
 	ClusterID      uint64
 	ClusterUID     string
@@ -1342,6 +1345,7 @@ type EnrollInput struct {
 }
 
 type EnrollResult struct {
+	ReuseCredentials bool
 	ClusterID        uint64
 	Role             string
 	Mode             string
@@ -1357,6 +1361,7 @@ type EnrollResult struct {
 // by that controller into a Kubernetes Secret. Secrets are never persisted in
 // plaintext by manager.
 type TelemetryConfig struct {
+	AppMetricsScope        autoapm.MetricsScope
 	ClusterNodeID          uint64
 	ClusterID              uint64
 	AccessKey              string
@@ -1415,6 +1420,26 @@ func (u *Usecase) Enroll(ctx context.Context, in EnrollInput) (*EnrollResult, er
 	now := time.Now()
 	switch role {
 	case model.RoleNode:
+		if in.CachedEdgeID != 0 {
+			// Inventory can replace the Node and delete its old Edge concurrently.
+			unlockInventory := u.lockEnrollment(in.ClusterID, "inventory", "")
+			defer unlockInventory()
+			node, err := u.repo.GetNodeByClusterUID(ctx, c.ID, strings.TrimSpace(in.NodeUID))
+			if err != nil {
+				return nil, fmt.Errorf("get inventoried node for credential recovery: %w", err)
+			}
+			if node.NodeName != strings.TrimSpace(in.NodeName) || strings.HasPrefix(node.NodeUID, "name:") {
+				return nil, errors.Join(errs.ErrConflict, fmt.Errorf("node identity has not been confirmed by inventory"))
+			}
+			if node.EdgeID != nil && *node.EdgeID == in.CachedEdgeID {
+				out := u.enrollResult(c.ID, model.RoleNode, c.Mode, &EdgeCredential{EdgeID: in.CachedEdgeID})
+				out.ReuseCredentials = true
+				return out, nil
+			}
+			if node.DeviceID != nil && *node.DeviceID != 0 {
+				return nil, errors.Join(errs.ErrConflict, fmt.Errorf("k8s node %q is already registered", node.NodeName))
+			}
+		}
 		return u.enrollNode(ctx, c, in, now)
 	case model.RoleController:
 		return u.enrollController(ctx, c, in, now)
@@ -1493,6 +1518,28 @@ func (u *Usecase) lockEnrollment(clusterID uint64, role, nodeName string) func()
 	}
 }
 
+// PrepareNodeHost uses the enrolled identity even when an older Agent omits its UID.
+func (u *Usecase) PrepareNodeHost(ctx context.Context, edgeID uint64, info tunnel.KubernetesInfo, host tunnel.HostInfo) (tunnel.HostInfo, error) {
+	if normalizeRole(info.Role) != model.RoleNode {
+		return host, errs.ErrInvalid
+	}
+	if err := u.HandleRegister(ctx, edgeID, nil, info); err != nil {
+		return host, err
+	}
+	node, err := u.repo.GetNodeByEdgeID(ctx, edgeID)
+	if err != nil {
+		return host, err
+	}
+	identity := node.NodeUID
+	if identity == "" {
+		identity = "name:" + node.NodeName
+	}
+	seed := fmt.Sprintf("k8s-node:%d:%s", node.ClusterID, identity)
+	host.Hostname = node.NodeName
+	host.Fingerprint, host.HardwareFingerprint = seed, seed
+	return host, nil
+}
+
 // HandleRegister reconciles the optional KubernetesInfo attached to register_edge.
 // It is intentionally separate from Enroll: enroll proves bootstrap-token
 // possession and issues credentials, while register proves the tunnel identity is
@@ -1529,6 +1576,11 @@ func (u *Usecase) HandleRegister(ctx context.Context, edgeID uint64, deviceID *u
 		}
 		if uid := strings.TrimSpace(info.NodeUID); uid != "" && uid != node.NodeUID {
 			return errors.Join(errs.ErrForbidden, fmt.Errorf("edge %d is not enrolled for node uid %q", edgeID, uid))
+		}
+		if deviceID == nil && node.DeviceID != nil && node.NodeUID != "" && !strings.HasPrefix(node.NodeUID, "name:") {
+			if err := u.repo.MigrateNodeHostFingerprint(ctx, node.ID, edgeID, node.NodeUID); err != nil {
+				return fmt.Errorf("migrate k8s node host identity: %w", err)
+			}
 		}
 		if err := u.repo.UpdateNodeEdge(ctx, node.ID, edgeID, deviceID, now); err != nil {
 			return fmt.Errorf("refresh k8s node edge: %w", err)
@@ -2276,8 +2328,13 @@ func newTelemetryCredential(clusterID uint64) (*model.TelemetryCredential, strin
 }
 
 func (u *Usecase) resolveTelemetryConfig(ctx context.Context, cluster *model.Cluster, accessKey, secretKey string) (*TelemetryConfig, error) {
+	scope, err := u.appMetricsScope(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
 	publicURL := strings.TrimRight(strings.TrimSpace(u.cfg.PublicURL), "/")
 	out := &TelemetryConfig{
+		AppMetricsScope:  scope,
 		ClusterID:        cluster.ID,
 		AccessKey:        accessKey,
 		SecretKey:        secretKey,
@@ -2363,7 +2420,7 @@ func (u *Usecase) resolveTelemetryTarget(ctx context.Context, signal, fallbackEn
 	}
 	out.AuthMode = telemetryAuthModeBackend
 	out.BasicUser = strings.TrimSpace(target.BasicUser)
-	out.BasicPass = strings.TrimSpace(target.BasicPassword)
+	out.BasicPass = target.BasicPassword
 	if (out.BasicUser == "") != (out.BasicPass == "") {
 		return resolvedTelemetryTarget{}, fmt.Errorf("resolve kubernetes %s target: basic auth requires both username and password", signal)
 	}

@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	ProviderWeCom    = "wecom"
 	ProviderFeishu   = "feishu"
 	ProviderDingTalk = "dingtalk"
 	// ProviderTelegram is stream-only: the manager long-polls getUpdates
@@ -50,8 +51,9 @@ const (
 // platform-side identifier (Feishu app_id, DingTalk AppKey); the secret
 // is encrypted at rest by SystemSetting reveal/store flow.
 type ImApp struct {
-	ID       uint64 `gorm:"primaryKey;autoIncrement"`
-	Provider string `gorm:"size:16;not null;uniqueIndex:uk_provider_app_id,priority:1"`
+	ApprovalTemplateID string `gorm:"size:128"`
+	ID                 uint64 `gorm:"primaryKey;autoIncrement"`
+	Provider           string `gorm:"size:16;not null;uniqueIndex:uk_provider_app_id,priority:1"`
 	// Mode = ModeStream (default) or ModeWebhook. Stream apps are
 	// supervised by imbridge.StreamSupervisor; webhook apps wait for
 	// inbound HTTP at /api/v1/im/{provider}/events.
@@ -68,6 +70,7 @@ type ImApp struct {
 	// (a public bot with no allowlist is the exact "anyone can reach the
 	// platform" risk — see ADR-031, OpenClaw issue #73756). Unused by
 	// Feishu/DingTalk, which are gated by enterprise-tenant membership.
+	// WeCom additionally requires an allowed chat:<id> for group messages.
 	AllowFrom string `gorm:"column:allow_from;type:text"`
 	// IdleTimeoutSeconds is kept for legacy installs but is currently
 	// unused — sessions don't auto-rotate any more. Future "long

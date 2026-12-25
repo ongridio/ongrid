@@ -1,15 +1,29 @@
 import { request } from './client';
 
 // IM bridge app CRUD — admin endpoints for managing Feishu / DingTalk /
-// Telegram / Slack bot registrations. Default mode is `stream` so manager
+// Telegram / Slack / WeCom bot registrations. Default mode is `stream` so manager
 // dials out; webhook is fallback for inbound-only environments.
 // Telegram is stream-only (getUpdates long-poll, ADR-031); Slack is
 // stream-only (Socket Mode WebSocket — same proxy-friendly philosophy).
 // Both REQUIRE allow_from for safety: Telegram bots are publicly reachable
 // by username, Slack bots respond to any workspace member by default.
 
-export type IMProvider = 'feishu' | 'dingtalk' | 'telegram' | 'slack';
+// WeCom uses exact member IDs and chat:<group ID> entries. Empty enables ID lookup only.
+export type IMProvider = 'feishu' | 'dingtalk' | 'telegram' | 'slack' | 'wecom';
 export type IMMode = 'stream' | 'webhook';
+
+// What the manager's stream supervisor last observed for one app's long
+// connection. Deliberately process-level: "running" means an attempt is in
+// flight, not that the connection is established. The `stream` field below is
+// absent until the supervisor has observed the app (a manager that just
+// booted), which the UI must render as unknown rather than stopped.
+export type IMStreamState = 'running' | 'retrying' | 'stopped';
+
+export type IMStreamHealth = {
+  state: IMStreamState;
+  last_error?: string;
+  updated_at: string;
+};
 
 export type IMApp = {
   id: number;
@@ -25,11 +39,16 @@ export type IMApp = {
   // Empty = "auto" (LLM mirrors the user). "en" / "zh" pins the reply
   // language regardless of persona — bridge appends a directive to every
   // inbound user message. Mirrors the RCA-side locale knob.
+  approval_template_id?: string;
   default_locale?: '' | 'en' | 'zh';
   enabled: boolean;
   idle_timeout_seconds: number;
   created_at: string;
   updated_at: string;
+  // Runtime state reported by the stream supervisor. Absent until it has
+  // observed the app (e.g. right after a manager restart) — the SPA renders
+  // that as unknown rather than as a stopped client.
+  stream?: IMStreamHealth;
 };
 
 export type IMAppPayload = {
@@ -42,6 +61,7 @@ export type IMAppPayload = {
   verify_token?: string;
   encrypt_key?: string;
   allow_from?: string;
+  approval_template_id?: string;
   default_locale?: '' | 'en' | 'zh';
   enabled: boolean;
 };

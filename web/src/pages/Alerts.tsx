@@ -1,4 +1,5 @@
-import { Button, Label, Textarea } from '@/components/ui';
+import { useAssistantPage } from '@/lib/assistantPage';
+import { Button, Label, Textarea, PageHeader, EmptyStateCard } from '@/components/ui';
 import { Hint } from '@/components/ui/Tooltip';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
@@ -143,13 +144,20 @@ export default function AlertsPage() {
     return { total: pageTotal, open, critical };
   }, [items]);
 
+  useAssistantPage('告警列表', 'Alerts', {
+    status: statusFilter,
+    severity: severityFilter,
+    page,
+    total,
+    incident_ids: items.slice(0, 8).map(item => item.id).join(", "),
+    loading,
+  });
+
   return (
     <>
       <main className="anim-fade flex flex-1 flex-col overflow-hidden">
-        <header className="app-header border-b border-zinc-800 px-6 py-4">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <h1 className="flex items-center gap-2 text-base font-semibold text-zinc-100">
+        <PageHeader
+          title={<span className="flex items-center gap-2">
                 {tr('告警', 'Alerts')}
                 {globalOpen > 0 && (
                   <Hint content={tr('全局未确认告警数 — 跟侧边栏红点同源', 'Global unacknowledged count — same source as the sidebar badge')}><span
@@ -159,15 +167,12 @@ export default function AlertsPage() {
                     {globalOpen} {tr('未确认', 'open')}
                   </span></Hint>
                 )}
-              </h1>
-              <p className="mt-0.5 text-xs text-zinc-500">
-                {tr(
+              </span>}
+          subtitle={tr(
                   `全局 ${globalOpen} 未确认 · 当前筛选 ${total} 条 · 本页 Critical ${counts.critical}`,
                   `${globalOpen} open globally · ${total} in current filter · ${counts.critical} critical on this page`,
                 )}
-              </p>
-            </div>
-            <div className="flex gap-2">
+          actions={<div className="flex gap-2">
               <Link
                 to="/alerts/rules"
                 className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
@@ -183,11 +188,8 @@ export default function AlertsPage() {
                 <RefreshCw size={12} className={cn(refreshing && 'animate-spin')} />
                 {tr('刷新', 'Refresh')}
               </Button>
-            </div>
-          </div>
-        </header>
-
-        <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-6 py-3 text-xs text-zinc-400">
+            </div>}
+          extra={<div className="flex flex-wrap items-center gap-3 text-xs text-zinc-400">
           <FilterGroup
             label={tr('状态', 'Status')}
             options={STATUS_FILTERS.map((o) => ({ key: o.key, label: tr(o.labelZh, o.labelEn) }))}
@@ -206,7 +208,8 @@ export default function AlertsPage() {
               setSeverityFilter(next);
             }}
           />
-        </div>
+        </div>}
+        />
 
         <div className="flex-1 overflow-y-auto">
           {err && (
@@ -217,9 +220,14 @@ export default function AlertsPage() {
           {loading ? (
             <div className="flex h-40 items-center justify-center text-sm text-zinc-500">{tr('加载中…', 'Loading…')}</div>
           ) : items.length === 0 ? (
-            <EmptyState />
+            <EmptyStateCard className="mx-6 my-4"
+              icon={CheckCircle2}
+              title={tr('当前没有匹配的告警', 'No matching alerts right now')}
+              hint={tr('所有规则未触发，或当前筛选下没有告警', 'No rules have fired, or no alerts match the current filter')}
+              action={(statusFilter || severityFilter || page > 0) && <Button onClick={() => { setStatusFilter(''); setSeverityFilter(''); setPage(0); }}>{tr('清除筛选', 'Clear filters')}</Button>}
+            />
           ) : (
-            <table className="w-full text-sm">
+            <table className="w-full text-xs">
               <thead className="sticky top-0 bg-zinc-950 text-left text-[11px] uppercase tracking-wider text-zinc-500">
                 <tr className="border-b border-zinc-800">
                   <th className="px-4 py-2 font-medium">{tr('级别', 'Severity')}</th>
@@ -530,16 +538,5 @@ function StatusBadge({ status }: { status: IncidentStatus }) {
       {status === 'resolved' ? <CheckCircle2 size={11} /> : status === 'silenced' ? <X size={11} /> : <span className="h-1.5 w-1.5 rounded-full bg-current" />}
       {status}
     </span>
-  );
-}
-
-function EmptyState() {
-  const { tr } = useI18n();
-  return (
-    <div className="flex h-60 flex-col items-center justify-center gap-2 text-zinc-500">
-      <CheckCircle2 size={28} className="text-emerald-500/60" />
-      <div className="text-sm">{tr('当前没有匹配的告警', 'No matching alerts right now')}</div>
-      <div className="text-[11px] text-zinc-600">{tr('所有规则未触发，或当前筛选下没有 incident', 'No rules have fired, or no incidents match the current filter')}</div>
-    </div>
   );
 }

@@ -180,7 +180,7 @@ chown() { printf 'chown %s %s\n' "$1" "$2" >>"$command_log"; }
 chmod() { printf 'chmod %s %s\n' "$1" "$2" >>"$command_log"; }
 ongrid_prepare_data_directories "$ONGRID_DATA_DIR" "$ONGRID_LOG_DIR"
 for directory in mysql prometheus loki tempo qdrant grafana embeddings skills pages \
-    packet-captures chat-attachments workspace tools; do
+    packet-captures chat-attachments tool-results webshell-recordings workspace tools; do
     [[ -d "$ONGRID_DATA_DIR/$directory" ]] || fail "missing prepared directory: $directory"
 done
 [[ -d "$ONGRID_LOG_DIR" ]] || fail "missing prepared log directory"
@@ -189,24 +189,28 @@ grep -Fqx "chown 999:999 $ONGRID_DATA_DIR/mysql" "$command_log" \
 grep -Fqx "chmod 0755 $ONGRID_LOG_DIR" "$command_log" \
     || fail "permission preparation used a different log directory"
 
-cat >"$install_dir/compose.yaml" <<'EOF'
-services:
-  fixture:
-    image: busybox
-    volumes:
-      - type: bind
-        source: ${ONGRID_DATA_DIR:-/var/lib/ongrid}/mysql
-        target: /var/lib/mysql
-      - type: bind
-        source: ${ONGRID_LOG_DIR:-/var/log/ongrid}
-        target: /var/log/ongrid
-EOF
-docker compose --project-directory "$install_dir" --env-file "$env_file" \
-    -f "$install_dir/compose.yaml" config >"$tmp_dir/compose.yaml"
-mount_sources=$(sed -n 's/^[[:space:]]*source: //p' "$tmp_dir/compose.yaml")
-expected_sources=$(printf '%s\n%s' "$ONGRID_DATA_DIR/mysql" "$ONGRID_LOG_DIR")
-[[ "$mount_sources" == "$expected_sources" ]] \
-    || fail "Compose bind sources differ from prepared directories"
+# 检查发布包的实际挂载。YAML 渲染可能在带空格的长路径中间换行。
+ONGRID_VERSION=vtest MYSQL_ROOT_PASSWORD=test MYSQL_PASSWORD=test ONGRID_JWT_SECRET=test \
+    ONGRID_PACKET_PARSER_TOKEN_SECRET=test GRAFANA_ADMIN_PASSWORD=test \
+    docker compose --project-directory "$install_dir" --env-file "$env_file" \
+    -f "$repo_root/deploy/install/docker-compose.yml" config --format json >"$tmp_dir/compose.json"
+python3 - "$tmp_dir/compose.json" "$ONGRID_DATA_DIR" "$ONGRID_LOG_DIR" <<'PY'
+import json
+import sys
+
+_, filename, data, logs = sys.argv
+with open(filename) as handle:
+    services = json.load(handle)["services"]
+for service, target, expected in [
+    ("mysql", "/var/lib/mysql", data + "/mysql"),
+    ("ongrid", "/var/lib/ongrid/webshell-recordings", data + "/webshell-recordings"),
+    ("ongrid", "/var/log/ongrid", logs),
+]:
+    sources = [v["source"] for v in services[service]["volumes"]
+               if v["type"] == "bind" and v["target"] == target]
+    if sources != [expected]:
+        sys.exit(f"unexpected {service} bind source for {target}: {sources}")
+PY
 
 # 安装必须先创建或复用 .env，升级必须在预检渲染 Compose 之前解析。
 line_of() {
@@ -221,7 +225,7 @@ upgrade_resolve=$(line_of "$upgrade_script" "$resolve_call") \
     || fail "upgrade.sh does not resolve directories"
 env_create=$(line_of "$install_script" 'cp "$SCRIPT_DIR/.env.example" "$INSTALL_DIR/.env"')
 env_assignment=$(line_of "$install_script" 'ENV_FILE="$INSTALL_DIR/.env"')
-install_prepare=$(line_of "$install_script" '"$ONGRID_DATA_DIR/mysql"')
+install_prepare=$(line_of "$install_script" 'ongrid_prepare_data_directories "$ONGRID_DATA_DIR" "$ONGRID_LOG_DIR"')
 install_edge_prepare=$(grep -nE '^prepare_edge_assets[[:space:]]*$' "$install_script" | cut -d: -f1)
 install_compose_copy=$(line_of "$install_script" 'cp -f "$SCRIPT_DIR/docker-compose.yml"')
 upgrade_preflight=$(grep -nE '^preflight_runtime_images[[:space:]]*$' "$upgrade_script" | cut -d: -f1)

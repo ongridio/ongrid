@@ -1,3 +1,5 @@
+import { useAssistantPage } from '@/lib/assistantPage';
+import { EmptyStateCard } from '@/components/ui';
 import { Label, Input, Button } from '@/components/ui';
 import { Hint } from '@/components/ui/Tooltip';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs';
@@ -51,9 +53,9 @@ export default function SkillsPage() {
       <PageHeader
         title={tr('技能', 'Skills')}
         subtitle={tr('LLM 当前可见的能力，以及安装 / 管理扩展', 'Capabilities the LLM can use — plus installing / managing extensions')}
-        extra={
+        navigation={
           isAdmin ? (
-            <TabsList className="-mb-4 flex items-center gap-1">
+            <TabsList className="flex items-center gap-1">
               <TabsTrigger value={'catalog'}>{<Wrench size={14} />} {tr('技能目录', 'Catalog')}</TabsTrigger>
               <TabsTrigger value={'install'}>{<Puzzle size={14} />} {tr('扩展', 'Extensions')}</TabsTrigger>
             </TabsList>
@@ -273,6 +275,10 @@ function CatalogTab() {
     });
   }, [items, query, category, scope]);
 
+  useAssistantPage('技能目录', 'Skill catalog', {
+    category, scope, visible_skills: filtered.length, selected_skill: viewing?.name, loading,
+  });
+
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
         <div className="border-b border-zinc-800 px-6 py-3">
@@ -353,8 +359,8 @@ function CatalogTab() {
           )}
           {loading ? (
             <div className="flex h-40 items-center justify-center text-sm text-zinc-500">{tr('加载中…', 'Loading…')}</div>
-          ) : filtered.length === 0 ? (
-            <EmptyState hasItems={items.length > 0} />
+          ) : err && items.length === 0 ? null : filtered.length === 0 ? (
+            <EmptyState hasItems={!!(query.trim() || category || scope)} onClear={() => { setQuery(''); setCategory(''); setScope(''); }} />
           ) : (
             <div className="overflow-hidden rounded-xl border border-zinc-800/60 bg-zinc-900/30">
               <table className="w-full text-sm">
@@ -639,15 +645,13 @@ function SkillDetailModal({ skill, onClose }: { skill: SkillSummary; onClose(): 
   );
 }
 
-function EmptyState({ hasItems }: { hasItems: boolean }) {
+function EmptyState({ hasItems, onClear }: { hasItems: boolean; onClear: () => void }) {
   const { tr } = useI18n();
   return (
-    <div className="flex h-60 flex-col items-center justify-center gap-2 text-zinc-500">
-      <Wrench size={28} className="text-zinc-600" />
-      <div className="text-sm">{hasItems ? tr('没有匹配的技能', 'No matching skills') : tr('还没有 skill 注册', 'No skills registered yet')}</div>
-      <div className="text-[11px] text-zinc-600">
-        {hasItems ? tr('换个关键字或清除分类筛选', 'Try a different keyword or clear filters') : tr('设备注册自己的 capability 后会出现在这里', 'Skills appear here once a device registers its capabilities')}
-      </div>
-    </div>
+    <EmptyStateCard icon={Wrench}
+      action={hasItems && <Button onClick={onClear}>{tr('清除筛选', 'Clear filters')}</Button>}
+      title={hasItems ? tr('没有匹配的技能', 'No matching skills') : tr('还没有 skill 注册', 'No skills registered yet')}
+      hint={hasItems ? tr('换个关键字或清除分类筛选', 'Try a different keyword or clear filters') : tr('设备注册自己的 capability 后会出现在这里', 'Skills appear here once a device registers its capabilities')}
+    />
   );
 }

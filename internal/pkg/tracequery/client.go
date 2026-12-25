@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 	oteltracing "github.com/ongridio/ongrid/internal/pkg/tracing"
 )
 
@@ -22,6 +23,9 @@ import (
 type SearchResult struct {
 	Traces  json.RawMessage `json:"traces"`
 	Metrics json.RawMessage `json:"metrics,omitempty"`
+	// Partial records local filtering limits for Agent observability metadata.
+	// It is not part of the generic Trace API response.
+	Partial bool `json:"-"`
 }
 
 // TraceResult is the unmarshalled response from /api/traces/<id>. Tempo
@@ -41,14 +45,52 @@ type BaseURLResolver interface {
 // Client wraps Tempo's /api/search + /api/traces/<id>. Safe for concurrent
 // use.
 type Client struct {
+	tenant     string
 	base       BaseURLResolver
 	httpClient *http.Client
 	log        *slog.Logger
 }
 
+// ForTenant returns a separate client. Only wiring code selects a partition,
+// never a tenant header, user ID or query parameter from an incoming request.
+func (c *Client) ForTenant(tenant string) *Client {
+	clone := *c
+	clone.tenant = tenant
+	return &clone
+}
+
+// RequireTenancy checks Tempo's actual behavior on a bounded, empty window.
+// Single-tenant Tempo silently ignores even a valid tenant header. Do not
+// enable unchecked business reads against it, including during rollbacks.
+func (c *Client) RequireTenancy(ctx context.Context) error {
+	base, err := c.base.ResolveBaseURL(ctx)
+	if err != nil {
+		return fmt.Errorf("tracequery: resolve tenancy probe: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/search?start=1&end=2&limit=1", nil)
+	if err != nil {
+		return fmt.Errorf("tracequery: build tenancy probe: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("tracequery: tenancy probe: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized || strings.TrimSpace(string(body)) != "no org id" {
+		return errors.New("tracequery: cannot verify Tempo tenant isolation")
+	}
+	return nil
+}
+
 // defaultTimeout caps a single Tempo round-trip. Tempo's search can be slow
 // on cold blocks (filesystem backend); 30s matches what we use for promquery.
 const defaultTimeout = 30 * time.Second
+
+// MaxResponseBytes bounds decoded query payloads independently of Tempo storage.
+const MaxResponseBytes = 16 * 1024 * 1024
+
+var ErrResponseTooLarge = errors.New("tracequery: response exceeds 16 MiB query limit")
 
 type staticBase struct{ url string }
 
@@ -228,6 +270,9 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) ([]byte, err
 		return nil, fmt.Errorf("tracequery: build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.tenant != "" {
+		req.Header.Set(oteltracing.TenantHeader, c.tenant)
+	}
 	req.Header.Set("User-Agent", "ongrid-tracequery/0.1")
 
 	resp, err := c.httpClient.Do(req)
@@ -236,12 +281,15 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) ([]byte, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024)) // 16 MiB cap (single trace can be big)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("tracequery: read body: %w", err)
 	}
+	if len(body) > MaxResponseBytes {
+		return nil, ErrResponseTooLarge
+	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("tracequery: %s: not found", path)
+		return nil, fmt.Errorf("tracequery: %s: %w", path, errs.ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
 		c.log.WarnContext(ctx, "tracequery: non-200",

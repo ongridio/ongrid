@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared data-directory ownership and recovery helpers for Compose upgrades.
+# Shared data-directory ownership and recovery helpers for Compose installs/upgrades.
 #
 # Normal upgrades must stay O(number of top-level directories): files already
 # written by a running service have the correct numeric owner, and recursively
@@ -155,6 +155,8 @@ ongrid_prepare_data_directories() {
         "$data_dir/pages" \
         "$data_dir/packet-captures" \
         "$data_dir/chat-attachments" \
+        "$data_dir/tool-results" \
+        "$data_dir/webshell-recordings" \
         "$data_dir/workspace" \
         "$data_dir/tools" \
         "$log_dir"; then
@@ -176,9 +178,12 @@ ongrid_prepare_data_directories() {
     ongrid_ensure_path_owner 65532:65532 "$data_dir/pages" || failed=1
     ongrid_ensure_path_owner 65532:65532 "$data_dir/packet-captures" || failed=1
     ongrid_ensure_path_owner 65532:65532 "$data_dir/chat-attachments" || failed=1
+    ongrid_ensure_path_owner 65532:65532 "$data_dir/tool-results" || failed=1
+    ongrid_ensure_path_owner 65532:65532 "$data_dir/webshell-recordings" || failed=1
     ongrid_ensure_path_owner 65532:65532 "$data_dir/workspace" || failed=1
     ongrid_ensure_path_owner 65532:65532 "$data_dir/tools" || failed=1
 
+    ongrid_ensure_path_mode 0700 "$data_dir/webshell-recordings" || failed=1
     ongrid_ensure_path_mode 0755 "$data_dir" || failed=1
     ongrid_ensure_path_mode 0755 "$data_dir/embeddings" || failed=1
     ongrid_ensure_path_mode 0755 "$log_dir" || failed=1
@@ -202,6 +207,8 @@ ongrid_repair_data_permissions() {
     ongrid_chown_tree_required 65532:65532 "$data_dir/pages" || failed=1
     ongrid_chown_tree_required 65532:65532 "$data_dir/packet-captures" || failed=1
     ongrid_chown_tree_required 65532:65532 "$data_dir/chat-attachments" || failed=1
+    ongrid_chown_tree_required 65532:65532 "$data_dir/tool-results" || failed=1
+    ongrid_chown_tree_required 65532:65532 "$data_dir/webshell-recordings" || failed=1
     ongrid_chown_tree_required 65532:65532 "$data_dir/workspace" || failed=1
     ongrid_chown_tree_required 65532:65532 "$data_dir/tools" || failed=1
     if ! chmod -R 0755 "$data_dir/embeddings" 2>/dev/null; then
@@ -326,6 +333,7 @@ ongrid_normalize_shared_asset_modes() {
         "$install_dir"/prometheus*.yml \
         "$install_dir/loki-config.yaml" \
         "$install_dir/tempo-config.yaml" \
+        "$install_dir/profiles-gateway.yaml" \
         "$install_dir/frontier.yaml" \
         "$install_dir/nginx.conf" \
         "$install_dir/VERSION"; do

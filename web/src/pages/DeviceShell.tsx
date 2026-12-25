@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { Label, Radio, Input } from '@/components/ui';
 import { useDialogs } from '@/components/ui/useDialogs';
 import { Hint } from '@/components/ui/Tooltip';
@@ -24,6 +25,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   ChevronLeft,
+  Maximize,
+  Minimize,
   KeyRound,
   Plus,
   Power,
@@ -63,7 +66,7 @@ type ConnectInputs = {
 type ConnState =
   | { kind: 'idle' }
   | { kind: 'connecting' }
-  | { kind: 'open' }
+  | { kind: 'open'; recording?: boolean; commandAudit?: boolean }
   | { kind: 'closed'; reason?: string };
 
 // ANSI red wrapper for inline error messages. xterm renders the escape
@@ -79,6 +82,7 @@ function ansiDim(s: string): string {
 export default function DeviceShellPage() {
   const { tr } = useI18n();
   const { canMutate } = usePermissions();
+  useAssistantPage('设备终端', 'Device terminal', canMutate ? undefined : { access: 'read_only' });
   // viewer is read-only. Short-circuit before any WS setup
   // happens — backend rejects too (skill execute / shell open both
   // require non-viewer), but stopping at the page boundary keeps the
@@ -112,11 +116,40 @@ export function DeviceShell() {
   const [modalOpen, setModalOpen] = useState(true);
   const [conn, setConn] = useState<ConnState>({ kind: 'idle' });
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const syncFullscreen = () => setFullscreen(document.fullscreenElement === workspaceRef.current);
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    return () => document.removeEventListener('fullscreenchange', syncFullscreen);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    setLayoutError(null);
+    try {
+      if (document.fullscreenElement === workspaceRef.current) await document.exitFullscreen();
+      else await workspaceRef.current?.requestFullscreen();
+    } catch {
+      setLayoutError(tr('无法切换全屏，请重试', 'Unable to toggle fullscreen. Please retry.'));
+    }
+  };
+
+  // Connection dialogs use a body portal, so leave native fullscreen first.
+  useEffect(() => {
+    if (modalOpen && document.fullscreenElement === workspaceRef.current) {
+      void document.exitFullscreen().catch(() => {
+        setLayoutError(tr('请先退出全屏再连接', 'Exit fullscreen before connecting.'));
+      });
+    }
+  }, [modalOpen, tr]);
 
   // The terminal API + ws live on refs — they're side-effectful and
   // outliving any single render is the whole point of this page.
   const termRef = useRef<XTerminalApi | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const shellReadyRef = useRef(false);
   // Latest cols/rows reported by xterm. We need them when sending the
   // first `open` frame (called from a callback that doesn't have direct
   // access to the terminal's geometry).
@@ -196,6 +229,7 @@ export function DeviceShell() {
   // Tear down the socket. Caller decides whether to also dispose the
   // terminal — usually we keep it so the user can read final output.
   const teardown = useCallback(() => {
+    shellReadyRef.current = false;
     sendCloseOnce();
     const ws = wsRef.current;
     wsRef.current = null;
@@ -275,6 +309,7 @@ export function DeviceShell() {
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
+        termRef.current?.fit();
         const { cols, rows } = sizeRef.current;
         sendControl(ws, {
           type: 'open',
@@ -302,10 +337,15 @@ export function DeviceShell() {
         switch (frame.type) {
           case 'ready': {
             inputs.password = '';
-            setConn({ kind: 'open' });
+            shellReadyRef.current = true;
+            termRef.current?.fit();
+            setConn({ kind: 'open', recording: frame.recording });
             writeBanner(ansiDim(tr(`-- SSH 已连接 (${inputs.user}@${edge?.name ?? deviceId}) --`, `-- SSH connected (${inputs.user}@${edge?.name ?? deviceId}) --`)));
             break;
           }
+          case 'command_audit':
+            setConn(current => current.kind === 'open' ? { ...current, commandAudit: frame.enabled } : current);
+            break;
           case 'credential_save_error':
             writeBanner(ansiRed(tr(
               `SSH 已连接，但保存账户失败：${frame.message}`,
@@ -376,8 +416,10 @@ export function DeviceShell() {
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        const tunnelDropped = shellReadyRef.current && ev.code === 1011;
+        shellReadyRef.current = false;
         inputs.password = '';
-        if (!closedSentRef.current && ev.code === 1006) {
+        if (!closedSentRef.current && (ev.code === 1006 || tunnelDropped)) {
           const message = tr('连接异常断开', 'Connection dropped unexpectedly');
           writeBanner(ansiRed(message));
           setConnectionError(message);
@@ -416,7 +458,7 @@ export function DeviceShell() {
   const onTermResize = useCallback((cols: number, rows: number) => {
     sizeRef.current = { cols, rows };
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (shellReadyRef.current && ws && ws.readyState === WebSocket.OPEN) {
       sendControl(ws, { type: 'resize', cols, rows });
     }
   }, []);
@@ -456,10 +498,15 @@ export function DeviceShell() {
   const hostname =
     extractHostname(edge?.host_info) || edge?.name || deviceId || tr('设备', 'device');
 
+  useAssistantPage('设备终端', 'Device terminal', {
+    device_id: deviceId,
+    connection: conn.kind,
+  });
+
   return (
-    <>{dialog}<main className="anim-fade flex flex-1 flex-col overflow-hidden bg-zinc-950">
-      <header className="flex items-center justify-between border-b border-zinc-800/60 bg-zinc-900/60 px-4 py-2">
-        <div className="flex min-w-0 items-center gap-2 text-xs text-zinc-300">
+    <>{dialog}<main ref={workspaceRef} className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-hidden bg-bg p-3 sm:p-6">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 max-w-full items-center gap-2 text-xs text-zinc-300">
           <TerminalIcon size={14} className="text-zinc-500" />
           <span className="truncate font-medium text-zinc-100">{hostname}</span>
           <span className="text-zinc-600">·</span>
@@ -474,6 +521,14 @@ export function DeviceShell() {
           >
             {statusLabel}
           </span>
+          {conn.kind === 'open' && (conn.recording || conn.commandAudit) && (
+            <span className="inline-flex max-w-full flex-wrap items-center gap-x-1 text-text-muted">
+              <span className="size-1.5 rounded-full bg-rose-500" aria-hidden="true" />
+              {conn.recording && <span>{tr('已开启输出录制', 'Output recording enabled')}</span>}
+              {conn.recording && conn.commandAudit && <span aria-hidden="true">·</span>}
+              {conn.commandAudit && <span>{tr('已启用命令审计', 'Command audit enabled')}</span>}
+            </span>
+          )}
           {edgeError && (
             <span className="ml-2 text-red-400">· {edgeError}</span>
           )}
@@ -489,6 +544,15 @@ export function DeviceShell() {
           </Button>
           <Button
             variant="ghost"
+            disabled={!fullscreen && conn.kind !== 'open'}
+            onClick={() => void toggleFullscreen()}
+            aria-label={fullscreen ? tr('退出全屏', 'Exit fullscreen') : tr('全屏', 'Fullscreen')}
+          >
+            {fullscreen ? <Minimize size={14} /> : <Maximize size={14} />}
+            {fullscreen ? tr('退出全屏', 'Exit fullscreen') : tr('全屏', 'Fullscreen')}
+          </Button>
+          <Button
+            variant="ghost"
             onClick={closeTerminalPage}
             aria-label={tr('关闭终端', 'Close terminal')}
           >
@@ -498,7 +562,8 @@ export function DeviceShell() {
         </div>
       </header>
 
-      <div className="flex-1 overflow-hidden p-2">
+      {layoutError && <p role="alert" className="shrink-0 text-xs text-red-500">{layoutError}</p>}
+      <div className="min-h-0 min-w-0 flex-1 overflow-hidden rounded-lg border border-border bg-zinc-950 px-3.5 py-3">
         <XTerminal
           onData={onTermData}
           onResize={onTermResize}

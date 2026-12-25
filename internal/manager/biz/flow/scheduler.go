@@ -28,7 +28,7 @@ type Scheduler struct {
 	log       *slog.Logger
 	interval  time.Duration
 	mu        sync.Mutex
-	next      map[string]time.Time // "flowID:nodeID" → next fire (UTC)
+	next      map[string]time.Time // "flowID:nodeID:spec" → next fire (UTC)
 	lastPrune time.Time            // last run-retention sweep (UTC)
 }
 
@@ -92,7 +92,11 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			if err != nil {
 				continue // invalid cron — UI validates; skip silently here
 			}
-			key := fmt.Sprintf("%d:%s", f.ID, node.ID)
+			// The spec is part of the key: an edited cron gets a new key that
+			// is armed from the new spec, and the old key (still holding the
+			// old spec's next fire) is swept below. An unchanged spec keeps
+			// its key, so unrelated graph edits don't shift the schedule.
+			key := fmt.Sprintf("%d:%s:%s", f.ID, node.ID, spec)
 			live[key] = true
 
 			s.mu.Lock()
@@ -111,15 +115,15 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			s.mu.Unlock()
 
 			payload := map[string]any{"fired_at": now.Format(time.RFC3339), "cron": spec}
-			if _, err := s.uc.TriggerEvent(ctx, f.ID, NodeTriggerCron, payload); err != nil {
-				s.log.Warn("flow cron trigger failed", slog.Uint64("flow_id", f.ID), slog.Any("err", err))
+			if _, err := s.uc.TriggerEvent(ctx, f.ID, NodeTriggerCron, node.ID, payload); err != nil {
+				s.log.Warn("flow cron trigger failed", slog.Uint64("flow_id", f.ID), slog.String("node_id", node.ID), slog.Any("err", err))
 			} else {
-				s.log.Info("flow triggered by cron", slog.Uint64("flow_id", f.ID), slog.String("cron", spec))
+				s.log.Info("flow triggered by cron", slog.Uint64("flow_id", f.ID), slog.String("node_id", node.ID), slog.String("cron", spec))
 			}
 		}
 	}
-	// Forget schedules whose flow/trigger vanished (disabled/deleted/edited)
-	// so an edited cron re-arms cleanly next sighting.
+	// Forget schedules whose flow/trigger/spec vanished (disabled, deleted,
+	// or cron edited) so a re-enabled or edited trigger re-arms cleanly.
 	s.mu.Lock()
 	for k := range s.next {
 		if !live[k] {

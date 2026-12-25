@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ongridio/ongrid/internal/manager/biz/imbridge/imformat"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	iammodel "github.com/ongridio/ongrid/internal/iam/model"
 	bizbridge "github.com/ongridio/ongrid/internal/manager/biz/imbridge"
 	"github.com/ongridio/ongrid/internal/manager/biz/imbridge/provider/dingtalk"
 	"github.com/ongridio/ongrid/internal/manager/biz/imbridge/provider/feishu"
@@ -37,7 +37,7 @@ func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, errs.ErrUnauthorized.Error(), errs.HTTPStatus(errs.ErrUnauthorized))
 		return false
 	}
-	if t.Role != iammodel.RoleAdmin {
+	if t.Role != "admin" {
 		http.Error(w, errs.ErrForbidden.Error(), errs.HTTPStatus(errs.ErrForbidden))
 		return false
 	}
@@ -53,10 +53,17 @@ type AppRepo interface {
 }
 
 type Handler struct {
-	bridge *bizbridge.Bridge
-	apps   AppRepo
-	uc     *bizbridge.UC
-	log    *slog.Logger
+	wecomProbe  func(context.Context, *model.ImApp) error
+	interaction *bizbridge.Interaction
+	bridge      *bizbridge.Bridge
+	apps        AppRepo
+	uc          *bizbridge.UC
+	log         *slog.Logger
+}
+
+// SetWeComProbe checks the existing subscription. A second login would evict it.
+func (h *Handler) SetWeComProbe(probe func(context.Context, *model.ImApp) error) {
+	h.wecomProbe = probe
 }
 
 func NewHandler(bridge *bizbridge.Bridge, apps AppRepo, uc *bizbridge.UC, log *slog.Logger) *Handler {
@@ -77,6 +84,12 @@ func (h *Handler) RegisterPublic(r chi.Router) {
 // RegisterProtected adds the admin CRUD endpoints. Authenticated
 // (bearer) and gated to superusers / admins at the call site.
 func (h *Handler) RegisterProtected(r chi.Router) {
+	r.Post("/v1/im/bindings/preauthorize", h.preauthorizeBinding)
+	r.Post("/v1/im/bindings/challenges", h.startBinding)
+	r.Get("/v1/im/bindings/challenges/{id}", h.bindingChallenge)
+	r.Post("/v1/im/bindings/challenges/{id}/confirm", h.confirmBinding)
+	r.Get("/v1/im/bindings", h.bindings)
+	r.Delete("/v1/im/bindings/{id}", h.unbind)
 	r.Get("/v1/im/apps", h.listApps)
 	r.Post("/v1/im/apps", h.createApp)
 	r.Get("/v1/im/apps/{id}", h.getApp)
@@ -289,6 +302,10 @@ type feishuSender struct {
 	client *feishu.Client
 }
 
+func (s feishuSender) SplitText(text string) []string {
+	return imformat.MarkdownPages(text, func(page string) bool { return len(page) <= 3000 })
+}
+
 func (s feishuSender) SendText(ctx context.Context, receiveID, receiveIDType, text string) (string, error) {
 	return s.client.SendText(ctx, receiveID, receiveIDType, text)
 }
@@ -309,6 +326,7 @@ var _ = errors.New
 // ---- admin CRUD ----------------------------------------------------
 
 type appDTO struct {
+	ApprovalTemplateID string `json:"approval_template_id,omitempty"`
 	ID                 uint64 `json:"id"`
 	Provider           string `json:"provider"`
 	Mode               string `json:"mode"`
@@ -323,6 +341,11 @@ type appDTO struct {
 	IdleTimeoutSeconds int    `json:"idle_timeout_seconds"`
 	CreatedAt          string `json:"created_at"`
 	UpdatedAt          string `json:"updated_at"`
+
+	// Stream is the supervisor's last-known runtime state for this app's
+	// long connection. It is omitted when the supervisor has not observed
+	// the app yet, which the SPA renders as unknown rather than stopped.
+	Stream *bizbridge.StreamHealth `json:"stream,omitempty"`
 }
 
 func toAppDTO(a *model.ImApp) appDTO {
@@ -336,6 +359,7 @@ func toAppDTO(a *model.ImApp) appDTO {
 		VerifyToken:        a.VerifyToken,
 		EncryptKey:         a.EncryptKey,
 		AllowFrom:          a.AllowFrom,
+		ApprovalTemplateID: a.ApprovalTemplateID,
 		DefaultLocale:      a.DefaultLocale,
 		Enabled:            a.Enabled,
 		IdleTimeoutSeconds: a.IdleTimeoutSeconds,
@@ -344,31 +368,52 @@ func toAppDTO(a *model.ImApp) appDTO {
 	}
 }
 
+// toAppDTOWithStream is toAppDTO plus the runtime state the supervisor
+// recorded for the app. known=false means the supervisor has not observed
+// the app yet (manager just booted, or the first reconcile tick has not
+// run), so the field is left out instead of defaulting to "stopped".
+func toAppDTOWithStream(a *model.ImApp, st bizbridge.StreamHealth, known bool) appDTO {
+	dto := toAppDTO(a)
+	if known {
+		dto.Stream = &st
+	}
+	return dto
+}
+
+// appDTOWithStream renders one app row for the admin API, attaching the
+// stream runtime state when the supervisor has one.
+func (h *Handler) appDTOWithStream(a *model.ImApp) appDTO {
+	st, known := h.uc.StreamHealth(a.ID)
+	return toAppDTOWithStream(a, st, known)
+}
+
 type appPayload struct {
-	Provider      string `json:"provider"`
-	Mode          string `json:"mode"`
-	Name          string `json:"name"`
-	AppID         string `json:"app_id"`
-	AppSecret     string `json:"app_secret,omitempty"`
-	VerifyToken   string `json:"verify_token,omitempty"`
-	EncryptKey    string `json:"encrypt_key,omitempty"`
-	AllowFrom     string `json:"allow_from,omitempty"`
-	DefaultLocale string `json:"default_locale,omitempty"`
-	Enabled       bool   `json:"enabled"`
+	ApprovalTemplateID string `json:"approval_template_id,omitempty"`
+	Provider           string `json:"provider"`
+	Mode               string `json:"mode"`
+	Name               string `json:"name"`
+	AppID              string `json:"app_id"`
+	AppSecret          string `json:"app_secret,omitempty"`
+	VerifyToken        string `json:"verify_token,omitempty"`
+	EncryptKey         string `json:"encrypt_key,omitempty"`
+	AllowFrom          string `json:"allow_from,omitempty"`
+	DefaultLocale      string `json:"default_locale,omitempty"`
+	Enabled            bool   `json:"enabled"`
 }
 
 func (p appPayload) toInput() bizbridge.AppInput {
 	return bizbridge.AppInput{
-		Provider:      p.Provider,
-		Mode:          p.Mode,
-		Name:          p.Name,
-		AppID:         p.AppID,
-		AppSecret:     p.AppSecret,
-		VerifyToken:   p.VerifyToken,
-		EncryptKey:    p.EncryptKey,
-		AllowFrom:     p.AllowFrom,
-		DefaultLocale: p.DefaultLocale,
-		Enabled:       p.Enabled,
+		Provider:           p.Provider,
+		Mode:               p.Mode,
+		Name:               p.Name,
+		AppID:              p.AppID,
+		AppSecret:          p.AppSecret,
+		VerifyToken:        p.VerifyToken,
+		EncryptKey:         p.EncryptKey,
+		AllowFrom:          p.AllowFrom,
+		ApprovalTemplateID: p.ApprovalTemplateID,
+		DefaultLocale:      p.DefaultLocale,
+		Enabled:            p.Enabled,
 	}
 }
 
@@ -384,7 +429,7 @@ func (h *Handler) listApps(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]appDTO, 0, len(rows))
 	for _, a := range rows {
-		items = append(items, toAppDTO(a))
+		items = append(items, h.appDTOWithStream(a))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
 }
@@ -403,7 +448,7 @@ func (h *Handler) getApp(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, toAppDTO(app))
+	writeJSON(w, http.StatusOK, h.appDTOWithStream(app))
 }
 
 func (h *Handler) createApp(w http.ResponseWriter, r *http.Request) {
@@ -485,7 +530,11 @@ func (h *Handler) testApp(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	started := time.Now()
-	err = probeApp(ctx, app)
+	if app.Provider == model.ProviderWeCom && h.wecomProbe != nil {
+		err = h.wecomProbe(ctx, app)
+	} else {
+		err = probeApp(ctx, app)
+	}
 	out := appTestResult{Accepted: err == nil, LatencyMS: time.Since(started).Milliseconds()}
 	if err != nil {
 		out.Message = err.Error()
@@ -530,6 +579,10 @@ func (h *Handler) revealAppSecret(w http.ResponseWriter, r *http.Request) {
 	app, err := h.uc.GetApp(r.Context(), id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if app.Provider == model.ProviderWeCom {
+		http.Error(w, "WeCom bot secrets are write-only", http.StatusForbidden)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"app_secret": app.AppSecret})

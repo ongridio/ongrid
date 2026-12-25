@@ -5,10 +5,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ConnectModal, DeviceShell } from './DeviceShell';
 import { server } from '@/test/msw-server';
+import { useEffect } from 'react';
 
 const openShellSocket = vi.hoisted(() => vi.fn());
 
-vi.mock('@/components/XTerminal', () => ({ XTerminal: () => null }));
+const terminalSize = vi.hoisted(() => ({ cols: 132, rows: 42 }));
+vi.mock('@/components/XTerminal', () => ({ XTerminal: ({ attachRef, onResize }: {
+  attachRef(api: Partial<import('@/components/XTerminal').XTerminalApi>): void;
+  onResize(cols: number, rows: number): void;
+}) => {
+  useEffect(() => {
+    attachRef({ fit: () => onResize(terminalSize.cols, terminalSize.rows), write: vi.fn() });
+  }, [attachRef, onResize]);
+  return null;
+} }));
 vi.mock('@/api/webshell', async () => ({
   ...await vi.importActual<typeof import('@/api/webshell')>('@/api/webshell'),
   openShellSocket,
@@ -39,6 +49,8 @@ describe('ConnectModal', () => {
   beforeEach(() => {
     localStorage.setItem('ongrid-locale', 'zh-CN');
     openShellSocket.mockReset();
+    terminalSize.cols = 132;
+    terminalSize.rows = 42;
     server.use(
       http.get('/api/v1/edges', () => HttpResponse.json({ items: [edge], total: 1 })),
       http.get('/api/v1/edges/70', () => HttpResponse.json(edge)),
@@ -52,6 +64,46 @@ describe('ConnectModal', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('sends measured open size first and re-synchronizes unchanged size on ready and reconnect', async () => {
+    const first = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    const second = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    openShellSocket.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    renderShell();
+    fireEvent.change(await screen.findByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledOnce());
+    act(() => { first.onopen?.(new Event('open')); });
+    expect(first.send).toHaveBeenCalledTimes(1);
+    expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 42, term: 'xterm-256color' }));
+    terminalSize.rows = 38;
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready', recording: true, command_audit: true }) } as MessageEvent); });
+    expect(screen.getByText('已开启输出录制')).toBeInTheDocument();
+    // A legacy optimistic ready flag is insufficient. Wait for the actual Bash acknowledgement.
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'command_audit', enabled: true }) } as MessageEvent); });
+    expect(screen.getByText('已启用命令审计')).toBeInTheDocument();
+    expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
+
+    const requestFullscreen = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(screen.getByRole('main'), 'requestFullscreen', { value: requestFullscreen, configurable: true });
+    fireEvent.click(screen.getByRole('button', { name: '全屏' }));
+    await waitFor(() => expect(requestFullscreen).toHaveBeenCalledOnce());
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法切换全屏');
+    expect(first.close).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '重新连接' }));
+    fireEvent.change(await screen.findByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledTimes(2));
+    act(() => { second.onopen?.(new Event('open')); });
+    expect(second.send).toHaveBeenCalledTimes(1);
+    expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 38, term: 'xterm-256color' }));
+    await act(async () => { await second.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    expect(screen.queryByText('已开启输出录制')).not.toBeInTheDocument();
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
+    expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
   });
 
   it('先展示已保存账户，新增账户时直接连接并延后保存', async () => {
@@ -192,6 +244,22 @@ describe('ConnectModal', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认' }));
     await waitFor(() => expect(tickets).toHaveLength(2));
     expect(tickets[1]).toMatchObject({ ssh_pass: 'secret', accept_host_key: 'SHA256:test' });
+  });
+
+  it('SSH 隧道异常断开时保留终端页并提示重新连接', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    const socket = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    openShellSocket.mockReturnValue(socket);
+    renderShell();
+    fireEvent.change(await screen.findByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledOnce());
+    await act(async () => { await socket.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    act(() => { socket.onclose?.({ code: 1011 } as CloseEvent); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('连接异常断开');
+    expect(screen.getByRole('button', { name: '连接' })).toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.queryByText('设备列表页')).not.toBeInTheDocument();
   });
 
   it('最外层 SSH 会话退出后离开终端页', async () => {

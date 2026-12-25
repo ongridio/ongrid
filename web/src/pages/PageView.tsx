@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 // PageView — full-screen viewer for a hosted serve_page artifact, opened in a
 // NEW TAB from the 产物 list's 打开 button. Pages are private (authed): we fetch
 // the HTML with the bearer (token in localStorage, shared across tabs) and
@@ -8,6 +9,7 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 
+import { HostedPageViewer } from '@/components/HostedPageViewer';
 import { fetchPageHTML } from '@/api/pages';
 
 export default function PageView() {
@@ -28,6 +30,11 @@ export default function PageView() {
     };
   }, [id]);
 
+  useAssistantPage('产物查看器', 'Artifact viewer', {
+    artifact_id: id,
+    state: failed ? "failed" : html == null ? "loading" : "ready",
+  });
+
   if (failed) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-white text-sm text-zinc-500">
@@ -42,12 +49,5 @@ export default function PageView() {
       </div>
     );
   }
-  return (
-    <iframe
-      title="page"
-      srcDoc={html}
-      sandbox="allow-popups allow-downloads"
-      className="h-screen w-screen border-0 bg-white"
-    />
-  );
+  return <HostedPageViewer key={id} html={html} title="page" />;
 }

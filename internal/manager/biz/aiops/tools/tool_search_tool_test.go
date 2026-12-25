@@ -9,17 +9,6 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 )
 
-// stubBagProvider is a hand-rolled DeferredToolBagProvider used only by
-// the ToolSearch test. We deliberately avoid using *ToolBag here so the
-// test exercises the public interface, not the concrete struct.
-type stubBagProvider struct {
-	all      []basetool.BaseTool
-	deferred []basetool.BaseTool
-}
-
-func (s *stubBagProvider) AllTools() []basetool.BaseTool      { return s.all }
-func (s *stubBagProvider) DeferredTools() []basetool.BaseTool { return s.deferred }
-
 // decodeToolSearchResp unwraps the JSON envelope ToolSearch returns.
 func decodeToolSearchResp(t *testing.T, raw string) toolSearchResponse {
 	t.Helper()
@@ -36,10 +25,10 @@ func TestToolSearch_SelectExactName(t *testing.T) {
 	a := newStub("host_find_large_files", "list large files on host")
 	b := newStub("host_du_summary", "summarise disk usage")
 	c := newStub("host_stat_file", "stat a single file")
-	bag := &stubBagProvider{all: []basetool.BaseTool{a, b, c}, deferred: []basetool.BaseTool{a, b, c}}
-	ts := NewToolSearchTool(bag, nil)
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{a, b, c})
+	ts := NewToolSearchTool(nil)
 
-	out, err := ts.InvokableRun(context.Background(), `{"query":"select:host_du_summary"}`)
+	out, err := ts.InvokableRun(ctx, `{"query":"select:host_du_summary"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -55,14 +44,42 @@ func TestToolSearch_SelectExactName(t *testing.T) {
 	}
 }
 
+func TestToolSearchRequiresTurnScope(t *testing.T) {
+	allowed := newStub("host_allowed", "disk")
+	hidden := newStub("host_hidden", "disk")
+	ts := NewToolSearchTool(nil)
+	parent := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{hidden})
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want int
+	}{
+		{"missing", t.Context(), 0},
+		{"empty child", basetool.WithFilteredTools(parent, nil), 0},
+		{"limited child", basetool.WithFilteredTools(parent, []basetool.BaseTool{allowed}), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, args := range []string{`{"query":"select:host_allowed,host_hidden"}`, `{"query":"disk"}`} {
+				raw, err := ts.InvokableRun(tc.ctx, args)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := decodeToolSearchResp(t, raw).Tools
+				if got == nil || len(got) != tc.want || (len(got) > 0 && got[0].Name != allowed.name) {
+					t.Fatalf("unexpected search results for %s: %s", args, raw)
+				}
+			}
+		})
+	}
+}
+
 func TestToolSearch_UsesFullSchemaAfterPersonaFiltering(t *testing.T) {
 	original := &stubTool{
 		name:        "query_network_devices",
 		description: "list verified network devices",
 		params:      `{"type":"object","properties":{"reachability":{"type":"string"}}}`,
 	}
-	bag := &stubBagProvider{all: []basetool.BaseTool{original}}
-	ts := NewToolSearchTool(bag, nil)
+	ts := NewToolSearchTool(nil)
 	ctx := basetool.WithFilteredTools(context.Background(), []basetool.BaseTool{
 		redactedTool{inner: original},
 	})
@@ -85,10 +102,10 @@ func TestToolSearch_SelectMultiple(t *testing.T) {
 	a := newStub("host_find_large_files", "")
 	b := newStub("host_du_summary", "")
 	c := newStub("host_stat_file", "")
-	bag := &stubBagProvider{all: []basetool.BaseTool{a, b, c}}
-	ts := NewToolSearchTool(bag, nil)
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{a, b, c})
+	ts := NewToolSearchTool(nil)
 
-	out, err := ts.InvokableRun(context.Background(), `{"query":"select:host_find_large_files,host_stat_file"}`)
+	out, err := ts.InvokableRun(ctx, `{"query":"select:host_find_large_files,host_stat_file"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -111,10 +128,10 @@ func TestToolSearch_KeywordMatch(t *testing.T) {
 	a := newStub("host_find_large_files", "find large disk consumers on a host")
 	b := newStub("query_promql", "evaluate a PromQL expression")
 	c := newStub("host_stat_file", "stat a single filesystem entry")
-	bag := &stubBagProvider{all: []basetool.BaseTool{a, b, c}}
-	ts := NewToolSearchTool(bag, nil)
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{a, b, c})
+	ts := NewToolSearchTool(nil)
 
-	out, err := ts.InvokableRun(context.Background(), `{"query":"file"}`)
+	out, err := ts.InvokableRun(ctx, `{"query":"file"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -143,13 +160,13 @@ func TestToolSearch_KeywordMatchUsesWhenToUse(t *testing.T) {
 		class:       "read",
 		params:      `{"type":"object","properties":{"query":{"type":"string"}}}`,
 	}
-	bag := &stubBagProvider{all: []basetool.BaseTool{
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{
 		newStub("query_knowledge", "search runbooks"),
 		trace,
-	}}
-	ts := NewToolSearchTool(bag, nil)
+	})
+	ts := NewToolSearchTool(nil)
 
-	out, err := ts.InvokableRun(context.Background(), `{"query":"trace ids"}`)
+	out, err := ts.InvokableRun(ctx, `{"query":"trace ids"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -162,9 +179,9 @@ func TestToolSearch_KeywordMatchUsesWhenToUse(t *testing.T) {
 // TestToolSearch_NoMatchReturnsEmpty confirms the empty case is a
 // well-formed empty array, not an error.
 func TestToolSearch_NoMatchReturnsEmpty(t *testing.T) {
-	bag := &stubBagProvider{all: []basetool.BaseTool{newStub("query_promql", "PromQL")}}
-	ts := NewToolSearchTool(bag, nil)
-	out, err := ts.InvokableRun(context.Background(), `{"query":"nonexistent_planet_finder"}`)
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{newStub("query_promql", "PromQL")})
+	ts := NewToolSearchTool(nil)
+	out, err := ts.InvokableRun(ctx, `{"query":"nonexistent_planet_finder"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -180,9 +197,9 @@ func TestToolSearch_NoMatchReturnsEmpty(t *testing.T) {
 // TestToolSearch_SelectUnknownReturnsEmpty confirms select:DOES_NOT_EXIST
 // produces an empty result, not an error.
 func TestToolSearch_SelectUnknownReturnsEmpty(t *testing.T) {
-	bag := &stubBagProvider{all: []basetool.BaseTool{newStub("query_promql", "")}}
-	ts := NewToolSearchTool(bag, nil)
-	out, err := ts.InvokableRun(context.Background(), `{"query":"select:DOES_NOT_EXIST"}`)
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{newStub("query_promql", "")})
+	ts := NewToolSearchTool(nil)
+	out, err := ts.InvokableRun(ctx, `{"query":"select:DOES_NOT_EXIST"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -198,8 +215,8 @@ func TestToolSearch_MaxResultsClamp(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		all = append(all, newStub("file_tool_"+string(rune('a'+i)), "file related"))
 	}
-	bag := &stubBagProvider{all: all}
-	ts := NewToolSearchTool(bag, nil)
+	ctx := basetool.WithFilteredTools(t.Context(), all)
+	ts := NewToolSearchTool(nil)
 
 	cases := []struct {
 		name       string
@@ -214,7 +231,7 @@ func TestToolSearch_MaxResultsClamp(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := ts.InvokableRun(context.Background(), tc.args)
+			out, err := ts.InvokableRun(ctx, tc.args)
 			if err != nil {
 				t.Fatalf("InvokableRun: %v", err)
 			}
@@ -230,9 +247,9 @@ func TestToolSearch_MaxResultsClamp(t *testing.T) {
 // rejected with an error (clear signal to the LLM that it forgot the
 // argument).
 func TestToolSearch_EmptyQueryRejected(t *testing.T) {
-	bag := &stubBagProvider{all: []basetool.BaseTool{newStub("a", "")}}
-	ts := NewToolSearchTool(bag, nil)
-	_, err := ts.InvokableRun(context.Background(), `{"query":""}`)
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{newStub("a", "")})
+	ts := NewToolSearchTool(nil)
+	_, err := ts.InvokableRun(ctx, `{"query":""}`)
 	if err == nil {
 		t.Errorf("expected error for empty query, got nil")
 	}
@@ -241,9 +258,8 @@ func TestToolSearch_EmptyQueryRejected(t *testing.T) {
 // TestToolSearch_InfoReadClass confirms the metadata advertises Class=read
 // (the tool is pure-read; no decorator should ever flag it as write).
 func TestToolSearch_InfoReadClass(t *testing.T) {
-	bag := &stubBagProvider{}
-	ts := NewToolSearchTool(bag, nil)
-	info, err := ts.Info(context.Background())
+	ts := NewToolSearchTool(nil)
+	info, err := ts.Info(t.Context())
 	if err != nil {
 		t.Fatalf("Info: %v", err)
 	}
@@ -271,11 +287,11 @@ func TestToolSearch_InfoReadClass(t *testing.T) {
 // strictly than just "find").
 func TestToolSearch_KeywordMultiTokenAllMustMatch(t *testing.T) {
 	a := newStub("host_find_large_files", "find large files on a host")
-	b := newStub("find_outlier_edges", "find ranking outliers among edges")
-	bag := &stubBagProvider{all: []basetool.BaseTool{a, b}}
-	ts := NewToolSearchTool(bag, nil)
+	b := newStub("find_outlier_hosts", "find ranking outliers among edges")
+	ctx := basetool.WithFilteredTools(t.Context(), []basetool.BaseTool{a, b})
+	ts := NewToolSearchTool(nil)
 
-	out, err := ts.InvokableRun(context.Background(), `{"query":"find files"}`)
+	out, err := ts.InvokableRun(ctx, `{"query":"find files"}`)
 	if err != nil {
 		t.Fatalf("InvokableRun: %v", err)
 	}
@@ -287,7 +303,7 @@ func TestToolSearch_KeywordMultiTokenAllMustMatch(t *testing.T) {
 	if !names["host_find_large_files"] {
 		t.Errorf("expected host_find_large_files (matches both tokens)")
 	}
-	if names["find_outlier_edges"] {
-		t.Errorf("find_outlier_edges should not match (no 'files' token)")
+	if names["find_outlier_hosts"] {
+		t.Errorf("find_outlier_hosts should not match (no 'files' token)")
 	}
 }

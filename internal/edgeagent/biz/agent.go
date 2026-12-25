@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,6 +52,7 @@ type NetworkDiscoveryCollector interface {
 // Samples is the open-set rich path consumed by the new
 // push_prom_samples wire method.
 type CollectorOutput struct {
+	SnapshotID     uint64 // nonzero identifies one immutable cached scrape
 	Source         string
 	HostPoint      tunnel.HostMetricPoint
 	HostPointValid bool
@@ -198,13 +200,14 @@ func (a *Agent) Run(ctx context.Context) error {
 	//    canonical edge_id. The agent doesn't inspect RPC error patterns
 	//    — that's the tunnel's job.
 	a.client.OnReconnect(func() {
-		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if err := a.registerEdge(rctx); err != nil {
 			a.log.Warn("agent: re-register after tunnel reconnect failed",
 				slog.Any("err", err))
 			return
 		}
+		a.writeHealthMarker()
 		a.log.Info("agent: re-registered after tunnel reconnect",
 			slog.Uint64("edge_id", a.EdgeID()))
 	})
@@ -218,10 +221,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	// 4. register_edge.
-	if err := a.registerEdge(ctx); err != nil {
-		// Register failure is almost always an auth mismatch. Log and
-		// continue — the periodic loops will keep trying because
-		// tunnel-level reconnect is transparent.
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	err := a.registerEdge(rctx)
+	cancel()
+	if err != nil {
+		// Retry startup dependency failures through the heartbeat backoff.
 		a.log.Warn("agent: register_edge failed; will keep running",
 			slog.Any("err", err),
 		)
@@ -259,7 +263,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	})
 
-	err := eg.Wait()
+	err = eg.Wait()
 	_ = a.client.Close()
 	if errors.Is(err, errUpgradeRequested) {
 		return nil
@@ -481,6 +485,9 @@ func (a *Agent) registerHandlers() {
 func (a *Agent) registerEdge(ctx context.Context) error {
 	a.registerMu.Lock()
 	defer a.registerMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	info, err := a.collector.HostInfo(ctx)
 	if err != nil {
@@ -534,12 +541,12 @@ func applyKubernetesHostIdentity(k8sInfo *tunnel.KubernetesInfo, host *tunnel.Ho
 // sending heartbeats so a transient startup dependency does not leave the
 // edge permanently at edge_id=0.
 func (a *Agent) heartbeatLoop(ctx context.Context) error {
-	t := time.NewTicker(a.cfg.HeartbeatInterval)
-	defer t.Stop()
 	var consecutiveFail int
 	for {
+		t := time.NewTimer(heartbeatRetryDelay(a.cfg.HeartbeatInterval, consecutiveFail))
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return nil
 		case <-t.C:
 			if a.EdgeID() == 0 {
@@ -547,7 +554,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) error {
 				err := a.registerEdge(rctx)
 				cancel()
 				if err != nil {
-					consecutiveFail++
+					consecutiveFail = min(consecutiveFail+1, 63)
 					a.log.Warn("agent: register_edge retry failed",
 						slog.Int("consecutive_fail", consecutiveFail),
 						slog.Any("err", err))
@@ -573,27 +580,12 @@ func (a *Agent) heartbeatLoop(ctx context.Context) error {
 				}, nil)
 			cancel()
 			if err != nil {
-				consecutiveFail++
+				consecutiveFail = min(consecutiveFail+1, 63)
 				a.log.Warn("agent: heartbeat failed",
 					slog.Int("consecutive_fail", consecutiveFail),
 					slog.Any("err", err))
-				// A manager restart can lose its in-memory transport binding while
-				// Frontier keeps this connection alive. Re-registering is safe and
-				// authenticated, and repairs that state without restarting the pod.
-				rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
-				rerr := a.registerEdge(rctx)
-				rcancel()
-				if rerr != nil {
-					a.log.Warn("agent: re-register after heartbeat failure failed",
-						slog.Any("err", rerr))
-					if consecutiveFail >= tunnelStuckThreshold {
-						return fmt.Errorf("%w after %d heartbeat failures: %v",
-							errTunnelStuck, consecutiveFail, rerr)
-					}
-				} else {
-					a.writeHealthMarker()
-					consecutiveFail = 0
-				}
+				// Tunnel recovery re-registers stale bindings. Retrying registration
+				// here would amplify temporary Manager/DB failures into extra writes.
 				continue
 			}
 			consecutiveFail = 0
@@ -601,22 +593,37 @@ func (a *Agent) heartbeatLoop(ctx context.Context) error {
 	}
 }
 
-const tunnelStuckThreshold = 5
-
-var errTunnelStuck = errors.New("tunnel stuck")
+// Cap failure backoff at one minute (or a longer configured interval). Jitter
+// also spreads healthy heartbeats from agents that started together.
+func heartbeatRetryDelay(interval time.Duration, failures int) time.Duration {
+	delay, limit := interval, max(interval, time.Minute)
+	if failures > 0 {
+		// Leave room for RPC latency before the default 90s offline threshold.
+		delay = max(interval/2, time.Nanosecond)
+	}
+	for i := 1; i < failures && delay < limit; i++ {
+		if delay > limit/2 {
+			delay = limit
+		} else {
+			delay *= 2
+		}
+	}
+	jitter := delay / 10
+	return delay - jitter + time.Duration(rand.Int64N(int64(jitter)+1))
+}
 
 // metricsLoop samples the collector every MetricsInterval and fans out
 // the result to the legacy push_host_metrics path and the new
 // push_prom_samples path. One push per source — multi-target scrape
 // produces one push_host_metrics + one push_prom_samples per target.
 //
-// On either push failure, the corresponding output is dropped and the
-// next tick retries with fresh data; we deliberately do not buffer
-// open-set samples on the edge because Prometheus remote_write expects
-// timely delivery and stale samples are useless.
+// Cached scrapes retain their acquisition ID and timestamp. Only confirmed
+// delivery is deduplicated; failed paths remain eligible on the next tick.
+// The collector still retains its latest snapshot, not a persistent queue.
 func (a *Agent) metricsLoop(ctx context.Context) error {
 	t := time.NewTicker(a.cfg.MetricsInterval)
 	defer t.Stop()
+	delivered := make(map[string]snapshotDelivery)
 
 	for {
 		select {
@@ -629,16 +636,38 @@ func (a *Agent) metricsLoop(ctx context.Context) error {
 				// CollectAll may still return a partial slice on error.
 			}
 			for _, out := range outs {
-				a.pushOne(ctx, out)
+				a.pushSnapshot(ctx, out, delivered)
 			}
 		}
 	}
 }
 
+type snapshotDelivery struct {
+	id      uint64
+	host    bool
+	samples int
+}
+
+func (a *Agent) pushSnapshot(ctx context.Context, out CollectorOutput, delivered map[string]snapshotDelivery) {
+	if out.SnapshotID == 0 {
+		a.pushOne(ctx, out)
+		return
+	}
+	state := delivered[out.Source]
+	if state.id != out.SnapshotID {
+		state = snapshotDelivery{id: out.SnapshotID}
+	}
+	out.HostPointValid = out.HostPointValid && !state.host
+	out.Samples = out.Samples[state.samples:]
+	host, samples := a.pushOne(ctx, out)
+	state.host = state.host || host
+	state.samples += samples
+	delivered[out.Source] = state
+}
+
 // pushOne emits one CollectorOutput's two halves (HostPoint and Samples)
-// to cloud. Errors are logged but never propagate — the next tick is
-// the only retry strategy here.
-func (a *Agent) pushOne(ctx context.Context, out CollectorOutput) {
+// to cloud, returning confirmed delivery independently for the two paths.
+func (a *Agent) pushOne(ctx context.Context, out CollectorOutput) (hostSent bool, samplesSent int) {
 	// 1) legacy fast path: push_host_metrics with one point, but only
 	// for the selected host source. Component scrape targets should not
 	// populate dashboard/alert fast-path rows.
@@ -656,7 +685,10 @@ func (a *Agent) pushOne(ctx context.Context, out CollectorOutput) {
 				slog.String("source", out.Source),
 				slog.Any("err", err),
 			)
+		} else if resp1.Accepted != 1 {
+			a.log.Warn("agent: host metric not accepted", slog.String("source", out.Source), slog.Uint64("accepted", uint64(resp1.Accepted)))
 		} else {
+			hostSent = true
 			a.log.Debug("agent: pushed host metrics",
 				slog.String("source", out.Source),
 				slog.Int("accepted", int(resp1.Accepted)),
@@ -666,7 +698,7 @@ func (a *Agent) pushOne(ctx context.Context, out CollectorOutput) {
 
 	// 2) open-set rich path: push_prom_samples
 	if len(out.Samples) == 0 {
-		return
+		return hostSent, 0
 	}
 	rctx2, cancel2 := context.WithTimeout(ctx, 15*time.Second)
 	var resp2 tunnel.PushPromSamplesResponse
@@ -677,19 +709,28 @@ func (a *Agent) pushOne(ctx context.Context, out CollectorOutput) {
 			Samples: out.Samples,
 		}, &resp2)
 	cancel2()
+	// Split requests expose only a fully acknowledged prefix even on error.
+	if resp2.Accepted >= 0 && resp2.Accepted <= len(out.Samples) {
+		samplesSent = resp2.Accepted
+	}
 	if err != nil {
 		a.log.Warn("agent: push_prom_samples failed",
 			slog.String("source", out.Source),
 			slog.Int("samples", len(out.Samples)),
 			slog.Any("err", err),
 		)
-		return
+		return hostSent, samplesSent
+	}
+	if samplesSent != len(out.Samples) {
+		a.log.Warn("agent: prom samples not fully accepted", slog.String("source", out.Source), slog.Int("accepted", resp2.Accepted), slog.Int("samples", len(out.Samples)))
+		return hostSent, 0 // A count alone cannot identify an arbitrary partial subset.
 	}
 	a.log.Debug("agent: pushed prom samples",
 		slog.String("source", out.Source),
 		slog.Int("samples", len(out.Samples)),
 		slog.Int("accepted", resp2.Accepted),
 	)
+	return hostSent, samplesSent
 }
 
 // noopCollector is used when the Phase 1 New() constructor is still in

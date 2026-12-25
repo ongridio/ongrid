@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { FilterField } from '@/components/ui/FilterField';
 import { Input } from '@/components/ui';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/Dialog';
@@ -66,6 +67,13 @@ export default function SettingsAuditLog() {
     (r: string) => formatAuditResource(r, tr),
     [tr],
   );
+
+  useAssistantPage('审计日志', 'Audit log', {
+    total,
+    page,
+    selected_event_id: selected?.id,
+    loading,
+  });
 
   if (meLoading) {
     return (
@@ -323,7 +331,17 @@ function Row({ label, value, mono }: { label: string; value: string; mono?: bool
 type Tr = (zh: string, en: string) => string;
 
 const ACTION_LABELS: Record<string, [string, string]> = {
+  mcp_call: ['外部 MCP 调用', 'External MCP call'],
+  mcp_token_create: ['创建接入 Token', 'Create access token'],
+  mcp_token_revoke: ['撤销接入 Token', 'Revoke access token'],
+  mcp_token_update: ['编辑接入 Token', 'Edit access token'],
+  mcp_token_delete: ['删除接入 Token', 'Delete access token'],
   auth_login_failed: ['登录失败', 'Sign-in failed'],
+  auth_login: ['登录成功', 'Signed in'],
+  auth_logout: ['退出登录', 'Signed out'],
+  session_revoke: ['强制下线', 'Session revoked'],
+  webshell_commands: ['查看终端命令记录', 'Viewed terminal command history'],
+  webshell_replay: ['查看终端录像', 'Viewed terminal recording'],
   user_create: ['新建用户', 'Create user'],
   user_update: ['修改用户', 'Update user'],
   user_delete: ['删除用户', 'Delete user'],
@@ -349,6 +367,8 @@ const ACTION_LABELS: Record<string, [string, string]> = {
 };
 
 const RESOURCE_LABELS: Record<string, [string, string]> = {
+  external_mcp: ['外部 MCP', 'External MCP'],
+  integration_token: ['接入 Token', 'Access token'],
   user: ['用户', 'User'],
   device: ['设备', 'Device'],
   incident: ['告警事件', 'Incident'],

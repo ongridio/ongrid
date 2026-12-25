@@ -1,16 +1,20 @@
+import { useAssistantPage } from '@/lib/assistantPage';
+import { EmptyStateCard } from '@/components/ui';
 import { TimeRangePicker } from '@/components/ui/TimeRangePicker';
 import { FilterField } from '@/components/ui/FilterField';
-import { Input, Label } from '@/components/ui';
+import { Hint, Input, Label } from '@/components/ui';
+import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/components/ui/Popover';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs';
 import { Checkbox } from '@/components/ui/Checkbox';
 import { Select } from '@/components/ui/Select';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   BarChart3,
   Braces,
   ChevronDown,
+  Copy,
   Download,
   FileSearch,
   ListFilter,
@@ -124,7 +128,7 @@ const DISPLAY_FIELD_LABELS: Record<string, { zh: string; en: string }> = {
   span_id: { zh: 'Span ID', en: 'Span ID' },
 };
 
-const DEFAULT_VISIBLE_FIELDS: DisplayField[] = ['level', 'cluster_id', 'device_id', 'pod', 'source_id'];
+const DEFAULT_VISIBLE_FIELDS: DisplayField[] = ['level', 'cluster_id', 'device_id', 'pod', 'file', 'source_id'];
 const NO_SELECTED_DEVICE_IDS: number[] = [];
 
 function buildDisplayFields(fields: LogField[], records: LogRecord[]): DisplayFieldOption[] {
@@ -224,14 +228,13 @@ function scopeValue(record: LogRecord, ...keys: string[]): string {
   return '';
 }
 
-function formatLogTime(timestamp: Date): string {
-  const base = timestamp.toLocaleTimeString(undefined, { hour12: false });
-  return `${base}.${String(timestamp.getMilliseconds()).padStart(3, '0')}`;
-}
+const logDate = new Intl.DateTimeFormat('sv-SE');
+const logTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false });
+const bucketTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
 
 function formatLogDateTime(timestamp: Date): string {
-  const date = timestamp.toLocaleDateString('sv-SE');
-  return `${date} ${formatLogTime(timestamp)}`;
+  if (!Number.isFinite(timestamp.getTime())) return '—';
+  return `${logDate.format(timestamp)} ${logTime.format(timestamp)}.${String(timestamp.getMilliseconds()).padStart(3, '0')}`;
 }
 
 function displayFieldValue(
@@ -265,7 +268,7 @@ function displayFieldValue(
     case 'source_id':
       return scopeValue(record, 'source_id');
     case 'file':
-      return scopeValue(record, 'file');
+      return scopeValue(record, 'file', 'filename', 'log.file.path', 'log_file_path');
     case 'unit':
       return scopeValue(record, 'unit');
     case 'trace_id':
@@ -595,7 +598,11 @@ export default function LogsPage() {
 
   useEffect(() => {
     if (!live) return;
-    const timer = window.setInterval(() => void runSearch(true), LIVE_INTERVAL_MS);
+    const timer = window.setInterval(() => {
+      // Only an explicit search should interrupt an outstanding page or histogram.
+      if (searchAbortRef.current || histogramAbortRef.current || pageAbortRef.current) return;
+      void runSearch(true);
+    }, LIVE_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [live, runSearch]);
 
@@ -683,15 +690,15 @@ export default function LogsPage() {
   const totalCount = histogram.reduce((sum, bucket) => sum + bucket.count, 0);
   const timeWindow = resolveWindow();
   const bucketInterval = histogramInterval(timeWindow?.duration ?? rangeToMs('1h'));
-  const chartData = histogram.map((bucket) => {
+  const chartData = useMemo(() => histogram.map((bucket) => {
     const start = new Date(bucket.start);
     return {
       start: bucket.start,
       count: bucket.count,
-      label: start.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false }),
+      label: Number.isFinite(start.getTime()) ? bucketTime.format(start) : '—',
       fullLabel: start.toLocaleString(),
     };
-  });
+  }), [histogram]);
   const activeFilters = useMemo(() => {
     const items: { label: string; value: string }[] = [];
     if (committedQuery) items.push({ label: tr('正文', 'Message'), value: committedQuery });
@@ -808,6 +815,22 @@ export default function LogsPage() {
   const selectedWindowLabel = range === 'custom' && customStart && customEnd
     ? `${formatSelectedTime(customStart)} → ${formatSelectedTime(customEnd)}`
     : '';
+
+  useAssistantPage('日志查询', 'Log search', {
+    start: pageRequestRef.current?.start,
+    end: pageRequestRef.current?.end,
+    services: pageRequestRef.current?.scope?.service_names?.join(", "),
+    devices: pageRequestRef.current?.scope?.device_ids?.join(", "),
+    levels: pageRequestRef.current?.scope?.levels?.join(", "),
+    namespaces: pageRequestRef.current?.scope?.namespaces?.join(', '),
+    workloads: pageRequestRef.current?.scope?.workloads?.join(', '),
+    clusters: pageRequestRef.current?.scope?.cluster_ids?.join(', '),
+    pods: pageRequestRef.current?.scope?.pods?.join(', '),
+    partial: Boolean(Object.keys(pageRequestRef.current?.scope ?? {}).some(key => !['device_ids', 'service_names', 'levels', 'namespaces', 'workloads', 'cluster_ids', 'pods'].includes(key)) || pageRequestRef.current?.filters?.length || pageRequestRef.current?.keywords?.include?.length || pageRequestRef.current?.keywords?.exclude?.length),
+    result_count: records.length,
+    completed: hasCompletedSearch,
+    loading,
+  });
 
   return (
     <Tabs value={viewMode} onValueChange={setViewMode} className="contents"><main className="anim-fade flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -951,7 +974,7 @@ export default function LogsPage() {
                   <XAxis dataKey="label" minTickGap={48} tick={{ fill: '#71717a', fontSize: 10 }} tickLine={false} axisLine={{ stroke: '#3f3f46' }} />
                   <YAxis allowDecimals={false} width={44} tick={{ fill: '#71717a', fontSize: 10 }} tickLine={false} axisLine={false} />
                   <Tooltip cursor={{ fill: '#6366f1', opacity: 0.08 }} formatter={(value) => [Number(value).toLocaleString(), tr('日志数', 'Logs')]} contentStyle={chartTooltipStyle} labelStyle={chartTooltipLabelStyle} itemStyle={chartTooltipItemStyle} />
-                  <Bar dataKey="count" fill="#6366f1" radius={[2, 2, 0, 0]} minPointSize={2} />
+                  <Bar dataKey="count" fill="#6366f1" radius={[2, 2, 0, 0]} minPointSize={2} isAnimationActive={false} />
                 </BarChart>
               </ResponsiveContainer>
             )}
@@ -989,11 +1012,11 @@ export default function LogsPage() {
           {error && <div className="m-3 flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"><AlertTriangle size={13} className="mt-0.5 shrink-0" /><span>{error}</span></div>}
           {loading && records.length === 0 && <div className="flex h-40 items-center justify-center text-xs text-zinc-500"><Loader2 size={16} className="mr-2 animate-spin" />{tr('正在检索日志…', 'Searching logs…')}</div>}
           {!loading && !error && records.length === 0 && (
-            <div className="flex h-56 flex-col items-center justify-center text-center">
-              <FileSearch size={30} className="mb-3 text-zinc-700" />
-              <p className="text-sm text-zinc-300">{tr('该时间窗内没有匹配日志', 'No matching logs in this time range')}</p>
-              <p className="mt-1 max-w-lg text-xs text-zinc-600">{tr('可以扩大时间窗、减少筛选条件，或检查 Edge 日志采集配置。', 'Try a wider time range, fewer filters, or check Edge log collection settings.')}</p>
-            </div>
+            <EmptyStateCard className="m-4" icon={FileSearch}
+              title={tr('该时间窗内没有匹配日志', 'No matching logs in this time range')}
+              action={(committedQuery || committedExclude) && <Button onClick={() => { setQuery(''); setCommittedQuery(''); setExclude(''); setCommittedExclude(''); }}>{tr('清除关键词', 'Clear keywords')}</Button>}
+              hint={tr('可以扩大时间窗、减少筛选条件，或检查 Edge 日志采集配置。', 'Try a wider time range, fewer filters, or check Edge log collection settings.')}
+            />
           )}
           {viewMode === 'raw' ? (
             <div role="list" className={cn('divide-y divide-zinc-800/40 font-mono text-[11px] leading-snug', !wrapLines && 'overflow-x-auto')}>
@@ -1069,7 +1092,7 @@ function FieldPanel({ fields, visibleFields, search, onSearch, onToggle, tr }: {
   );
 }
 
-function LogRow({ index, record, visibleFields, deviceLabels, clusterLabels, wrap, dense }: { index: number; record: LogRecord; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean }) {
+const LogRow = memo(function LogRow({ index, record, visibleFields, deviceLabels, clusterLabels, wrap, dense }: { index: number; record: LogRecord; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean }) {
   const timestamp = new Date(record.timestamp);
   const recordLevel = record.severity_text || scopeValue(record, 'level');
   const level = recordLevel.toLowerCase();
@@ -1080,14 +1103,16 @@ function LogRow({ index, record, visibleFields, deviceLabels, clusterLabels, wra
       <span className="pt-px text-right tabular-nums text-zinc-700">{index}</span>
       <span className="flex items-start gap-2 whitespace-nowrap tabular-nums text-zinc-600"><span className={cn('mt-1 h-1.5 w-1.5 shrink-0 rounded-full', color)} />{formatLogDateTime(timestamp)}</span>
       <span className={cn('text-zinc-200', wrap ? 'min-w-0 whitespace-pre-wrap break-words' : 'whitespace-nowrap pr-4')}>
-        {fieldValues.map((item) => <Tag key={item.field} label={DISPLAY_FIELD_LABELS[item.field]?.zh ?? item.field} value={item.value} tone={item.field === 'level' ? level : ''} />)}
+        {fieldValues.map((item) => item.field === 'file'
+          ? <LogFile key={item.field} path={item.value} tagged />
+          : <Tag key={item.field} label={DISPLAY_FIELD_LABELS[item.field]?.zh ?? item.field} value={item.value} tone={item.field === 'level' ? level : ''} />)}
         <RecordTraceLink record={record} /><span>{record.message}</span>
       </span>
     </div>
   );
-}
+});
 
-function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, dense, tr }: { records: LogRecord[]; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean; tr: (zh: string, en: string) => string }) {
+const LogTable = memo(function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, dense, tr }: { records: LogRecord[]; visibleFields: DisplayField[]; deviceLabels: ReadonlyMap<string, string>; clusterLabels: ReadonlyMap<string, string>; wrap: boolean; dense: boolean; tr: (zh: string, en: string) => string }) {
   return (
     <div className="min-w-full overflow-x-auto">
       <table className={cn('min-w-full border-collapse text-left font-mono text-[11px]', wrap ? 'w-full' : 'w-max')}>
@@ -1104,7 +1129,10 @@ function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, d
             <tr key={recordKey(record)} className="cursor-text select-text text-zinc-400 hover:bg-zinc-900/60">
               <td className={cn('px-3 text-right text-zinc-700', dense ? 'py-1' : 'py-2')}>{index + 1}</td>
               <td className={cn('whitespace-nowrap px-3 tabular-nums text-zinc-600', dense ? 'py-1' : 'py-2')}>{formatLogDateTime(new Date(record.timestamp))}</td>
-              {visibleFields.map((field) => <td key={field} className={cn('px-3', dense ? 'py-1' : 'py-2', wrap ? 'max-w-48 break-words' : 'whitespace-nowrap')}>{displayFieldValue(record, field, deviceLabels, clusterLabels) || '—'}</td>)}
+              {visibleFields.map((field) => {
+                const value = displayFieldValue(record, field, deviceLabels, clusterLabels);
+                return <td key={field} className={cn('px-3', dense ? 'py-1' : 'py-2', wrap ? 'max-w-48 break-words' : 'whitespace-nowrap')}>{field === 'file' && value ? <LogFile path={value} /> : value || '—'}</td>;
+              })}
               <td className={cn('px-3 text-zinc-200', dense ? 'py-1' : 'py-2', wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-nowrap')}><RecordTraceLink record={record} />{record.message}</td>
             </tr>
           ))}
@@ -1112,11 +1140,43 @@ function LogTable({ records, visibleFields, deviceLabels, clusterLabels, wrap, d
       </table>
     </div>
   );
+});
+
+function LogFile({ path, tagged = false }: { path: string; tagged?: boolean }) {
+  const { tr } = useI18n();
+  const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
+  const filename = path.split(/[/\\]/).pop() || path;
+  const value = <span className="min-w-0 whitespace-normal break-all">{filename}</span>;
+  const copyPath = async () => {
+    setCopyState('copying');
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopyState('copied');
+    } catch {
+      setCopyState('failed');
+    }
+  };
+  return (
+    <Popover onOpenChange={() => setCopyState('idle')}>
+      <Hint content={<span className="whitespace-pre-wrap break-all font-mono">{path}</span>}>
+        <PopoverTrigger aria-label={tr(`查看完整文件路径：${path}`, `View full file path: ${path}`)} className="max-w-full rounded text-left align-baseline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+          {tagged ? <Tag label={tr('文件', 'File')} value={value} className="max-w-full items-baseline" /> : value}
+        </PopoverTrigger>
+      </Hint>
+      <PopoverContent className="w-96 max-w-[calc(100vw-1rem)]">
+        <PopoverTitle className="text-sm font-medium">{tr('完整文件路径', 'Full file path')}</PopoverTitle>
+        <code className="mt-2 block max-h-48 select-text overflow-y-auto whitespace-pre-wrap break-all text-xs">{path}</code>
+        <Button variant="outline" size="sm" className="mt-3" disabled={copyState === 'copying'} onClick={() => void copyPath()}><Copy size={12} aria-hidden="true" />{tr('复制完整路径', 'Copy full path')}</Button>
+        {copyState === 'copied' && <p role="status" className="mt-2 text-xs text-text-muted">{tr('已复制', 'Copied')}</p>}
+        {copyState === 'failed' && <p role="alert" className="mt-2 text-xs text-red-500">{tr('复制失败，请选中上方路径手动复制。', 'Copy failed. Select the path above to copy it manually.')}</p>}
+      </PopoverContent>
+    </Popover>
+  );
 }
 
-function Tag({ label, value, tone = '' }: { label: string; value: string; tone?: string }) {
+function Tag({ label, value, tone = '', className }: { label: string; value: React.ReactNode; tone?: string; className?: string }) {
   const semantic = /fatal|error|critical|panic/.test(tone) ? 'border-red-500/30 bg-red-500/10 text-red-400' : /warn/.test(tone) ? 'border-amber-500/30 bg-amber-500/10 text-amber-400' : 'border-zinc-800 bg-zinc-900 text-zinc-500';
-  return <span className={cn('mr-1 inline-flex rounded border px-1 py-px align-baseline text-[9px]', semantic)}><span className="mr-0.5 opacity-60">{label}:</span>{value}</span>;
+  return <span className={cn('mr-1 inline-flex rounded border px-1 py-px align-baseline text-[9px]', semantic, className)}><span className="mr-0.5 shrink-0 opacity-60">{label}:</span>{value}</span>;
 }
 
 function RecordTraceLink({ record }: { record: LogRecord }) {

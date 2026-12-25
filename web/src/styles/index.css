@@ -29,7 +29,10 @@
     outline: 2px solid rgb(var(--text-muted) / 0.5);
     outline-offset: 2px;
   }
+  .og-select-trigger[data-variant="inline"],
   .og-select-trigger[data-variant="ghost"] { @apply border-transparent bg-transparent text-text-muted shadow-none; }
+  .og-composer-actions, .og-select-trigger[data-variant="inline"] { -webkit-tap-highlight-color: transparent; }
+  .og-select-trigger[data-variant="inline"]:is(:hover, :active, [aria-expanded="true"]):not(:disabled) { @apply border-transparent text-text; }
   .og-select-trigger[data-variant="ghost"]:hover:not(:disabled),
   .og-select-trigger[data-variant="ghost"][aria-expanded="true"] { border-color: transparent; background-color: rgb(var(--text) / .05); color: rgb(var(--text)); }
   .og-filter-field { @apply inline-flex h-9 max-w-full min-w-0 items-center rounded-md border border-border bg-card text-xs transition-colors; }
@@ -74,6 +77,7 @@
    via tailwind's color extension (`rgb(var(--token) / <alpha-value>)`).
    Light/branded themes can later override `:root.<theme>` selectors. */
 :root.dark {
+  --chart-grid: 39 39 42;
   /* Background palette tinted ~3% toward the brand purple (#8C6DF0)
      so the canvas feels related to the logo without going purple-loud.
      Pure zinc-950 read as "anonymous black"; this reads as "Ongrid". */
@@ -104,6 +108,7 @@
    highlights — the primary CTA uses a neutral dark fill (see remap
    below) so the UI doesn't feel like "purple soup". */
 :root.light {
+  --chart-grid: 228 228 231;
   --bg: 244 245 248;          /* GitHub-ish cool off-white */
   --card: 255 255 255;        /* pure white */
   --card-soft: 250 250 252 / 0.85;
@@ -222,6 +227,34 @@ html.light .bg-zinc-800\/80       { background-color: rgb(226 232 240 / 0.7); }
 /* Device and network-discovery tables need opaque light surfaces. Their
    scrolling container and header otherwise inherit transparent zinc fills,
    which can expose a dark background beneath an embedded table. */
+.og-action-table {
+  --action-row-bg: 15 15 18;
+  --action-header-bg: 13 13 15;
+  --action-hover-bg: 19 19 23;
+}
+.og-action-table tbody tr,
+.og-action-table tbody tr > td.sticky,
+html.light .og-action-table tbody tr,
+html.light .og-action-table tbody tr > td.sticky {
+  background-color: rgb(var(--action-row-bg));
+}
+.og-action-table tbody tr:hover,
+.og-action-table tbody tr:hover > td.sticky,
+html.light .og-action-table tbody tr:hover,
+html.light .og-action-table tbody tr:hover > td.sticky {
+  background-color: rgb(var(--action-hover-bg));
+}
+.og-action-table thead,
+.og-action-table thead th.sticky,
+html.light .og-action-table thead,
+html.light .og-action-table thead th.sticky {
+  background-color: rgb(var(--action-header-bg));
+}
+html.light .og-action-table {
+  --action-row-bg: var(--card);
+  --action-header-bg: 248 250 252;
+  --action-hover-bg: 245 248 251;
+}
 html.light .device-list-table,
 html.light .network-discovery-table { background-color: rgb(var(--card)); }
 html.light .device-list-table__header,
@@ -676,6 +709,27 @@ html.light .react-flow__minimap-mask {
    accent colours — the toned numbers / dots / bars are re-mapped to
    darker shades so they read on white. --- */
 @media print {
+  /* The hosted viewer also lives in a dialog portal. Drop the chrome
+     and its viewport/transform constraints for browser-menu printing. */
+  html:has(.hosted-page-frame),
+  body:has(.hosted-page-frame) {
+    color-scheme: light !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  body:has(.hosted-page-frame) :has(.hosted-page-frame) {
+    display: contents !important;
+  }
+  body:has(.hosted-page-frame) :not(:has(.hosted-page-frame), .hosted-page-frame) {
+    display: none !important;
+  }
+  iframe.hosted-page-frame {
+    display: block;
+    visibility: visible;
+    width: 100% !important;
+    margin: 0 !important;
+    border: 0;
+  }
   /* Hide everything, then reveal only the report content. */
   body * {
     visibility: hidden;
@@ -836,3 +890,128 @@ html.light .og-chip[data-tone="warning"] { color: rgb(180 83 9); }
 html.light .og-chip[data-tone="danger"] { color: rgb(185 28 28); }
 html.light .og-chip[data-tone="info"] { color: rgb(3 105 161); }
 html.light .og-chip[data-tone="accent"] { color: rgb(67 56 202); }
+
+
+/* 标题自然裁切，悬停时缓慢滚动，不使用渐隐或省略号。 */
+.chat-session-row:has(.chat-session-link[aria-current="page"]) .chat-session-actions,
+.chat-session-row:hover .chat-session-actions,
+.chat-session-row:focus-within .chat-session-actions,
+.chat-session-actions[data-popup-open] {
+  background-color: rgb(var(--card));
+}
+.chat-session-row:hover .chat-session-link,
+.chat-session-row:focus-within .chat-session-link,
+.chat-session-row:has([data-popup-open]) .chat-session-link {
+  background-color: rgb(var(--card));
+}
+@media (min-width: 1024px) {
+  .chat-session-row:hover .chat-session-link,
+  .chat-session-row:focus-within .chat-session-link,
+  .chat-session-row:has([data-popup-open]) .chat-session-link {
+    padding-right: 40px;
+  }
+}
+.chat-session-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  scrollbar-gutter: stable;
+}
+.chat-session-scroll:hover,
+.chat-session-scroll:focus-within { scrollbar-color: rgb(var(--text-muted) / .35) transparent; }
+.chat-session-scroll::-webkit-scrollbar { width: 6px; }
+.chat-session-scroll::-webkit-scrollbar-track { background: transparent; }
+.chat-session-scroll::-webkit-scrollbar-thumb { background-color: transparent; border-radius: 999px; }
+.chat-session-scroll:hover::-webkit-scrollbar-thumb,
+.chat-session-scroll:focus-within::-webkit-scrollbar-thumb { background-color: rgb(var(--text-muted) / .35); }
+.chat-session-scroll::-webkit-scrollbar-thumb:hover { background-color: rgb(var(--text-muted) / .6); }
+@media (hover: none) {
+  .chat-session-scroll { scrollbar-color: rgb(var(--text-muted) / .35) transparent; }
+  .chat-session-scroll::-webkit-scrollbar-thumb { background-color: rgb(var(--text-muted) / .35); }
+}
+@media (forced-colors: active) {
+  .chat-session-scroll { scrollbar-color: auto; }
+}
+/* 关闭按钮同时清空筛选，避免与浏览器原生搜索清除按钮重复。 */
+.chat-session-search::-webkit-search-cancel-button { -webkit-appearance: none; }
+
+.chat-session-row:hover .chat-session-title[data-overflow] .chat-session-title-text,
+.chat-session-link:focus-visible .chat-session-title[data-overflow] .chat-session-title-text {
+  animation: chat-title-scroll var(--title-duration) linear .6s infinite alternate;
+}
+@keyframes chat-title-scroll {
+  0%, 15% { transform: translateX(0); }
+  85%, 100% { transform: translateX(var(--title-travel)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-session-row:hover .chat-session-title .chat-session-title-text,
+  .chat-session-link:focus-visible .chat-session-title .chat-session-title-text { animation: none; }
+  .chat-session-row:hover .chat-session-title,
+  .chat-session-link:focus-visible .chat-session-title { white-space: normal; overflow-wrap: anywhere; }
+}
+
+.og-assistant-bounds {
+  position: fixed; z-index: 40; pointer-events: none;
+  inset: max(16px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+}
+/* Leave the chat controls reachable when the launcher and composer share the same column. */
+@media (max-width: 1535px) {
+  .og-thread-composer { anchor-name: --thread-composer; }
+  body:has(.og-thread-composer) .og-assistant-bounds {
+    bottom: 10rem;
+    bottom: calc(anchor(--thread-composer top, 10rem) + 8px);
+  }
+}
+.og-assistant-launcher {
+  position: absolute; right: 0; bottom: 0; pointer-events: auto;
+  touch-action: none; user-select: none; cursor: grab;
+  height: 48px; padding: 0 17px 0 12px; gap: 8px; border-radius: 999px;
+  font-size: 14px; font-weight: 650; color: rgb(var(--text)); background: rgb(var(--card));
+  border-color: rgb(var(--border)); box-shadow: 0 5px 20px rgb(25 24 60 / .16);
+}
+.og-assistant-launcher:active { cursor: grabbing; }
+.og-assistant-launcher:hover, .og-assistant-launcher[aria-expanded="true"] {
+  background: color-mix(in srgb, rgb(var(--accent)) 8%, rgb(var(--card)));
+}
+.og-assistant-welcome { padding: 40px 19px 24px; }
+.og-assistant-prompts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 29px; }
+.og-assistant-prompt {
+  --prompt-tone: var(--accent);
+  display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start;
+  height: auto; min-height: 106px; padding: 14px; gap: 6px; white-space: normal; text-align: left;
+  border-radius: 8px; border-color: rgb(var(--prompt-tone) / .22); background: rgb(var(--prompt-tone) / .07);
+  color: color-mix(in srgb, rgb(var(--prompt-tone)) 70%, rgb(var(--text)));
+}
+.og-assistant-prompt:nth-child(2) { --prompt-tone: var(--info); }
+.og-assistant-prompt:hover { border-color: rgb(var(--prompt-tone) / .6); background: rgb(var(--prompt-tone) / .12); }
+.og-dialog-content[data-placement="assistant"] {
+  --assistant-base-width: 420;
+  --assistant-base-height: 650;
+  --assistant-room-width: calc(100vw - max(20px, env(safe-area-inset-left)) - max(20px, env(safe-area-inset-right)));
+  --assistant-room-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - max(20px, env(safe-area-inset-bottom)) - 60px);
+  --assistant-preferred-width: clamp(300px, min(180px + 9vw, 180px + 17dvh), 420px);
+  --assistant-width: min(var(--assistant-preferred-width), var(--assistant-room-width),
+    calc(var(--assistant-room-height) * var(--assistant-base-width) / var(--assistant-base-height)));
+  inset: auto max(20px, env(safe-area-inset-right)) calc(60px + max(20px, env(safe-area-inset-bottom))) auto;
+  width: var(--assistant-width);
+  height: calc(var(--assistant-width) * var(--assistant-base-height) / var(--assistant-base-width));
+  max-width: none; max-height: none; transform: none; overflow: hidden; z-index: 44;
+}
+.og-assistant-content { display: flex; flex: 1; flex-direction: column; min-height: 0; zoom: var(--assistant-scale, 1); }
+@media (min-width: 601px) {
+  .og-dialog-content[data-placement="assistant"][data-expanded] {
+    --assistant-base-width: 690; --assistant-base-height: 800; --assistant-preferred-width: 690px;
+  }
+}
+@media (max-width: 600px) {
+  .og-dialog-content[data-placement="assistant"] {
+    --assistant-preferred-width: 420px;
+    --assistant-room-width: calc(100vw - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right)));
+    --assistant-room-height: min(70dvh, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
+    inset: auto env(safe-area-inset-right) max(8px, env(safe-area-inset-bottom)) env(safe-area-inset-left);
+    margin-inline: auto; z-index: 50;
+  }
+  .og-dialog-content[data-placement="assistant"][data-expanded] {
+    inset: 0; width: 100%; height: 100dvh; border-radius: 0;
+    padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+  }
+}

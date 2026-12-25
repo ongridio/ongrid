@@ -13,7 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/aiops"
-	"github.com/ongridio/ongrid/internal/manager/biz/aiops/agent"
+	"github.com/ongridio/ongrid/internal/manager/biz/aiops/chatprotocol"
 	model "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -34,7 +34,7 @@ type fakeService struct {
 
 	closeErr error
 
-	postReply *agent.Reply
+	postReply *chatprotocol.Reply
 	postErr   error
 
 	usageResp *biz.DailyUsage
@@ -52,6 +52,7 @@ type fakeService struct {
 	lastCreateModel    string
 	lastUpdateProvider string
 	lastUpdateModel    string
+	lastUpdateEffort   string
 }
 
 func TestValidateImageAttachments(t *testing.T) {
@@ -70,6 +71,16 @@ func TestValidateImageAttachments(t *testing.T) {
 	if _, err := attachmentRefs(tooMany); err == nil {
 		t.Fatal("expected image count error")
 	}
+}
+
+func (f *fakeService) GetSession(_ context.Context, caller svc.Caller, id string) (*model.Session, error) {
+	f.lastCaller = caller
+	for _, s := range f.listResp {
+		if s.ID == id {
+			return s, nil
+		}
+	}
+	return nil, errs.ErrNotFound
 }
 
 type fakeOperationReader struct {
@@ -124,34 +135,35 @@ func (f *fakeService) RenameSession(_ context.Context, c svc.Caller, _, _ string
 	return f.closeErr
 }
 
-func (f *fakeService) UpdateSessionModel(_ context.Context, _ svc.Caller, _, provider, selectedModel string) error {
+func (f *fakeService) UpdateSessionModel(_ context.Context, _ svc.Caller, _, provider, selectedModel string, reasoningEffort string, window ...int) error {
 	f.lastUpdateProvider = provider
 	f.lastUpdateModel = selectedModel
+	f.lastUpdateEffort = reasoningEffort
 	return nil
 }
-func (f *fakeService) PostMessage(_ context.Context, c svc.Caller, _ string, content string) (*agent.Reply, error) {
+func (f *fakeService) PostMessage(_ context.Context, c svc.Caller, _ string, content string) (*chatprotocol.Reply, error) {
 	f.lastCaller = c
 	f.lastPostCt = content
 	return f.postReply, f.postErr
 }
-func (f *fakeService) PostMessageWithOpts(_ context.Context, c svc.Caller, _ string, content string, _ agent.RunOptions) (*agent.Reply, error) {
+func (f *fakeService) PostMessageWithOpts(_ context.Context, c svc.Caller, _ string, content string, _ chatprotocol.RunOptions) (*chatprotocol.Reply, error) {
 	f.lastCaller = c
 	f.lastPostCt = content
 	return f.postReply, f.postErr
 }
-func (f *fakeService) PostMessageStream(_ context.Context, c svc.Caller, _ string, content string, emit agent.Emit) (*agent.Reply, error) {
+func (f *fakeService) PostMessageStream(_ context.Context, c svc.Caller, _ string, content string, emit chatprotocol.Emit) (*chatprotocol.Reply, error) {
 	f.lastCaller = c
 	f.lastPostCt = content
 	if emit != nil && f.postReply != nil {
-		emit(agent.Event{Type: agent.EventDone, Done: f.postReply})
+		emit(chatprotocol.Event{Type: chatprotocol.EventDone, Done: f.postReply})
 	}
 	return f.postReply, f.postErr
 }
-func (f *fakeService) PostMessageStreamWithOpts(_ context.Context, c svc.Caller, _ string, content string, emit agent.Emit, _ agent.RunOptions) (*agent.Reply, error) {
+func (f *fakeService) PostMessageStreamWithOpts(_ context.Context, c svc.Caller, _ string, content string, emit chatprotocol.Emit, _ chatprotocol.RunOptions) (*chatprotocol.Reply, error) {
 	f.lastCaller = c
 	f.lastPostCt = content
 	if emit != nil && f.postReply != nil {
-		emit(agent.Event{Type: agent.EventDone, Done: f.postReply})
+		emit(chatprotocol.Event{Type: chatprotocol.EventDone, Done: f.postReply})
 	}
 	return f.postReply, f.postErr
 }
@@ -212,13 +224,13 @@ func TestUpdateSessionModel(t *testing.T) {
 	f := &fakeService{}
 	h := NewHandler(f)
 	r := buildRouter(h, tenantctx.Tenant{UserID: 1, Role: "user"})
-	req := httptest.NewRequest(http.MethodPatch, "/v1/chat/sessions/session-1", strings.NewReader(`{"provider":"deepseek","model":"deepseek-chat"}`))
+	req := httptest.NewRequest(http.MethodPatch, "/v1/chat/sessions/session-1", strings.NewReader(`{"provider":"deepseek","model":"deepseek-v4-flash","reasoning_effort":"high"}`))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("code = %d, body = %s", w.Code, w.Body.String())
 	}
-	if f.lastUpdateProvider != "deepseek" || f.lastUpdateModel != "deepseek-chat" {
+	if f.lastUpdateProvider != "deepseek" || f.lastUpdateModel != "deepseek-v4-flash" || f.lastUpdateEffort != "high" {
 		t.Fatalf("update route = %q/%q", f.lastUpdateProvider, f.lastUpdateModel)
 	}
 }
@@ -228,7 +240,7 @@ func TestPostMessageHappyPath(t *testing.T) {
 	startedAt := time.Now().UTC()
 	endedAt := startedAt.Add(180 * time.Millisecond)
 	edgeID := uint64(5)
-	reply := &agent.Reply{
+	reply := &chatprotocol.Reply{
 		Message: &model.Message{
 			ID:        "101",
 			Role:      "assistant",
@@ -299,6 +311,28 @@ func TestPostMessageSessionNotFound(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &body)
 	if body.Code != "not-found" {
 		t.Errorf("code = %q", body.Code)
+	}
+}
+
+func TestStreamErrorMarksOnlyPreDispatchRejections(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		service  AIOpsService
+		rejected bool
+	}{
+		{"empty message", svc.New(nil, nil, nil, nil), true},
+		{"runtime error", &fakeService{postErr: errs.ErrInvalid}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := buildRouter(NewHandler(tc.service), tenantctx.Tenant{UserID: 1, Role: "user"})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/sessions/7/messages/stream", strings.NewReader(`{"content":""}`))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			body := w.Body.String()
+			if w.Code != http.StatusOK || !strings.Contains(body, "event: error") || !strings.Contains(body, `"code":"invalid"`) || strings.Contains(body, `"turn_rejected":true`) != tc.rejected {
+				t.Fatalf("unexpected stream: %d %s", w.Code, body)
+			}
+		})
 	}
 }
 
@@ -522,3 +556,24 @@ func TestValidateUploadedImageWebPDimensions(t *testing.T) {
 // string reaching the handler is forwarded to the service layer (which
 // returns ErrNotFound on miss). The previous test relied on numeric
 // "0" being a sentinel invalid id, which no longer makes sense.
+
+func TestSessionDTO_RuntimeVersion(t *testing.T) {
+	for _, version := range []string{"", "v2", "v3"} {
+		got := toSessionDTO(&model.Session{ID: "s", RuntimeVersion: version})
+		if got.RuntimeVersion != version {
+			t.Fatalf("runtime=%q, want %q", got.RuntimeVersion, version)
+		}
+	}
+}
+
+func TestMessageDTOIncludesPersistedToolExecution(t *testing.T) {
+	result := `{"result":[]}`
+	detail := "invalid arguments"
+	at := time.Now().UTC()
+	end := at.Add(123 * time.Millisecond)
+	msg := &model.Message{Role: model.RoleTool, Content: &result, ToolExecution: &model.ToolCall{ToolName: "query_promql", Status: model.StatusError, Error: &detail, ArgumentsJSON: `{}`, ResultJSON: &result, StartedAt: at, EndedAt: &end}}
+	out := toMessageDTO(msg)
+	if out.ToolCall == nil || out.ToolCall.Status != model.StatusError || out.ToolCall.Error != detail || out.ToolCall.DurationMs != 123 || out.ToolCall.ResultRaw != result {
+		t.Fatalf("DTO=%+v", out.ToolCall)
+	}
+}

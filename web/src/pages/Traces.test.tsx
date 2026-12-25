@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import { getTrace, listTraceTagValues, searchTraces } from '@/api/traces';
 import TracesPage from './Traces';
+import { AssistantRoute, useAssistantSource } from '@/lib/assistantPage';
 
 vi.mock('@/api/traces', () => ({
   getTrace: vi.fn(),
@@ -15,7 +16,7 @@ vi.mock('@/components/traces/TraceWaterfall', () => ({ TraceWaterfall: () => nul
 
 it('快捷筛选叠加现有条件，切换服务后仍生效，重置清空所有条件', async () => {
   localStorage.setItem('ongrid-locale', 'zh-CN');
-  render(<MemoryRouter><TracesPage /></MemoryRouter>);
+  render(<MemoryRouter><AssistantRoute.Provider value="traces"><TracesPage /></AssistantRoute.Provider></MemoryRouter>);
   await selectOption(screen.getByRole('combobox', { name: 'service.name' }), 'zp-cms');
   await selectOption(screen.getByRole('combobox', { name: 'operation' }), 'GET /orders');
   await selectOption(screen.getByRole('combobox', { name: 'peer.service' }), 'mysql');
@@ -28,6 +29,9 @@ it('快捷筛选叠加现有条件，切换服务后仍生效，重置清空所�
       expect(query()).toContain('span:name = "GET /orders"');
       expect(query()).toContain('span.peer.service = "mysql"');
       expect(query()).toContain('trace:rootName !~');
+      expect(useAssistantSource.getState().snapshot?.fields).toMatchObject({
+        service: 'zp-cms', operation: 'GET /orders', peer: 'mysql', scope: 'business', quick_filter: condition, loading: 'false',
+      });
     });
     fireEvent.click(screen.getByRole('button', { name: label }));
     await waitFor(() => expect(query()).not.toContain(condition));
@@ -49,6 +53,9 @@ it('快捷筛选叠加现有条件，切换服务后仍生效，重置清空所�
   fireEvent.change(screen.getByPlaceholderText('{ resource.service.name="my-api" && duration > 200ms }'), { target: { value: '{ span:name = "custom" }' } });
   fireEvent.click(screen.getByRole('button', { name: '查询' }));
   await waitFor(() => expect(query()).toBe('{ span:name = "custom" } with (most_recent=true)'));
+  await waitFor(() => expect(useAssistantSource.getState().snapshot?.fields).toMatchObject({ partial: 'true', custom_query: 'true', loading: 'false' }));
+  expect(useAssistantSource.getState().snapshot?.fields).not.toHaveProperty('quick_filter');
+  expect(useAssistantSource.getState().snapshot?.fields).not.toHaveProperty('service');
   fireEvent.click(screen.getByRole('button', { name: '时间范围' }));
   fireEvent.click(screen.getByRole('button', { name: '1 天' }));
   fireEvent.change(screen.getByRole('textbox', { name: 'trace_id' }), { target: { value: 'abc123' } });
@@ -100,10 +107,29 @@ it('APM 链路详情保留查询时间与服务范围，日志使用完整 Trace
   const logURL = new URL(link.getAttribute('href')!, 'http://localhost');
   expect(logURL.searchParams.get('trace_id')).toBe('00000000000000000000000000000003');
   expect(logURL.searchParams.get('environment')).toBe('production');
-  await waitFor(() => expect(searchTraces).toHaveBeenCalledWith(expect.objectContaining({ start: '2026-09-07T00:00:00.000Z', end: '2026-09-07T01:00:00.000Z' })));
+  await waitFor(() => expect(searchTraces).toHaveBeenCalledWith(expect.objectContaining({ start: '2026-09-07T00:00:00.000Z', end: '2026-09-07T01:00:00.000Z' }), expect.any(AbortSignal)));
   fireEvent.click(screen.getByRole('button', { name: /返回链路列表/ }));
   expect(screen.getByTestId('location')).toHaveTextContent('/traces?');
   expect(screen.getByTestId('location')).toHaveTextContent('environment=production');
+});
+
+it('实时查询只提交一次，筛选和离开页面会取消在途请求', async () => {
+  localStorage.setItem('ongrid-locale', 'zh-CN');
+  const pending = () => new Promise<never>(() => {});
+  const search = vi.mocked(searchTraces).mockClear()
+    .mockImplementationOnce(pending).mockImplementationOnce(pending).mockImplementationOnce(pending);
+  const view = render(<MemoryRouter><TracesPage /></MemoryRouter>);
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole('button', { name: '实时' }));
+  expect(search).toHaveBeenCalledTimes(2);
+  expect(search.mock.calls[0][1]?.aborted).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '超过 1s' }));
+  expect(search).toHaveBeenCalledTimes(3);
+  expect(search.mock.calls[1][1]?.aborted).toBe(true);
+  expect(search.mock.calls[2][0].q).toContain('trace:duration > 1s');
+  expect(search.mock.calls[2][1]?.aborted).toBe(false);
+  view.unmount();
+  expect(search.mock.calls[2][1]?.aborted).toBe(true);
 });
 
 it('自定义时间仅在应用后查询，并保留到 Trace 搜索的起止时间', async () => {

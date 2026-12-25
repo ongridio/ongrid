@@ -2,6 +2,7 @@ package setting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -36,6 +37,20 @@ func (s *Service) AgentWriteEnabled(ctx context.Context) bool {
 	return v == "true"
 }
 
+// AgentCommandPolicyApprovalEnabled opts policy-denied host commands into the
+// existing human approval flow. Missing settings and read errors fail closed.
+func (s *Service) AgentCommandPolicyApprovalEnabled(ctx context.Context) bool {
+	// Bypass the process cache so disabling applies to new calls on every manager.
+	row, err := s.repo.Get(ctx, model.CategoryAgent, model.KeyAgentCommandPolicyApprovalEnabled)
+	return err == nil && row != nil && row.Value == "true"
+}
+
+// AgentToolResultStorageEnabled reads the Labs opt-in for each new run.
+func (s *Service) AgentToolResultStorageEnabled(ctx context.Context) bool {
+	row, err := s.repo.Get(ctx, model.CategoryAgent, model.KeyAgentToolResultStorageEnabled)
+	return err == nil && row != nil && row.Value == "true"
+}
+
 // AgentLLMTimeout returns the live assistant LLM timeout. Missing, malformed,
 // or out-of-range values fall back to the stable 120 second default so a bad
 // setting cannot make assistant work unbounded or immediately fail.
@@ -68,10 +83,40 @@ func (s *Service) AgentOutputLocale(ctx context.Context) (string, bool, error) {
 	return v, true, nil
 }
 
+// AgentRuntimeVersion reads new-session policy without a cache: selection is
+// infrequent and must observe the latest persisted administrator choice.
+// Empty means follow the release default. Errors must not silently reroute work.
+func (s *Service) AgentRuntimeVersion(ctx context.Context) (string, error) {
+	row, err := s.repo.Get(ctx, model.CategoryAgent, model.KeyAgentRuntimeVersion)
+	if errors.Is(err, errs.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read agent runtime version: %w", err)
+	}
+	if err := validateAgentSetting(model.KeyAgentRuntimeVersion, row.Value); err != nil {
+		return "", err
+	}
+	if row.Value == "release" {
+		return "", nil
+	}
+	return row.Value, nil
+}
+
 // validateAgentSetting validates typed settings before persistence. Other
 // agent keys remain backwards-compatible with the generic setting store.
 func validateAgentSetting(key, value string) error {
 	switch key {
+	case model.KeyAgentCommandPolicyApprovalEnabled, model.KeyAgentToolResultStorageEnabled:
+		if value != "true" && value != "false" {
+			return fmt.Errorf("%w: %s must be true or false", errs.ErrInvalid, key)
+		}
+		return nil
+	case model.KeyAgentRuntimeVersion:
+		if value != "release" && value != "v3" && value != "v2" {
+			return fmt.Errorf("%w: runtime_version must be release, v3 or v2; v1 is no longer supported", errs.ErrInvalid)
+		}
+		return nil
 	case model.KeyAgentOutputLocale:
 		locale := strings.ToLower(strings.TrimSpace(value))
 		if locale != "" && locale != "zh" && locale != "en" {

@@ -33,6 +33,8 @@ const (
 	MethodGetHostLoad          = "get_host_load"
 	MethodGetProcessList       = "get_process_list"
 	MethodGetNetstat           = "get_netstat"
+
+	MethodGetApplicationReceiver = "get_application_receiver"
 	// MethodExecuteSkill is the single dispatcher RPC for the skill
 	// framework. Edge agent registers one handler that looks up the
 	// skill key in its local registry — no per-skill wire method.
@@ -96,6 +98,24 @@ const (
 	// agent_version on next register".
 	MethodApplyPackage = "apply_package"
 )
+
+// ApplicationReceiver resolves the actual local OTLP listener reachable from
+// one observed process's network namespace. No application environment is read.
+type ApplicationReceiverRequest struct {
+	ProcessID     int32  `json:"process_id"`
+	ContainerName string `json:"container_name,omitempty"`
+	InstanceID    string `json:"instance_id,omitempty"`
+	ServiceName   string `json:"service_name,omitempty"`
+	Namespace     string `json:"service_namespace,omitempty"`
+	Environment   string `json:"environment,omitempty"`
+}
+type ApplicationReceiverResponse struct {
+	Endpoint string `json:"endpoint"`
+	Location string `json:"location"`
+	Metrics  bool   `json:"metrics"`
+	Reason   string `json:"reason,omitempty"`
+	TargetID string `json:"target_id,omitempty"`
+}
 
 // ---------------------------------------------------------------------
 // webssh
@@ -182,8 +202,9 @@ type GetPluginConfigsResponse struct {
 	// EdgeID is a legacy wire name. Manager writes the resolved host
 	// device_id here because plugin configs bake it into telemetry labels;
 	// the authenticated tunnel session remains the source of Edge identity.
-	EdgeID  uint64                           `json:"edge_id"`
-	Configs map[string]GetPluginConfigsEntry `json:"configs"`
+	EdgeID   uint64                           `json:"edge_id"`
+	DeviceID uint64                           `json:"device_id"`
+	Configs  map[string]GetPluginConfigsEntry `json:"configs"`
 }
 
 // GetPluginConfigsEntry is one plugin's slice of the snapshot.
@@ -330,8 +351,9 @@ type RegisterEdgeRequest struct {
 
 // RegisterEdgeResponse is what the cloud answers on successful register.
 type RegisterEdgeResponse struct {
-	EdgeID     uint64 `json:"edge_id"`
-	ServerTime int64  `json:"server_time"` // unix seconds UTC
+	EdgeID             uint64 `json:"edge_id"`
+	ServerTime         int64  `json:"server_time"` // unix seconds UTC
+	MetricsCompression string `json:"metrics_compression,omitempty"`
 }
 
 // ---------------------------------------------------------------------
@@ -392,15 +414,17 @@ type HeartbeatResponse struct{}
 
 // HostMetricPoint is one sample in a metrics batch.
 type HostMetricPoint struct {
-	Ts          int64   `json:"ts"` // unix seconds
-	CPUPct      float64 `json:"cpu_pct"`
-	MemPct      float64 `json:"mem_pct"`
-	Load1       float64 `json:"load1"`
-	Load5       float64 `json:"load5"`
-	Load15      float64 `json:"load15"`
-	NetRxBps    uint64  `json:"net_rx_bps"`
-	NetTxBps    uint64  `json:"net_tx_bps"`
-	DiskUsedPct float64 `json:"disk_used_pct"`
+	Ts               int64   `json:"ts"` // unix seconds
+	CPUPct           float64 `json:"cpu_pct"`
+	MemPct           float64 `json:"mem_pct"`
+	Load1            float64 `json:"load1"`
+	Load5            float64 `json:"load5"`
+	Load15           float64 `json:"load15"`
+	NetRxBps         uint64  `json:"net_rx_bps"`
+	NetTxBps         uint64  `json:"net_tx_bps"`
+	DiskUsedPct      float64 `json:"disk_used_pct"`
+	CPUSampleStatus  string  `json:"cpu_sample_status,omitempty"`
+	CPUWindowSeconds float64 `json:"cpu_window_seconds,omitempty"`
 }
 
 // PushHostMetricsRequest pushes a batch of points (ring-buffered edge side).
@@ -821,11 +845,13 @@ type GetHostLoadResponse struct {
 	// collector). Added to plug a real-world LLM mis-read where models
 	// answered "disk usage = mem_pct" because no disk field was present
 	// here — see session a16dec3d-1a3f-40b6-8fed-553b7b6cb9b9.
-	DiskUsedPct float64 `json:"disk_used_pct"`
-	Load1       float64 `json:"load1"`
-	Load5       float64 `json:"load5"`
-	Load15      float64 `json:"load15"`
-	SampledAt   int64   `json:"sampled_at"` // unix seconds
+	DiskUsedPct      float64 `json:"disk_used_pct"`
+	Load1            float64 `json:"load1"`
+	Load5            float64 `json:"load5"`
+	Load15           float64 `json:"load15"`
+	SampledAt        int64   `json:"sampled_at"` // unix seconds
+	CPUSampleStatus  string  `json:"cpu_sample_status"`
+	CPUWindowSeconds float64 `json:"cpu_window_seconds"`
 }
 
 // ---------------------------------------------------------------------
@@ -840,12 +866,13 @@ const (
 
 // ProcessInfo is one row in the top-N processes result.
 type ProcessInfo struct {
-	PID     int32   `json:"pid"`
-	Name    string  `json:"name"`
-	Cmdline string  `json:"cmdline"`
-	CPUPct  float64 `json:"cpu_pct"`
-	MemPct  float64 `json:"mem_pct"`
-	User    string  `json:"user"`
+	PID             int32   `json:"pid"`
+	Name            string  `json:"name"`
+	Cmdline         string  `json:"cmdline"`
+	CPUPct          float64 `json:"cpu_pct"`
+	MemPct          float64 `json:"mem_pct"`
+	User            string  `json:"user"`
+	CPUSampleStatus string  `json:"cpu_sample_status"`
 }
 
 // GetProcessListRequest asks for the top N processes sorted by cpu/mem.
@@ -856,8 +883,10 @@ type GetProcessListRequest struct {
 
 // GetProcessListResponse is the top-N result.
 type GetProcessListResponse struct {
-	Processes []ProcessInfo `json:"processes"`
-	SampledAt int64         `json:"sampled_at"`
+	Processes        []ProcessInfo `json:"processes"`
+	SampledAt        int64         `json:"sampled_at"`
+	CPUBasis         string        `json:"cpu_basis"`
+	CPUWindowSeconds float64       `json:"cpu_window_seconds"`
 }
 
 // ---------------------------------------------------------------------

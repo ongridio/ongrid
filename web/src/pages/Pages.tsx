@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { Label, Input } from '@/components/ui';
 import { useDialogs } from '@/components/ui/useDialogs';
 import { Hint } from '@/components/ui/Tooltip';
@@ -17,8 +18,9 @@ import { downloadPacketCapture, listPacketCaptureSessions, packetCaptureArtifact
 import { cn } from '@/lib/cn';
 import { useI18n } from '@/i18n/locale';
 import { useAuth } from '@/store/auth';
-import { PageHeader, Button, EmptyState, PaginationFooter } from '@/components/ui';
+import { PageHeader, Button, EmptyStateCard, PaginationFooter } from '@/components/ui';
 import { Modal } from '@/components/Modal';
+import { HostedPageViewer } from '@/components/HostedPageViewer';
 import { ReportCards } from '@/components/ReportCards';
 import { PcapFileIcon } from '@/components/PcapFileIcon';
 import { fullDateTime, relativeTime } from '@/lib/format';
@@ -108,6 +110,7 @@ export default function PagesPage() {
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [preview, setPreview] = useState<HostedPage | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sharingId, setSharingId] = useState<string | null>(null);
@@ -152,9 +155,10 @@ export default function PagesPage() {
     }
     let alive = true;
     setPreviewHtml(null);
+    setPreviewFailed(false);
     fetchPageHTML(preview.id)
       .then((h) => alive && setPreviewHtml(h))
-      .catch(() => alive && setPreviewHtml('<!doctype html><body style="font-family:sans-serif;padding:2rem;color:#888">加载失败 / failed to load</body>'));
+      .catch(() => alive && setPreviewFailed(true));
     return () => {
       alive = false;
     };
@@ -226,6 +230,13 @@ export default function PagesPage() {
     return (p.title ?? '').toLowerCase().includes(q) || p.id.includes(q);
   });
 
+  useAssistantPage('产物', 'Artifacts', tab === 'pages' ? {
+    tab,
+    page_count: items.length,
+    selected_id: preview?.id ?? routeId,
+    loading,
+  } : undefined);
+
   return (
     <>{dialog}<Tabs value={tab} onValueChange={setTab} className="contents"><main className="anim-fade flex flex-1 flex-col overflow-hidden">
       <PageHeader
@@ -237,9 +248,7 @@ export default function PagesPage() {
               ? tr('定时或手动生成的运维报告', 'Scheduled and on-demand ops reports')
               : tr('抓包会话、成员数据包和逐包详情按层级呈现，可从会话发起 AI 分析。', 'Capture sessions, member artifacts, and packet details are presented hierarchically; sessions can start AI analysis.')
         }
-      />
-      {/* Tab bar — 页面 / 报告 / 数据包 are artifact views, not feature silos. */}
-      <TabsList className="flex items-center gap-1 border-b border-zinc-800 px-6">
+        navigation={<TabsList className="flex items-center gap-1">
         {([
           ['pages', tr('页面', 'Pages'), AppWindow],
           ['reports', tr('报告', 'Reports'), FileBarChart],
@@ -254,7 +263,8 @@ export default function PagesPage() {
             <Icon size={13} /> {label}
           </TabsTrigger>
         ))}
-      </TabsList>
+      </TabsList>}
+      />
 
       <TabsContent value={tab} className="contents">{tab === 'reports' ? (
         <ReportsTabView />
@@ -291,13 +301,12 @@ export default function PagesPage() {
         {loading ? (
           <div className="py-16 text-center text-xs text-zinc-500">{tr('加载中…', 'Loading…')}</div>
         ) : items.length === 0 ? (
-          <EmptyState
+          <EmptyStateCard
             title={tr('还没有生成的页面', 'No generated pages yet')}
             hint={tr('让工作流或助理用 serve_page 生成一个网页报告，它会出现在这里。', 'Have a workflow or the assistant generate a web report via serve_page — it shows up here.')}
-            className="flex flex-col items-center gap-2 py-20 text-center"
           />
         ) : shown.length === 0 ? (
-          <div className="py-16 text-center text-xs text-zinc-500">{tr('无匹配的页面', 'No matching pages')}</div>
+          <EmptyStateCard title={tr('无匹配的页面', 'No matching pages')} action={<Button onClick={() => setSearch('')}>{tr('清除筛选', 'Clear filters')}</Button>} />
         ) : (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {shown.map((p) => (
@@ -372,33 +381,25 @@ export default function PagesPage() {
 
       {preview && (
         <Modal open onClose={closePreview} size="lg" title={preview.title || tr('页面预览', 'Page preview')}>
-          <div className="space-y-2">
-            <div className="flex items-center gap-3 text-[11px] text-zinc-500">
-              <span className="truncate font-mono">{preview.id}</span>
+          {previewFailed ? (
+            <div role="alert" className="py-8 text-center text-sm text-danger">{tr('页面加载失败', 'Failed to load page')}</div>
+          ) : previewHtml == null ? (
+            <div className="flex h-[60vh] w-full items-center justify-center rounded-md border border-zinc-800 bg-white text-xs text-zinc-400">
+              <Loader2 size={16} className="mr-2 animate-spin" /> {tr('加载中…', 'Loading…')}
+            </div>
+          ) : (
+            <HostedPageViewer key={preview.id} html={previewHtml} title={preview.title || 'page'} previewId={preview.id}>
               <Hint content={shareHint}><Button variant="subtle" size="sm"
                 type="button"
                 onClick={() => void onShare(preview)}
                 disabled={sharingId === preview.id}
-
-                className={`ml-auto inline-flex shrink-0 items-center gap-1 ${copiedId === preview.id ? 'text-emerald-400' : 'text-indigo-400 hover:text-indigo-300'}`}
+                className={`inline-flex shrink-0 items-center gap-1 ${copiedId === preview.id ? 'text-emerald-400' : 'text-indigo-400 hover:text-indigo-300'}`}
               >
                 {sharingId === preview.id ? <Loader2 size={11} className="animate-spin" /> : copiedId === preview.id ? <Check size={11} /> : <Share2 size={11} />}
                 {copiedId === preview.id ? tr('已复制公开链接', 'Public link copied') : tr('生成分享链接', 'Share link')}
               </Button></Hint>
-            </div>
-            {previewHtml == null ? (
-              <div className="flex h-[60vh] w-full items-center justify-center rounded-md border border-zinc-800 bg-white text-xs text-zinc-400">
-                <Loader2 size={16} className="mr-2 animate-spin" /> {tr('加载中…', 'Loading…')}
-              </div>
-            ) : (
-              <iframe
-                title={preview.title || 'page'}
-                srcDoc={previewHtml}
-                sandbox=""
-                className="h-[60vh] w-full rounded-md border border-zinc-800 bg-white"
-              />
-            )}
-          </div>
+            </HostedPageViewer>
+          )}
         </Modal>
       )}</TabsContent>
     </main></Tabs></>
@@ -430,17 +431,17 @@ function PacketCaptureSessionsView() {
     }
   }, [page]);
   useEffect(()=>{void refresh();},[refresh]);
+  useAssistantPage('抓包产物列表', 'Packet captures', { total, page, loading });
+
   return (
     <div>
       {error && <div className="mb-4 rounded-md border border-red-900/50 bg-red-950/30 px-3 py-2 text-xs text-red-300">{error}</div>}
       {loading ? (
         <div className="py-16 text-center text-sm text-zinc-500">{tr('加载中…', 'Loading…')}</div>
       ) : items.length === 0 ? (
-        <div className="py-16 text-center text-sm text-zinc-500">
-          {page > 0
+        <EmptyStateCard action={page > 0 && <Button onClick={() => setPage(0)}>{tr('返回第一页', 'Back to first page')}</Button>} title={page > 0
             ? tr('这一页没有抓包会话。', 'No capture sessions on this page.')
-            : tr('暂无抓包会话。让助理对多个 Edge 发起抓包后，会话会在这里汇总成员 PCAP、关联流和时间线。', 'No capture sessions yet. Ask the assistant to capture on multiple edges; sessions summarize member PCAPs, correlated flows, and timelines here.')}
-        </div>
+            : tr('暂无抓包会话。让助理对多个 Edge 发起抓包后，会话会在这里汇总成员 PCAP、关联流和时间线。', 'No capture sessions yet. Ask the assistant to capture on multiple edges; sessions summarize member PCAPs, correlated flows, and timelines here.')} />
       ) : (
         <>
           <section className="overflow-hidden rounded-xl border border-zinc-800/60 bg-zinc-900/40">

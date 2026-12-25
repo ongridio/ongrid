@@ -97,6 +97,40 @@ export type InvestigationEvidence = {
   tool?: string;
   summary?: string;
   tool_call_id?: string;
+  source_ids?: string[];
+  status?: string;
+  issues?: string[];
+};
+
+export type InvestigationEvidenceSource = {
+  id: string;
+  tool_call_id: string;
+  session_id: string;
+  tool: string;
+  state: string;
+  reason?: string;
+  target?: string;
+  started_at: string;
+  ended_at?: string;
+  data_start?: string;
+  data_end?: string;
+  result_index?: number;
+};
+
+export type InvestigationEvidenceCheck = {
+  version: number;
+  status: string;
+  root_cause: { source_ids: string[]; status: string; issues?: string[] };
+  sources: InvestigationEvidenceSource[];
+  issues?: string[];
+};
+
+export type InvestigationEvidenceDetail = {
+  source: InvestigationEvidenceSource;
+  arguments: string;
+  result: string;
+  error?: string;
+  truncated: boolean;
 };
 
 export type InvestigationSuggestion = {
@@ -125,6 +159,7 @@ export type InvestigationReport = {
     last_fired_at: string;
   }>;
   evidence?: InvestigationEvidence[];
+  evidence_check?: InvestigationEvidenceCheck;
   suggested_actions?: InvestigationSuggestion[];
   findings_md?: string;
   confidence?: number;
@@ -138,6 +173,10 @@ export type InvestigationReport = {
 
 export function getIncidentInvestigation(id: number) {
   return request<InvestigationReport>('GET', `/alerts/incidents/${id}/investigation`);
+}
+
+export function getInvestigationEvidence(incidentId: number, reportId: string, sourceId: string) {
+  return request<InvestigationEvidenceDetail>('GET', `/alerts/incidents/${incidentId}/investigation/${encodeURIComponent(reportId)}/evidence/${encodeURIComponent(sourceId)}`);
 }
 
 // Manually enqueue an investigation for an incident that didn't
@@ -236,7 +275,7 @@ const RULE_KIND_DEFS: Array<RuleKindMeta & { _zh: { label: string; hint: string 
     label: '', hint: '', _zh: { label: '指标 · 预测', hint: '推算未来 N 分钟内何时跨过门槛' } },
   { kind: 'metric_burn_rate',  source: 'metric', trigger: 'burn_rate',  scopes: ['global'],
     label: '', hint: '', _zh: { label: '指标 · 燃烧率', hint: 'SLO error budget 多窗多倍率' } },
-  { kind: 'metric_raw',        source: 'metric', trigger: 'raw',        scopes: ['global', 'host'],
+  { kind: 'metric_raw',        source: 'metric', trigger: 'raw',        scopes: ['global', 'host', 'monitoring_pipeline'],
     label: '', hint: '', _zh: { label: '指标 · 原生 PromQL', hint: '自己写 PromQL 表达式' } },
   { kind: 'log_search',        source: 'log',    trigger: 'match',      scopes: ['global', 'host'],
     label: '', hint: '', _zh: { label: '日志 · 结构化搜索', hint: '关键词 + 字段过滤，Loki / Elasticsearch 共用' } },

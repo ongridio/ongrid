@@ -17,7 +17,14 @@ import (
 
 // Approval is one pending/decided dangerous action.
 type Approval struct {
-	ID string `gorm:"primaryKey;type:char(36);column:id" json:"id"`
+	// StoreToolResult freezes the originating turn's Labs selection while approval is pending.
+	StoreToolResult     bool       `gorm:"default:false" json:"-"`
+	ResultID            string     `gorm:"type:char(36);column:result_id;index" json:"result_id,omitempty"`
+	ExecutionOwner      string     `gorm:"size:64" json:"-"`
+	ExecutionLeaseUntil *time.Time `gorm:"index" json:"execution_lease_until,omitempty"`
+	// RuntimeVersion is immutable execution ownership, independent of the current default.
+	RuntimeVersion string `gorm:"size:16;column:runtime_version" json:"runtime_version,omitempty"`
+	ID             string `gorm:"primaryKey;type:char(36);column:id" json:"id"`
 
 	// Kind routes execution on approve (biz registers an executor per kind),
 	// e.g. "shell_command", "restart_service". Also the UI category.
@@ -48,7 +55,7 @@ type Approval struct {
 	// Reason is the approver's note / reject rationale. ResultJSON holds
 	// the execution outcome after an approve runs the action.
 	Reason     *string `gorm:"type:text" json:"reason,omitempty"`
-	ResultJSON *string `gorm:"type:text" json:"result,omitempty"`
+	ResultJSON *string `gorm:"type:longtext" json:"result,omitempty"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	DecidedAt  *time.Time `json:"decided_at,omitempty"`
@@ -80,3 +87,6 @@ const (
 	SourceAgent = "agent"
 	SourceFlow  = "flow"
 )
+
+// AgentWaitTimeout 与同步会话等待保持一致；工作流和异步安装审批不受此限制。
+const AgentWaitTimeout = 30 * time.Minute

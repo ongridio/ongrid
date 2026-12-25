@@ -18,10 +18,9 @@
 //     are OpenAI-compatible, so a single
 //     adapter suffices.
 //
-// Streaming note: this scaffolding adapter buffers the response from the
-// underlying llm.Client and returns it as a single-chunk StreamReader so
-// the eino interface is satisfied. Real token-by-token streaming arrives
-// in a later PR alongside graph wiring.
+// Interactive calls deliver provider deltas through WithGenerationProgress.
+// The graph consumes the complete message so tool execution and persistence
+// see only finalized calls.
 package llm
 
 import (
@@ -58,7 +57,9 @@ var ErrUnknownProvider = errors.New("llm: unknown provider")
 // providerOpts is the impl-specific options bag carried by WithProvider.
 // Kept private so callers reach it only via the WithProvider helper.
 type providerOpts struct {
-	provider string
+	onProgress      func(GenerationProgress)
+	provider        string
+	reasoningEffort string
 }
 
 // WithProvider returns an eino model.Option that selects which inner
@@ -74,6 +75,16 @@ func WithProvider(provider string) model.Option {
 	return model.WrapImplSpecificOptFn(func(o *providerOpts) {
 		o.provider = provider
 	})
+}
+
+// WithGenerationProgress streams live primary-model output during a graph invocation.
+func WithGenerationProgress(emit func(GenerationProgress)) model.Option {
+	return model.WrapImplSpecificOptFn(func(o *providerOpts) { o.onProgress = emit })
+}
+
+// WithReasoningEffort sets a documented effort for this model call.
+func WithReasoningEffort(effort string) model.Option {
+	return model.WrapImplSpecificOptFn(func(o *providerOpts) { o.reasoningEffort = effort })
 }
 
 // RoutingChatModel implements eino's deprecated ChatModel surface (which
@@ -361,6 +372,10 @@ func (c *clientChatModel) Generate(ctx context.Context, input []*schema.Message,
 	if err != nil {
 		return nil, err
 	}
+	specific := model.GetImplSpecificOptions(&providerOpts{}, opts...)
+	req.Provider = specific.provider
+	req.ReasoningEffort = specific.reasoningEffort
+	req.onProgress = specific.onProgress
 	resp, err := c.inner.Chat(ctx, req)
 	if err != nil {
 		return nil, err
@@ -368,8 +383,8 @@ func (c *clientChatModel) Generate(ctx context.Context, input []*schema.Message,
 	return einoMessageFromChatResp(resp), nil
 }
 
-// Stream wraps Generate behind an array-backed StreamReader. PR-1 is
-// scaffolding only — real token-by-token streaming lands in a later PR.
+// Stream exposes the finalized graph message as a single chunk. Interactive
+// progress is delivered during Generate through the per-call callback.
 func (c *clientChatModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	msg, err := c.Generate(ctx, input, opts...)
 	if err != nil {
@@ -404,7 +419,7 @@ func (c *clientChatModel) buildChatReq(input []*schema.Message, common *model.Op
 	}
 
 	tools := c.boundTools
-	if len(common.Tools) > 0 {
+	if common.Tools != nil {
 		tools = common.Tools
 	}
 	llmTools, err := einoToolsToLLM(tools)
@@ -413,9 +428,13 @@ func (c *clientChatModel) buildChatReq(input []*schema.Message, common *model.Op
 	}
 
 	req := ChatReq{
-		Messages: msgs,
-		Tools:    llmTools,
-		UserID:   c.userID,
+		Messages:     msgs,
+		Tools:        llmTools,
+		UserID:       c.userID,
+		DisableTools: common.ToolChoice != nil && *common.ToolChoice == schema.ToolChoiceForbidden,
+	}
+	if common.MaxTokens != nil {
+		req.MaxOutput = *common.MaxTokens
 	}
 	if common.Temperature != nil {
 		req.Temperature = *common.Temperature
@@ -490,6 +509,7 @@ func einoMessageFromChatResp(resp *ChatResp) *schema.Message {
 		}
 	}
 	m.ResponseMeta = &schema.ResponseMeta{
+		FinishReason: resp.FinishReason,
 		Usage: &schema.TokenUsage{
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,

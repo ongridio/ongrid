@@ -63,6 +63,13 @@ services:
       # compose network; the ongrid service waits for the healthcheck.
       ONGRID_DB_DIALECT: ${ONGRID_DB_DIALECT:-mysql}
       ONGRID_DB_DSN: ${ONGRID_DB_DSN:-ongrid:ongrid@tcp(mysql:3306)/ongrid?parseTime=true&charset=utf8mb4&loc=Local}
+      ONGRID_DB_MAX_OPEN_CONNS: ${ONGRID_DB_MAX_OPEN_CONNS:-50}
+      ONGRID_DB_MAX_IDLE_CONNS: ${ONGRID_DB_MAX_IDLE_CONNS:-10}
+      ONGRID_TOOL_RESULTS_MAX_BYTES: ${ONGRID_TOOL_RESULTS_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS: ${ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS:-180}
+      ONGRID_WEBSHELL_RECORDING_MAX_BYTES: ${ONGRID_WEBSHELL_RECORDING_MAX_BYTES:-10737418240}
+      ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND: ${ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND:-8192}
+      ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS: ${ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS:-30}
       ONGRID_JWT_SECRET: ${ONGRID_JWT_SECRET:-change-me-to-a-long-random-string}
       # HLD-017 credential vault at-rest key (AES-256-GCM); set 32+ random chars.
       ONGRID_SECRET_KEY: ${ONGRID_SECRET_KEY:-}
@@ -71,13 +78,7 @@ services:
       ONGRID_OPENAI_API_KEY: ${ONGRID_OPENAI_API_KEY:-}
       ONGRID_OPENAI_MODEL: ${ONGRID_OPENAI_MODEL:-gpt-4o}
       ONGRID_OPENAI_BASE_URL: ${ONGRID_OPENAI_BASE_URL:-}
-      # AIOps agent kernel. "graph" enables the eino graph kernel +
-      # SkillRegistry.Resolve activation-keyword filter (skills with
-      # activation:keyword stay out of the prompt unless the user query
-      # mentions a keyword) + ToolBag deferral pipeline. "legacy" =
-      # historical for-loop runner with all tools always full-schema.
-      # Default flipped to graph 2026-05-08; flip to legacy to bisect.
-      ONGRID_AGENT_KERNEL: ${ONGRID_AGENT_KERNEL:-graph}
+      # Graph/Eino is the only Agent runtime (RFC-005).
       # ToolBag deferral threshold. When tool count > this, specialty-tier
       # tools get redacted schemas (LLM must call ToolSearch to expand).
       # Default 30 is fine until marketplace grows the bag past it.
@@ -94,6 +95,7 @@ services:
       # Root-span head sampling. Keep local development at 100%; production
       # can lower this without rebuilding the manager image.
       ONGRID_OTEL_SAMPLING_RATIO: ${ONGRID_OTEL_SAMPLING_RATIO:-1}
+      ONGRID_TEMPO_SPLIT_TENANTS: ${ONGRID_TEMPO_SPLIT_TENANTS:-true}
       # Knowledge base / RAG: local BGE embedding + qdrant. This mirrors
       # the install package default so the dev stack has KB search without
       # an external embedding API key.
@@ -119,6 +121,9 @@ services:
       # Public URL the manager hands out to edges as the data-plane
       # endpoint for plugin telemetry (ADR-014 / ADR-015).
       ONGRID_PUBLIC_URL: ${ONGRID_PUBLIC_URL:-}
+      ONGRID_EXTERNAL_MCP_ENABLED: ${ONGRID_EXTERNAL_MCP_ENABLED:-false}
+      ONGRID_EXTERNAL_MCP_WRITES_ENABLED: ${ONGRID_EXTERNAL_MCP_WRITES_ENABLED:-false}
+      ONGRID_EXTERNAL_MCP_ALLOWED_ORIGINS: ${ONGRID_EXTERNAL_MCP_ALLOWED_ORIGINS:-}
       ONGRID_TUNNEL_ADDR: ${ONGRID_TUNNEL_ADDR:-}
       ONGRID_K8S_EVENT_RETENTION: ${ONGRID_K8S_EVENT_RETENTION:-24h}
       ONGRID_K8S_EVENT_MAX_PER_CLUSTER: ${ONGRID_K8S_EVENT_MAX_PER_CLUSTER:-5000}
@@ -184,6 +189,8 @@ services:
       # Packet capture raw PCAP objects for local dev.
       - ../.cache/ongrid-packet-captures:/var/lib/ongrid/packet-captures
       - ../.cache/ongrid-chat-attachments:/var/lib/ongrid/chat-attachments
+      - ../.cache/ongrid-tool-results:/var/lib/ongrid/tool-results
+      - ../.cache/ongrid-webshell-recordings:/var/lib/ongrid/webshell-recordings
     # ADR-008: HTTP API (8080) is no longer published to host in the
     # production-shape stack — nginx fronts it on 443/80. Metrics port
     # 9100 stays exposed for the host's Prometheus.
@@ -202,6 +209,8 @@ services:
         VERSION: ${VERSION:-dev}
     image: ongrid-web:${VERSION:-dev}
     container_name: ongrid-nginx
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       ongrid:
@@ -294,6 +303,8 @@ services:
   tempo:
     image: docker.cnb.cool/ongridio/ongrid/tempo:2.10.0
     container_name: ongrid-tempo
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     environment:
       TEMPO_BLOCK_RETENTION: ${ONGRID_TEMPO_BLOCK_RETENTION:-168h}
@@ -308,12 +319,13 @@ services:
     networks:
       - ongrid_net
 
-  # OpenTelemetry Profiles is still alpha, so keep the gateway and backend
-  # versions pinned. Edge collectors send OTLP/HTTP through authenticated nginx;
-  # this collector forwards the profiles signal to Pyroscope over OTLP/gRPC.
+  # Reuse the pinned official Collector for Profiles and the trace decision
+  # pipeline. Edge collectors enter through authenticated nginx.
   profiles-gateway:
     image: otel/opentelemetry-collector-contrib:0.157.0
     container_name: ongrid-profiles-gateway
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     command:
       - --config=/etc/otelcol/profiles-gateway.yaml
@@ -322,6 +334,7 @@ services:
       - ./install/profiles-gateway.yaml:/etc/otelcol/profiles-gateway.yaml:ro
     depends_on:
       - pyroscope
+      - tempo
     networks:
       - ongrid_net
 
@@ -370,6 +383,8 @@ services:
   grafana:
     image: docker.cnb.cool/ongridio/ongrid/grafana-oss:11.1.4
     container_name: ongrid-grafana
+    labels:
+      io.ongrid.tempo-layout: split-v1
     restart: unless-stopped
     depends_on:
       - prometheus

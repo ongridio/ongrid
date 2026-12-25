@@ -9,6 +9,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 // Config is the top-level runtime configuration shared by ongrid and
 // ongrid-edge. Fields unused by one binary are simply ignored.
 type Config struct {
+	ExternalMCP ExternalMCPConfig
 	HTTPAddr    string
 	MetricsAddr string
 	TunnelAddr  string
@@ -63,6 +65,13 @@ type Config struct {
 	Skills         SkillsConfig
 }
 
+// ExternalMCPConfig controls the independent PAT-authenticated integration.
+type ExternalMCPConfig struct {
+	Enabled        bool
+	WritesEnabled  bool
+	AllowedOrigins []string
+}
+
 // SkillsConfig wires the manager-side subprocess skill loader. The
 // loader scans each directory for skill.json manifests and registers
 // them as ScopeManager SubprocessSkills (see internal/skill/loader.go).
@@ -96,6 +105,8 @@ type LogsConfig struct {
 // Built-in deployments default URL to http://tempo:3200 via the manager
 // docker-compose env block.
 type TracesConfig struct {
+	// SplitTenants is opt-in for standalone/external Tempo deployments.
+	SplitTenants bool
 	// URL is the Tempo HTTP listener root the manager talks to for
 	// /api/search, /api/traces/<id>, and /api/search/tag/<tag>/values.
 	// env: ONGRID_TRACE_QUERY_URL; defaults from docker-compose env
@@ -322,7 +333,15 @@ type DBConfig struct {
 	// Path is the sqlite database file path used when Dialect == "sqlite".
 	// The special value ":memory:" is accepted for tests.
 	Path string
+	// MySQL pool limits per Manager. Zero uses the defaults below.
+	MaxOpenConns int
+	MaxIdleConns int
 }
+
+const (
+	DefaultDBMaxOpenConns = 50
+	DefaultDBMaxIdleConns = 10
+)
 
 // JWTConfig holds JWT signing / expiry parameters used by the iam bounded context.
 type JWTConfig struct {
@@ -463,8 +482,11 @@ func Load() (*Config, error) {
 		K8sEventMaxPerCluster:   getEnvInt("ONGRID_K8S_EVENT_MAX_PER_CLUSTER", 5000),
 		K8sEventCleanupInterval: getEnvDuration("ONGRID_K8S_EVENT_CLEANUP_INTERVAL", time.Hour),
 		Logs:                    LogsConfig{URL: getOptionalURL("ONGRID_LOG_QUERY_URL", "http://loki:3100")},
-		Traces:                  TracesConfig{URL: getOptionalURL("ONGRID_TRACE_QUERY_URL", "http://tempo:3200")},
-		Profiles:                ProfilesConfig{URL: getOptionalURL("ONGRID_PROFILE_QUERY_URL", "http://pyroscope:4040")},
+		Traces: TracesConfig{
+			URL:          getOptionalURL("ONGRID_TRACE_QUERY_URL", "http://tempo:3200"),
+			SplitTenants: getEnvBool("ONGRID_TEMPO_SPLIT_TENANTS", false),
+		},
+		Profiles: ProfilesConfig{URL: getOptionalURL("ONGRID_PROFILE_QUERY_URL", "http://pyroscope:4040")},
 		PacketCapture: PacketCaptureConfig{
 			RawDir:                      getEnv("ONGRID_PACKET_CAPTURE_RAW_DIR", ""),
 			ParserURL:                   getEnv("ONGRID_PACKET_PARSER_URL", ""),
@@ -485,6 +507,23 @@ func Load() (*Config, error) {
 		"ongrid:ongrid@tcp(127.0.0.1:3306)/ongrid?parseTime=true&charset=utf8mb4&loc=Local",
 	)
 	c.DB.Path = getEnv("ONGRID_DB_PATH", "./data/ongrid.db")
+	for _, pool := range []struct {
+		key      string
+		value    *int
+		fallback int
+	}{
+		{"ONGRID_DB_MAX_OPEN_CONNS", &c.DB.MaxOpenConns, DefaultDBMaxOpenConns},
+		{"ONGRID_DB_MAX_IDLE_CONNS", &c.DB.MaxIdleConns, DefaultDBMaxIdleConns},
+	} {
+		*pool.value = pool.fallback
+		if raw := os.Getenv(pool.key); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n <= 0 {
+				return nil, fmt.Errorf("%s must be a positive integer", pool.key)
+			}
+			*pool.value = n
+		}
+	}
 
 	c.JWT.Secret = getEnv("ONGRID_JWT_SECRET", "dev-insecure-secret-change-me")
 	c.JWT.AccessTTL = getEnvDuration("ONGRID_JWT_ACCESS_TTL", 15*time.Minute)
@@ -595,6 +634,9 @@ func Load() (*Config, error) {
 	c.Alert.EdgeOfflineThreshold = getEnvDuration("ONGRID_ALERT_EDGE_OFFLINE_THRESHOLD", 90*time.Second)
 	c.Alert.PromIngestFailLimit = getEnvInt("ONGRID_ALERT_PROM_INGEST_FAIL_LIMIT", 5)
 
+	c.ExternalMCP.Enabled = getEnvBool("ONGRID_EXTERNAL_MCP_ENABLED", false)
+	c.ExternalMCP.WritesEnabled = getEnvBool("ONGRID_EXTERNAL_MCP_WRITES_ENABLED", false)
+	c.ExternalMCP.AllowedOrigins = getEnvCSV("ONGRID_EXTERNAL_MCP_ALLOWED_ORIGINS", nil)
 	c.Skills.ExternalDirs = getEnvCSV("ONGRID_SKILLS_EXTERNAL_DIRS", nil)
 
 	return c, nil

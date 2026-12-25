@@ -699,7 +699,8 @@ func isControllerRole(role string) bool {
 
 type apiClient struct {
 	baseURL   string
-	token     string
+	token     string // Static credentials for clients without a projected token file.
+	tokenFile string
 	namespace string
 	http      *http.Client
 }
@@ -718,9 +719,9 @@ func newInClusterAPIClient() (*apiClient, error) {
 	if serviceAccountDir == "" {
 		serviceAccountDir = defaultServiceAccountDir
 	}
-	tokenBytes, err := os.ReadFile(filepath.Join(serviceAccountDir, "token"))
-	if err != nil {
-		return nil, fmt.Errorf("read service account token: %w", err)
+	tokenFile := filepath.Join(serviceAccountDir, "token")
+	if _, err := readServiceAccountToken(tokenFile); err != nil {
+		return nil, err
 	}
 	pool := x509.NewCertPool()
 	if ca, err := os.ReadFile(filepath.Join(serviceAccountDir, "ca.crt")); err == nil {
@@ -734,10 +735,41 @@ func newInClusterAPIClient() (*apiClient, error) {
 	}
 	return &apiClient{
 		baseURL:   strings.TrimRight(base, "/"),
-		token:     strings.TrimSpace(string(tokenBytes)),
+		tokenFile: tokenFile,
 		namespace: namespace,
 		http:      &http.Client{Timeout: 15 * time.Second, Transport: transport},
 	}, nil
+}
+
+func readServiceAccountToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read service account token: %w", err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", errors.New("service account token is empty")
+	}
+	return token, nil
+}
+
+func (c *apiClient) newRequest(ctx context.Context, method, apiPath string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+apiPath, body)
+	if err != nil {
+		return nil, err
+	}
+	token := c.token
+	if c.tokenFile != "" {
+		// Reopen the projected path on every request, including watch reconnects.
+		// Kubelet rotates the file by atomically replacing a symlink.
+		token, err = readServiceAccountToken(c.tokenFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	return req, nil
 }
 
 func netJoinHostPort(host, port string) string {
@@ -890,12 +922,10 @@ type k8sWatchEvent struct {
 
 func (c *apiClient) watch(ctx context.Context, apiPath, resourceVersion string, onEvent func(k8sWatchEvent) error) (string, error) {
 	apiPath = watchAPIPath(apiPath, resourceVersion)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+apiPath, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, apiPath, nil)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", err

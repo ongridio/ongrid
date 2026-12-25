@@ -25,11 +25,7 @@ func (s stubService) BuildLaunch(caller svc.Caller, in svc.LaunchInput) (string,
 	return s.buildLaunch(caller, in)
 }
 
-func (s stubService) VerifyTicket(token string) error {
-	return s.verify(token)
-}
-
-func (s stubService) RefreshTicket(token string) (string, time.Duration, bool) {
+func (s stubService) RefreshTicket(_ context.Context, token string) (string, time.Duration, bool) {
 	if s.verify != nil && s.verify(token) == nil {
 		return token, 30 * time.Minute, true
 	}

@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { useSearchParams } from 'react-router-dom';
 import { absoluteWindow } from '@/lib/telemetryContext';
 import { Label, Input } from '@/components/ui';
@@ -21,6 +22,7 @@ import '@xyflow/react/dist/style.css';
 import dagre from '@dagrejs/dagre';
 import {
   Activity,
+  Trash2,
   Check,
   ChevronDown,
   Copy,
@@ -741,6 +743,12 @@ export default function DailyToolsPage() {
   const canRun = active === 'profile'
     ? selectedEdges.length === 1 && Boolean(selectedEdges[0].device_id) && profileCanStart(profile) && !profileSaving && !profileSessionActive
     : selectedEdges.length > 0 && toolInputReady(active, { ping, dns, tcp, http, capture });
+  useAssistantPage('日常工具', 'Tools', {
+    tool: active,
+    selected_edges: selectedEdgeIDs.join(", "),
+    execution_count: runs.length,
+  });
+
   return (
     <main className="anim-fade flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <PageHeader
@@ -798,14 +806,20 @@ export default function DailyToolsPage() {
                 {active === 'http' && <HTTPFields value={http} onChange={setHTTP} />}
                 {active === 'capture' && <CaptureFields value={capture} selectedEdges={selectedEdges} onChange={setCapture} />}
               </div>
-              {active !== 'profile' ? <Button variant="primary" size="sm"
+              {active !== 'profile' ? <div className="ml-auto flex shrink-0 items-center gap-2 self-end"><Button variant="primary" size="sm"
                 type="submit"
                 disabled={!canRun}
-                className="ml-auto inline-flex h-9 shrink-0 items-center gap-1.5 self-end px-3 font-medium text-accent-fg"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 px-3 font-medium text-accent-fg"
               >
                 <Play size={12} fill="currentColor" />
                 {active === 'capture' ? tr('开始', 'Start') : tr('执行', 'Run')}
-              </Button> : null}
+              </Button>
+                {runs.length > 0 || captureRuns.length > 0 ? (
+                  <Button type="button" variant="outline" size="sm" className="h-9" onClick={() => { setRuns([]); setCaptureRuns([]); setSelectedResult(null); }}>
+                    <Trash2 size={13} />{tr('清空运行', 'Clear runs')}
+                  </Button>
+                ) : null}
+              </div> : null}
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-xs text-zinc-500">{tr(`${selectedEdges.length} 台 Edge · ${activeTool.zh}`, `${selectedEdges.length} Edge(s) · ${activeTool.en}`)}</span>
@@ -837,9 +851,8 @@ export default function DailyToolsPage() {
               onStop={() => void stopProfile()}
             />
           ) : <>
-            {(runs.length > 0 || captureRuns.length > 0) ? <div className="flex justify-end"><Button onClick={() => { setRuns([]); setCaptureRuns([]); setSelectedResult(null); }}>{tr('清空运行', 'Clear runs')}</Button></div> : null}
             {captureRuns.length > 0 ? <CaptureQuickPanel runs={captureRuns} nowMs={nowMs} onStop={(run) => void stopCapture(run)} onDiscard={(run) => void discardCapture(run)} /> : null}
-          <section className="min-h-[420px]">
+          {runs.length > 0 || captureRuns.length === 0 ? <section className="min-h-[420px]">
             {runs.length === 0 ? (
               <div className="py-20"><EmptyState icon={Activity} title={tr('尚未执行工具', 'No tool runs yet')} hint={tr('选择 Edge 和工具后执行；多次执行会在这里分栏或分页。', 'Select Edges and a tool to run; repeated runs appear here for comparison.')} /></div>
             ) : (
@@ -847,7 +860,7 @@ export default function DailyToolsPage() {
                 {workspaceRuns.map((run) => <RunPanel key={run.id} run={run} nowMs={nowMs} onInspect={setSelectedResult} onCancel={(item) => void cancelToolRun(item)} onClose={(id) => closeRun(id, setRuns, setSelectedResult)} />)}
               </div>
             )}
-          </section>
+          </section> : null}
           </>}
         </div>
       </div>
@@ -1009,7 +1022,7 @@ function EdgePicker({
       ? edgeLabel(selectedEdges[0])
       : tr(`${selectedEdges.length} 台 Edge`, `${selectedEdges.length} Edges`);
   return (
-    <div className="w-80 min-w-[240px] max-w-full shrink-0 space-y-1">
+    <div className="w-72 min-w-0 max-w-full shrink-0 space-y-1">
       <span className="block text-[11px] leading-4 text-zinc-400">{tr('执行目标', 'Execution target')}</span>
       <Combobox.Root
         multiple={multiple}
@@ -1025,7 +1038,7 @@ function EdgePicker({
         onInputValueChange={onQuery}
         autoHighlight
       >
-        <Combobox.Trigger className="og-select-trigger" aria-label={label}>
+        <Combobox.Trigger className="og-select-trigger w-full" aria-label={label}>
           <span className={cn('min-w-0 flex-1 truncate text-left', selectedEdges.length === 0 && 'text-text-faint')}>{label}</span>
           <ChevronDown size={14} className="shrink-0 text-text-faint" aria-hidden="true" />
         </Combobox.Trigger>

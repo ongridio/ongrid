@@ -1,4 +1,5 @@
-import { Label, Input, Radio } from '@/components/ui';
+import { useAssistantPage } from '@/lib/assistantPage';
+import { Label, Input, Radio, Select } from '@/components/ui';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs';
 import { Checkbox } from '@/components/ui/Checkbox';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -39,6 +40,7 @@ import {
   testLokiConnection,
   testTempoConnection,
   testWebSearchConnection,
+  saveWebSearchConfiguration,
   type SystemSetting,
   type GrafanaSyncResult,
 } from '@/api/settings';
@@ -939,6 +941,11 @@ function usePluginCount(name: string): number | null | 'err' {
 }
 
 type ElasticsearchLogsForm = {
+  authType: 'api_key' | 'basic';
+  writeUsername: string;
+  writePassword: string;
+  queryUsername: string;
+  queryPassword: string;
   name: string;
   writeEndpoints: string;
   queryEndpoint: string;
@@ -953,6 +960,11 @@ const defaultElasticsearchDataset = 'ongrid.system';
 const defaultElasticsearchNamespace = 'default';
 
 const emptyElasticsearchLogsForm: ElasticsearchLogsForm = {
+  authType: 'api_key',
+  writeUsername: '',
+  writePassword: '',
+  queryUsername: '',
+  queryPassword: '',
   name: 'external-elasticsearch',
   writeEndpoints: '',
   queryEndpoint: '',
@@ -969,6 +981,8 @@ function integrationError(error: unknown): string {
 
 function backendToForm(backend: LogBackend): ElasticsearchLogsForm {
   return {
+    ...emptyElasticsearchLogsForm,
+    authType: backend.auth_type ?? 'api_key',
     name: backend.name,
     writeEndpoints: backend.write_endpoints.join('\n'),
     queryEndpoint: backend.query_endpoint,
@@ -991,6 +1005,11 @@ function LogsIntegrationCard() {
     selected === 'elasticsearch' ? 'ongrid-elasticsearch' : 'ongrid-loki',
     selected === 'elasticsearch' ? '*' : '{ongrid_source=~".+"}',
   );
+
+  useAssistantPage('集成设置', 'Integrations', {
+    log_backend: current, selected_log_backend: selected, loading, unavailable: Boolean(error),
+    services: 'Prometheus, Grafana, logs, Tempo, web search',
+  });
 
   const refresh = useCallback(async (initial = false) => {
     try {
@@ -1198,26 +1217,51 @@ function ElasticsearchLogsCard({ current, exploreUrl, onBackendChange }: { curre
     setMessage(null);
     setDirty(true);
     setValidated(false);
-    setForm((current) => ({ ...current, [key]: value }));
+    setForm((current) => ({
+      ...current,
+      ...(key === 'authType' ? {
+        writeAPIKey: '', queryAPIKey: '', writeUsername: '', writePassword: '', queryUsername: '', queryPassword: '',
+        writeCredentialRef: value === (backend?.auth_type ?? 'api_key') ? backend?.write_credential_ref ?? '' : '',
+        queryCredentialRef: value === (backend?.auth_type ?? 'api_key') ? backend?.query_credential_ref ?? '' : '',
+      } : {}),
+      [key]: value,
+    }));
+    if (key === 'authType') setRevealedKeys({ write: false, query: false });
   };
 
   const saveInput = (): SaveLogBackendInput | null => {
     const endpoints = form.writeEndpoints.split(/[\n,]+/).map((value) => value.trim()).filter(Boolean);
     const writeAPIKey = form.writeAPIKey.trim();
     const queryAPIKey = form.queryAPIKey.trim();
-    if (!writeAPIKey && !form.writeCredentialRef) {
-      setMessage({ ok: false, text: tr('请直接粘贴 ES 写入 API Key。', 'Paste an ES write API key.') });
-      return null;
-    }
-    if (!queryAPIKey && !form.queryCredentialRef) {
-      setMessage({ ok: false, text: tr('请粘贴只读查询 API Key。', 'Paste a read-only query API key.') });
-      return null;
-    }
-    if (!writeAPIKey && !queryAPIKey && form.writeCredentialRef === form.queryCredentialRef) {
-      setMessage({ ok: false, text: tr('写入 API Key 和只读查询 API Key 必须是两个不同凭证。', 'Write and read-only query API keys must use different credentials.') });
-      return null;
+    if (form.authType === 'basic') {
+      if ((!form.writeUsername.trim() || !form.writePassword) && (form.writeUsername.trim() || form.writePassword || !form.writeCredentialRef)) {
+        setMessage({ ok: false, text: tr('请填写完整的写入用户名和密码；已保存时两项同时留空可保留原凭证。', 'Enter both write username and password, or leave both blank to keep stored credentials.') });
+        return null;
+      }
+      if ((!form.queryUsername.trim() || !form.queryPassword) && (form.queryUsername.trim() || form.queryPassword || !form.queryCredentialRef)) {
+        setMessage({ ok: false, text: tr('请填写完整的查询用户名和密码；已保存时两项同时留空可保留原凭证。', 'Enter both query username and password, or leave both blank to keep stored credentials.') });
+        return null;
+      }
+    } else {
+      if (!writeAPIKey && !form.writeCredentialRef) {
+        setMessage({ ok: false, text: tr('请直接粘贴 ES 写入 API Key。', 'Paste an ES write API key.') });
+        return null;
+      }
+      if (!queryAPIKey && !form.queryCredentialRef) {
+        setMessage({ ok: false, text: tr('请粘贴只读查询 API Key。', 'Paste a read-only query API key.') });
+        return null;
+      }
+      if (!writeAPIKey && !queryAPIKey && form.writeCredentialRef === form.queryCredentialRef) {
+        setMessage({ ok: false, text: tr('写入 API Key 和只读查询 API Key 必须是两个不同凭证。', 'Write and read-only query API keys must use different credentials.') });
+        return null;
+      }
     }
     return {
+      auth_type: form.authType,
+      write_username: form.authType === 'basic' ? form.writeUsername.trim() || undefined : undefined,
+      write_password: form.authType === 'basic' ? form.writePassword || undefined : undefined,
+      query_username: form.authType === 'basic' ? form.queryUsername.trim() || undefined : undefined,
+      query_password: form.authType === 'basic' ? form.queryPassword || undefined : undefined,
       name: form.name.trim(),
       write_endpoints: endpoints,
       query_endpoint: form.queryEndpoint.trim(),
@@ -1225,8 +1269,8 @@ function ElasticsearchLogsCard({ current, exploreUrl, onBackendChange }: { curre
       namespace: backend?.namespace.trim() || defaultElasticsearchNamespace,
       write_credential_ref: form.writeCredentialRef || undefined,
       query_credential_ref: form.queryCredentialRef || undefined,
-      write_api_key: writeAPIKey || undefined,
-      query_api_key: queryAPIKey || undefined,
+      write_api_key: form.authType === 'api_key' ? writeAPIKey || undefined : undefined,
+      query_api_key: form.authType === 'api_key' ? queryAPIKey || undefined : undefined,
       preserve_ca: Boolean(backend?.has_custom_ca),
       kibana_url: backend?.kibana_url || undefined,
       tls_insecure: form.tlsInsecure,
@@ -1305,8 +1349,8 @@ function ElasticsearchLogsCard({ current, exploreUrl, onBackendChange }: { curre
       setMessage({
         ok: true,
         text: tr(
-          `连接测试通过；查询/写入端点及 API Key 权限有效${version}。`,
-          `Connection test passed. Query/write endpoints and API key privileges are valid${version}.`,
+          `连接测试通过；查询/写入端点及凭证权限有效${version}。`,
+          `Connection test passed. Query/write endpoints and credential privileges are valid${version}.`,
         ),
       });
       setValidated(true);
@@ -1345,32 +1389,46 @@ function ElasticsearchLogsCard({ current, exploreUrl, onBackendChange }: { curre
           <fieldset disabled={!canEdit || busy !== null} className="mt-5 grid grid-cols-1 gap-4 disabled:opacity-65 md:grid-cols-2">
             <PromField label={tr('写入 endpoints（每行一个）', 'Write endpoints (one per line)')} hint={tr('仅允许根路径；生产环境要求 HTTPS。', 'Root URLs only; HTTPS is required in production.')} value={form.writeEndpoints} onChange={(value) => update('writeEndpoints', value)} placeholder="https://es-data-1.example.com:9200" />
             <PromField label={tr('Manager 查询 endpoint', 'Manager query endpoint')} hint={tr('必须可从 Manager 网络访问。', 'Must be reachable from the Manager network.')} value={form.queryEndpoint} onChange={(value) => update('queryEndpoint', value)} placeholder="https://es-query.example.com:9200" />
-            <PromField
-              label={tr('ES 写入 Encoded API Key', 'ES write Encoded API Key')}
-              hint={tr('在 Elasticsearch 中创建后直接粘贴 encoded 值；已保存时留空即保持原 Key。', 'Paste the encoded value created in Elasticsearch; leave blank after saving to keep the current key.')}
-              value={form.writeAPIKey}
-              onChange={(value) => update('writeAPIKey', value)}
-              placeholder={backend ? tr('已安全保存；留空保持不变', 'Stored securely; leave blank to keep') : 'ZXlKaGJHY2lPaUpJVXpJMU5pSjkuLi4='}
-              sensitive
-              revealed={revealedKeys.write}
-              onToggleReveal={() => setRevealedKeys((current) => ({ ...current, write: !current.write }))}
-            />
-            <PromField
-              label={tr('ES 只读查询 Encoded API Key', 'ES read-only query Encoded API Key')}
-              hint={tr('建议仅授予目标 data stream 的读取、字段与聚合权限。', 'Grant only read, field, and aggregation access to the target data stream.')}
-              value={form.queryAPIKey}
-              onChange={(value) => update('queryAPIKey', value)}
-              placeholder={backend ? tr('已安全保存；留空保持不变', 'Stored securely; leave blank to keep') : 'ZXlKaGJHY2lPaUpJVXpJMU5pSjkuLi4='}
-              sensitive
-              revealed={revealedKeys.query}
-              onToggleReveal={() => setRevealedKeys((current) => ({ ...current, query: !current.query }))}
-            />
+            <div className="md:col-span-2">
+              <Label htmlFor="es-auth-type" className="mb-1.5 block text-xs text-zinc-300">{tr('认证方式', 'Authentication')}</Label>
+              <Select id="es-auth-type" aria-label={tr('认证方式', 'Authentication')} value={form.authType} onValueChange={(value) => { if (value === 'api_key' || value === 'basic') update('authType', value); }} className="w-full">
+                <option value="api_key">API Key</option>
+                <option value="basic">Basic Auth</option>
+              </Select>
+            </div>
+            {form.authType === 'basic' ? <>
+              <PromField label={tr('ES 写入用户名', 'ES write username')} hint={tr('仅授予目标 data stream 的 auto_configure、create_doc 权限。', 'Grant auto_configure and create_doc on the target data stream only.')} value={form.writeUsername} onChange={(value) => update('writeUsername', value)} placeholder={form.writeCredentialRef ? tr('已保存；与密码一起留空可保留', 'Stored; leave both username and password blank to keep') : 'ongrid-writer'} />
+              <PromField label={tr('ES 查询用户名', 'ES query username')} hint={tr('需要 monitor、read 和 view_index_metadata 权限；可与写入账号相同。', 'Requires monitor, read, and view_index_metadata privileges; the write account can also be used.')} value={form.queryUsername} onChange={(value) => update('queryUsername', value)} placeholder={form.queryCredentialRef ? tr('已保存；与密码一起留空可保留', 'Stored; leave both username and password blank to keep') : 'ongrid-reader'} />
+              <PromField label={tr('ES 写入密码', 'ES write password')} value={form.writePassword} onChange={(value) => update('writePassword', value)} sensitive revealed={revealedKeys.write} onToggleReveal={() => setRevealedKeys((current) => ({ ...current, write: !current.write }))} />
+              <PromField label={tr('ES 查询密码', 'ES query password')} value={form.queryPassword} onChange={(value) => update('queryPassword', value)} sensitive revealed={revealedKeys.query} onToggleReveal={() => setRevealedKeys((current) => ({ ...current, query: !current.query }))} />
+            </> : <>
+              <PromField
+                label={tr('ES 写入 Encoded API Key', 'ES write Encoded API Key')}
+                hint={tr('在 Elasticsearch 中创建后直接粘贴 encoded 值；已保存时留空即保持原 Key。', 'Paste the encoded value created in Elasticsearch; leave blank after saving to keep the current key.')}
+                value={form.writeAPIKey}
+                onChange={(value) => update('writeAPIKey', value)}
+                placeholder={backend ? tr('已安全保存；留空保持不变', 'Stored securely; leave blank to keep') : 'ZXlKaGJHY2lPaUpJVXpJMU5pSjkuLi4='}
+                sensitive
+                revealed={revealedKeys.write}
+                onToggleReveal={() => setRevealedKeys((current) => ({ ...current, write: !current.write }))}
+              />
+              <PromField
+                label={tr('ES 只读查询 Encoded API Key', 'ES read-only query Encoded API Key')}
+                hint={tr('建议仅授予目标 data stream 的读取、字段与聚合权限。', 'Grant only read, field, and aggregation access to the target data stream.')}
+                value={form.queryAPIKey}
+                onChange={(value) => update('queryAPIKey', value)}
+                placeholder={backend ? tr('已安全保存；留空保持不变', 'Stored securely; leave blank to keep') : 'ZXlKaGJHY2lPaUpJVXpJMU5pSjkuLi4='}
+                sensitive
+                revealed={revealedKeys.query}
+                onToggleReveal={() => setRevealedKeys((current) => ({ ...current, query: !current.query }))}
+              />
+            </>}
             <Label className="flex items-center gap-2 text-xs text-zinc-300 md:col-span-2"><Checkbox  checked={form.tlsInsecure} onCheckedChange={(checkedValue) => update('tlsInsecure', checkedValue)}  />{tr('测试环境：允许 HTTP / 跳过 TLS 校验', 'Test environments: allow HTTP / skip TLS verification')}</Label>
           </fieldset>
 
           {editingCurrent && <p className="mt-3 text-[11px] leading-5 text-zinc-500">{tr('保存不会影响当前日志链路；点击“设为当前”会在 Manager 连接与权限测试通过后切换，设备同步可另行检查。', 'Saving does not affect the current log pipeline. Selecting switches after Manager connectivity and privilege checks; device convergence can be checked separately.')}</p>}
 
-          <div className="mt-2 text-[11px] leading-5 text-zinc-500">{tr('API Key 是只写字段：Manager 接收后立即放入加密凭证库，读取后端配置时不会回显；Edge 只通过专用密钥通道取得写 Key。', 'API keys are write-only: Manager immediately stores them in the encrypted credential vault and never echoes them when reading backend configuration; Edge receives only the write key through the dedicated secret channel.')}</div>
+          <div className="mt-2 text-[11px] leading-5 text-zinc-500">{tr('凭证加密保存，不会回显。Basic Auth 可共用读写账号，账号需同时具备读写权限。编辑时留空可保留原凭证，用户名和密码需同时填写或同时留空。', 'Credentials are encrypted and never returned. Basic Auth can share an account with both read and write privileges. Leave fields blank to keep stored credentials; enter or omit both username and password together.')}</div>
 
           <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-zinc-800/70 pt-4">
             <Button onClick={() => void testElasticsearch()} disabled={!canTest || busy !== null} variant="ghost">{busy === 'test' ? <Loader2 size={14} className="animate-spin" /> : <PlugZap size={14} />}<span>{tr('测试连接', 'Test connection')}</span></Button>
@@ -1948,6 +2006,10 @@ function PluginCountLine({ label, count }: { label: string; count: number | null
 // a 1-result probe to the unsaved draft before the save button is enabled.
 
 type WebSearchForm = {
+  fallback_provider: string;
+  searxng_engines: string;
+  request_timeout_seconds: string;
+  total_timeout_seconds: string;
   provider: string; // "searxng" | "tavily" | "brave"
   searxng_url: string;
   tavily_api_key: string;
@@ -1955,6 +2017,7 @@ type WebSearchForm = {
 };
 
 const WEBSEARCH_KEYS: (keyof WebSearchForm)[] = [
+  'fallback_provider', 'searxng_engines', 'request_timeout_seconds', 'total_timeout_seconds',
   'provider',
   'searxng_url',
   'tavily_api_key',
@@ -1965,6 +2028,10 @@ const WEBSEARCH_SENSITIVE: Set<keyof WebSearchForm> = new Set([
   'brave_api_key',
 ]);
 const emptyWebSearchForm: WebSearchForm = {
+  fallback_provider: '',
+  searxng_engines: '',
+  request_timeout_seconds: '20',
+  total_timeout_seconds: '45',
   provider: 'searxng',
   searxng_url: 'http://searxng:8080',
   tavily_api_key: '',
@@ -2036,6 +2103,7 @@ function WebSearchCard() {
 
   const dirty = WEBSEARCH_KEYS.some((k) => draft[k] !== server[k]);
   const update = (k: keyof WebSearchForm, v: string) => {
+    if (saving) return;
     probeRequest.current += 1;
     setProbe({ kind: 'idle' });
     setSavedOk(false);
@@ -2047,10 +2115,7 @@ function WebSearchCard() {
     setSaving(true);
     setErr(null);
     try {
-      for (const k of WEBSEARCH_KEYS) {
-        if (draft[k] === server[k]) continue;
-        await setSetting('websearch', k, draft[k], WEBSEARCH_SENSITIVE.has(k));
-      }
+      await saveWebSearchConfiguration(draft);
       await refresh();
       setSavedOk(true);
     } catch (e) {
@@ -2066,6 +2131,10 @@ function WebSearchCard() {
     try {
       const r = await testWebSearchConnection(draft);
       if (requestID !== probeRequest.current) return;
+      if (!r.sample) {
+        setProbe({ kind: 'error', msg: tr('测试未返回有效搜索结果，不能确认来源可用。', 'The probe returned no usable results; availability is unconfirmed.') });
+        return;
+      }
       setProbe({ kind: 'ok', provider: r.provider, sample: r.sample });
     } catch (e) {
       if (requestID !== probeRequest.current) return;
@@ -2113,15 +2182,29 @@ function WebSearchCard() {
         </div>
       ) : (
         <div className="space-y-4">
+          <div className="space-y-3">
+            <Label htmlFor="websearch-fallback">{tr('备用搜索来源', 'Backup search provider')}</Label>
+            <Select id="websearch-fallback" value={draft.fallback_provider} onValueChange={(v) => update('fallback_provider', v)} className="w-full">
+              <option value="">{tr('不启用', 'Disabled')}</option>
+              <option value="searxng">SearXNG</option>
+              <option value="tavily">Tavily</option>
+              <option value="brave">Brave</option>
+            </Select>
+            <p className="text-xs text-zinc-500">{tr('主来源失败或返回空结果时，最多向所选备用来源查询一次。查询内容会发送给该来源；API 服务需要先配置密钥。测试会分别验证主备来源。', 'If the primary fails or returns no results, query the selected backup at most once. Queries are sent to this provider; API providers require a configured key. Testing verifies both providers.')}</p>
+            <PromField label={tr('单来源超时（秒）', 'Per-provider timeout (seconds)')} hint={tr('2–60 秒，默认 20 秒', '2–60 seconds; default 20')} value={draft.request_timeout_seconds} onChange={(v) => update('request_timeout_seconds', v)} />
+            <PromField label={tr('搜索总预算（秒）', 'Total search budget (seconds)')} hint={tr('5–120 秒，默认 45 秒；总预算优先', '5–120 seconds; default 45; caps all attempts')} value={draft.total_timeout_seconds} onChange={(v) => update('total_timeout_seconds', v)} />
+            <PromField label={tr('SearXNG 引擎', 'SearXNG engines')} hint={tr('留空使用服务端配置；可填 360search,sogou。不同部署的可用引擎不同，保存前请实际测试。', 'Leave empty for server defaults; for example 360search,sogou. Availability varies by deployment; test before saving.')} value={draft.searxng_engines} onChange={(v) => update('searxng_engines', v)} />
+          </div>
           <ProviderBlock
             id="searxng"
             label="SearXNG"
             badge={tr('自托管，零成本默认', 'Self-hosted, zero-cost default')}
             checked={draft.provider === 'searxng'}
+            expanded={draft.fallback_provider === 'searxng'}
             onSelect={() => update('provider', 'searxng')}
             description={tr(
-              'docker-compose 里跟 Loki/Tempo/Prom 一起跑的元搜索聚合器，把查询发到 Bing/DuckDuckGo/Brave/百度/搜狗 等，再合并结果。无 API key、无额度限制。',
-              'Meta-search aggregator that runs alongside Loki/Tempo/Prom in docker-compose; fans a query out to Bing/DuckDuckGo/Brave/Baidu/Sogou and merges the results. No API key, no quota.',
+              '自托管的元搜索服务，无需 API key。引擎可用性受网络、验证码和上游网页变化影响，请通过实际搜索验证。',
+              'Self-hosted meta-search without API keys. Engine availability depends on network access, CAPTCHA and upstream changes. Test actual search results before using it.',
             )}
           >
             <PromField
@@ -2138,6 +2221,7 @@ function WebSearchCard() {
             label="Tavily"
             badge={tr('需 API key · 1000 次/月免费', 'API key required · 1000 calls/month free')}
             checked={draft.provider === 'tavily'}
+            expanded={draft.fallback_provider === 'tavily'}
             onSelect={() => update('provider', 'tavily')}
             description={
               <>
@@ -2173,6 +2257,7 @@ function WebSearchCard() {
             label="Brave Search"
             badge={tr('需 API key · 2000 次/月免费', 'API key required · 2000 calls/month free')}
             checked={draft.provider === 'brave'}
+            expanded={draft.fallback_provider === 'brave'}
             onSelect={() => update('provider', 'brave')}
             description={
               <>
@@ -2208,7 +2293,7 @@ function WebSearchCard() {
       <div className="mt-5 flex flex-wrap items-center gap-3">
         <Button
           onClick={probeWebSearch}
-          disabled={probe.kind === 'testing'}
+          disabled={saving || probe.kind === 'testing'}
           variant="ghost"
         >
           {probe.kind === 'testing' ? <Loader2 size={14} className="animate-spin" /> : <PlugZap size={14} />}
@@ -2236,6 +2321,7 @@ function ProviderBlock({
   label,
   badge,
   checked,
+  expanded = false,
   onSelect,
   description,
   children,
@@ -2244,6 +2330,7 @@ function ProviderBlock({
   label: string;
   badge: string;
   checked: boolean;
+  expanded?: boolean;
   onSelect: () => void;
   description: ReactNode;
   children: ReactNode;
@@ -2274,7 +2361,7 @@ function ProviderBlock({
           <p className="mt-1 text-[11px] text-zinc-500">{description}</p>
         </div>
       </Label>
-      {checked && <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">{children}</div>}
+      {(checked || expanded) && <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">{children}</div>}
     </div>
   );
 }
@@ -2304,7 +2391,7 @@ function WebSearchProbeLine({
               {tr('· 示例结果：', '· Sample result: ')}<span className="text-zinc-300">{probe.sample}</span>
             </>
           ) : (
-            tr(' · 上游返回 0 结果（key 工作正常，但探针 query 没匹配到）', ' · Upstream returned 0 results (key works, but probe query found no matches)')
+            tr(' · 未验证有效结果', ' · Usable results not verified')
           )}
         </p>
       );

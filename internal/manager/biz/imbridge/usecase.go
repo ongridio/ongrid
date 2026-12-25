@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ongridio/ongrid/internal/pkg/errs"
 	model "github.com/ongridio/ongrid/internal/manager/model/imbridge"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // AdminRepo is the surface UC needs from the data layer. The webhook
@@ -24,23 +24,33 @@ type AdminRepo interface {
 
 // UC bundles the admin operations consumed by the HTTP handler.
 type UC struct {
-	repo AdminRepo
+	repo   AdminRepo
+	health *StreamHealthStore
 }
 
-func NewUC(repo AdminRepo) *UC { return &UC{repo: repo} }
+// NewUC builds the admin usecase. health carries the supervisor's
+// last-known stream state for the app list; nil is replaced by an empty
+// store so callers that do not track health still work.
+func NewUC(repo AdminRepo, health *StreamHealthStore) *UC {
+	if health == nil {
+		health = NewStreamHealthStore()
+	}
+	return &UC{repo: repo, health: health}
+}
 
 // AppInput is the mutation payload.
 type AppInput struct {
-	Provider      string
-	Mode          string
-	Name          string
-	AppID         string
-	AppSecret     string
-	VerifyToken   string
-	EncryptKey    string
-	AllowFrom     string // Telegram / Slack sender allowlist; see ParseAllowFrom
-	Enabled       bool
-	DefaultLocale string // "" | "en" | "zh" — see model.ImApp.DefaultLocale
+	ApprovalTemplateID string
+	Provider           string
+	Mode               string
+	Name               string
+	AppID              string
+	AppSecret          string
+	VerifyToken        string
+	EncryptKey         string
+	AllowFrom          string // Telegram / Slack sender allowlist; see ParseAllowFrom
+	Enabled            bool
+	DefaultLocale      string // "" | "en" | "zh" — see model.ImApp.DefaultLocale
 }
 
 // ParseAllowFrom splits a raw allowlist (comma / space / newline / semicolon
@@ -83,16 +93,20 @@ func isNumericID(s string) bool {
 
 func (in *AppInput) validate() error {
 	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	in.Provider = provider
 	switch provider {
-	case model.ProviderFeishu, model.ProviderDingTalk, model.ProviderTelegram, model.ProviderSlack:
+	case model.ProviderFeishu, model.ProviderDingTalk, model.ProviderTelegram, model.ProviderSlack, model.ProviderWeCom:
 	default:
-		return fmt.Errorf("%w: provider must be feishu, dingtalk, telegram, or slack", errs.ErrInvalid)
+		return fmt.Errorf("%w: provider must be feishu, dingtalk, telegram, slack, or wecom", errs.ErrInvalid)
 	}
 	// Normalize + whitelist default_locale. Empty = no directive
 	// (LLM mirrors the user) — the legacy / "auto" mode. Anything outside
 	// {en, zh} is rejected so a typo'd "EN-us" doesn't silently degrade
 	// to no-directive behaviour. Strip the region tag down to the primary
 	// subtag so en-US / zh-CN are also accepted.
+	if len(in.ApprovalTemplateID) > 128 {
+		return fmt.Errorf("%w: approval template too long", errs.ErrInvalid)
+	}
 	loc := strings.ToLower(strings.TrimSpace(in.DefaultLocale))
 	if loc != "" {
 		loc = strings.SplitN(loc, "-", 2)[0]
@@ -116,6 +130,9 @@ func (in *AppInput) validate() error {
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		return fmt.Errorf("%w: name required", errs.ErrInvalid)
+	}
+	if provider == model.ProviderWeCom {
+		return in.prepareWeCom()
 	}
 	// Webhook mode requires encrypt_key for signed/encrypted events;
 	// stream mode doesn't. Verify token is optional in both modes.
@@ -154,7 +171,7 @@ func (in *AppInput) validate() error {
 	// Allowlist semantics mirror Telegram: a Slack workspace bot accepts
 	// messages from any workspace member by default, which on a public
 	// or guest-rich workspace would let surprise users command the
-	// agent. Require at least one Slack user_id (U…) in allow_from so
+	// chatprotocol. Require at least one Slack user_id (U…) in allow_from so
 	// the operator must consciously open the door.
 	if provider == model.ProviderSlack {
 		if mode != model.ModeStream {
@@ -182,6 +199,14 @@ func (uc *UC) ListApps(ctx context.Context, provider string) ([]*model.ImApp, er
 	return uc.repo.ListApps(ctx, provider)
 }
 
+// StreamHealth returns the last-known runtime health of one app's stream
+// client. ok is false when the store has not observed the app yet — a
+// manager that just booted, or an app the first reconcile tick has not
+// reached. Callers must render that as unknown, not as stopped.
+func (uc *UC) StreamHealth(appID uint64) (StreamHealth, bool) {
+	return uc.health.Get(appID)
+}
+
 func (uc *UC) GetApp(ctx context.Context, id uint64) (*model.ImApp, error) {
 	return uc.repo.GetApp(ctx, id)
 }
@@ -195,18 +220,19 @@ func (uc *UC) CreateApp(ctx context.Context, in AppInput) (*model.ImApp, error) 
 	}
 	now := time.Now().UTC()
 	app := &model.ImApp{
-		Provider:      in.Provider,
-		Mode:          in.Mode,
-		Name:          in.Name,
-		AppID:         in.AppID,
-		AppSecret:     in.AppSecret,
-		VerifyToken:   in.VerifyToken,
-		EncryptKey:    in.EncryptKey,
-		AllowFrom:     in.AllowFrom,
-		Enabled:       in.Enabled,
-		DefaultLocale: in.DefaultLocale,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		Provider:           in.Provider,
+		Mode:               in.Mode,
+		Name:               in.Name,
+		AppID:              in.AppID,
+		AppSecret:          in.AppSecret,
+		VerifyToken:        in.VerifyToken,
+		EncryptKey:         in.EncryptKey,
+		AllowFrom:          in.AllowFrom,
+		Enabled:            in.Enabled,
+		DefaultLocale:      in.DefaultLocale,
+		ApprovalTemplateID: in.ApprovalTemplateID,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 	if err := uc.repo.CreateApp(ctx, app); err != nil {
 		return nil, fmt.Errorf("create im_app: %w", err)
@@ -224,6 +250,9 @@ func (uc *UC) UpdateApp(ctx context.Context, id uint64, in AppInput) (*model.ImA
 	if err != nil {
 		return nil, err
 	}
+	if (cur.Provider == model.ProviderWeCom || in.Provider == model.ProviderWeCom) && (cur.Provider != in.Provider || cur.AppID != in.AppID) {
+		return nil, fmt.Errorf("%w: create a separate app for a different WeCom bot", errs.ErrInvalid)
+	}
 	cur.Provider = in.Provider
 	cur.Mode = in.Mode
 	cur.Name = in.Name
@@ -236,6 +265,7 @@ func (uc *UC) UpdateApp(ctx context.Context, id uint64, in AppInput) (*model.ImA
 	cur.AllowFrom = in.AllowFrom
 	cur.Enabled = in.Enabled
 	cur.DefaultLocale = in.DefaultLocale
+	cur.ApprovalTemplateID = in.ApprovalTemplateID
 	cur.UpdatedAt = time.Now().UTC()
 	if err := uc.repo.UpdateApp(ctx, cur); err != nil {
 		return nil, fmt.Errorf("update im_app: %w", err)

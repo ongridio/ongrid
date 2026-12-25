@@ -7,11 +7,13 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"time"
 
-	store "github.com/ongridio/ongrid/internal/manager/data/audit/store"
 	model "github.com/ongridio/ongrid/internal/manager/model/audit"
+	"github.com/ongridio/ongrid/internal/pkg/auditctx"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
 // Repo is the persistence seam the usecase consumes. Implemented by
@@ -22,38 +24,12 @@ type Repo interface {
 	DeleteOlderThan(ctx context.Context, cutoff time.Time) (int64, error)
 }
 
-// ListFilters is an alias to the store-level filter struct so handlers
-// can depend only on biz/audit without importing data/audit/store.
-type ListFilters = store.ListFilters
+// ListFilters shares the model contract without depending on persistence.
+type ListFilters = model.ListFilters
 
 // Event is the input shape for Emit. Caller fills what it knows; the
 // usecase stamps OccurredAt and serialises Payload.
-type Event struct {
-	// Actor — filled by the middleware from JWT claims, by handlers
-	// for failed-auth or anon paths.
-	UserID    *uint64
-	UserEmail string
-	Role      string
-	IP        string
-	UserAgent string
-	RequestID string
-
-	// Action — must be one of the canonical model.Action* constants.
-	Action       string
-	ResourceType string
-	ResourceID   string
-	ResourceName string
-
-	// Outcome.
-	Status       string // success|failure|denied
-	ErrorCode    string
-	ErrorMessage string
-
-	// Free-form structured detail. Caller is responsible for redacting
-	// secrets BEFORE passing in (LLM keys, passwords, tokens). Pass a
-	// map or struct; the usecase JSON-encodes.
-	Payload any
-}
+type Event = auditctx.Event
 
 // Usecase is the BC façade.
 type Usecase struct {
@@ -113,6 +89,26 @@ func (u *Usecase) Emit(ctx context.Context, ev Event) {
 			slog.String("resource_id", ev.ResourceID),
 			slog.Any("err", err))
 	}
+}
+
+// Record is the fail-closed entry point for external integrations. Emit keeps
+// its existing best-effort behavior for all current callers.
+func (u *Usecase) Record(ctx context.Context, ev Event) error {
+	if u == nil || u.repo == nil {
+		return errs.ErrNotWiredYet
+	}
+	if ev.Action == "" || (ev.Status != auditctx.StatusSuccess && ev.Status != auditctx.StatusFailure && ev.Status != auditctx.StatusDenied) {
+		return errs.ErrInvalid
+	}
+	row := &model.Log{OccurredAt: time.Now().UTC(), UserID: ev.UserID, UserEmail: ev.UserEmail, Role: ev.Role, IP: ev.IP, UserAgent: ev.UserAgent, Action: ev.Action, ResourceType: ev.ResourceType, ResourceID: ev.ResourceID, ResourceName: ev.ResourceName, Status: ev.Status, ErrorCode: ev.ErrorCode, ErrorMessage: truncate(ev.ErrorMessage, 512), RequestID: ev.RequestID}
+	if ev.Payload != nil {
+		b, err := json.Marshal(ev.Payload)
+		if err != nil {
+			return fmt.Errorf("audit payload: %w", err)
+		}
+		row.PayloadJSON = string(b)
+	}
+	return u.repo.Insert(ctx, row)
 }
 
 // List is the read path for the admin UI.

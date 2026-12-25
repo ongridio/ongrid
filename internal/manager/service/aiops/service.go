@@ -7,22 +7,13 @@
 // existence. Admins bypass the ownership check — the handler passes the
 // caller's role through, and the service re-reads the session to pick the
 // owning user_id for the agent call.
-//
-// PR-9 of introduces the kernel switch. The service holds:
-//
-//   - legacyAgent: the pre-PR-9 agent.Agent for-loop kernel.
-//   - runtime: the new chatruntime.Runtime graph kernel.
-//   - kernel: "legacy" | "graph" — picks which kernel runs.
-//
-// Default = "legacy" so the cutover is opt-in via ONGRID_AGENT_KERNEL.
-// The HTTP handler is unchanged: the SSE frame names emitted by both
-// kernels are byte-equal so the SPA round-trips without changes.
 package aiops
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"io"
 	"log/slog"
 	"reflect"
@@ -31,8 +22,8 @@ import (
 	"time"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/aiops"
-	"github.com/ongridio/ongrid/internal/manager/biz/aiops/agent"
-	"github.com/ongridio/ongrid/internal/manager/biz/aiops/chatruntime"
+	"github.com/ongridio/ongrid/internal/manager/biz/aiops/chatprotocol"
+	chatruntime "github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	model "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
@@ -47,31 +38,6 @@ const (
 	RoleViewer = "viewer"
 )
 
-// Kernel enumerates the two agent kernels the service can dispatch
-// to. The graph runtime is the default; legacy remains an explicit rollback.
-type Kernel string
-
-const (
-	// KernelLegacy is the pre-PR-9 agent.Agent for-loop (agent.go).
-	KernelLegacy Kernel = "legacy"
-	// KernelGraph is the new eino + chatruntime + graph kernel
-	// (PR-1..PR-7 of).
-	KernelGraph Kernel = "graph"
-)
-
-// ParseKernel normalises a string env value into a Kernel. Empty or
-// unrecognised values default to KernelGraph. Used by cmd/ongrid/main.go.
-func ParseKernel(s string) Kernel {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "legacy":
-		return KernelLegacy
-	case "graph":
-		return KernelGraph
-	default:
-		return KernelGraph
-	}
-}
-
 // Service bundles the agent + session repo. Handlers call into it with the
 // caller's user-id + role; ownership enforcement lives here.
 type APMSourceResolver interface {
@@ -79,20 +45,20 @@ type APMSourceResolver interface {
 }
 
 type Service struct {
-	apmSource    APMSourceResolver
-	legacyAgent  *agent.Agent
-	runtime      RuntimeHandler
-	kernel       Kernel
-	sessions     biz.SessionRepo
-	attachments  biz.AttachmentRepo
-	modelCatalog modelCapabilityCatalog
-	proposals    biz.MutatingProposalRepo
-	usage        *biz.UsageUsecase
-	log          *slog.Logger
+	results           *toolresult.Usecase
+	checkPageIncident func(context.Context, Caller, uint64) error
+	apmSource         APMSourceResolver
+	runtime           RuntimeHandler
+	sessions          biz.SessionRepo
+	attachments       biz.AttachmentRepo
+	modelCatalog      modelCapabilityCatalog
+	proposals         biz.MutatingProposalRepo
+	usage             *biz.UsageUsecase
+	log               *slog.Logger
 
 	// cancels maps an in-flight turn's session id to its cancel func, so an
 	// explicit user "stop" (Esc) can interrupt the turn. This is needed
-	// BECAUSE runWithKernel detaches the turn from the HTTP request ctx
+	// BECAUSE runChat detaches the turn from the HTTP request ctx
 	// (WithoutCancel, so a refresh doesn't kill it, HLD-021) — passive
 	// disconnect no longer cancels, so stopping requires an explicit signal.
 	cancelMu sync.Mutex
@@ -100,44 +66,20 @@ type Service struct {
 }
 
 // RuntimeHandler is the narrow contract the service depends on for the
-// graph kernel. *chatruntime.Runtime satisfies it by structural typing.
+// runtime router. Version implementations satisfy it by structural typing.
 // The seam is a service-private interface so unit tests can inject a
 // fake without standing up the full graph + tool decorator chain.
 type RuntimeHandler interface {
 	Handle(ctx context.Context, req *chatruntime.Request) (*chatruntime.Reply, error)
 }
 
-// New builds the Service. runtime + kernel may be zero-valued; in
-// that case the legacy kernel is the only path. NewWithKernel is the
-// kernel-aware constructor introduced by PR-9 of
-func New(a *agent.Agent, sessions biz.SessionRepo, usage *biz.UsageUsecase, log *slog.Logger) *Service {
-	return NewWithKernel(a, nil, KernelLegacy, sessions, usage, log)
+// New 构造唯一 Graph 聊天入口；runtime 不可用时调用明确失败，不回退旧循环。
+func New(runtime RuntimeHandler, sessions biz.SessionRepo, usage *biz.UsageUsecase, log *slog.Logger) *Service {
+	return &Service{runtime: runtime, sessions: sessions, usage: usage, log: log, cancels: map[string]context.CancelFunc{}}
 }
-
-// NewWithKernel is the kernel-aware constructor. When kernel == graph
-// AND runtime != nil, every chat-send path runs through
-// chatruntime.Runtime; otherwise the legacy agent.Agent for-loop is
-// used. Mismatched configurations (kernel=graph but runtime=nil) fall
-// back to legacy with a logger warning at first PostMessage call.
-func NewWithKernel(a *agent.Agent, runtime RuntimeHandler, kernel Kernel, sessions biz.SessionRepo, usage *biz.UsageUsecase, log *slog.Logger) *Service {
-	return &Service{
-		legacyAgent: a,
-		runtime:     runtime,
-		kernel:      kernel,
-		sessions:    sessions,
-		usage:       usage,
-		log:         log,
-		cancels:     map[string]context.CancelFunc{},
-	}
-}
-
-// Kernel returns the active kernel. Exposed so cmd/ongrid/main.go can
-// log the resolved value at boot.
-func (s *Service) Kernel() Kernel { return s.kernel }
 
 // SetMutatingProposalRepo wires the ReviewGate proposal audit reader after
-// the repo has been constructed in cmd. It is optional so legacy tests and
-// deployments without graph ReviewGate keep starting; the HTTP endpoint fails
+// the repo has been constructed in cmd. Without the dependency the HTTP endpoint fails
 // closed with ErrNotWiredYet until wired.
 func (s *Service) SetMutatingProposalRepo(repo biz.MutatingProposalRepo) {
 	s.proposals = repo
@@ -152,6 +94,43 @@ type modelCapabilityCatalog interface {
 }
 
 func (s *Service) SetModelCatalog(catalog modelCapabilityCatalog) { s.modelCatalog = catalog }
+
+func (s *Service) modelProviders(ctx context.Context) []llm.ProviderInfo {
+	if catalog, ok := s.modelCatalog.(interface {
+		ProvidersContext(context.Context) []llm.ProviderInfo
+	}); ok {
+		return catalog.ProvidersContext(ctx)
+	}
+	return s.modelCatalog.Providers()
+}
+
+func (s *Service) validateReasoningEffort(ctx context.Context, provider, model, effort string) error {
+	if effort == "" {
+		return nil
+	}
+	if s.modelCatalog != nil {
+		for _, entry := range s.modelProviders(ctx) {
+			if entry.ID == provider {
+				return entry.Reasoning(model).Validate(provider, model, effort)
+			}
+		}
+	}
+	return llm.ValidateReasoningEffort(provider, model, effort)
+}
+
+func (s *Service) validateWindow(ctx context.Context, version, provider, model string, window int) error {
+	if window == 0 {
+		return nil
+	}
+	if version == "v3" && s.modelCatalog != nil {
+		for _, p := range s.modelProviders(ctx) {
+			if p.ID == provider && p.ContextWindows[model].Supports(window) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: unsupported context window for this model", errs.ErrInvalid)
+}
 
 func (s *Service) UploadAttachment(ctx context.Context, caller Caller, sessionID, name, mimeType string, size int64, src io.Reader) (*model.Attachment, error) {
 	if caller.IsViewer() {
@@ -233,7 +212,10 @@ func (s *Service) ListMutatingProposals(ctx context.Context, caller Caller, f bi
 // the signature stays additive (callers don't break when a new field
 // like RelatedIncidentID lands).
 type CreateSessionInput struct {
-	APMSource *model.APMSourceTarget
+	ContextWindow   int
+	ReasoningEffort *string
+	PageContext     *model.PageContext
+	APMSource       *model.APMSourceTarget
 
 	Title             string
 	Scope             []string
@@ -252,8 +234,35 @@ type CreateSessionInput struct {
 // WithAPMSourceResolver is configured at startup.
 func (s *Service) WithAPMSourceResolver(resolver APMSourceResolver) { s.apmSource = resolver }
 
+func (s *Service) SetPageIncidentCheck(check func(context.Context, Caller, uint64) error) {
+	s.checkPageIncident = check
+}
+
+func (s *Service) validatePageIncident(ctx context.Context, caller Caller, page *model.PageContext, related *uint64) error {
+	if page == nil {
+		return nil
+	}
+	id, ok := page.Fields["incident_id"]
+	if !ok {
+		return nil
+	}
+	if related == nil || *related == 0 || id != fmt.Sprint(*related) {
+		return fmt.Errorf("%w: inconsistent incident reference", errs.ErrInvalid)
+	}
+	if s.checkPageIncident == nil {
+		return errs.ErrNotWiredYet
+	}
+	return s.checkPageIncident(ctx, caller, *related)
+}
+
 // CreateSession opens a new chat session for the caller.
 func (s *Service) CreateSession(ctx context.Context, caller Caller, in CreateSessionInput) (*model.Session, error) {
+	if err := in.PageContext.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", errs.ErrInvalid, err)
+	}
+	if err := s.validatePageIncident(ctx, caller, in.PageContext, in.RelatedIncidentID); err != nil {
+		return nil, err
+	}
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = "Untitled"
@@ -262,10 +271,42 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, in CreateSes
 	if (provider == "") != (selectedModel == "") {
 		return nil, fmt.Errorf("%w: provider and model must be supplied together", errs.ErrInvalid)
 	}
+	effort := ""
+	if s.modelCatalog != nil {
+		if provider == "" {
+			provider, selectedModel = s.modelCatalog.Default()
+		}
+		if in.ReasoningEffort == nil {
+
+			for _, entry := range s.modelProviders(ctx) {
+				if entry.ID == provider {
+					effort = entry.DefaultEffort(selectedModel)
+					break
+				}
+			}
+		}
+	}
+	if in.ReasoningEffort != nil {
+		effort = *in.ReasoningEffort
+	}
+	if err := s.validateReasoningEffort(ctx, provider, selectedModel, effort); err != nil {
+		return nil, fmt.Errorf("%w: %v", errs.ErrInvalid, err)
+	}
+	version, err := s.SessionVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.validateWindow(ctx, string(version), provider, selectedModel, in.ContextWindow); err != nil {
+		return nil, err
+	}
 	sess := &model.Session{
+		ContextWindow:     in.ContextWindow,
+		ReasoningEffort:   effort,
+		RuntimeVersion:    string(version),
 		UserID:            caller.UserID,
 		Title:             title,
 		RelatedIncidentID: in.RelatedIncidentID,
+		PageContext:       in.PageContext,
 		Initiator:         model.SessionInitiatorUser,
 		Audience:          model.SessionAudienceUser,
 		CreatedAt:         time.Now().UTC(),
@@ -328,6 +369,15 @@ func (s *Service) ListMessages(ctx context.Context, caller Caller, sessionID str
 	if _, err := s.GetSession(ctx, caller, sessionID); err != nil {
 		return nil, err
 	}
+	return s.listMessageMetadata(ctx, sessionID)
+}
+
+func (s *Service) listMessageMetadata(ctx context.Context, sessionID string) ([]*model.Message, error) {
+	if reader, ok := s.sessions.(interface {
+		ListMessageMetadata(context.Context, string) ([]*model.Message, error)
+	}); ok {
+		return reader.ListMessageMetadata(ctx, sessionID)
+	}
 	return s.sessions.ListMessages(ctx, sessionID, 0)
 }
 
@@ -371,8 +421,9 @@ func (s *Service) RenameSession(ctx context.Context, caller Caller, sessionID st
 // UpdateSessionModel changes the persisted LLM route for one owned session.
 // Provider/model form a pair; accepting only one would create an ambiguous
 // route and could send a model slug to the wrong upstream.
-func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, sessionID string, provider string, selectedModel string) error {
-	if _, err := s.GetSession(ctx, caller, sessionID); err != nil {
+func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, sessionID string, provider string, selectedModel string, reasoningEffort string, window ...int) error {
+	sess, err := s.GetSession(ctx, caller, sessionID)
+	if err != nil {
 		return err
 	}
 	provider = strings.TrimSpace(provider)
@@ -380,7 +431,15 @@ func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, session
 	if (provider == "") != (selectedModel == "") {
 		return fmt.Errorf("%w: provider and model must be supplied together", errs.ErrInvalid)
 	}
-	return s.sessions.UpdateSessionModel(ctx, sessionID, provider, selectedModel)
+	if err := s.validateReasoningEffort(ctx, provider, selectedModel, reasoningEffort); err != nil {
+		return fmt.Errorf("%w: %v", errs.ErrInvalid, err)
+	}
+	if len(window) > 0 {
+		if err := s.validateWindow(ctx, sess.RuntimeVersion, provider, selectedModel, window[0]); err != nil {
+			return err
+		}
+	}
+	return s.sessions.UpdateSessionModel(ctx, sessionID, provider, selectedModel, reasoningEffort, window...)
 }
 
 // PostMessage runs one user turn through the agent and returns the final
@@ -388,47 +447,52 @@ func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, session
 // tunnel dispatches complete before returning. The agent itself re-checks
 // ownership; to support admin-bypass we resolve the owning user_id here
 // and pass it in.
-func (s *Service) PostMessage(ctx context.Context, caller Caller, sessionID string, content string) (*agent.Reply, error) {
-	return s.PostMessageWithOpts(ctx, caller, sessionID, content, agent.RunOptions{})
+func (s *Service) PostMessage(ctx context.Context, caller Caller, sessionID string, content string) (*chatprotocol.Reply, error) {
+	return s.PostMessageWithOpts(ctx, caller, sessionID, content, chatprotocol.RunOptions{})
 }
 
 // PostMessageWithOpts is the override-aware sibling of PostMessage. Per-
 // call provider/model + mentions flow into the agent unchanged.
-func (s *Service) PostMessageWithOpts(ctx context.Context, caller Caller, sessionID string, content string, opts agent.RunOptions) (*agent.Reply, error) {
-	return s.runWithKernel(ctx, caller, sessionID, content, nil, opts)
+func (s *Service) PostMessageWithOpts(ctx context.Context, caller Caller, sessionID string, content string, opts chatprotocol.RunOptions) (*chatprotocol.Reply, error) {
+	return s.runChat(ctx, caller, sessionID, content, nil, opts)
 }
 
 // PostMessageStream is the SSE variant of PostMessage. emit fires once per
 // agent phase (assistant turn / tool start / tool end / done); the final
 // Reply (or error) is still returned so the handler can decide whether to
 // emit a trailing SSE error event.
-func (s *Service) PostMessageStream(ctx context.Context, caller Caller, sessionID string, content string, emit agent.Emit) (*agent.Reply, error) {
-	return s.PostMessageStreamWithOpts(ctx, caller, sessionID, content, emit, agent.RunOptions{})
+func (s *Service) PostMessageStream(ctx context.Context, caller Caller, sessionID string, content string, emit chatprotocol.Emit) (*chatprotocol.Reply, error) {
+	return s.PostMessageStreamWithOpts(ctx, caller, sessionID, content, emit, chatprotocol.RunOptions{})
 }
 
 // PostMessageStreamWithOpts streams agent events while honouring per-call
 // provider/model + mention overrides. Empty opts behaves identically to
 // PostMessageStream.
-func (s *Service) PostMessageStreamWithOpts(ctx context.Context, caller Caller, sessionID string, content string, emit agent.Emit, opts agent.RunOptions) (*agent.Reply, error) {
-	return s.runWithKernel(ctx, caller, sessionID, content, emit, opts)
+func (s *Service) PostMessageStreamWithOpts(ctx context.Context, caller Caller, sessionID string, content string, emit chatprotocol.Emit, opts chatprotocol.RunOptions) (*chatprotocol.Reply, error) {
+	return s.runChat(ctx, caller, sessionID, content, emit, opts)
 }
 
-// runWithKernel is the single chokepoint that decides which kernel
-// runs for this request. Both legacy and graph paths return the same
-// agent.Reply DTO so the HTTP layer doesn't care which path served
-// the response.
-func (s *Service) runWithKernel(ctx context.Context, caller Caller, sessionID string, content string, emit agent.Emit, opts agent.RunOptions) (*agent.Reply, error) {
+// TurnRejectedError means the runtime never received the user message.
+type TurnRejectedError struct{ error }
+
+func (e *TurnRejectedError) Unwrap() error { return e.error }
+
+// runChat 是聊天请求的统一入口，完成鉴权、取消管理后调用 Graph runtime。
+func (s *Service) runChat(ctx context.Context, caller Caller, sessionID string, content string, emit chatprotocol.Emit, opts chatprotocol.RunOptions) (*chatprotocol.Reply, error) {
 	content = strings.TrimSpace(content)
 	if content == "" && len(opts.Attachments) == 0 {
-		return nil, fmt.Errorf("%w: content required", errs.ErrInvalid)
+		return nil, &TurnRejectedError{fmt.Errorf("%w: content required", errs.ErrInvalid)}
 	}
 	sess, err := s.GetSession(ctx, caller, sessionID)
 	if err != nil {
-		return nil, err
+		return nil, &TurnRejectedError{err}
+	}
+	if err := s.validatePageIncident(ctx, caller, sess.PageContext, sess.RelatedIncidentID); err != nil {
+		return nil, &TurnRejectedError{err}
 	}
 	if len(opts.Attachments) > 0 {
 		if s.attachments == nil {
-			return nil, errs.ErrNotWiredYet
+			return nil, &TurnRejectedError{errs.ErrNotWiredYet}
 		}
 		ids := make([]string, 0, len(opts.Attachments))
 		for _, attachment := range opts.Attachments {
@@ -436,14 +500,14 @@ func (s *Service) runWithKernel(ctx context.Context, caller Caller, sessionID st
 		}
 		resolved, resolveErr := s.attachments.ResolveAttachments(ctx, sessionID, ids, caller.UserID, caller.IsAdmin())
 		if resolveErr != nil {
-			return nil, resolveErr
+			return nil, &TurnRejectedError{resolveErr}
 		}
 		var total int64
 		for _, attachment := range resolved {
 			total += attachment.Size
 		}
 		if total > 20<<20 {
-			return nil, fmt.Errorf("%w: image attachments exceed 20 MiB", errs.ErrInvalid)
+			return nil, &TurnRejectedError{fmt.Errorf("%w: image attachments exceed 20 MiB", errs.ErrInvalid)}
 		}
 		opts.Attachments = resolved
 	}
@@ -451,8 +515,15 @@ func (s *Service) runWithKernel(ctx context.Context, caller Caller, sessionID st
 	// Empty legacy session fields deliberately fall through to the router's
 	// deployment-wide default.
 	opts = resolveSessionRunOptions(sess, opts)
-	if err := s.validateImageContext(ctx, sessionID, &opts); err != nil {
-		return nil, err
+	if opts.ReasoningEffort != nil {
+		if err := s.validateReasoningEffort(ctx, opts.Provider, opts.Model, *opts.ReasoningEffort); err != nil {
+			return nil, &TurnRejectedError{fmt.Errorf("%w: %v", errs.ErrInvalid, err)}
+		}
+	}
+	if sess.RuntimeVersion != string(chatruntime.V3) {
+		if err := s.validateImageContext(ctx, sessionID, &opts); err != nil {
+			return nil, &TurnRejectedError{err}
+		}
 	}
 
 	// HLD-021: detach the chat turn from the HTTP request lifecycle. A turn now
@@ -473,28 +544,18 @@ func (s *Service) runWithKernel(ctx context.Context, caller Caller, sessionID st
 	s.registerCancel(sess.ID, cancel)
 	defer s.unregisterCancel(sess.ID, cancel)
 
-	// Graph kernel — only when explicitly enabled AND wired.
-	if s.kernel == KernelGraph && s.runtime != nil {
-		return s.runGraph(ctx, sess, content, emit, opts)
+	if s.runtime == nil {
+		return nil, &TurnRejectedError{fmt.Errorf("chat runtime unavailable: %w", errs.ErrNotWiredYet)}
 	}
-	// Legacy fallback. Logs once if kernel=graph but runtime is nil
-	// — ops misconfig that we want to be visible.
-	if s.kernel == KernelGraph && s.runtime == nil && s.log != nil {
-		s.log.Warn("aiops kernel=graph but runtime is nil — falling back to legacy agent",
-			slog.String("session_id", sess.ID))
-	}
-	if s.legacyAgent == nil {
-		return nil, errs.ErrNotWiredYet
-	}
-	return s.legacyAgent.RunStreamWithOpts(ctx, sessionID, sess.UserID, content, emit, opts)
+	return s.runGraph(ctx, sess, content, emit, opts)
 }
 
-func (s *Service) validateImageContext(ctx context.Context, sessionID string, opts *agent.RunOptions) error {
+func (s *Service) validateImageContext(ctx context.Context, sessionID string, opts *chatprotocol.RunOptions) error {
 	var total int64
 	for _, attachment := range opts.Attachments {
 		total += attachment.Size
 	}
-	history, err := s.sessions.ListMessages(ctx, sessionID, 0)
+	history, err := s.listMessageMetadata(ctx, sessionID)
 	if err != nil {
 		return err
 	}
@@ -514,7 +575,7 @@ func (s *Service) validateImageContext(ctx context.Context, sessionID string, op
 	return nil
 }
 
-func resolveSessionRunOptions(sess *model.Session, opts agent.RunOptions) agent.RunOptions {
+func resolveSessionRunOptions(sess *model.Session, opts chatprotocol.RunOptions) chatprotocol.RunOptions {
 	if sess == nil {
 		return opts
 	}
@@ -523,6 +584,10 @@ func resolveSessionRunOptions(sess *model.Session, opts agent.RunOptions) agent.
 	}
 	if strings.TrimSpace(opts.Model) == "" && sess.Model != nil {
 		opts.Model = strings.TrimSpace(*sess.Model)
+	}
+	if opts.ReasoningEffort == nil && sess.Provider != nil && sess.Model != nil && opts.Provider == *sess.Provider && opts.Model == *sess.Model {
+		effort := sess.ReasoningEffort
+		opts.ReasoningEffort = &effort
 	}
 	return opts
 }
@@ -579,11 +644,11 @@ func sameCancel(a, b context.CancelFunc) bool {
 }
 
 // runGraph dispatches the request through chatruntime.Runtime. The
-// agent.Reply translation back happens here so the HTTP layer's DTO
+// chatprotocol.Reply translation back happens here so the HTTP layer's DTO
 // stays kernel-agnostic. SSE frames are translated through a closure
-// that maps chatruntime events back to agent.Event so the existing
+// that maps chatruntime events back to chatprotocol.Event so the existing
 // http.go writeSSE path reuses unchanged.
-func (s *Service) runGraph(ctx context.Context, sess *model.Session, content string, emit agent.Emit, opts agent.RunOptions) (*agent.Reply, error) {
+func (s *Service) runGraph(ctx context.Context, sess *model.Session, content string, emit chatprotocol.Emit, opts chatprotocol.RunOptions) (*chatprotocol.Reply, error) {
 	var graphEmit chatruntime.Emit
 	if emit != nil {
 		graphEmit = func(ev chatruntime.Event) {
@@ -612,6 +677,9 @@ func (s *Service) runGraph(ctx context.Context, sess *model.Session, content str
 		Attachments:      opts.Attachments,
 		Emit:             graphEmit,
 	}
+	if opts.ReasoningEffort != nil {
+		req.ReasoningEffort = *opts.ReasoningEffort
+	}
 	reply, err := s.runtime.Handle(ctx, req)
 	if err != nil {
 		return nil, err
@@ -620,12 +688,12 @@ func (s *Service) runGraph(ctx context.Context, sess *model.Session, content str
 }
 
 // translateRuntimeEvent maps a chatruntime.Event into the legacy
-// agent.Event shape so the SSE handler can keep its existing
+// chatprotocol.Event shape so the SSE handler can keep its existing
 // switch-on-Type code path untouched. Frame names stay byte-equal.
-func translateRuntimeEvent(ev chatruntime.Event) agent.Event {
-	out := agent.Event{Type: agent.EventType(ev.Type)}
+func translateRuntimeEvent(ev chatruntime.Event) chatprotocol.Event {
+	out := chatprotocol.Event{Type: chatprotocol.EventType(ev.Type), ContextUsage: ev.ContextUsage, Progress: ev.Progress}
 	if ev.Assistant != nil {
-		out.Assistant = &agent.AssistantEvent{
+		out.Assistant = &chatprotocol.AssistantEvent{
 			Iteration:        ev.Assistant.Iteration,
 			MessageID:        ev.Assistant.MessageID,
 			Content:          ev.Assistant.Content,
@@ -634,7 +702,7 @@ func translateRuntimeEvent(ev chatruntime.Event) agent.Event {
 		}
 	}
 	if ev.Tool != nil {
-		out.Tool = &agent.ToolEvent{
+		out.Tool = &chatprotocol.ToolEvent{
 			ToolCallID: ev.Tool.ToolCallID,
 			Name:       ev.Tool.Name,
 			DeviceID:   ev.Tool.DeviceID,
@@ -651,7 +719,7 @@ func translateRuntimeEvent(ev chatruntime.Event) agent.Event {
 		out.Done = runtimeReplyToAgentReply(ev.Done)
 	}
 	if ev.Notification != nil {
-		out.Notification = &agent.TaskNotificationEvent{
+		out.Notification = &chatprotocol.TaskNotificationEvent{
 			TaskID:  ev.Notification.TaskID,
 			Status:  string(ev.Notification.Status),
 			Summary: ev.Notification.Summary,
@@ -661,7 +729,7 @@ func translateRuntimeEvent(ev chatruntime.Event) agent.Event {
 		}
 	}
 	if ev.Approval != nil {
-		out.Approval = &agent.ApprovalPendingEvent{
+		out.Approval = &chatprotocol.ApprovalPendingEvent{
 			ApprovalID:  ev.Approval.ApprovalID,
 			ToolCallID:  ev.Approval.ToolCallID,
 			Kind:        ev.Approval.Kind,
@@ -673,9 +741,9 @@ func translateRuntimeEvent(ev chatruntime.Event) agent.Event {
 	return out
 }
 
-// translateMentionsToRuntime copies the legacy agent.Mention shape
+// translateMentionsToRuntime copies the shared chatprotocol.Mention shape
 // into the chatruntime.Mention shape. One alloc per turn — fine.
-func translateMentionsToRuntime(in []agent.Mention) []chatruntime.Mention {
+func translateMentionsToRuntime(in []chatprotocol.Mention) []chatruntime.Mention {
 	if len(in) == 0 {
 		return nil
 	}
@@ -687,14 +755,14 @@ func translateMentionsToRuntime(in []agent.Mention) []chatruntime.Mention {
 }
 
 // runtimeReplyToAgentReply translates the graph kernel's Reply back
-// into the legacy agent.Reply shape so the HTTP handler's DTO
+// into the shared chatprotocol.Reply shape so the HTTP handler's DTO
 // transformer (toPostMessageResp) doesn't care which kernel produced
 // the answer.
-func runtimeReplyToAgentReply(r *chatruntime.Reply) *agent.Reply {
+func runtimeReplyToAgentReply(r *chatruntime.Reply) *chatprotocol.Reply {
 	if r == nil {
 		return nil
 	}
-	return &agent.Reply{
+	return &chatprotocol.Reply{
 		Message:    r.Message,
 		Usage:      r.Usage,
 		Iterations: r.Iterations,
@@ -707,4 +775,13 @@ func runtimeReplyToAgentReply(r *chatruntime.Reply) *agent.Reply {
 // requiring auth upstream.
 func (s *Service) UsageToday(ctx context.Context) (*biz.DailyUsage, error) {
 	return s.usage.Today(ctx)
+}
+
+func (s *Service) SessionVersion(ctx context.Context) (chatruntime.Version, error) {
+	if selector, ok := s.runtime.(interface {
+		SessionVersion(context.Context) (chatruntime.Version, error)
+	}); ok {
+		return selector.SessionVersion(ctx)
+	}
+	return chatruntime.V3, nil
 }

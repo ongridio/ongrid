@@ -27,8 +27,7 @@ const maxExprBytes = 4 * 1024
 
 type Service interface {
 	BuildLaunch(caller svc.Caller, in svc.LaunchInput) (string, string, time.Duration, error)
-	RefreshTicket(token string) (string, time.Duration, bool)
-	VerifyTicket(token string) error
+	RefreshTicket(ctx context.Context, token string) (string, time.Duration, bool)
 }
 
 // PromQuerier is the narrow PromQL surface this handler depends on.
@@ -38,8 +37,8 @@ type PromQuerier interface {
 }
 
 type Handler struct {
-	svc   Service
-	prom  PromQuerier // may be nil when ONGRID_PROM_ENABLED=false
+	svc  Service
+	prom PromQuerier // may be nil when ONGRID_PROM_ENABLED=false
 }
 
 func NewHandler(s Service) *Handler { return &Handler{svc: s} }
@@ -112,7 +111,9 @@ func (h *Handler) auth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing prometheus ticket", http.StatusUnauthorized)
 		return
 	}
-	if err := h.svc.VerifyTicket(c.Value); err != nil {
+	// Verify revocation and issue the sliding ticket in one lookup per request.
+	fresh, ttl, ok := h.svc.RefreshTicket(r.Context(), c.Value)
+	if !ok {
 		http.Error(w, "invalid prometheus ticket", http.StatusUnauthorized)
 		return
 	}
@@ -122,7 +123,7 @@ func (h *Handler) auth(w http.ResponseWriter, r *http.Request) {
 	// many auth_request subrequests per minute (one per panel + asset),
 	// each of which refreshes here. Idle > TTL → next request 401s →
 	// SPA pops a fresh launch.
-	if fresh, ttl, ok := h.svc.RefreshTicket(c.Value); ok {
+	if fresh != "" {
 		w.Header().Set("Set-Cookie", (&http.Cookie{
 			Name:     promTicketCookie,
 			Value:    fresh,
@@ -247,7 +248,7 @@ func callerFromCtx(ctx context.Context) (svc.Caller, bool) {
 	if !ok {
 		return svc.Caller{}, false
 	}
-	return svc.Caller{UserID: t.UserID, Role: t.Role}, true
+	return svc.Caller{UserID: t.UserID, Role: t.Role, SessionID: t.SessionID}, true
 }
 
 type errorBody struct {

@@ -5,10 +5,12 @@ import {
   KeyRound,
   Bell,
   Bot,
+  Cable,
   Loader2,
   MessagesSquare,
   Gauge,
   HeartPulse,
+  FlaskConical,
   Info,
   Lock,
   Plug,
@@ -43,14 +45,16 @@ const RAIL_ITEMS: RailItem[] = [
   // /skills?tab=install so the whole skill story (loaded + installed)
   // lives on one page. The Settings route still redirects bookmarks.
   { to: 'llm', icon: KeyRound, labelZh: '模型', labelEn: 'LLM', hintZh: 'OpenAI / 兼容服务', hintEn: 'OpenAI / compatible providers' },
+  { to: 'external-ai', icon: Cable, labelZh: 'MCP 访问', labelEn: 'MCP access', hintZh: '客户端访问 Token 与权限', hintEn: 'Client access tokens and permissions' },
   { to: 'secrets', icon: Lock, labelZh: '凭证', labelEn: 'Credentials', hintZh: '技能 / MCP 注入的凭据（env / 文件）', hintEn: 'Credentials injected into skills / MCP (env / files)' },
   // 通知 = 单向告警推送(channel in the alert sense). channels = 双向 chat
   // bot(IM in the messaging sense). We pair URL ↔ label so the route name
   // matches what the user sees in the sidebar; back-compat redirects from
   // the previous /communications and /bots paths live in App.tsx.
   { to: 'notifications', icon: Bell, labelZh: '通知', labelEn: 'Notifications', hintZh: '飞书 / 钉钉 / 企业微信 / Slack / Telegram / Webhook（告警推送）', hintEn: 'Slack / Telegram / Larksuite / DingTalk / WeCom / Webhook (alert delivery)' },
-  { to: 'channels', icon: MessagesSquare, labelZh: 'IM', labelEn: 'Channels', hintZh: '飞书 / 钉钉 / Telegram / Slack 双向多轮', hintEn: 'Slack / Telegram / Larksuite / DingTalk — two-way multi-turn' },
-  { to: 'agent', icon: Bot, labelZh: '助理', labelEn: 'Agent', hintZh: '输出语言、写操作与超时', hintEn: 'Output language, writes, and timeouts' },
+  { to: 'channels', icon: MessagesSquare, labelZh: 'IM', labelEn: 'Channels', hintZh: '飞书 / 钉钉 / 企业微信 / Telegram / Slack 双向多轮', hintEn: 'Slack / Telegram / Larksuite / DingTalk / WeCom — two-way multi-turn' },
+  { to: 'agent', icon: Bot, labelZh: '助理', labelEn: 'Agent', hintZh: '运行时版本、语言与执行权限', hintEn: 'Runtime version, language, and permissions' },
+  { to: 'labs', icon: FlaskConical, labelZh: '实验室', labelEn: 'Labs', hintZh: '可选实验功能', hintEn: 'Opt-in experimental features' },
   { to: 'preferences', icon: Gauge, labelZh: '偏好', labelEn: 'Preferences', hintZh: '默认时间窗 / 自动刷新', hintEn: 'Default time window / auto-refresh' },
   { to: 'about', icon: Info, labelZh: '关于', labelEn: 'About', hintZh: '版本 / GitHub / 许可证', hintEn: 'Version / GitHub / license' },
 ];

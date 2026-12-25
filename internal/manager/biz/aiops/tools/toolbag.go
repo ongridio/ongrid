@@ -29,7 +29,8 @@
 // Info() call. Invocation passes through unchanged so an LLM that
 // somehow already knows the parameter shape (e.g. from system prompt
 // context) can still call the tool — the inner Tool's argsJSON
-// validation handles any malformed input.
+// validation handles any malformed input. The catalog wraps every entry
+// with schema validation, including appended and dynamically replaced tools.
 package tools
 
 import (
@@ -48,13 +49,11 @@ import (
 // shipping a phantom full-schema for a tool we haven't reasoned
 // through).
 //
-// ToolSearch itself is intentionally NOT listed here — when deferral
-// kicks in BuildBaseTools attaches it via WithExtra so it's force-loaded
-// with a full schema (the LLM needs ToolSearch's schema to actually
-// call ToolSearch). Below threshold the bag never partitions, so
-// ToolSearch sits in the same flat slice as everything else.
+// BuildBaseTools attaches ToolSearch via WithExtra so its own schema is
+// always complete and it does not count toward the threshold.
 var tierByName = map[string]string{
 	// core (always full schema).
+	"load_skill":              "core",
 	"get_host_load":           "core",
 	"get_host_processes":      "core",
 	"query_promql":            "core",
@@ -74,8 +73,8 @@ var tierByName = map[string]string{
 	"get_topology":            "core",
 	"query_incidents":         "core",
 	"query_change_events":     "core",
-	"get_edge_summary":        "core",
-	"rank_edges":              "core",
+	"get_host_summary":        "core",
+	"rank_hosts":              "core",
 	"correlate_incident":      "core",
 	"AgentTool":               "core",
 	"SendMessage":             "core",
@@ -94,7 +93,7 @@ var tierByName = map[string]string{
 	// diagnostic exploration — most chats don't need it, and its
 	// when_to_use blob is large enough to want defer-loading once
 	// the marketplace pushes the bag past threshold.
-	"find_outlier_edges":    "specialty",
+	"find_outlier_hosts":    "specialty",
 	"get_incident_detail":   "specialty",
 	"query_alert_rules":     "specialty",
 	"host_find_large_files": "specialty",
@@ -154,18 +153,9 @@ func CoreToolNames(all []basetool.BaseTool) []string {
 	return out
 }
 
-// ToolBag is the partitioned tool collection. core + deferred together
-// equal the universe of tools the agent has access to. When deferred is
-// empty, deferral is OFF (toolBag size ≤ threshold) and SchemasForLLM
-// returns the full schema for every tool; when deferred is non-empty,
-// deferral is ON and SchemasForLLM swaps each deferred tool through the
-// redactedTool wrapper.
-//
-// extras is the WithExtra slot — typically just ToolSearch itself — and
-// is appended to core unconditionally so the LLM always sees its full
-// schema when deferral is active. extras is an empty slice when
-// deferral is off (the bag is already flat) so callers can chain
-// WithExtra without triggering accidental dual-listing.
+// ToolBag partitions the registry into core, deferred and always-loaded
+// extras. Chat runtimes apply permissions and may expand deferred schemas
+// for the smaller set of tools visible in a single turn.
 type ToolBag struct {
 	mu        sync.RWMutex
 	core      []basetool.BaseTool
@@ -184,6 +174,13 @@ type ToolBag struct {
 // production main.go passes envIntDefault so 0 isn't reachable through
 // normal env config.
 func NewToolBag(all []basetool.BaseTool, threshold int) *ToolBag {
+	validated := make([]basetool.BaseTool, 0, len(all))
+	for _, tool := range all {
+		if tool != nil {
+			validated = append(validated, basetool.WithValidation(tool))
+		}
+	}
+	all = validated
 	bag := &ToolBag{threshold: threshold}
 	// Below-or-equal threshold: keep flat. We treat "exactly equal"
 	// as still flat so the threshold reads as a high-water mark
@@ -239,9 +236,8 @@ func (b *ToolBag) SchemasForLLM() []basetool.BaseTool {
 	return out
 }
 
-// AllTools returns every tool in the bag (core + extras + deferred),
-// each in its UNREDACTED form. Used by ToolSearch so it can hand back a
-// full schema for any tool the LLM asks about.
+// AllTools returns the unredacted catalog for registration and inventory.
+// ToolSearch only reads tool versions bound to the current turn.
 func (b *ToolBag) AllTools() []basetool.BaseTool {
 	if b == nil {
 		return nil
@@ -255,10 +251,7 @@ func (b *ToolBag) AllTools() []basetool.BaseTool {
 	return out
 }
 
-// DeferredTools returns only the redacted-by-default tier — the slice
-// that SchemasForLLM wraps in redactedTool. Used by ToolSearch to bias
-// "select:..."-less keyword queries toward tools that actually need
-// their schema fetched (the others are already fully exposed).
+// DeferredTools returns the tier that SchemasForLLM initially redacts.
 func (b *ToolBag) DeferredTools() []basetool.BaseTool {
 	if b == nil {
 		return nil
@@ -282,7 +275,7 @@ func (b *ToolBag) IsDeferring() bool {
 	return b.deferring
 }
 
-// Threshold returns the configured deferral threshold. Logging-only.
+// Threshold returns the configured deferral threshold, excluding extras.
 func (b *ToolBag) Threshold() int {
 	if b == nil {
 		return 0
@@ -292,18 +285,14 @@ func (b *ToolBag) Threshold() int {
 	return b.threshold
 }
 
-// WithExtra appends a tool to the always-loaded slot. Used by
-// BuildBaseTools to register ToolSearch after construction (chicken-
-// and-egg: ToolSearch needs the bag as its DeferredToolBagProvider, the
-// bag has to exist before ToolSearch can be built). Returns the same
-// bag so callers can chain.
+// WithExtra appends a tool such as ToolSearch outside the deferral threshold.
 func (b *ToolBag) WithExtra(t basetool.BaseTool) *ToolBag {
 	if b == nil || t == nil {
 		return b
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.extras = append(b.extras, t)
+	b.extras = append(b.extras, basetool.WithValidation(t))
 	return b
 }
 
@@ -319,6 +308,7 @@ func (b *ToolBag) WithExtra(t basetool.BaseTool) *ToolBag {
 // ONGRID_TOOLBAG_DEFERRAL_THRESHOLD or wait for marketplace tools to
 // land in NewToolBag's input slice directly.
 func (b *ToolBag) Append(t basetool.BaseTool) *ToolBag {
+	t = basetool.WithValidation(t)
 	if b == nil || t == nil {
 		return b
 	}
@@ -339,7 +329,7 @@ func (b *ToolBag) Append(t basetool.BaseTool) *ToolBag {
 // ReplaceToolsByNamePrefix replaces the dynamic tools whose wire name begins
 // with prefix. MCP uses one prefix per server, so updating or deleting one
 // registration cannot remove another server's tools. The caller provides the
-// unwrapped tools; this bag remains ToolSearch's authoritative catalog.
+// unwrapped tools for future registrations.
 func (b *ToolBag) ReplaceToolsByNamePrefix(prefix string, replacements []basetool.BaseTool) {
 	if b == nil || strings.TrimSpace(prefix) == "" {
 		return
@@ -400,6 +390,9 @@ func (r redactedTool) Info(ctx context.Context) (*basetool.ToolInfo, error) {
 		`{"type":"object","properties":{},"description":"Schema redacted; call ToolSearch with query='select:%s' to load the full schema before invoking."}`,
 		info.Name,
 	)
+	if len(out.ExecutionParameters) == 0 {
+		out.ExecutionParameters = append(json.RawMessage(nil), info.Parameters...)
+	}
 	out.Parameters = json.RawMessage(hint)
 	return &out, nil
 }
@@ -416,4 +409,46 @@ func (r redactedTool) InvokableRun(ctx context.Context, argsJSON string, opts ..
 		return "", fmt.Errorf("redactedTool: inner not wired")
 	}
 	return r.inner.InvokableRun(ctx, argsJSON, opts...)
+}
+
+// UpsertTools 同步后注册工具的完整目录，同名项替换，不生成重复条目。
+func (b *ToolBag) UpsertTools(tools []basetool.BaseTool) {
+	if b == nil {
+		return
+	}
+	updates := map[string]basetool.BaseTool{}
+	order := []string{}
+	for _, tool := range tools {
+		if tool == nil {
+			continue
+		}
+		info, err := tool.Info(context.Background())
+		if err != nil || info == nil || info.Name == "" {
+			continue
+		}
+		if _, ok := updates[info.Name]; !ok {
+			order = append(order, info.Name)
+		}
+		updates[info.Name] = tool
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	all := append(append([]basetool.BaseTool{}, b.core...), b.deferred...)
+	for i, t := range all {
+		info, err := t.Info(context.Background())
+		if err != nil || info == nil {
+			continue
+		}
+		if replacement, ok := updates[info.Name]; ok {
+			all[i] = replacement
+			delete(updates, info.Name)
+		}
+	}
+	for _, name := range order {
+		if t, ok := updates[name]; ok {
+			all = append(all, t)
+		}
+	}
+	updated := NewToolBag(all, b.threshold)
+	b.core, b.deferred, b.deferring = updated.core, updated.deferred, updated.deferring
 }

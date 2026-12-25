@@ -1,5 +1,14 @@
 // These messages are transported over a geminio tunnel (not gRPC).
-// Encoded as JSON on the wire in MVP (see ADR-001); may switch to proto binary in Phase 2.
+// Encoded as JSON on the wire (see ADR-001). After register_edge advertises
+// metrics_compression="snappy", push_host_metrics and push_prom_samples may use
+// a six-byte prefix (00 4f 47 4d 53 01) followed by Snappy block-compressed JSON.
+// RPC names and response formats stay unchanged. Decoded compressed requests
+// are limited to 16 MiB. Batches over 6 MiB of JSON are split before compression,
+// leaving room for Geminio's base64 framing within its 10 MiB packet limit.
+// Item order and metadata are preserved. An indivisible item or metadata may
+// exceed the batch budget only if its encoded payload still fits the tunnel;
+// otherwise the caller receives an error, without truncation or acknowledgement.
+// Smaller than 1 KiB and non-beneficial requests also keep legacy JSON.
 //
 // No gRPC service is declared here — cloud and edge register handlers by method name
 // on geminio End objects; these messages are just the request / response body shapes.
@@ -39,6 +48,8 @@ message HostMetricPoint {
     uint64 net_rx_bps = 7 [json_name = "net_rx_bps"];
     uint64 net_tx_bps = 8 [json_name = "net_tx_bps"];
     float disk_used_pct = 9 [json_name = "disk_used_pct"];
+    string cpu_sample_status = 10 [json_name = "cpu_sample_status"];
+    double cpu_window_seconds = 11 [json_name = "cpu_window_seconds"];
 }
 
 // ============================================================
@@ -87,6 +98,8 @@ message RegisterEdgeResponse {
     uint64 edge_id = 1 [json_name = "edge_id"];
     uint64 org_id = 2 [json_name = "org_id"];
     google.protobuf.Timestamp server_time = 3 [json_name = "server_time"];
+    // Empty in older Managers. Only "snappy" enables metric request compression.
+    string metrics_compression = 4 [json_name = "metrics_compression"];
 }
 
 // ============================================================
@@ -130,6 +143,9 @@ message GetHostLoadResponse {
     float load5 = 4 [json_name = "load5"];
     float load15 = 5 [json_name = "load15"];
     google.protobuf.Timestamp sampled_at = 6 [json_name = "sampled_at"];
+    float disk_used_pct = 7 [json_name = "disk_used_pct"];
+    string cpu_sample_status = 8 [json_name = "cpu_sample_status"];
+    double cpu_window_seconds = 9 [json_name = "cpu_window_seconds"];
 }
 
 // ============================================================
@@ -151,6 +167,7 @@ message ProcessInfo {
     float cpu_pct = 4 [json_name = "cpu_pct"];
     float mem_pct = 5 [json_name = "mem_pct"];
     string user = 6 [json_name = "user"];
+    string cpu_sample_status = 7 [json_name = "cpu_sample_status"];
 }
 
 message GetProcessListRequest {
@@ -161,6 +178,8 @@ message GetProcessListRequest {
 message GetProcessListResponse {
     repeated ProcessInfo processes = 1 [json_name = "processes"];
     google.protobuf.Timestamp sampled_at = 2 [json_name = "sampled_at"];
+    string cpu_basis = 3 [json_name = "cpu_basis"];
+    double cpu_window_seconds = 4 [json_name = "cpu_window_seconds"];
 }
 
 // ============================================================
@@ -187,6 +206,23 @@ message EstablishedConnection {
 }
 
 message GetNetstatRequest {}
+
+// get_application_receiver: read the OTLP listener reachable from an observed process.
+message ApplicationReceiverRequest {
+  int32 process_id = 1 [json_name = "process_id"];
+  string container_name = 2 [json_name = "container_name"];
+  string instance_id = 3 [json_name = "instance_id"];
+  string service_name = 4 [json_name = "service_name"];
+  string service_namespace = 5 [json_name = "service_namespace"];
+  string environment = 6 [json_name = "environment"];
+}
+message ApplicationReceiverResponse {
+    string endpoint = 1 [json_name = "endpoint"];
+    string location = 2 [json_name = "location"];
+    bool metrics = 3 [json_name = "metrics"];
+    string reason = 4 [json_name = "reason"];
+    string target_id = 5 [json_name = "target_id"];
+}
 
 message GetNetstatResponse {
     repeated ListeningSocket listening = 1 [json_name = "listening"];
@@ -520,4 +556,17 @@ message ProbeNetworkSNMPResponse {
     string snmp_engine_id = 7 [json_name = "snmp_engine_id"];
     repeated NetworkInterfaceReport interfaces = 8 [json_name = "interfaces"];
     repeated NetworkLinkReport links = 9 [json_name = "links"];
+}
+
+// 插件配置使用 Host 身份标记采集数据；Edge 身份来自已认证隧道。
+message GetPluginConfigsResponse {
+  // 历史 wire 字段，值始终为 Host ID，仅供旧 Edge 兼容。
+  uint64 edge_id = 1 [deprecated = true];
+  map<string, GetPluginConfigsEntry> configs = 2;
+  uint64 device_id = 3;
+}
+message GetPluginConfigsEntry {
+  bool enabled = 1;
+  string endpoint = 2;
+  google.protobuf.Struct spec = 3;
 }

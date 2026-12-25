@@ -1,3 +1,4 @@
+import { useAssistantPage } from '@/lib/assistantPage';
 import { Input } from '@/components/ui';
 import { useDialogs } from '@/components/ui/useDialogs';
 import { Hint } from '@/components/ui/Tooltip';
@@ -23,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { listDevices, type Device } from "@/api/devices";
+import { ApiError } from "@/api/client";
 import {
   deleteEdgeEnrollmentProfile,
   listEdgeUpgradeBundles,
@@ -105,7 +107,8 @@ export default function ClustersPage() {
           listAllNodes("cluster"),
           listDevices(),
           loadAllRelations({}),
-          loadAllEnrollmentProfiles(),
+          // Only the admin delete guard needs batch counts in the list.
+          isAdmin ? loadAllEnrollmentProfiles() : [],
         ]);
         setSummaries(
           buildClusterSummaries(
@@ -126,7 +129,7 @@ export default function ClustersPage() {
         setRefreshing(false);
       }
     },
-    [tr],
+    [isAdmin, tr],
   );
 
   useEffect(() => {
@@ -209,6 +212,15 @@ export default function ClustersPage() {
                   </DropdownMenuContent>
                 </DropdownMenu>;
 
+  useAssistantPage('集群列表', 'Clusters', {
+    cluster_count: summaries.length,
+    sample_cluster_ids: visible.slice(0, 6).map(item => item.cluster.id).join(', '),
+    visible_count: visible.length,
+    device_count: deviceTotal,
+    online: onlineTotal,
+    loading,
+  });
+
   return (
     <>
       <main className="anim-fade flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -272,12 +284,12 @@ export default function ClustersPage() {
                       )
                 }
                 action={
-                  isAdmin && !query ? createMenu : undefined
+                  query ? <Button onClick={() => setQuery('')}>{tr('清除筛选', 'Clear filters')}</Button> : isAdmin ? createMenu : undefined
                 }
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[1000px] table-fixed whitespace-nowrap text-left text-xs">
+                <table className="w-full min-w-[1000px] table-auto whitespace-nowrap text-left text-xs">
                   <thead className="border-b border-zinc-800/60 bg-zinc-950/30 text-[11px] uppercase tracking-wide text-zinc-500">
                     <tr>
                       <th className="w-[22%] px-4 py-2.5 font-medium">
@@ -299,7 +311,7 @@ export default function ClustersPage() {
                       <th className="px-4 py-2.5 font-medium">
                         {tr("更新时间", "Updated")}
                       </th>
-                      <th className="w-[320px] px-4 py-2.5 text-right font-medium">
+                      <th className="w-px px-4 py-2.5 text-left font-medium">
                         {tr("操作", "Actions")}
                       </th>
                     </tr>
@@ -438,7 +450,7 @@ function ClusterRow({
       <td className="whitespace-nowrap px-4 py-3 text-zinc-500">
         {relativeTime(summary.cluster.updated_at)}
       </td>
-      <td className="px-4 py-3 text-right" onClick={(event) => event.stopPropagation()}>
+      <td className="w-px px-4 py-3 text-left" onClick={(event) => event.stopPropagation()}>
         <div className="inline-flex items-center gap-1">
           <Link
             to={`/clusters/${summary.cluster.id}`}
@@ -530,6 +542,10 @@ export function ClusterDetailPage() {
     }).catch((err: Error) => { if (!cancelled) setError(err.message); });
     return () => { cancelled = true; };
   }, [clusterId, tr]);
+  useAssistantPage('集群详情', 'Cluster details', error || !node || String(node.id) !== clusterId
+    ? { cluster_id: clusterId, state: error ? 'unavailable' : 'loading' }
+    : undefined);
+
   if (error) return <EmptyState title={error} action={<Link to="/clusters">{tr('返回集群', 'Back to clusters')}</Link>} />;
   if (!node || String(node.id) !== clusterId) return <TableLoading label={tr('正在加载集群…', 'Loading cluster…')} />;
   if (node.props?.source === 'kubernetes') {
@@ -544,7 +560,7 @@ export function ClusterDetailPage() {
 export function DeviceClusterDetailPage() {
   const { confirmAction, dialog } = useDialogs();
   const { tr } = useI18n();
-  const { isAdmin } = usePermissions();
+  const { isAdmin, canMutate } = usePermissions();
   const navigate = useNavigate();
   const { clusterId = "" } = useParams();
   const numericClusterID = Number(clusterId);
@@ -556,7 +572,7 @@ export function DeviceClusterDetailPage() {
   const [allClusterRelations, setAllClusterRelations] = useState<
     TopologyRelation[]
   >([]);
-  const [profiles, setProfiles] = useState<EdgeEnrollmentProfile[]>([]);
+  const [profiles, setProfiles] = useState<EdgeEnrollmentProfile[] | null>(null);
   const [edgesByDeviceID, setEdgesByDeviceID] = useState<Map<number, Edge>>(
     new Map(),
   );
@@ -610,7 +626,12 @@ export function DeviceClusterDetailPage() {
           listAllNodes("cluster"),
           loadAllRelations({ type: "member_of" }),
           loadAllRelations({ src_or_dst_id: numericClusterID }),
-          loadAllEnrollmentProfiles(),
+          canMutate ? loadAllEnrollmentProfiles().catch((err: unknown) => {
+            // The platform role alone does not imply an organization write grant.
+            // Admin deletion must still fail closed if its preflight fails.
+            if (!isAdmin && err instanceof ApiError && err.status === 403) return null;
+            throw err;
+          }) : null,
           listEdges(),
           loadK8sEdgeAttachments(),
           getManagerVersion().catch(() => ({ manager_version: "" })),
@@ -684,11 +705,11 @@ export function DeviceClusterDetailPage() {
         setMemberRelations(members);
         setAllClusterRelations(relations);
         setProfiles(
-          allProfiles.filter(
+          allProfiles?.filter(
             (profile) =>
               profile.assignment_mode === "cluster" &&
               profile.cluster_node_id === node.id,
-          ),
+          ) ?? null,
         );
         setEligibleDevices(
           allDevices
@@ -717,7 +738,7 @@ export function DeviceClusterDetailPage() {
         setRefreshing(false);
       }
     },
-    [numericClusterID, tr],
+    [canMutate, isAdmin, numericClusterID, tr],
   );
 
   useEffect(() => {
@@ -751,7 +772,7 @@ export function DeviceClusterDetailPage() {
     try {
       await deleteEdgeEnrollmentProfile(profile.id);
       setProfiles((current) =>
-        current.filter((item) => item.id !== profile.id),
+        current?.filter((item) => item.id !== profile.id) ?? null,
       );
     } catch (err) {
       setError((err as Error).message || tr("删除失败", "Failed to delete"));
@@ -760,7 +781,8 @@ export function DeviceClusterDetailPage() {
     }
   }
 
-  const activeProfiles = profiles.filter(
+  const showProfiles = canMutate && profiles !== null;
+  const activeProfiles = (profiles ?? []).filter(
     (profile) => profile.status === "active",
   );
   const online = devices.filter((device) => device.online === true).length;
@@ -806,6 +828,13 @@ export function DeviceClusterDetailPage() {
               "Delete all active installation batches before deleting the cluster.",
             )
           : undefined;
+
+  useAssistantPage('设备集群', 'Device cluster', {
+    cluster_id: clusterId,
+    device_count: devices.length,
+    online,
+    loading,
+  });
 
   if (loading) {
     return (
@@ -933,7 +962,7 @@ export function DeviceClusterDetailPage() {
 
           <Card
             compact
-            className="grid grid-cols-2 divide-x divide-zinc-800/60 p-0 sm:grid-cols-4"
+            className={`grid divide-x divide-zinc-800/60 p-0 ${showProfiles ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3"}`}
           >
             <SummaryMetric
               label={tr("成员", "Members")}
@@ -949,14 +978,16 @@ export function DeviceClusterDetailPage() {
               value={devices.length - online}
               tone={devices.length - online > 0 ? "warning" : "default"}
             />
-            <SummaryMetric
-              label={tr("有效安装批次", "Active batches")}
-              value={activeProfiles.length}
-              tone="accent"
-            />
+            {showProfiles && (
+              <SummaryMetric
+                label={tr("有效安装批次", "Active batches")}
+                value={activeProfiles.length}
+                tone="accent"
+              />
+            )}
           </Card>
 
-          <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+          <div className={showProfiles ? "grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]" : "grid grid-cols-1"}>
             <Card className="min-w-0 p-0">
               <div className="flex items-center justify-between border-b border-zinc-800/60 px-4 py-3">
                 <div>
@@ -1113,7 +1144,7 @@ export function DeviceClusterDetailPage() {
               )}
             </Card>
 
-            <div className="space-y-5">
+            {showProfiles && (
               <Card className="p-0">
                 <div className="flex items-center justify-between border-b border-zinc-800/60 px-4 py-3">
                   <div>
@@ -1187,8 +1218,7 @@ export function DeviceClusterDetailPage() {
                   </div>
                 )}
               </Card>
-
-            </div>
+            )}
           </div>
 
           <ClusterUpgradeHistory
@@ -1221,7 +1251,7 @@ export function DeviceClusterDetailPage() {
         open={enrollmentOpen}
         cluster={cluster}
         onClose={() => setEnrollmentOpen(false)}
-        onCreated={(profile) => setProfiles((current) => [profile, ...current])}
+        onCreated={(profile) => setProfiles((current) => [profile, ...(current ?? [])])}
       />
       <ClusterBatchUpgradeModal
         open={upgradeOpen}

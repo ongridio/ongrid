@@ -18,6 +18,19 @@ type Repo struct {
 // NewRepo wraps a *gorm.DB.
 func NewRepo(db *gorm.DB) *Repo { return &Repo{db: db} }
 
+// CurrentGrants reads only the fields needed to authorize a user. The inner
+// joins ignore orphan memberships left by older user or organization deletions.
+func (r *Repo) CurrentGrants(ctx context.Context, userID uint64) ([]model.OrgMembership, error) {
+	var rows []model.OrgMembership
+	err := r.db.WithContext(ctx).Table("org_memberships AS m").
+		Select("m.org_id, m.role").
+		Joins("JOIN orgs AS o ON o.id = m.org_id").
+		Joins("JOIN users AS u ON u.id = m.user_id").
+		Where("m.user_id = ? AND u.status = ?", userID, model.StatusActive).
+		Order("m.org_id").Find(&rows).Error
+	return rows, err
+}
+
 // Upsert creates or updates a membership; returns the resulting row.
 // Idempotent so the boot seeder can call it safely.
 func (r *Repo) Upsert(ctx context.Context, userID, orgID uint64, role string) (*model.OrgMembership, error) {
@@ -78,10 +91,7 @@ func (r *Repo) DeleteByUser(ctx context.Context, userID uint64) error {
 
 // ListByOrg returns every membership in the given org with the
 // embedded user pre-joined.
-type MembershipWithUser struct {
-	model.OrgMembership
-	User model.User `gorm:"-"`
-}
+type MembershipWithUser = model.MembershipWithUser
 
 // ListByOrg lists memberships joined to user rows.
 func (r *Repo) ListByOrg(ctx context.Context, orgID uint64) ([]MembershipWithUser, error) {
@@ -109,17 +119,18 @@ func (r *Repo) ListByOrg(ctx context.Context, orgID uint64) ([]MembershipWithUse
 	}
 	out := make([]MembershipWithUser, 0, len(ms))
 	for _, m := range ms {
-		out = append(out, MembershipWithUser{OrgMembership: m, User: byID[m.UserID]})
+		user, exists := byID[m.UserID]
+		if !exists {
+			continue // Older user deletions could leave orphaned memberships.
+		}
+		out = append(out, MembershipWithUser{OrgMembership: m, User: user})
 	}
 	return out, nil
 }
 
 // ListByUser returns every org the user is a member of, with the
 // embedded org row.
-type MembershipWithOrg struct {
-	model.OrgMembership
-	Org model.Org `gorm:"-"`
-}
+type MembershipWithOrg = model.MembershipWithOrg
 
 // ListByUser lists memberships joined to org rows.
 func (r *Repo) ListByUser(ctx context.Context, userID uint64) ([]MembershipWithOrg, error) {

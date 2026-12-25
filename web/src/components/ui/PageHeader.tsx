@@ -13,12 +13,14 @@ type Props = {
   actions?: ReactNode;
   /** Optional content rendered below the title row inside the same header. */
   extra?: ReactNode;
+  /** Page-level tabs share the header's bottom divider. */
+  navigation?: ReactNode;
   /** Optional content rendered above the title (breadcrumb / back link). */
   leading?: ReactNode;
   className?: string;
 };
 
-export function PageHeader({ title, subtitle, actions, extra, leading, className }: Props) {
+export function PageHeader({ title, subtitle, actions, extra, navigation, leading, className }: Props) {
   return (
     <header
       className={cn(
@@ -26,7 +28,7 @@ export function PageHeader({ title, subtitle, actions, extra, leading, className
         className,
       )}
     >
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           {leading && <div className="mb-1 text-xs text-zinc-500">{leading}</div>}
           <h1 className="text-base font-semibold text-zinc-100">{title}</h1>
@@ -35,6 +37,7 @@ export function PageHeader({ title, subtitle, actions, extra, leading, className
         {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
       </div>
       {extra && <div className="mt-3">{extra}</div>}
+      {navigation && <div className="mt-3 -mb-4 [&>.og-tabs-list]:border-b-0">{navigation}</div>}
     </header>
   );
 }
