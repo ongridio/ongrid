@@ -122,12 +122,15 @@ type profile struct {
 	FromUserInfo bool
 }
 
-// Read exact top-level claim names, including URI-namespaced keys. Only a
-// boolean true for the matched address can authorize registration.
+// Read exact top-level claim names, including URI-namespaced keys.
 func readProfile(claims map[string]any, policy model.OIDCPolicy) profile {
 	var out profile
 	out.Email, _ = claims[policy.EmailClaim].(string)
-	out.Verified, _ = claims[policy.VerifiedClaim].(bool)
+	// Some providers serialize boolean claims as strings.
+	switch claims[policy.VerifiedClaim] {
+	case true, "true":
+		out.Verified = true
+	}
 	out.Name, _ = claims[policy.NameClaim].(string)
 	switch raw := claims[policy.GroupsClaim].(type) {
 	case []any:
@@ -148,7 +151,8 @@ func resolveProfile(ctx context.Context, provider *oidc.Provider, token *oauth2.
 	out := readProfile(claims, policy)
 	_, hasVerified := claims[policy.VerifiedClaim]
 	_, hasGroups := claims[policy.GroupsClaim]
-	if !policy.UserInfo || (out.Email != "" && hasVerified && out.Name != "" && (len(policy.GroupMappings) == 0 || hasGroups)) {
+	needsVerification := !policy.AllowUnverifiedEmail && !hasVerified
+	if !policy.UserInfo || (out.Email != "" && !needsVerification && out.Name != "" && (len(policy.GroupMappings) == 0 || hasGroups)) {
 		return out, nil
 	}
 	info, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
@@ -162,10 +166,11 @@ func resolveProfile(ctx context.Context, provider *oidc.Provider, token *oauth2.
 	other := readProfile(fields, policy)
 	// Never borrow verification from a different address, or override an
 	// explicit negative verification in the ID token.
-	if !hasVerified || out.Verified {
-		if out.Email == "" || (!hasVerified && strings.EqualFold(out.Email, other.Email)) {
-			out.Email, out.Verified = other.Email, other.Verified
-		}
+	if out.Email == "" {
+		out.Email = other.Email
+		out.Verified = other.Verified && (!hasVerified || out.Verified)
+	} else if !hasVerified && strings.EqualFold(out.Email, other.Email) {
+		out.Verified = other.Verified
 	}
 	if out.Name == "" {
 		out.Name = other.Name
@@ -194,10 +199,12 @@ func evaluate(p *model.SSOProvider, info profile, subjectKey string) (model.OIDC
 	report := TestReport{Provider: p.Name, Identity: "#" + subjectKey[:10], Verified: info.Verified, HasName: strings.TrimSpace(info.Name) != "", FromUserInfo: info.FromUserInfo, GroupCount: len(info.Groups), OrgIDs: []uint64{}}
 	candidate := user.NewSSOViewer(info.Email, info.Name)
 	var domain string
-	if candidate != nil && info.Verified {
+	if candidate != nil {
 		local, d, _ := strings.Cut(candidate.Email, "@")
 		domain = d
-		report.Identity = local[:1] + "***@" + d
+		if info.Verified {
+			report.Identity = local[:1] + "***@" + d
+		}
 	}
 	policy := policyFor(p)
 	var registration model.OIDCRegistration
@@ -206,7 +213,7 @@ func evaluate(p *model.SSOProvider, info profile, subjectKey string) (model.OIDC
 		report.Registration = "disabled"
 	case candidate == nil:
 		report.Registration = "missing_email"
-	case !info.Verified:
+	case !info.Verified && !policy.AllowUnverifiedEmail:
 		report.Registration = "unverified"
 	case !policy.AllowAllDomains && !slices.Contains(policy.AllowedDomains, domain):
 		report.Registration = "domain_denied"

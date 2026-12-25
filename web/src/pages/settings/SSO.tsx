@@ -124,8 +124,9 @@ export default function AdminSSO() {
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
             {p.auto_register ? <>
               <span className="break-all">{tr('自动注册', 'Auto-register')} {!p.policy || p.policy.allow_all_domains
-                ? <strong className="font-medium text-amber-500">{tr('已验证邮箱不限域名', 'Any verified email domain')}</strong>
+                ? <strong className="font-medium text-amber-500">{tr('不限邮箱域名', 'Any email domain')}</strong>
                 : <strong className="font-medium text-zinc-200">{p.policy.allowed_domains.join(', ')}</strong>}</span>
+              {p.policy?.allow_unverified_email && <strong className="font-medium text-amber-500">{tr('允许未验证的邮箱', 'Unverified emails allowed')}</strong>}
               {!p.policy?.require_group && <span>{tr('默认组织', 'Default organization')} <strong className="break-all font-medium text-zinc-200">{orgs.find(o => o.id === p.org_id)?.name ?? tr('组织已删除，请重新选择', 'Organization removed, select another')}</strong></span>}
               {!!p.policy?.group_mappings?.length && <span>{tr('用户组映射', 'Group mappings')} {p.policy.group_mappings.length}{p.policy.require_group && tr('（必须匹配）', ' (match required)')}</span>}
               <span>{tr('初始角色', 'Initial role')} <strong className="font-medium text-zinc-200">viewer</strong></span>
@@ -148,7 +149,7 @@ function ProviderEditor({ initial, orgs, onClose, onSave }: {
   const { tr } = useI18n();
   const [p, set] = useState(initial);
   const [policy, setPolicy] = useState<OIDCPolicy>(() => ({
-    allow_all_domains: !!initial.id && initial.auto_register, require_group: false, userinfo: false,
+    allow_all_domains: !!initial.id && initial.auto_register, allow_unverified_email: false, require_group: false, userinfo: false,
     email_claim: 'email', verified_claim: 'email_verified', name_claim: 'name', groups_claim: 'groups',
     ...initial.policy, group_mappings: initial.policy?.group_mappings ?? [],
     session_hours: initial.policy?.session_hours || 24,
@@ -227,7 +228,7 @@ function ProviderEditor({ initial, orgs, onClose, onSave }: {
           {p.auto_register && <Registration policy={policy} update={update} orgs={orgs} orgID={p.org_id} setOrg={org_id => set({ ...p, org_id })} />}
           <p className="text-xs leading-5 text-zinc-400">
             {p.auto_register
-              ? tr('仅为邮箱已验证的新用户创建账号。平台和组织初始角色均为 viewer。后续登录不重置角色或组织。', 'Requires verified email. New users get viewer on the platform and in each organization. Later sign-ins preserve roles and memberships.')
+              ? tr('新用户的平台和组织初始角色均为 viewer。后续登录不重置角色或组织。', 'New users get viewer on the platform and in each organization. Later sign-ins preserve roles and memberships.')
               : tr('仅允许已绑定的账号登录。', 'Only linked accounts can sign in.')}
           </p>
         </div>

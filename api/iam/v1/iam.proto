@@ -126,6 +126,9 @@ message OidcPolicy {
     repeated OidcGroupMapping group_mappings = 9 [json_name = "group_mappings"];
     bool require_group = 10 [json_name = "require_group"];
     uint32 session_hours = 11 [json_name = "session_hours"];
+    // Only affects first sign-in registration. Omitted policies still require
+    // a verified address. Email format and domain restrictions always apply.
+    bool allow_unverified_email = 12 [json_name = "allow_unverified_email"];
 }
 message StartOidcTestRequest { uint64 id = 1; }
 message StartOidcTestResponse { string url = 1; }
@@ -137,6 +140,7 @@ message CompleteOidcTestRequest {
 message CompleteOidcTestResponse {
     string provider = 1;
     string identity = 2;
+    // Actual verification status from the provider, independent of policy.
     bool verified = 3;
     bool has_name = 4 [json_name = "has_name"];
     bool from_userinfo = 5 [json_name = "from_userinfo"];

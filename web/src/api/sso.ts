@@ -8,6 +8,7 @@ export type OIDCPolicy = {
   session_hours: number;
   allowed_domains: string[];
   allow_all_domains: boolean;
+  allow_unverified_email: boolean;
   email_claim: string;
   verified_claim: string;
   name_claim: string;
@@ -128,7 +129,7 @@ export function ssoMessage(err: unknown, admin = false) {
     case 'too_many_attempts': return tr('尝试次数过多，请稍后重试。', 'Too many attempts. Please try again later.');
     case 'cancelled': return tr('身份提供商未完成授权。', 'Authorization was not completed.');
     case 'invalid_login': return tr('授权已失效，请重新发起登录。', 'Authorization expired. Please start again.');
-    case 'not_allowed': return tr('此账号暂时无法登录。请确认账号已启用，首次注册还需要已验证的邮箱。', 'Sign-in is unavailable. Check account access and email verification for new accounts.');
+    case 'not_allowed': return tr('此账号暂时无法登录。请确认账号已启用，首次注册时请检查邮箱是否符合此入口的要求。', 'Sign-in is unavailable. Check account access and the provider’s email requirements for new accounts.');
     default: return tr('操作失败，请稍后重试或联系管理员。', 'Please try again later or contact an administrator.');
   }
 }
