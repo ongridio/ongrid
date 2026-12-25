@@ -6,6 +6,7 @@ import { loginDestination } from '@/lib/loginReturn';
 import { Layout } from '@/components/Layout';
 import { ChatLayout } from '@/components/ChatLayout';
 import { useAuth } from '@/store/auth';
+import { cmdbRoutes } from '@/cmdb';
 
 // Logging out replaces the authenticated layout synchronously. Both entry
 // pages must render without waiting for that layout's Suspense boundary.
@@ -174,6 +175,12 @@ export default function App() {
         <Route path="/clusters" element={<ClustersPage />} />
         <Route path="/clusters/:clusterId" element={<ClusterDetailPage />} />
         <Route path="/topology" element={<TopologyPage />} />
+        {/* CMDB mounts from its own module: `cmdbRoutes` carries the paths, the
+            pages and their suspense boundary, so this table never grows a line
+            per CMDB page. See web/src/cmdb/routes.tsx. */}
+        {cmdbRoutes.map((route) => (
+          <Route key={route.path} path={route.path} element={route.element} />
+        ))}
         {/* Old per-entity routes — folded into /topology with a type
             chip. Redirect (without query string) so bookmarks open the
             unified page; the operator picks the type chip themselves. */}
