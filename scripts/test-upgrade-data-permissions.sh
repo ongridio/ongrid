@@ -105,9 +105,9 @@ fi
 
 # Execute the installer's data setup without root or a running Docker daemon.
 install_setup="$tmp_dir/install-data-setup.sh"
-sed -n '/^# ---------- host data dirs /,/^export ONGRID_DATA_DIR ONGRID_LOG_DIR$/p' \
+sed -n '/^# ---------- host data dirs /,/^# ---------- nginx config /p' \
     "$install_script" >"$install_setup"
-[[ -s "$install_setup" ]] || fail "could not extract install data setup"
+grep -q '^# ---------- nginx config ' "$install_setup" || fail "could not extract install data setup"
 log_info() { :; }
 log_warn() { :; }
 log_error() { printf '%s\n' "$*" >&2; }
