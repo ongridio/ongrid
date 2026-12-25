@@ -28,7 +28,7 @@ export function Claims({ policy, update }: Props) {
           </div>
         ))}
       </div>
-      <p className="text-xs leading-5 text-zinc-400">{tr('填写顶层属性名，留空使用标准名称。邮箱验证状态必须是布尔值 true。用户组支持字符串或字符串数组。', 'Use top-level claim names. Blank fields use the standard claim. Verification requires boolean true. Groups accept a string or a string array.')}</p>
+      <p className="text-xs leading-5 text-zinc-400">{tr('填写顶层属性名，留空使用标准名称。用户组支持字符串或字符串数组。', 'Use top-level claim names. Blank fields use the standard claim. Groups accept a string or a string array.')}</p>
       <div className="space-y-1.5">
         <Label htmlFor="oidc-scopes">{tr('额外授权范围', 'Additional scopes')}</Label>
         <Input id="oidc-scopes" name="scopes" defaultValue={policy.extra_scopes.join(' ')} placeholder="groups" className="w-full" />
@@ -63,6 +63,18 @@ export function Registration({ policy, update, orgs, orgID, setOrg }: Props & {
 
   return <>
     <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-4">
+        <Label htmlFor="oidc-require-verified">{tr('要求邮箱已验证', 'Require verified email')}</Label>
+        <Switch id="oidc-require-verified" aria-describedby="oidc-verification-hint" checked={!policy.allow_unverified_email}
+          onCheckedChange={required => update({ allow_unverified_email: !required })} />
+      </div>
+      <p id="oidc-verification-hint" className={policy.allow_unverified_email ? 'text-xs leading-5 text-amber-500' : 'text-xs leading-5 text-zinc-400'}>
+        {policy.allow_unverified_email
+          ? tr('仅在身份提供商统一管理邮箱、用户无法自行修改时关闭。仍会检查邮箱格式和域名。', 'Turn this off only if the provider controls email addresses and users cannot change them. Email format and domain rules still apply.')
+          : tr('身份提供商须返回布尔值 true 或字符串 "true" 作为邮箱验证状态。', 'The provider must return boolean true or the string "true" for email verification.')}
+      </p>
+    </div>
+    <div className="space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Label htmlFor="oidc-domains">{tr('允许的邮箱域名', 'Allowed email domains')}</Label>
         <div className="flex items-center gap-2">
@@ -73,7 +85,7 @@ export function Registration({ policy, update, orgs, orgID, setOrg }: Props & {
       <Input id="oidc-domains" name="domains" className="w-full" required disabled={policy.allow_all_domains}
         defaultValue={policy.allowed_domains.join(', ')} placeholder="example.com, team.example.com" />
       {policy.allow_all_domains
-        ? <p className="text-xs text-amber-500">{tr('此入口不限制邮箱域名。请确认身份提供商已限制应用访问范围。', 'Any verified email domain qualifies. Check who can access this app at the provider.')}</p>
+        ? <p className="text-xs text-amber-500">{tr('此入口不限制邮箱域名。请确认身份提供商已限制应用访问范围。', 'Any email domain qualifies. Check who can access this app at the provider.')}</p>
         : <p className="text-xs text-zinc-400">{tr('用逗号分隔，精确匹配。子域名需单独填写。', 'Separate exact domains with commas. Include subdomains separately.')}</p>}
     </div>
     <div className="flex flex-wrap items-center gap-3">

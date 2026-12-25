@@ -147,7 +147,8 @@ func (u *Usecase) Login(ctx context.Context, email, password string) (*TokenPair
 
 var ErrOIDCRequired = errors.New("OIDC sign-in required")
 
-// NewSSOViewer creates a passwordless candidate only for a verified address.
+// NewSSOViewer checks the address format. The provider policy decides
+// whether the passwordless account also needs a verified email.
 func NewSSOViewer(email, name string) *model.User {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if !validateEmail(email) {

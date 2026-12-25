@@ -33,7 +33,9 @@ export function OIDCResult({ report, error, orgs, close }: {
       {report && <>
         <div className="flex flex-wrap gap-x-5 gap-y-2 text-xs text-zinc-400">
           <span className="break-all">{report.identity}</span>
-          <span>{report.verified ? tr('邮箱已验证', 'Verified email') : tr('邮箱未验证', 'Unverified email')}</span>
+          <span>{report.verified ? tr('邮箱已验证', 'Verified email')
+            : report.registration === 'eligible' ? tr('邮箱未验证（此入口允许）', 'Unverified email allowed by this provider')
+            : tr('邮箱未验证', 'Unverified email')}</span>
           <span>{report.has_name ? tr('已获取姓名', 'Name available') : tr('未获取姓名', 'Name missing')}</span>
           <span>{tr('用户组', 'Groups')} {report.group_count}</span>
           <span>{report.from_userinfo ? 'ID Token + UserInfo' : 'ID Token'}</span>

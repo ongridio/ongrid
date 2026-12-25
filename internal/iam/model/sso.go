@@ -16,6 +16,8 @@ type OIDCPolicy struct {
 	UserInfo        bool               `json:"userinfo"`
 	GroupMappings   []OIDCGroupMapping `json:"group_mappings"`
 	RequireGroup    bool               `json:"require_group"`
+	// Opt in per provider so existing policies still require verification.
+	AllowUnverifiedEmail bool `json:"allow_unverified_email"`
 }
 
 type OIDCGroupMapping struct {

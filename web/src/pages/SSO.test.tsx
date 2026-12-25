@@ -158,6 +158,7 @@ describe('OIDC sign-in', () => {
     render(<MemoryRouter><AdminSSO /></MemoryRouter>);
     await screen.findByText('尚未添加身份提供商');
     fireEvent.click(screen.getByRole('button', { name: '添加身份提供商' }));
+    expect(screen.getByRole('switch', { name: '要求邮箱已验证' })).toBeChecked();
     const fill = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
     fill('登录入口名称', 'Team');
     fill('签发方地址 (Issuer)', 'https://id.example');
@@ -174,9 +175,61 @@ describe('OIDC sign-in', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     expect(await screen.findByText('已停用')).toBeInTheDocument();
     expect(sent).toMatchObject({ enabled: false, auto_register: true, org_id: 2, policy: {
-      allowed_domains: ['alpha.test', 'beta.test'], allow_all_domains: false, require_group: true, session_hours: 8,
+      allowed_domains: ['alpha.test', 'beta.test'], allow_all_domains: false, allow_unverified_email: false, require_group: true, session_hours: 8,
       group_mappings: [{ group: 'Ops', org_id: 2 }], groups_claim: 'teams', extra_scopes: ['groups', 'custom'],
     } });
+  });
+
+  it('keeps verification on for old policies and round-trips an explicit opt-out', async () => {
+    useAuth.getState().setSession({ ...session, role: 'admin' });
+    const provider = {
+      id: 1, version: 1, name: 'Team', issuer: 'https://id.example', client_id: 'client',
+      redirect_url: window.location.origin + '/login/oidc', enabled: true, auto_register: true, org_id: 2,
+      policy: { allowed_domains: ['example.test'], allow_all_domains: false, verified_claim: 'work_verified' },
+    };
+    const sent: unknown[] = [];
+    server.use(
+      http.get('/api/v1/iam/sso/providers', () => HttpResponse.json({ items: [provider] })),
+      http.get('/api/v1/orgs', () => HttpResponse.json({ items: [{ id: 2, name: 'Ops' }] })),
+      http.post('/api/v1/iam/sso/providers', async ({ request }) => {
+        const body = await request.json();
+        sent.push(body);
+        return HttpResponse.json(body);
+      }),
+    );
+    render(<MemoryRouter><AdminSSO /></MemoryRouter>);
+    const edit = () => screen.getByRole('button', { name: '编辑' });
+    const toggle = () => screen.getByRole('switch', { name: '要求邮箱已验证' });
+    const save = () => fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('Team');
+    fireEvent.click(edit());
+    expect(toggle()).toBeChecked();
+    fireEvent.click(toggle());
+    expect(screen.getByText(/用户无法自行修改/)).toBeInTheDocument();
+    save();
+    expect(await screen.findByText('允许未验证的邮箱')).toBeInTheDocument();
+    expect(sent[0]).toMatchObject({ policy: { allow_unverified_email: true, verified_claim: 'work_verified', allowed_domains: ['example.test'] } });
+    fireEvent.click(edit());
+    expect(toggle()).not.toBeChecked();
+    fireEvent.click(toggle());
+    save();
+    await screen.findByRole('button', { name: '编辑' });
+    expect(sent[1]).toMatchObject({ policy: { allow_unverified_email: false } });
+    expect(screen.queryByText('允许未验证的邮箱')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes an allowed unverified address from a verified one in the preview', async () => {
+    useAuth.getState().setSession({ ...session, role: 'admin' });
+    server.use(
+      http.get('/api/v1/iam/sso/providers', () => HttpResponse.json({ items: [] })),
+      http.get('/api/v1/orgs', () => HttpResponse.json({ items: [{ id: 2, name: 'Ops' }] })),
+      http.post('/api/v1/iam/sso/test/complete', () => HttpResponse.json({
+        provider: 'Team', identity: '#0123456789', verified: false, group_count: 0, org_ids: [2], registration: 'eligible',
+      })),
+    );
+    callback(false, true);
+    expect(await screen.findByText('邮箱未验证（此入口允许）')).toBeInTheDocument();
+    expect(screen.getByText(/符合自动注册条件/)).toHaveTextContent('Ops');
   });
 
   it('only revokes a selected user session after confirmation', async () => {

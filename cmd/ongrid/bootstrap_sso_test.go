@@ -68,7 +68,7 @@ func newTestOIDC(t *testing.T) (string, *sync.Map, *atomic.Int32) {
 			w.WriteHeader(401)
 			return
 		}
-		respond(w, map[string]any{"sub": "mapped", "work_email": "mapped@example.test", "work_verified": true, "display": "Mapped viewer", "teams": []string{"Ops", "Support", "External"}})
+		respond(w, map[string]any{"sub": "mapped", "work_email": "mapped@example.test", "work_verified": "true", "display": "Mapped viewer", "teams": []string{"Ops", "Support", "External"}})
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "test", "alg": "RS256", "use": "sig", "e": "AQAB", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes())}}})
@@ -240,6 +240,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	call("POST", manage, admin.AccessToken, settings, nil, 400)
 	settings["policy"] = body{"allowed_domains": []string{"Example.Test"}, "session_hours": 2}
 	saved, _ := call("POST", manage, admin.AccessToken, settings, nil, 200)
+	require.Equal(t, false, saved["policy"].(body)["allow_unverified_email"])
 	require.NotContains(t, saved, "client_secret")
 	call("POST", manage, admin.AccessToken, settings, nil, 409)
 	var p model.SSOProvider
@@ -305,7 +306,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Equal(t, "Example", event.ResourceName)
 	require.Equal(t, "registration_denied", event.ErrorCode)
 	login("new", "a@badexample.test", nil, 403)
-	login("new", addr, body{"email_verified": "true"}, 403)
+	login("new", addr, body{"email_verified": "false"}, 403)
 	login("new", addr, body{"nonce": "invalid"}, 400)
 	login("new", addr, body{"aud": "another-client"}, 400)
 	login("new", addr, body{"aud": []string{"test-client", "other-client"}}, 400)
@@ -315,7 +316,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	login("new", addr, body{"exp": time.Now().Add(-time.Minute).Unix()}, 400)
 	login("new", addr, body{"email_verified": false}, 403)
 	login("conflict", cfg.Admin.Email, nil, 409)
-	in, cookie := begin(start, "", "new", addr, nil)
+	in, cookie := begin(start, "", "new", addr, body{"email_verified": "true"})
 	call("POST", finish, "", in, nil, 400)
 	call("POST", bound, admin.AccessToken, in, cookie, 400)
 	session, _ := call("POST", finish, "", in, cookie, 200)
@@ -494,6 +495,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	login("wrong-sub", "", nil, 502)
 	login("mapped", "", body{"teams": []string{"ops"}}, 403)
 	login("mapped", "", body{"work_verified": false}, 403)
+	login("mapped", "", body{"work_email": "different@example.test"}, 403)
 	mapped := login("mapped", "", nil, 200)
 	require.Equal(t, "mapped@example.test", mapped["email"])
 	var mappedUser model.User
@@ -513,7 +515,24 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	testBody, testCookie = begin(testStart, admin.AccessToken, "mapped", "", nil)
 	call("POST", testFinish, admin.AccessToken, testBody, testCookie, 502)
 	require.EqualValues(t, 2, failedUserInfo.Load())
+	// An optional verification claim alone must not trigger UserInfo.
+	saved["policy"].(body)["allow_unverified_email"] = true
+	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)
+	testBody, testCookie = begin(testStart, admin.AccessToken, "preview", "", body{
+		"work_email": "preview@example.test", "display": "Preview", "teams": "Ops",
+	})
+	report, _ = call("POST", testFinish, admin.AccessToken, testBody, testCookie, 200)
+	require.Equal(t, "eligible", report["registration"])
+	require.Equal(t, false, report["verified"])
+	require.Equal(t, false, report["from_userinfo"])
+	require.EqualValues(t, 2, failedUserInfo.Load())
 	failedUserInfo.Store(-1)
+	// UserInfo may supply a missing address but cannot reverse an explicit negative.
+	testBody, testCookie = begin(testStart, admin.AccessToken, "mapped", "", body{"work_verified": "false"})
+	report, _ = call("POST", testFinish, admin.AccessToken, testBody, testCookie, 200)
+	require.Equal(t, "eligible", report["registration"])
+	require.Equal(t, false, report["verified"])
+	require.Equal(t, true, report["from_userinfo"])
 	call("DELETE", mappedPath, admin.AccessToken, nil, nil, 204)
 	call("GET", selfSessions, mapped["access_token"].(string), nil, nil, 401)
 	call("GET", selfSessions, otherMapped["access_token"].(string), nil, nil, 401)
@@ -526,11 +545,15 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.NoError(t, iam.userUC.Delete(t.Context(), mappedUser.ID))
 	// Two matches for the same organization count once. A third match can
 	// add a second organization, without re-applying either on later login.
-	saved["policy"] = body{"allowed_domains": []string{"example.test"}, "require_group": true,
+	saved["policy"] = body{"allowed_domains": []string{"example.test"}, "require_group": true, "allow_unverified_email": true,
 		"group_mappings": []body{{"group": "Ops", "org_id": team.ID}, {"group": "Support", "org_id": team.ID}, {"group": "Support", "org_id": membership.OrgID}}}
 	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)
-	groups := body{"groups": []string{"Ops", "Support", "Support"}}
+	groups := body{"groups": []string{"Ops", "Support", "Support"}, "email_verified": false}
+	login("multi", "multi@outside.test", groups, 403)
+	login("multi", "multi@example.test", body{"email_verified": false}, 403)
+	login("multi", cfg.Admin.Email, groups, 409)
 	multi := login("multi", "multi@example.test", groups, 200)
+	require.Equal(t, "viewer", multi["role"])
 	var multiUser model.User
 	require.NoError(t, db.Where("email = ?", multi["email"]).First(&multiUser).Error)
 	require.NoError(t, db.Where("user_id = ?", multiUser.ID).Find(&grants).Error)
