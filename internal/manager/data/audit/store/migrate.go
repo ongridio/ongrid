@@ -8,7 +8,7 @@ import (
 	model "github.com/ongridio/ongrid/internal/manager/model/audit"
 )
 
-// Migrate registers the audit_logs table.
+// Migrate registers the audit_logs table and the hash-chain cursor table.
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(&model.Log{})
+	return db.AutoMigrate(&model.Log{}, &model.ChainHead{})
 }

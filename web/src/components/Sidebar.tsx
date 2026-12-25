@@ -25,6 +25,7 @@ import {
   CalendarClock,
   Waypoints,
   Route,
+  MapPin,
   Siren,
   Wrench,
   Hammer,
@@ -37,6 +38,11 @@ import {
   Network,
   PinOff,
   Settings2,
+  ClipboardCheck,
+  Component,
+  Warehouse,
+  Gauge,
+  FileBarChart,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { OngridLogo } from './OngridLogo';
@@ -44,13 +50,14 @@ import { SessionRevealRegion } from './SessionRevealRegion';
 import { Button } from './ui';
 import { useI18n } from '@/i18n/locale';
 import { useThemeMode } from '@/store/mode';
-import { Sun, Moon, Monitor, Languages } from 'lucide-react';
+import { Sun, Moon, Monitor, Languages, Presentation } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import type { IconType } from '@/lib/icon';
 import { useAuth } from '@/store/auth';
 import { useUi } from '@/store/ui';
 import { useIncidentBadge } from '@/store/incidentBadge';
 import { useMe, usePermissions } from '@/store/me';
+import { menuCanRead, useMechopsPermissions } from '@/store/mechopsPermissions';
 import { listSettings } from '@/api/settings';
 import { request } from '@/api/client';
 
@@ -74,6 +81,10 @@ export function Sidebar() {
   // /v1/users/{id} 改的，比 email 在 sidebar / user menu 里更友好。
   const { me } = useMe();
   const { isAdmin } = usePermissions();
+  // /permissions/me 是后端算好的「谁能读哪个机电运维页面」。取一次并缓存
+  // 在 store 里（Sidebar 与设备台账共用一次请求）；请求还没回来或失败时
+  // 一律 fail-open —— 见 store/mechopsPermissions.ts 里 fail-open 的口径。
+  const { view: mechopsView } = useMechopsPermissions();
   const displayName = (me?.display_name?.trim() || email) ?? tr('Ongrid 用户', 'Ongrid user');
   const navigate = useNavigate();
   const location = useLocation();
@@ -304,6 +315,62 @@ export function Sidebar() {
     );
   }
 
+  // 机电运维的入口按 /permissions/me 的 menu[].can_read 过滤：只显示可读项；
+  // 一项都读不了时连分组标题一起隐藏。这一层只是入口过滤 —— 后端每个端点
+  // 都有自己的 mechops:*:* 守卫，藏起来是为了不让用户点了必然 403。
+  //
+  // 条目**严格等于 PRD-001 附录 C 的 14 个页面**（顺序、名称、路由一一对齐）：
+  //   1 总览 / 2 一屏统管 / 3 设备台账 / 4 功能体 / 5 点位 / 6 采集 /
+  //   7 告警与症状 / 8 工单 / 9 巡检 / 10 备件与库存 / 11 知识 / 12 绩效 /
+  //   13 报表 / 14 设置。
+  // 附录 C 之外的模块（类型与指标 / 数据契约 / 告警规则 / 故障定位 / 台账抽检 /
+  // 日志留痕 / 视图模板）**不再有页面与入口** —— 它们的 REST 端点仍在，但不占
+  // 侧栏位置。加条目前先问一句：附录 C 里有它吗？
+  const mechopsItems: SidebarSectionItem[] = [
+    // #1 总览 — 入口键 mechops:status:list（页面读 /status/overview）。
+    { key: 'mechops-overview', to: '/mechops/overview', icon: LayoutDashboard, label: tr('总览', 'Overview') },
+    // #2 一屏统管 — 全屏页（/mechops/screen 独立路由），门禁 mechops:screen:view。
+    { key: 'mechops-screen', to: '/mechops/screen', icon: Presentation, label: tr('一屏统管', 'One-screen') },
+    // #3 设备台账 — 一台台设备；#4 功能体是「这些设备组成了什么服务」。
+    { key: 'mechops-resources', to: '/mechops/resources', icon: HardDrive, label: tr('设备台账', 'Device ledger') },
+    { key: 'mechops-functional-assets', to: '/mechops/functional-assets', icon: Component, label: tr('功能体', 'Functional assets') },
+    // #5 点位 — 设备台账的挂载点（点位 → 设备）。
+    { key: 'mechops-sites', to: '/mechops/sites', icon: MapPin, label: tr('点位', 'Sites') },
+    // #6 采集 — 模板 → 目标 → 代际下发。
+    { key: 'mechops-collect', to: '/mechops/collect', icon: Waypoints, label: tr('采集', 'Collection') },
+    // #7 告警与症状 — 一页承载告警处置与症状（根因 Top-N 在页内）。
+    { key: 'mechops-alerts', to: '/mechops/alerts', icon: Siren, label: tr('告警与症状', 'Alerts & symptoms') },
+    // #8 工单 — 「坏了之后」；#9 巡检是「没坏之前」。菜单可读性由
+    // mechops:inspection:list 决定（该页的读取端点用的就是它），建计划的按钮
+    // 另由 **mechops:inspection:plan** 控制（T51-07 拆键；F 只有执行用的
+    // inspection:write，没有 plan）—— 入口可见与能写是两件事。
+    { key: 'mechops-orders', to: '/mechops/orders', icon: Hammer, label: tr('工单', 'Work orders') },
+    { key: 'mechops-inspection', to: '/mechops/inspection', icon: ClipboardCheck, label: tr('巡检', 'Inspection') },
+    // #10 备件与库存 — 巡检/工单在消耗备件，这一页回答「消耗的是什么、还剩多少」。
+    // 入口可见由 **mechops:spare:list** 决定（T51-07 把 18 条备件读路由从借用的
+    // resources:list 换成这个自有键），写动作另由 stock:write 控制。
+    { key: 'mechops-spare', to: '/mechops/spare', icon: Warehouse, label: tr('备件与库存', 'Spare & inventory') },
+    // #11 知识 — 入口由 **mechops:knowledge:list** 决定（五角色全给），所以
+    // D/S/V 直接可见；A 额外看得到写按钮（页内按 knowledge:write 隐藏）。
+    // F 虽然也持该键，但被侧栏白名单裁掉（现场端在手机上，"F 只留三件事"是
+    // 既有裁定），他仍能直连这个 URL。
+    { key: 'mechops-knowledge', to: '/mechops/knowledge', icon: BookOpen, label: tr('知识', 'Knowledge') },
+    // #12 绩效 与 #13 报表 — 两条入口的可见性都由 **mechops:performance:list**
+    // 决定 —— 与 13 条绩效/报表路由的守卫同键（键面冻结 45，没有
+    // performance:write；这个键事实上是 A/S 专属，D/V/F 都没有）。所以「入口
+    // 可见 == 页面打得开」在两条上都成立，而 V 看不到入口、直连 URL 也会被
+    // 整页守卫判成 403（PRD P0-3.1/3.2：V 不能看绩效）。
+    { key: 'mechops-performance', to: '/mechops/performance', icon: Gauge, label: tr('绩效', 'Performance') },
+    { key: 'mechops-reports', to: '/mechops/reports', icon: FileBarChart, label: tr('报表', 'Reports') },
+    // #14 设置（功能开关 / 通知渠道 / 数据保留）。
+    //
+    // 入口可见由 **mechops:settings:write** 决定 —— settings 域没有读键（T-51
+    // 把键面冻结在 45），这一页的读端点本身也挂在这个键上，所以"入口可见 ==
+    // 页面打得开"仍然成立。只有 mechops_admin 持有它，因此这一项对 D/S/V/F
+    // 恒不可见（menuCanRead → can_read=false）。
+    { key: 'mechops-settings', to: '/mechops/settings', icon: Settings2, label: tr('设置', 'Settings') },
+  ].filter((item) => menuCanRead(mechopsView, item.to));
+
   return (
     <aside className="flex h-full min-h-0 w-[232px] shrink-0 flex-col overflow-hidden border-r border-zinc-800/60 bg-zinc-900">
       {/* Brand row — keeps the product identity visible while the user
@@ -378,9 +445,23 @@ export function Sidebar() {
       <nav className="flex-1 overflow-y-auto px-2 pb-3">
         {/* L1 顶级入口 — 不缩进，直接可点 */}
         <div className="mt-1 space-y-0.5">
+          <SidebarNavItem to="/bigscreen" icon={Presentation} label={tr('监控大屏', 'Big screen')} level={1} />
           <SidebarNavItem to="/" icon={Home} label={tr('首页', 'Home')} exact level={1} />
           <SidebarNavItem to="/dashboard" icon={LayoutDashboard} label={tr('仪表盘', 'Dashboard')} level={1} />
         </div>
+
+        {/* 机电运维 / 高速公路机电统一监控（mechops）— 业务模块一级入口，
+            与 Agent / 知识库等并列；大屏走 /mechops/screen 独立全屏路由。
+            入口已按调用者的菜单可见性过滤（mechopsItems 上方），一项都读不
+            到就整组不渲染，连标题也不留。 */}
+        {mechopsItems.length > 0 ? (
+          <CollapsibleSection
+            storageKey="mechops"
+            title={tr('机电运维', 'MechOps')}
+            defaultOpen
+            items={mechopsItems}
+          />
+        ) : null}
 
         {/* AIOps 是主舞台 — Agent (运行) 与 知识库 / 代码仓库 (素材) 顶级并列，
             观测数据放在下方做数据源。 */}
@@ -647,6 +728,13 @@ function CollapsibleSection({
               />
               <Hint content={tr('从侧栏取消固定', 'Unpin from sidebar')}><Button variant="subtle" size="sm"
                 type="button"
+                // r44 / UI-08：这颗按钮只在 hover / focus-within 时可见（`opacity-0`）。
+                // 没有 `tabIndex={-1}` 的话，键盘用户每按一次 Tab 就会在一条导航项上
+                // 停两次 —— 第二次停在一个"看不见的按钮"上，读屏还会念"取消固定"。
+                // 它仍然可以从 hover 后的鼠标、以及屏幕外的程序化点击到达，所以
+                // 移除的只是**Tab 序列里的那一次空停**（它的能力在别处有等价入口：
+                // 侧栏设置面板里可以重新固定/取消）。
+                tabIndex={-1}
                 onClick={() => setItemVisible(item.key, false)}
                 aria-label={tr(`从侧栏取消固定${item.label}`, `Unpin ${item.label} from sidebar`)}
 

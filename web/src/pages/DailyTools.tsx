@@ -298,6 +298,12 @@ export default function DailyToolsPage() {
       });
     }, 1500);
     return () => window.clearInterval(timer);
+    // pollCaptureRun 是组件内的函数声明（不是 useCallback），每次渲染都是新引用。
+    // 把它包成 useCallback 会再拖进 applyCapturePoll / appendCaptureLog /
+    // refreshPacketCaptureSession 等一串同样是"每渲染新引用"的函数 —— 那就是
+    // 一个永远在变的依赖链，反而会把 1500ms 的轮询计时器每渲染重启一次。
+    // 这个 effect 真正该重启的条件只有 captureRuns（轮询集合变了才换 timer）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [captureRuns]);
 
   const selectedEdges = useMemo(() => {
@@ -309,7 +315,6 @@ export default function DailyToolsPage() {
     if (!q) return edges;
     return edges.filter((edge) => edgeSearchText(edge).includes(q));
   }, [edges, edgeQuery]);
-  const running = runs.some((run) => run.status === 'running');
   const activeTool = TOOLS.find((tool) => tool.key === active) ?? TOOLS[0];
   const activeCategory = activeTool.category;
   const workspaceRuns = runs.slice(0, 6);
@@ -624,6 +629,10 @@ export default function DailyToolsPage() {
         });
     });
     return () => controllers.forEach((controller) => controller.abort());
+    // applyOperatorEvent 同 pollCaptureRun：组件内函数声明、每渲染新引用，包成
+    // useCallback 会牵出 appendRunLog / streamOperatorRunEvents / runLog 等一串
+    // 不稳定依赖。这个 effect 只需要在 edges / runs / 语言变化时重放一次。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [edges, historyHydrated, runs, tr]);
 
   async function startCapture(targets: Edge[]) {
@@ -2264,11 +2273,6 @@ function numberOrDefault(value: string, fallback: number) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function nextStatus(failed: number, total: number): RunStatus {
-  if (failed === 0) return 'success';
-  return failed === total ? 'error' : 'partial';
-}
-
 function captureRunStatus(status: CaptureQuickStatus): RunStatus {
   if (status === 'capturing' || status === 'starting' || status === 'stopping') return 'running';
   if (status === 'ready') return 'success';
@@ -2282,30 +2286,6 @@ function runLog(event: Omit<RunLogEvent, 'id' | 'ts'>): RunLogEvent {
     id: crypto.randomUUID(),
     ts: new Date().toISOString(),
     message: String(event.message ?? ''),
-  };
-}
-
-function appendSkillResultLogs(
-  runID: string,
-  edgeLabelText: string,
-  result: unknown,
-  error: string | undefined,
-  append: (runID: string, event: Omit<RunLogEvent, 'id' | 'ts'>) => void,
-) {
-  const output = extractOutput(result);
-  if (output.stdout) append(runID, { stream: 'stdout', edgeLabel: edgeLabelText, message: output.stdout });
-  if (output.stderr) append(runID, { stream: 'stderr', edgeLabel: edgeLabelText, message: output.stderr });
-  if (!output.stdout && !output.stderr && result !== undefined) append(runID, { stream: 'stdout', edgeLabel: edgeLabelText, message: formatResult(result) });
-  if (error) append(runID, { stream: 'stderr', edgeLabel: edgeLabelText, message: error });
-}
-
-function extractOutput(result: unknown): { stdout: string; stderr: string } {
-  if (typeof result === 'string') return { stdout: result, stderr: '' };
-  if (!result || typeof result !== 'object') return { stdout: '', stderr: '' };
-  const obj = result as { stdout?: unknown; stderr?: unknown; output?: unknown };
-  return {
-    stdout: typeof obj.stdout === 'string' ? obj.stdout : typeof obj.output === 'string' ? obj.output : '',
-    stderr: typeof obj.stderr === 'string' ? obj.stderr : '',
   };
 }
 

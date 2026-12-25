@@ -23,7 +23,9 @@ jobs:
   build-test:
     name: build + vet + test
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # 25 → 35：`go test -race ./...` 里 manager/data/mechops/store 这一个包在
+    # 64 核上就要 630s，4 核 runner 只会更慢。原值在加上 -timeout 之后仍然紧。
+    timeout-minutes: 35
     services:
       mysql:
         image: mysql:8.0
@@ -98,7 +100,12 @@ jobs:
         if: steps.changes.outputs.docs_only != 'true'
         env:
           ONGRID_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/?parseTime=true
-        run: go test -race ./...
+        # -timeout 30m 不是"放宽验收"，是因为 go test 的默认 600s 是**按包**算的，
+        # 而 manager/data/mechops/store 一个包在 64 核上跑 -race 就要 630s：
+        # 不显式给，它会以"超时失败"的形式报红，与代码正确性无关。
+        # 真正的解法是把这个包的用例变便宜（共享建库夹具 / t.Parallel），
+        # 那时这个参数应该跟着收回去。
+        run: go test -race -timeout 30m ./...
 
       - name: Kubernetes JVM attach capabilities
         if: steps.changes.outputs.docs_only != 'true'

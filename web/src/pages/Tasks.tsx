@@ -301,7 +301,6 @@ function TaskList() {
 function TaskDetail({ id }: { id: string }) {
   const { tr } = useI18n();
   const { canMutate } = usePermissions();
-  const navigate = useNavigate();
   const [task, setTask] = useState<UnifiedTask | null>(null);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);

@@ -94,9 +94,30 @@ export default function ChatThreadPage() {
   // The backend session is authoritative. Legacy sessions with no persisted
   // route use the live server catalog default.
   const [catalogDefault, setCatalogDefault] = useState<ModelSelection | null>(null);
-  const persistedSessionModel = sessionMeta?.provider && sessionMeta?.model
-    ? { provider: sessionMeta.provider, model: sessionMeta.model, reasoning_effort: sessionMeta.reasoning_effort, context_window_tokens:sessionMeta.context_window_tokens }
-    : null;
+  // useMemo（依赖是那四个**值**）：对象字面量每次渲染都是新引用，会让下面那个
+  // useEffect 每渲染都跑一次 setPendingSessionModel(null)。行为等价：effect 只在
+  // "值真的变了"时才做那次重置。
+  const persistedSessionProvider = sessionMeta?.provider;
+  const persistedSessionModelName = sessionMeta?.model;
+  const persistedSessionReasoningEffort = sessionMeta?.reasoning_effort;
+  const persistedSessionContextWindow = sessionMeta?.context_window_tokens;
+  const persistedSessionModel = useMemo(
+    () =>
+      persistedSessionProvider && persistedSessionModelName
+        ? {
+            provider: persistedSessionProvider,
+            model: persistedSessionModelName,
+            reasoning_effort: persistedSessionReasoningEffort,
+            context_window_tokens: persistedSessionContextWindow,
+          }
+        : null,
+    [
+      persistedSessionProvider,
+      persistedSessionModelName,
+      persistedSessionReasoningEffort,
+      persistedSessionContextWindow,
+    ],
+  );
   const [pendingSessionModel, setPendingSessionModel] = useState<ModelSelection | null>(null);
   const selectedModel = modelSelectionForCatalog(pendingSessionModel ?? persistedSessionModel ?? catalogDefault, providers);
   // Web-search toggle is per-thread (not per-message): once a user

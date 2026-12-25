@@ -1,0 +1,212 @@
+classDiagram
+    %% T-48 AI 评测台、证据卡与一键回退 —— 类图
+    %% 增量：0 新表 / 0 新列 / 0 新键。AnomalyModel 与 AnomalyResult 是 T-46 的第 40、41 张表。
+
+    class AnomalyModel {
+      +uint64 ID
+      +string ModelCode
+      +string Kind
+      +string Stage
+      +time.Time StageEnteredAt
+      +int ModelVersion
+      +string ParamsJSON
+      +string ParamsHash
+      +bool Enabled
+      +MergeParams() MergeParams
+      +QualityParams() QualityParams
+    }
+
+    class AnomalyResult {
+      +uint64 ID
+      +uint64 ModelID
+      +int ModelVersion
+      +string SubjectType
+      +uint64 SubjectID
+      +*int Score
+      +string Verdict
+      +string VerdictReason
+      +string PayloadJSON
+      +time.Time RanAt
+    }
+
+    class GoldenFacetSpec {
+      <<value>>
+      +string Facet
+      +int Min
+      +int Target
+      +string SubjectType
+    }
+
+    class GoldenScale {
+      +string Facet
+      +int Actual
+      +int Min
+      +int Target
+      +bool Present
+      +string Verdict
+      +string VerdictReason
+      +string Note
+    }
+
+    class GoldenImportItem {
+      +uint64 CaseID
+      +uint64 IncidentID
+      +uint64 ResourceID
+      +string FaultCode
+      +string ScoringVersion
+      +string Facet
+      +string EntryCode
+      +bool ExpectRefusal
+    }
+
+    class CardFace {
+      +string Owner
+      +time.Time ReviewDueAt
+      +string RollbackRecipe
+      +string BaselineNote
+      +string[] CanarySites
+      +string Note
+    }
+
+    class EvidenceCardPayload {
+      +string ModelCode
+      +int ModelVersion
+      +string ParamsHash
+      +string GoldenDigest
+      +string Fingerprint
+      +int RunNo
+      +CardFace Face
+      +GoldenScale[] Golden
+      +CaseReading[] CaseReadings
+      +string SignedBy
+      +bool SelfSigned
+      +bool Truncated
+      +string CardVerdict
+      +string CardVerdictReason
+    }
+
+    class CaseReading {
+      +uint64 CaseID
+      +uint64 IncidentID
+      +uint64 ExpectResourceID
+      +bool Hit
+      +int HitRank
+      +string RetrievalMode
+      +string Note
+    }
+
+    class StageGateStats {
+      +bool EvidenceCardPresent
+      +bool EvidenceCardFresh
+      +bool EvidenceCardUnexpired
+      +bool EvidenceCardAllPass
+      +bool GoldenComplete
+      +int DaysWithData
+      +int CanarySites
+    }
+
+    class ModelGate {
+      +string ModelCode
+      +string Stage
+      +bool Enabled
+      +bool Degraded
+      +string DegradeReason
+      +bool CanPromote
+      +bool CanRollback
+      +string NextStage
+      +string BlockReason
+      +string Detail
+      +uint64 EvidenceCardID
+      +time.Time CardReviewDueAt
+      +bool CardGoldenStale
+    }
+
+    class EvidenceCardView {
+      +uint64 SubjectID
+      +string ModelCode
+      +int ModelVersion
+      +string Fingerprint
+      +string GoldenDigest
+      +string Verdict
+      +string VerdictReason
+      +int ScoreBP
+      +CardFace Face
+      +GoldenScale[] Golden
+      +int Cases
+      +int Hits
+      +bool Current
+      +bool Expired
+      +time.Time RanAt
+    }
+
+    class ModelStageTransition {
+      +string ModelCode
+      +string From
+      +string To
+      +bool Enabled
+      +bool Degraded
+      +int TookMS
+      +time.Time EffectiveAt
+      +ModelStageReadback Readback
+      +bool AlreadyInTarget
+      +string BlockReason
+      +string Detail
+    }
+
+    class ModelStageReadback {
+      +string Stage
+      +bool Enabled
+    }
+
+    class AIEvalRepo {
+      <<interface, T-46 既有 8 方法>>
+      +SetAnomalyModelStage(ctx, code, stage, enabled, reason, now) ModelStageWrite
+      +CountUnattributedEvalCases(ctx, subjectType) int
+      +ListAnomalyResultsByModel(ctx, modelID, subjectType, limit) []AnomalyResult
+    }
+
+    class LabelRepo {
+      <<interface, T-21 既有>>
+      +CountAlertLabels(ctx, from, to) int
+    }
+
+    class Service {
+      +GoldenCases(ctx, sc, q) GoldenScaleView
+      +ImportGoldenCases(ctx, sc, in) GoldenImportResult
+      +AnomalyModels(ctx, sc) AnomalyModelListView
+      +IssueEvidenceCard(ctx, sc, code, in) EvidenceCardIssueResult
+      +EvidenceCards(ctx, sc, code, q) EvidenceCardListView
+      +MoveModelStage(ctx, sc, code, in) ModelStageTransition
+      +aiModelStageVerdict(stage, enteredAt, stats, now) StageVerdict
+      +modelDegraded(model) (bool, string)
+      +evalCardFingerprint(p EvidenceCardPayload) string
+      +runGoldenBatch(cases, model, samples) BatchResult
+    }
+
+    class EvidenceCardRequiredError {
+      <<error, Is(errs.ErrConflict)>>
+      +string BlockReason
+      +string Detail
+      +string NextStep
+      +ErrorDetail() any
+    }
+
+    Service --> AIEvalRepo : dep.AIEval
+    Service --> LabelRepo : dep.Labels
+    AIEvalRepo ..> AnomalyModel : 读 + 唯一 stage 写
+    AIEvalRepo ..> AnomalyResult : 只 append（无 Update/Delete）
+    Service ..> GoldenFacetSpec : 用闭集读
+    Service ..> GoldenScale : 产出
+    Service ..> ModelGate : 产出
+    Service ..> EvidenceCardView : 产出
+    Service ..> ModelStageTransition : 产出
+    Service ..> StageGateStats : 入参
+    Service ..> EvidenceCardRequiredError : 抛
+    EvidenceCardPayload ..> CardFace
+    EvidenceCardPayload ..> GoldenScale
+    EvidenceCardPayload ..> CaseReading
+    EvidenceCardView ..> EvidenceCardPayload : 解析 payload_json
+    ModelGate ..> EvidenceCardView : current 卡 + gate 段
+    GoldenImportItem ..> AnomalyResult : 折成 subject_type=eval 行
+    EvidenceCardPayload ..> AnomalyResult : 折成 subject_type=eval_case 行
+    ModelStageTransition ..> ModelStageReadback : read-after-write 回读

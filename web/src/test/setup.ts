@@ -18,6 +18,22 @@ if (!window.PointerEvent) {
   Object.defineProperty(window, 'PointerEvent', { value: TestPointerEvent, configurable: true });
 }
 
+// jsdom lacks ResizeObserver; recharts' ResponsiveContainer measures its parent
+// with it and throws during commit without one. A no-op stub is enough here:
+// these tests assert on data rows and container presence, not pixel layout
+// (a real measurement in jsdom would be 0×0 anyway).
+if (!('ResizeObserver' in globalThis)) {
+  class TestResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    value: TestResizeObserver,
+    configurable: true,
+  });
+}
+
 // Node 22+ 自带的实验性 webstorage 全局会盖掉 jsdom 的 localStorage——
 // 没有 --localstorage-file 时它的 getItem 是 undefined，导致任何
 // 走 useI18n()/getLocale() 的组件测试在 render 时抛

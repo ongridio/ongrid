@@ -1,0 +1,4 @@
+﻿facet,case_id,incident_id,resource_id,fault_code,scoring_version,entry_code,question,expect_refusal
+knowledge_qa,0,0,0,camera_offline,qa-v1,KB-EXAMPLE-0001,"示例：摄像机离线但 PoE 端口正常，先查什么？",false
+knowledge_qa,0,0,0,,qa-v1,KB-EXAMPLE-0002,"示例：车道控制器失联的排查顺序是什么？",false
+knowledge_qa,0,0,0,,qa-v1,,"示例：帮我查一下明天限行尾号（应当拒答）",true

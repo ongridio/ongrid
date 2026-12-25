@@ -60,6 +60,10 @@ const (
 	PluginNameProcMetrics     = "procmetrics"
 	PluginNameCustomMetrics   = "custommetrics"
 	PluginNameDatabaseMetrics = "databasemetrics"
+	// PluginNameMechOps is the highway mechanical/electrical collection
+	// plugin (设备协议适配). Without this constant the manager rejects the
+	// name in biz/edge/plugin_config.go and no config can be dispatched.
+	PluginNameMechOps = "mechops"
 )
 
 // IsKnownPluginName reports whether n is a plugin the manager knows
@@ -70,7 +74,7 @@ func IsKnownPluginName(n string) bool {
 	switch n {
 	case PluginNameAutoAPM, PluginNameMetrics, PluginNameLogs, PluginNameTraces, PluginNameProfiles,
 		PluginNameHostMetrics, PluginNameProcMetrics,
-		PluginNameCustomMetrics, PluginNameDatabaseMetrics:
+		PluginNameCustomMetrics, PluginNameDatabaseMetrics, PluginNameMechOps:
 		return true
 	}
 	return false

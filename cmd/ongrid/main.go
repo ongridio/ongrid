@@ -30,6 +30,26 @@ func main() {
 		}
 		return
 	}
+	// T-66b 主码全量重赋（维护子命令）。拦截点与 resultanalysis.WorkerArg 同形：
+	// 复用现有二进制、不起 HTTP / worker / tracing、不开 bootstrapStorage（它会跑
+	// migration）。退出码 0 = 完成且无冲突；2 = 完成但有冲突 / 回滚 cas_miss /
+	// 审计失败；1 = 参数、DB 或取数失败（见 recode_province_codes.go 文件头）。
+	if len(os.Args) >= 2 && os.Args[1] == recodeSubcommand {
+		os.Exit(runRecodeProvinceCodes(os.Args[2:]))
+	}
+	// T-66c 存量设备补码（维护子命令，与 recodeSubcommand 并列）。同样不开
+	// bootstrapStorage；退出码口径一致（0 完成无冲突 / 2 有冲突或审计失败 /
+	// 1 参数、DB 或取数失败，见 backfill_code_meta.go 文件头）。
+	if len(os.Args) >= 2 && os.Args[1] == codeMetaSubcommand {
+		os.Exit(runBackfillCodeMeta(os.Args[2:]))
+	}
+	// C2（docs/21 §4.2）：存量主码"位置段二次重赋"（位置段 `ACC-*` → `AZ????`，
+	// 主码与位置码两列同改）。与上两个子命令并列，同样不开 bootstrapStorage；
+	// 退出码口径一致（0 完成无冲突 / 2 有冲突或审计失败 / 1 参数、映射表、DB
+	// 或取数失败，见 restage_province_codes.go 文件头九条纪律）。
+	if len(os.Args) >= 2 && os.Args[1] == restageSubcommand {
+		os.Exit(runRestageProvinceCodes(os.Args[2:]))
+	}
 	if err := run(); err != nil {
 		os.Exit(1)
 	}
@@ -91,14 +111,49 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	tunnel, err := bootstrapTunnel(rootCtx, cfg, log, &cleanup, storage, iam, devices, alerts, telemetry)
+	mechops, err := bootstrapMechOps(rootCtx, cfg, log, reg, storage, iam, alerts, telemetry, devices, notifyRouter, settings)
+	if err != nil {
+		return err
+	}
+	tunnel, err := bootstrapTunnel(rootCtx, cfg, log, &cleanup, storage, iam, devices, alerts, telemetry, mechops)
 	if err != nil {
 		return err
 	}
 	aiops := bootstrapAIOps(cfg, log, notifyRouter, storage, settings, models, devices, alerts, telemetry, tunnel)
+	// #59 EP-6 action skills: the skill service is owned by aiops, which is
+	// assembled after mechops (aiops needs tunnel, tunnel needs mechops), so
+	// the port is attached here instead of inside bootstrapMechOps.
+	//
+	// Guarded: bootstrapMechOps returns an empty module when
+	// ONGRID_MECHOPS_ENABLED=false, so domainSvc is nil in the default
+	// configuration. Calling the setter unconditionally dereferences the nil
+	// receiver and panics at boot (hit on the 10.7.30.47 rollout).
+	if mechops.domainSvc != nil {
+		mechops.domainSvc.SetSkillPort(newSkillAdapter(aiops.skillSvc))
+	}
 	knowledge := bootstrapKnowledge(rootCtx, cfg, log, storage, settings, telemetry, aiops)
+	// T-44/T-45 知识线：向量索引端口 + 根因知识端口。
+	//
+	// 与上面 SetSkillPort 同一形状、同一理由 —— knowledge 模块在 mechops 之后
+	// 装配（mechops 是 tunnel 的前置），所以端口只能在构造之后挂。
+	//
+	// 两处 nil 保护都是**必须**的：
+	//   · domainSvc 在 ONGRID_MECHOPS_ENABLED=false 时是 nil（默认配置），
+	//     无条件解引用会在启动时 panic（10.7.30.47 那次rollout 踩过）；
+	//   · newKnowledgeIndexAdapter 在 embedder 为 nil（没配
+	//     ONGRID_EMBEDDING_API_KEY）时返回 nil，而 nil 端口在 biz 侧就是
+	//     "degraded=embedder_unconfigured" —— 不挂比挂一个空实现更诚实。
+	if mechops.domainSvc != nil {
+		if idx := newKnowledgeIndexAdapter(knowledge.embedder, knowledge.qdrantClient,
+			log.With(slog.String("comp", "mechops-knowledge"))); idx != nil {
+			mechops.domainSvc.SetKnowledgeIndex(idx)
+		}
+		// 根因端口：实现方就是本域自己（Options.Knowledge 的契约由 T-31 冻结），
+		// 所以这里挂的是同一个对象 —— root_cause_uc.go 一个字符不用改。
+		mechops.domainSvc.SetKnowledgePort(mechops.domainSvc)
+	}
 	runtime := bootstrapRuntime(rootCtx, cfg, log, reg, tracing, models, devices, telemetry, tunnel, aiops, settings)
-	automation := bootstrapAutomation(rootCtx, cfg, log, reg, notifyRouter, &cleanup, storage, settings, models, alerts, telemetry, aiops, runtime)
+	automation := bootstrapAutomation(rootCtx, cfg, log, reg, notifyRouter, &cleanup, storage, settings, models, alerts, telemetry, aiops, runtime, mechops)
 	system := bootstrapSystem(cfg, storage, iam, settings, models, telemetry, aiops, knowledge, automation)
 	extensions := bootstrapExtensions(rootCtx, cfg, log, reg, notifyRouter, storage, settings, devices, alerts, tunnel, aiops, runtime, automation, iam)
 	imbridge := bootstrapIMBridge(rootCtx, cfg, log, storage, models, devices, alerts, telemetry, aiops, runtime, extensions, reg)
@@ -106,11 +161,11 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	http, err := buildHTTPServers(cfg, log, reg, iam, settings, devices, telemetry, tunnel, aiops, runtime, imbridge, automation, system, extensions, external)
+	http, err := buildHTTPServers(cfg, log, reg, iam, settings, devices, telemetry, tunnel, aiops, runtime, imbridge, automation, system, extensions, external, mechops)
 	if err != nil {
 		return err
 	}
-	return runWorkers(rootCtx, cfg, log, notifyRouter, storage, settings, devices, alerts, telemetry, aiops, runtime, automation, http, external)
+	return runWorkers(rootCtx, cfg, log, notifyRouter, storage, settings, devices, alerts, telemetry, aiops, runtime, automation, http, external, mechops)
 }
 
 // startupCleanup preserves the original reverse shutdown order.

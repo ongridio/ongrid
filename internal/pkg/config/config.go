@@ -18,11 +18,33 @@ import (
 
 // Config is the top-level runtime configuration shared by ongrid and
 // ongrid-edge. Fields unused by one binary are simply ignored.
+// WeComConfig carries the enterprise-WeChat OAuth settings (T-24).
+//
+// BaseURL 可覆盖是为了测试：指向 httptest.Server 就能在**没有真凭据**的情况下
+// 把 OAuth 链路（access_token 缓存、getuserinfo、错误分流）整条跑通。
+type WeComConfig struct {
+	CorpID  string
+	Secret  string
+	AgentID string
+	BaseURL string
+}
+
+// H5Enabled reports whether the H5 (field) routes can be registered.
+func (w WeComConfig) H5Enabled() bool {
+	return w.CorpID != "" && w.Secret != "" && w.AgentID != ""
+}
+
 type Config struct {
 	ExternalMCP ExternalMCPConfig
 	HTTPAddr    string
 	MetricsAddr string
 	TunnelAddr  string
+
+	// WeCom is the enterprise-WeChat integration used by the field (F) H5 app
+	// (T-24). All three of CorpID/Secret/AgentID must be present for the H5
+	// routes to be registered — a PC console must not fail to boot because the
+	// WeCom tenant is not configured yet.
+	WeCom WeComConfig
 
 	// PublicURL is the canonical https URL operators use to reach this
 	// manager from outside the docker network. Used to compose data
@@ -63,6 +85,7 @@ type Config struct {
 	Profiles       ProfilesConfig
 	PacketCapture  PacketCaptureConfig
 	Skills         SkillsConfig
+	MechOps        MechOpsConfig
 }
 
 // ExternalMCPConfig controls the independent PAT-authenticated integration.
@@ -228,6 +251,90 @@ type NotifyWebhookConfig struct {
 	Secret  string
 }
 
+// MechOpsConfig carries the 19 ONGRID_MECHOPS_* startup settings of the
+// highway mechanical/electrical operations domain (HLD 9.1). All values are
+// read once at process start; runtime tunables live in system_settings.
+type MechOpsConfig struct {
+	// Enabled gates the whole domain: no routes, no workers, no collection.
+	// env: ONGRID_MECHOPS_ENABLED; default false (gradual rollout).
+	Enabled bool
+	// DefaultCollectIntervalSeconds is the profile default period.
+	// env: ONGRID_MECHOPS_DEFAULT_COLLECT_INTERVAL_SECONDS; default 60.
+	DefaultCollectIntervalSeconds int
+	// CollectMinIntervalSeconds rejects templates polled faster than this.
+	// env: ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS; default 15.
+	CollectMinIntervalSeconds int
+	// StatusEvalIntervalSeconds is the timeout fallback scan period, i.e. the
+	// granularity at which "no sample for OfflineTimeoutSeconds" is turned into
+	// an offline transition (B5-Q4).
+	//
+	// env: ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS; default 1.
+	//
+	// 为什么是 1 而不是 30：发现延迟 = OfflineTimeout(120s) + 最多一拍。
+	// 30s 的粒度让 47 实测成 147.2s（超「2 分钟」27 秒）；1s 之后最坏 121s。
+	// 「慢活」（ScanCollectOverruns / sweepQualityMeters）不跟着这一拍走 ——
+	// 它们按经过时间每 30s 跑一次（biz/mechops/workers.go 的
+	// statusHousekeepingInterval），所以把本值调小不会放大超期扫描的读放。
+	StatusEvalIntervalSeconds int
+	// RuleEvalSeconds is the mechops-owned rule evaluator period (5..300).
+	// env: ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS; default 10.
+	RuleEvalSeconds int
+	// OfflineTimeoutSeconds is the single offline criterion's time bound.
+	// env: ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS; default 120 (FR-205「超时判定 2 分钟」).
+	OfflineTimeoutSeconds int
+	// DegradedConsecutiveFailures is the consecutive-failure threshold.
+	// env: ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES; default 1 (must not add
+	// a second wait on top of OfflineTimeoutSeconds — see Load()).
+	DegradedConsecutiveFailures int
+	// StateDebounceSeconds constrains only the return-to-online edge.
+	// env: ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS; default 120 (FR-205「去抖 2 分钟」).
+	StateDebounceSeconds int
+	// StatusHistoryRetentionDays drives the history/scope cleanup sweep.
+	// env: ONGRID_MECHOPS_STATUS_HISTORY_RETENTION_DAYS; default 90.
+	StatusHistoryRetentionDays int
+	// AlertStormWindowSeconds is the storm-shaping window.
+	// env: ONGRID_MECHOPS_ALERT_STORM_WINDOW_SECONDS; default 60.
+	AlertStormWindowSeconds int
+	// AlertStormMaxPerWindow caps how many new incidents are admitted per
+	// storm window; the evaluator groups the suppressed tail by dedupe_key.
+	// env: ONGRID_MECHOPS_ALERT_STORM_MAX_PER_WINDOW; default 50.
+	AlertStormMaxPerWindow int
+	// MaxCollectTargetsPerEdge is the per-edge backpressure ceiling.
+	// env: ONGRID_MECHOPS_MAX_COLLECT_TARGETS_PER_EDGE; default 250.
+	MaxCollectTargetsPerEdge int
+	// WorkerConcurrency is the status/dispatch worker fan-out.
+	// env: ONGRID_MECHOPS_WORKER_CONCURRENCY; default 4.
+	WorkerConcurrency int
+	// ScreenRefreshSeconds is the big-screen default poll period.
+	// env: ONGRID_MECHOPS_SCREEN_REFRESH_SECONDS; default 15.
+	ScreenRefreshSeconds int
+	// ScreenFullscreenRoute is the full-screen route constant.
+	// env: ONGRID_MECHOPS_SCREEN_FULLSCREEN_ROUTE; default /mechops/screen.
+	ScreenFullscreenRoute string
+	// ImpactMaxDepth bounds the topology walk.
+	// env: ONGRID_MECHOPS_IMPACT_MAX_DEPTH; default 6.
+	ImpactMaxDepth int
+	// MetricLabelAllowlist is the 4 Edge-side business label whitelist.
+	// env: ONGRID_MECHOPS_METRIC_LABEL_ALLOWLIST.
+	MetricLabelAllowlist []string
+	// MigrateSeedCatalogs toggles catalog upserts during migration.
+	// env: ONGRID_MECHOPS_MIGRATE_SEED_CATALOGS; default true.
+	MigrateSeedCatalogs bool
+	// FeatureFlags is the comma-separated gradual-rollout key list.
+	// env: ONGRID_MECHOPS_FEATURE_FLAGS; default empty.
+	FeatureFlags []string
+	// SymptomWrite gates T-18 正式版的 Pass A（把设备告警聚成症状行并落库）。
+	//
+	// env: ONGRID_MECHOPS_SYMPTOM_WRITE; default **true**.
+	//
+	// FR-303 验收要求「6 条聚 1 条 → 症状落库」默认成立，因此默认打开 Pass A；
+	// 仍保留开关用于回滚/灰度（ONGRID_MECHOPS_SYMPTOM_WRITE=false 即可关闭，
+	// 需要重启持有 advisory lock 的实例）。关掉它**只停 Pass A**：Pass B/C
+	// 继续收敛既有症状，否则回滚会留下一批永远挂 open 的症状行（设计 §12-9 /
+	// §15.2）。
+	SymptomWrite bool
+}
+
 // AlertConfig controls built-in host monitoring alert evaluation. The
 // evaluator consumes the closed-set HostMetricPoint fast path, so these
 // rules work in both embedded and scrape collector modes.
@@ -300,6 +407,13 @@ type PromConfig struct {
 	// the TSDB's cert. Empty = use system roots.
 	// env: ONGRID_PROM_TLS_CA_FILE; default empty.
 	TLSCAPath string
+
+	// HighCardinalityFilter drops known high-cardinality, low-value metric
+	// families at the manager-side ingest boundary before remote_write.
+	// Opt-in so existing deployments keep every sample by default; turning
+	// it off needs only an env change plus a restart (no rebuild).
+	// env: ONGRID_PROM_HIGH_CARDINALITY_FILTER; default false.
+	HighCardinalityFilter bool
 }
 
 // FrontierClientConfig drives the manager-side service-end SDK that dials
@@ -592,6 +706,7 @@ func Load() (*Config, error) {
 	c.Prom.QueryURL = getEnv("ONGRID_PROM_QUERY_URL", "")
 	c.Prom.TLSInsecure = getEnvBool("ONGRID_PROM_TLS_INSECURE", false)
 	c.Prom.TLSCAPath = getEnv("ONGRID_PROM_TLS_CA_FILE", "")
+	c.Prom.HighCardinalityFilter = getEnvBool("ONGRID_PROM_HIGH_CARDINALITY_FILTER", false)
 	c.Grafana.InternalRootURL = getEnv("ONGRID_GRAFANA_INTERNAL_URL", "http://grafana:3000/grafana")
 	c.Grafana.BootstrapUser = getEnv("ONGRID_GRAFANA_BOOTSTRAP_USER", "admin")
 	c.Grafana.BootstrapPassword = getEnv("ONGRID_GRAFANA_BOOTSTRAP_PASSWORD", "")
@@ -638,6 +753,53 @@ func Load() (*Config, error) {
 	c.ExternalMCP.WritesEnabled = getEnvBool("ONGRID_EXTERNAL_MCP_WRITES_ENABLED", false)
 	c.ExternalMCP.AllowedOrigins = getEnvCSV("ONGRID_EXTERNAL_MCP_ALLOWED_ORIGINS", nil)
 	c.Skills.ExternalDirs = getEnvCSV("ONGRID_SKILLS_EXTERNAL_DIRS", nil)
+
+	// Highway mechanical/electrical operations domain (HLD 9.1, 19 settings).
+	c.WeCom.CorpID = getEnv("ONGRID_WECOM_CORP_ID", "")
+	c.WeCom.Secret = getEnv("ONGRID_WECOM_SECRET", "")
+	c.WeCom.AgentID = getEnv("ONGRID_WECOM_AGENT_ID", "")
+	c.WeCom.BaseURL = getEnv("ONGRID_WECOM_BASE_URL", "https://qyapi.weixin.qq.com")
+
+	c.MechOps.Enabled = getEnvBool("ONGRID_MECHOPS_ENABLED", false)
+	c.MechOps.DefaultCollectIntervalSeconds = getEnvInt("ONGRID_MECHOPS_DEFAULT_COLLECT_INTERVAL_SECONDS", 60)
+	c.MechOps.CollectMinIntervalSeconds = getEnvInt("ONGRID_MECHOPS_COLLECT_MIN_INTERVAL_SECONDS", 15)
+	// B5-Q4：30 → 1。见 MechOpsConfig.StatusEvalIntervalSeconds 的注释：
+	// offline 判据的扫描粒度直接叠加在发现延迟上（30s 粒度实测 147.2s）。
+	c.MechOps.StatusEvalIntervalSeconds = getEnvInt("ONGRID_MECHOPS_STATUS_EVAL_INTERVAL_SECONDS", 1)
+	c.MechOps.RuleEvalSeconds = clampInt(getEnvInt("ONGRID_MECHOPS_RULE_EVAL_INTERVAL_SECONDS", 10), 5, 300)
+	// 状态机三个阈值的默认值按说明书 FR-205 / FR-201 对齐（PRD-001 T-A7）：
+	// 去抖 2 分钟、超时判定 2 分钟、离线判定不再叠加"连续失败 N 次"。
+	//
+	//   - OfflineTimeoutSeconds 180 → 120：说明书"超时判定 2 分钟"+"T0 离线 ≤2 分钟发现"。
+	//   - StateDebounceSeconds 60 → 120：说明书"去抖窗口 2 分钟"（只约束回到 online 那条边）。
+	//   - DegradedConsecutiveFailures 3 → 1：扫描周期 30s，判据是
+	//     `failures >= N && now - offlineRef >= OfflineTimeout` 两个条件相与，
+	//     所以 N 会**额外叠加** (N-1)×30s 的最坏发现时间。N=3 时即使超时改成 120s
+	//     仍要 120+90 = 210s（3.5 分钟）才判离线，与"断网 2 分钟内变 offline"冲突。
+	//     N=1 让超时窗自己成为充分条件（"2 分钟没有样本"本就比"丢 1 个包"证据强）。
+	//
+	// 生效范围：只对**未在 .env 显式设置**这三个 env 的部署生效；显式设置过的
+	// 环境属于"配置变更"而非"代码缺陷"，需运维改配置。
+	c.MechOps.OfflineTimeoutSeconds = getEnvInt("ONGRID_MECHOPS_OFFLINE_TIMEOUT_SECONDS", 120)
+	c.MechOps.DegradedConsecutiveFailures = getEnvInt("ONGRID_MECHOPS_DEGRADED_CONSECUTIVE_FAILURES", 1)
+	c.MechOps.StateDebounceSeconds = getEnvInt("ONGRID_MECHOPS_STATE_DEBOUNCE_SECONDS", 120)
+	c.MechOps.StatusHistoryRetentionDays = getEnvInt("ONGRID_MECHOPS_STATUS_HISTORY_RETENTION_DAYS", 90)
+	c.MechOps.AlertStormWindowSeconds = getEnvInt("ONGRID_MECHOPS_ALERT_STORM_WINDOW_SECONDS", 60)
+	c.MechOps.AlertStormMaxPerWindow = getEnvInt("ONGRID_MECHOPS_ALERT_STORM_MAX_PER_WINDOW", 50)
+	c.MechOps.MaxCollectTargetsPerEdge = getEnvInt("ONGRID_MECHOPS_MAX_COLLECT_TARGETS_PER_EDGE", 250)
+	c.MechOps.WorkerConcurrency = getEnvInt("ONGRID_MECHOPS_WORKER_CONCURRENCY", 4)
+	c.MechOps.ScreenRefreshSeconds = getEnvInt("ONGRID_MECHOPS_SCREEN_REFRESH_SECONDS", 15)
+	c.MechOps.ScreenFullscreenRoute = getEnv("ONGRID_MECHOPS_SCREEN_FULLSCREEN_ROUTE", "/mechops/screen")
+	c.MechOps.ImpactMaxDepth = getEnvInt("ONGRID_MECHOPS_IMPACT_MAX_DEPTH", 6)
+	c.MechOps.MetricLabelAllowlist = getEnvCSV("ONGRID_MECHOPS_METRIC_LABEL_ALLOWLIST",
+		[]string{"resource_id", "resource_type", "site_code", "section_code"})
+	c.MechOps.MigrateSeedCatalogs = getEnvBool("ONGRID_MECHOPS_MIGRATE_SEED_CATALOGS", true)
+	c.MechOps.FeatureFlags = getEnvCSV("ONGRID_MECHOPS_FEATURE_FLAGS", nil)
+	// T-18 正式版：症状落库开关。默认 true（FR-303 验收要求症状默认落库）；
+	// 需要回滚/灰度时显式设 ONGRID_MECHOPS_SYMPTOM_WRITE=false。关掉只停
+	// Pass A（建/更新症状行），Pass B/C 继续收敛，所以"关开关"不会留下一批
+	// 挂 open 的症状。
+	c.MechOps.SymptomWrite = getEnvBool("ONGRID_MECHOPS_SYMPTOM_WRITE", true)
 
 	return c, nil
 }
@@ -757,4 +919,15 @@ func getEnvDuration(key string, def time.Duration) time.Duration {
 		return time.Duration(n) * time.Second
 	}
 	return def
+}
+
+// clampInt bounds v into [lo, hi].
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }

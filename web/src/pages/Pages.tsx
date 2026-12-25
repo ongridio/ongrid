@@ -10,11 +10,11 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/Tabs';
 // (mirrors reports). Sandbox (iframe + server CSP) means an LLM page can never
 // touch the SPA session.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { AppWindow, Bot, Check, ChevronRight, Download, ExternalLink, Eye, FileBarChart, FileCode2, Loader2, Search, Share2, Trash2, Workflow } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { AppWindow, Bot, Check, Download, ExternalLink, Eye, FileBarChart, FileCode2, Loader2, Search, Share2, Trash2, Workflow } from 'lucide-react';
 
 import { deletePage, fetchPageHTML, listPages, sharePage, type HostedPage } from '@/api/pages';
-import { downloadPacketCapture, listPacketCaptureSessions, packetCaptureArtifactID, type PacketCapture, type PacketCapturePacket, type PacketCaptureSession, type PacketProtocolNode } from '@/api/packetCaptures';
+import { listPacketCaptureSessions, packetCaptureArtifactID, type PacketCapture, type PacketCapturePacket, type PacketCaptureSession, type PacketProtocolNode } from '@/api/packetCaptures';
 import { cn } from '@/lib/cn';
 import { useI18n } from '@/i18n/locale';
 import { useAuth } from '@/store/auth';
@@ -22,7 +22,6 @@ import { PageHeader, Button, EmptyStateCard, PaginationFooter } from '@/componen
 import { Modal } from '@/components/Modal';
 import { HostedPageViewer } from '@/components/HostedPageViewer';
 import { ReportCards } from '@/components/ReportCards';
-import { PcapFileIcon } from '@/components/PcapFileIcon';
 import { fullDateTime, relativeTime } from '@/lib/format';
 
 const THUMB_W = 1100;

@@ -1,9 +1,9 @@
 import { useAssistantPage } from '@/lib/assistantPage';
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Download, FileCode2, Loader2 } from 'lucide-react';
+import { ArrowLeft, FileCode2, Loader2 } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
 
-import { Button, EmptyState, PageHeader } from '@/components/ui';
+import { EmptyState, PageHeader } from '@/components/ui';
 import { downloadPacketCapture, getPacketCaptureArtifact, packetCaptureArtifactID, type PacketCapture } from '@/api/packetCaptures';
 import { PacketArtifactViewer } from '@/pages/Pages';
 import { useI18n } from '@/i18n/locale';

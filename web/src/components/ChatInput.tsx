@@ -733,15 +733,6 @@ function labelForType(t: MentionType): string {
   }
 }
 
-function readFileAsDataURL(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(reader.error ?? new Error('failed to read image'));
-    reader.readAsDataURL(file);
-  });
-}
-
 function MentionIcon({ type }: { type: MentionType }) {
   const cls = 'text-zinc-400';
   switch (type) {

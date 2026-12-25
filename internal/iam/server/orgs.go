@@ -101,6 +101,16 @@ type addMemberReq struct {
 
 type updateMemberReq struct {
 	Role string `json:"role"`
+	// MechopsRole is the T-51 grant entry point (add-only field).
+	//
+	//	absent → do not touch the mechops role
+	//	""     → clear the mechops role of THIS centre
+	//	<role> → set it (one of the five namespaced names)
+	//
+	// A pointer is required: encoding/json cannot tell `"mechops_role": ""` from
+	// an omitted field on a plain string, and confusing them would make "clear my
+	// role" and "don't touch it" the same request.
+	MechopsRole *string `json:"mechops_role"`
 }
 
 type createUserReq struct {
@@ -393,8 +403,30 @@ func (h *Handler) updateOrgMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if _, err := ms.AddOrUpdate(r.Context(), uid, orgID, in.Role); err != nil {
-		writeErr(w, err)
+	// The platform role stays required (v0.9 contract) unless the caller is
+	// only touching the mechops role — otherwise a mechops-only grant would
+	// have to restate a platform role it does not intend to change.
+	platformTouched := in.Role != "" || in.MechopsRole == nil
+	if platformTouched {
+		if _, err := ms.AddOrUpdate(r.Context(), uid, orgID, in.Role); err != nil {
+			writeErr(w, err)
+			return
+		}
+	}
+	if in.MechopsRole != nil {
+		if err := ms.SetMechopsRole(r.Context(), uid, orgID, *in.MechopsRole); err != nil {
+			writeErr(w, err)
+			return
+		}
+		// Add-only response change: the endpoint used to answer 204 with no
+		// body. It now echoes the pair it just wrote, which is what the A-side
+		// UI needs to render "张工 · A 中心 S / B 中心 F" without a second call.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user_id":      uid,
+			"org_id":       orgID,
+			"role":         in.Role,
+			"mechops_role": *in.MechopsRole,
+		})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -39,7 +39,9 @@ const PALETTE = [
 type SortBy = 'cpu' | 'mem';
 
 export function ProcessTopPanel({
-  edgeID,
+  // edgeID 目前面板里**不读**（PromQL 只按 device_id 关联，见下），但 props 形状
+  // 保留着不改调用方；用 `_` 前缀显式表达"有意不读"，免得看着像漏用。
+  edgeID: _edgeID,
   deviceID,
   edgeName,
   tick,
