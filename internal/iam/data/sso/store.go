@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	biz "github.com/ongridio/ongrid/internal/iam/biz/sso"
 	"github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -101,12 +102,61 @@ func (s *Store) Save(ctx context.Context, p *model.SSOProvider) error {
 	})
 }
 
+// Resolve takes the same provider lock before creating a binding. Never
+// implicitly unlink an account, even if the provider is already disabled.
+func (s *Store) DeleteProvider(ctx context.Context, id, version uint64) error {
+	return s.lockedWrite(ctx, func(ctx context.Context) error {
+		db := dbx.WithContext(ctx, s.db)
+		var p model.SSOProvider
+		err := db.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "enabled", "version").Take(&p, id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errs.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if p.Enabled {
+			return biz.ErrProviderEnabled
+		}
+		if p.Version != version {
+			return errs.ErrConflict
+		}
+		var linked int64
+		if err := db.Model(&model.ExternalIdentity{}).Where("provider_id = ?", id).Count(&linked).Error; err != nil {
+			return err
+		}
+		if linked != 0 {
+			return biz.ErrProviderLinked
+		}
+		if err := db.Where("provider_id = ?", id).Delete(&model.SSOTransaction{}).Error; err != nil {
+			return err
+		}
+		if err := db.Where("provider_id = ?", id).Delete(&model.LoginSession{}).Error; err != nil {
+			return err
+		}
+		return db.Delete(&p).Error
+	})
+}
+
 func (s *Store) Start(ctx context.Context, tx *model.SSOTransaction) error {
 	db := dbx.WithContext(ctx, s.db)
 	if err := db.Where("expires_at <= ?", time.Now()).Delete(&model.SSOTransaction{}).Error; err != nil {
 		return err
 	}
-	return db.Create(tx).Error
+	// Discovery or a link preview can outlive a provider. Serialize the
+	// insert with deletion, including tests of disabled providers.
+	return s.lockedWrite(ctx, func(ctx context.Context) error {
+		db := dbx.WithContext(ctx, s.db)
+		err := db.Clauses(clause.Locking{Strength: "SHARE"}).Select("id").
+			Where("id = ? AND version = ?", tx.ProviderID, tx.ProviderVersion).Take(&model.SSOProvider{}).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errs.ErrForbidden
+		}
+		if err != nil {
+			return err
+		}
+		return db.Create(tx).Error
+	})
 }
 
 func (s *Store) Consume(ctx context.Context, stateHash, verifierHash string, linkUserID uint64) (*model.SSOTransaction, error) {

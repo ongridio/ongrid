@@ -172,6 +172,7 @@ func (h *Handler) RegisterProtected(r chi.Router) {
 		r.Delete("/v1/users/{id}/sessions/{session_id}", h.sessions)
 		r.Get("/v1/iam/sso/providers", h.manageSSO)
 		r.Post("/v1/iam/sso/providers", h.manageSSO)
+		r.Delete("/v1/iam/sso/providers/{id}", h.deleteSSOProvider)
 		r.Post("/v1/iam/sso/providers/{id}/test", h.testSSO)
 		r.Post("/v1/iam/sso/test/complete", h.completeTestSSO)
 		r.Get("/v1/iam/sso/providers/{id}/members", h.ssoMembers)

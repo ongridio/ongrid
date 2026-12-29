@@ -243,6 +243,13 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Equal(t, false, saved["policy"].(body)["allow_unverified_email"])
 	require.NotContains(t, saved, "client_secret")
 	call("POST", manage, admin.AccessToken, settings, nil, 409)
+	const providerPath = manage + "/1"
+	version := body{"version": saved["version"]}
+	call("DELETE", providerPath, "", version, nil, 401)
+	call("DELETE", manage+"/0", admin.AccessToken, version, nil, 400)
+	call("DELETE", providerPath, admin.AccessToken, body{}, nil, 400)
+	rejected, _ := call("DELETE", providerPath, admin.AccessToken, version, nil, 409)
+	require.Equal(t, "provider_enabled", rejected["code"])
 	var p model.SSOProvider
 	require.NoError(t, db.First(&p).Error)
 	require.NotEmpty(t, p.ClientSecret)
@@ -338,6 +345,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Equal(t, float64(1), members["total"])
 	call("GET", manage, viewer, nil, nil, 403)
 	call("POST", manage, viewer, settings, nil, 403)
+	call("DELETE", providerPath, viewer, version, nil, 403)
 	call("GET", "/read", viewer, nil, nil, 200)
 	call("GET", "/write", viewer, nil, nil, 403)
 	call("GET", "/exec", viewer, nil, nil, 403)
@@ -424,6 +432,8 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	call("DELETE", "/v1/me/identities/1", viewer, body{"password": "password-local-test"}, nil, 403)
 	saved["enabled"] = false
 	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)
+	rejected, _ = call("DELETE", providerPath, admin.AccessToken, body{"version": saved["version"]}, nil, 409)
+	require.Equal(t, "provider_linked", rejected["code"])
 	_, err = iam.userUC.Refresh(t.Context(), refreshed.RefreshToken)
 	require.Error(t, err)
 	call("GET", selfSessions, viewer, nil, nil, 401)
@@ -431,6 +441,8 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Error(t, err)
 	call("PUT", requirePath, admin.AccessToken, body{"required": false}, nil, 204)
 	call("PUT", requirePath, admin.AccessToken, body{"required": true}, nil, 403)
+	rejected, _ = call("DELETE", providerPath, admin.AccessToken, body{"version": saved["version"]}, nil, 409)
+	require.Equal(t, "provider_linked", rejected["code"])
 	_, err = iam.userUC.Login(t.Context(), addr, "password-local-test")
 	require.NoError(t, err)
 	saved["enabled"] = true
@@ -623,7 +635,7 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.Error(t, err)
 	login("conflict", cfg.Admin.Email, nil, 403)
 	saved["enabled"] = false
-	call("POST", manage, admin.AccessToken, saved, nil, 200)
+	saved, _ = call("POST", manage, admin.AccessToken, saved, nil, 200)
 	call("POST", start, "", body{}, nil, 403)
 	testBody, testCookie = begin(testStart, admin.AccessToken, "preview", addr, nil)
 	report, _ = call("POST", testFinish, admin.AccessToken, testBody, testCookie, 200)
@@ -636,4 +648,21 @@ func testSSOLifecycle(t *testing.T, dialect string) {
 	require.NoError(t, iam.userUC.Delete(t.Context(), user.ID))
 	require.NoError(t, db.Model(&model.ExternalIdentity{}).Count(&count).Error)
 	require.Zero(t, count)
+	// A disabled provider can still have a pending administrator test.
+	testBody, testCookie = begin(testStart, admin.AccessToken, "preview", addr, nil)
+	rejected, _ = call("DELETE", providerPath, admin.AccessToken, version, nil, 409)
+	require.Equal(t, "conflict", rejected["code"])
+	current := body{"version": saved["version"]}
+	call("DELETE", providerPath, admin.AccessToken, current, nil, 204)
+	require.Equal(t, auditctx.ActionSettingDelete, event.Action)
+	require.Equal(t, auditctx.ResourceSetting, event.ResourceType)
+	require.Equal(t, "sso/1", event.ResourceID)
+	require.Equal(t, auditctx.StatusSuccess, event.Status)
+	call("POST", testFinish, admin.AccessToken, testBody, testCookie, 400)
+	call("DELETE", providerPath, admin.AccessToken, current, nil, 404)
+	remaining, _ := call("GET", manage, admin.AccessToken, nil, nil, 200)
+	require.Empty(t, remaining["items"])
+	settings["enabled"] = false
+	recreated, _ := call("POST", manage, admin.AccessToken, settings, nil, 200)
+	require.NotEqual(t, saved["id"], recreated["id"])
 }

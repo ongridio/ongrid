@@ -23,6 +23,9 @@ service IamService {
     // Admin-only GET/POST /api/v1/iam/sso/providers.
     rpc ListSsoProviders(ListSsoProvidersRequest) returns (ListSsoProvidersResponse);
     rpc SaveSsoProvider(SaveSsoProviderRequest) returns (SaveSsoProviderResponse);
+    // Admin-only DELETE /api/v1/iam/sso/providers/{id}. The provider must
+    // be disabled, have no linked accounts and match the supplied version.
+    rpc DeleteSsoProvider(DeleteSsoProviderRequest) returns (DeleteSsoProviderResponse);
     rpc StartOidcTest(StartOidcTestRequest) returns (StartOidcTestResponse);
     rpc CompleteOidcTest(CompleteOidcTestRequest) returns (CompleteOidcTestResponse);
     rpc ListOidcMembers(ListOidcMembersRequest) returns (ListOidcMembersResponse);
@@ -196,6 +199,11 @@ message SaveSsoProviderResponse {
     uint64 version = 9;
     OidcPolicy policy = 10;
 }
+message DeleteSsoProviderRequest {
+    uint64 id = 1;
+    uint64 version = 2;
+}
+message DeleteSsoProviderResponse {}
 message ListIdentitiesRequest {}
 message ListIdentitiesResponse {
     repeated LoginProvider items = 1;

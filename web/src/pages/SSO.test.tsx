@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -178,6 +178,72 @@ describe('OIDC sign-in', () => {
       allowed_domains: ['alpha.test', 'beta.test'], allow_all_domains: false, allow_unverified_email: false, require_group: true, session_hours: 8,
       group_mappings: [{ group: 'Ops', org_id: 2 }], groups_claim: 'teams', extra_scopes: ['groups', 'custom'],
     } });
+  });
+
+  function renderProvider(enabled: boolean, linked: boolean, status = 204, code = '') {
+    useAuth.getState().setSession({ ...session, role: 'admin' });
+    const path = '/api/v1/iam/sso/providers';
+    const provider = { id: 7, version: 3, name: 'Retired', issuer: 'https://id.example', enabled };
+    const requests: unknown[] = [];
+    server.use(
+      http.get(path, () => HttpResponse.json({ items: [provider] })),
+      http.get('/api/v1/orgs', () => HttpResponse.json({ items: [] })),
+      http.get(path + '/7/members', () => HttpResponse.json({ items: linked ? [{ user_id: 8 }] : [], total: linked ? 1 : 0 })),
+      http.delete(path + '/7', async ({ request }) => {
+        requests.push(await request.json());
+        return status === 204 ? new HttpResponse(null, { status }) : HttpResponse.json({ code }, { status });
+      }),
+    );
+    render(<MemoryRouter><AdminSSO /></MemoryRouter>);
+    return requests;
+  }
+
+  it.each([
+    [true, false, /停用此入口/],
+    [false, true, /解除绑定/],
+  ] as const)('blocks deletion when enabled=%s or linked=%s', async (enabled, linked, message) => {
+    const requests = renderProvider(enabled, linked);
+    fireEvent.click(await screen.findByRole('button', { name: '删除' }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认' }));
+    expect(screen.getByText('Retired')).toBeInTheDocument();
+    expect(requests).toHaveLength(0);
+  });
+
+  it('deletes only the confirmed provider version and restores the empty state', async () => {
+    const requests = renderProvider(false, false);
+    let checks = 0;
+    server.use(http.get('/api/v1/iam/sso/providers/7/members', () => {
+      ++checks;
+      return HttpResponse.json({ items: [], total: 0 });
+    }));
+    const remove = await screen.findByRole('button', { name: '删除' });
+    remove.focus();
+    fireEvent.click(remove);
+    fireEvent.click(remove);
+    expect(await screen.findByText(/永久删除.*Retired/)).toBeInTheDocument();
+    expect(checks).toBe(1);
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(remove).toHaveAttribute('aria-disabled', 'false'));
+    await waitFor(() => expect(remove).toHaveFocus());
+    expect(requests).toHaveLength(0);
+    fireEvent.click(remove);
+    fireEvent.click(await screen.findByRole('button', { name: '确认' }));
+    expect(await screen.findByText('尚未添加身份提供商')).toBeInTheDocument();
+    expect(requests).toEqual([{ version: 3 }]);
+  });
+
+  it.each([
+    ['provider_linked', /解除绑定/],
+    ['provider_enabled', /停用此入口/],
+    ['conflict', /刷新页面/],
+  ] as const)('keeps the provider if the server rejects deletion with %s', async (code, message) => {
+    const requests = renderProvider(false, false, 409, code);
+    fireEvent.click(await screen.findByRole('button', { name: '删除' }));
+    fireEvent.click(await screen.findByRole('button', { name: '确认' }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.getByText('Retired')).toBeInTheDocument();
+    expect(requests).toHaveLength(1);
   });
 
   it('keeps verification on for old policies and round-trips an explicit opt-out', async () => {

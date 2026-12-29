@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Check, Copy, KeyRound, Plus } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { ApiError } from '@/api/client';
 import { listOrgs, type Org } from '@/api/orgs';
-import { listProviders, saveProvider, ssoMessage, testProvider, type OIDCPolicy, type Provider } from '@/api/sso';
+import { deleteProvider, listMembers, listProviders, saveProvider, ssoMessage, testProvider, type OIDCPolicy, type Provider } from '@/api/sso';
 import { Modal } from '@/components/Modal';
 import { Button, Card, EmptyStateCard, Input, Label, Switch } from '@/components/ui';
+import { useDialogs } from '@/components/ui/useDialogs';
 import { OIDCMembers, OIDCResult } from './OIDCControls';
 import { Claims, Registration } from './OIDCPolicyFields';
 import { useI18n } from '@/i18n/locale';
@@ -47,6 +49,8 @@ export default function AdminSSO() {
   const [draft, setDraft] = useState<Provider | null>(null);
   const [members, setMembers] = useState<Provider | null>(null);
   const [testing, setTesting] = useState<number | null>(null);
+  const [deleting, setDeleting] = useState<number | null>(null);
+  const { alertAction, confirmAction, dialog } = useDialogs();
   const [testError, setTestError] = useState('');
   const { state } = useLocation();
   const navigate = useNavigate();
@@ -83,6 +87,34 @@ export default function AdminSSO() {
     setDraft(null);
   }
 
+  async function remove(p: Provider) {
+    if (deleting !== null) return;
+    const disableFirst = tr('请先点击“编辑”，停用此入口并保存，再删除。', 'Select Edit, disable this provider and save before deleting it.');
+    const unlinkFirst = tr('此入口仍有绑定账号。请在“已绑定账号”中检查登录限制，并请用户在“登录方式”中解除绑定。', 'Review restrictions under Linked accounts, then ask users to unlink this provider under Sign-in methods.');
+    if (p.enabled) return alertAction(disableFirst);
+    setDeleting(p.id);
+    try {
+      const members = await listMembers(p.id);
+      if (members.items.length > 0) return alertAction(unlinkFirst);
+      if (!await confirmAction(tr(
+        `确定永久删除身份提供商“${p.name}”及其客户端密钥吗？此操作无法撤销。`,
+        `Permanently delete provider “${p.name}” and its client secret? This cannot be undone.`,
+      ))) return;
+      await deleteProvider(p.id, p.version);
+      clearResult();
+      setProviders(old => old.filter(item => item.id !== p.id));
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.code === 'provider_enabled') return alertAction(disableFirst);
+        if (err.code === 'provider_linked') return alertAction(unlinkFirst);
+        if (err.status === 404 || err.code === 'conflict') {
+          return alertAction(tr('配置已更改或删除，请刷新页面后重试。', 'This provider changed or was deleted. Refresh the page and try again.'));
+        }
+      }
+      return alertAction(ssoMessage(err, true));
+    } finally { setDeleting(null); }
+  }
+
   const addButton = <Button variant="primary" onClick={add} className="gap-1.5">
     <Plus size={15} />{tr('添加身份提供商', 'Add provider')}
   </Button>;
@@ -114,11 +146,18 @@ export default function AdminSSO() {
               <p className="mt-1 truncate text-xs text-zinc-400">OIDC · {p.issuer}</p>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" disabled={testing !== null} onClick={() => void test(p.id)}>
+              <Button size="sm" variant="outline" disabled={testing !== null || deleting !== null} onClick={() => void test(p.id)}>
                 {testing === p.id ? tr('正在连接…', 'Connecting…') : tr('测试登录', 'Test sign-in')}
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setMembers(p)}>{tr('已绑定账号', 'Linked accounts')}</Button>
-              <Button size="sm" variant="outline" onClick={() => setDraft(p)}>{tr('编辑', 'Edit')}</Button>
+              <Button size="sm" variant="outline" disabled={deleting === p.id} onClick={() => setMembers(p)}>{tr('已绑定账号', 'Linked accounts')}</Button>
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" disabled={deleting === p.id} onClick={() => setDraft(p)}>{tr('编辑', 'Edit')}</Button>
+                {/* Keep the trigger focusable while checking links so Cancel can return focus to it. */}
+                <Button size="sm" variant="dangerGhost" disabled={testing !== null} aria-disabled={deleting !== null}
+                  className="aria-disabled:opacity-50" onClick={() => void remove(p)}>
+                  {tr('删除', 'Delete')}
+                </Button>
+              </div>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
@@ -139,6 +178,7 @@ export default function AdminSSO() {
       <p className="text-xs leading-5 text-zinc-400">{tr('已有账号请登录后从头像菜单进入“登录方式”绑定。绑定保留原有角色和组织。', 'Existing users can link an account under Sign-in methods in the profile menu. Roles and memberships stay unchanged.')}</p>
       {draft && <ProviderEditor initial={draft} orgs={orgs} onClose={() => setDraft(null)} onSave={saved} />}
       {members && <OIDCMembers provider={members} close={() => setMembers(null)} />}
+      {dialog}
     </div>
   );
 }
