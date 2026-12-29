@@ -34,6 +34,7 @@ it('routes service-to-device edges around clusters and recomputes after dragging
 it('uses facing handles and straight routes for side-by-side nodes', () => {
   const source = { x: 40, y: 40 }, target = { x: 310, y: 40 };
   expect(facingSides(source, target)).toEqual(['right', 'left']);
+  expect(facingSides(source, { x: 366, y: 360 }, 216)).toEqual(['right', 'left']);
   expect(facingSides(target, source)).toEqual(['left', 'right']);
   expect(facingSides(source, { x: 40, y: 200 })).toEqual(['bottom', 'top']);
   expect(facingSides({ x: 40, y: 200 }, source)).toEqual(['top', 'bottom']);
