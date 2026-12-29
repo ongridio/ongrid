@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	devicebiz "github.com/ongridio/ongrid/internal/manager/biz/device"
 	topologybiz "github.com/ongridio/ongrid/internal/manager/biz/topology"
 	devicemodel "github.com/ongridio/ongrid/internal/manager/model/device"
@@ -143,6 +144,39 @@ func TestQueryNetworkDevicesToolRejectsUnknownReachability(t *testing.T) {
 	tool := NewQueryNetworkDevicesTool(&fakeNetworkDeviceReader{}, &fakeNetworkDetailReader{}, nil)
 	if _, err := tool.InvokableRun(context.Background(), `{"reachability":"degraded"}`); err == nil {
 		t.Fatal("expected invalid reachability error")
+	}
+}
+
+func TestNetworkToolsAcceptQuotedDeviceID(t *testing.T) {
+	nodeID := uint64(42)
+	devices := &fakeNetworkDeviceReader{getByID: map[uint64]*devicemodel.Device{
+		2: {ID: 2, NodeID: &nodeID, OS: "network", Roles: devicemodel.RoleBitNetwork},
+	}}
+	details := &fakeNetworkDetailReader{details: map[uint64]*devicebiz.NetworkDeviceDetail{
+		2: {Candidate: &devicemodel.NetworkDiscoveryCandidate{
+			InterfacesJSON: `[{"name":"p1","oper_status":"up"},{"name":"p2","oper_status":"down"}]`,
+		}},
+	}}
+	interfaces := basetool.WithValidation(NewQueryNetworkInterfacesTool(devices, details, nil))
+	for _, args := range []string{
+		`{"network_device_id":"2","oper_status":"down"}`,
+		`{"network_device_id":2,"oper_status":"down","limit":"1","offset":"0"}`,
+	} {
+		out, err := interfaces.InvokableRun(t.Context(), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			ID         uint64 `json:"network_device_id"`
+			Interfaces []networkInterfaceRow
+		}
+		if err := json.Unmarshal([]byte(out), &got); err != nil || got.ID != 2 || len(got.Interfaces) != 1 || got.Interfaces[0].Name != "p2" {
+			t.Fatalf("result=%s err=%v", out, err)
+		}
+	}
+	neighbors := basetool.WithValidation(NewGetNetworkNeighborsTool(devices, &fakeNetworkTopologyReader{}, nil))
+	if _, err := neighbors.InvokableRun(t.Context(), `{"network_device_id":"2"}`); err != nil {
+		t.Fatal(err)
 	}
 }
 

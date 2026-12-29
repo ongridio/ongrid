@@ -58,6 +58,17 @@ func TestValidationNormalizesIntegersBeforeTypedDecode(t *testing.T) {
 	}
 }
 
+func TestValidationDecodesMixedIntegerArrayExactly(t *testing.T) {
+	inner := &integerDecodingTool{}
+	raw := `{"ids":["2",9007199254740993,1e2,"18446744073709551615"]}`
+	if _, err := WithValidation(inner).InvokableRun(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(inner.ids) != 4 || inner.ids[0] != 2 || inner.ids[1] != 9007199254740993 || inner.ids[2] != 100 || inner.ids[3] != ^uint64(0) {
+		t.Fatalf("incorrect ids: %v", inner.ids)
+	}
+}
+
 func TestDecodeUint64(t *testing.T) {
 	for _, raw := range []string{"42", "42.0", "4.2e1", "420e-1"} {
 		got, err := DecodeUint64(json.RawMessage(raw))

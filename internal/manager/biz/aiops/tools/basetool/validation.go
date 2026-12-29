@@ -110,11 +110,16 @@ func (t *validatedTool) InvokableRun(ctx context.Context, args string, opts ...I
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return "", fmt.Errorf("tool %s arguments must contain one JSON value", info.Name)
 	}
+	// 内置工具先按执行契约规范化，校验和实际执行使用同一组值。
+	// 外部工具保留原始 JSON 类型与表示。
+	changed := false
+	if info.Origin == OriginBuiltin {
+		value, changed = normalizeBuiltinNumbers(value, schema)
+	}
 	if err := schema.Validate(value); err != nil {
 		return "", fmt.Errorf("tool %s invalid arguments: %w", info.Name, err)
 	}
-	// 外部工具保持原参数表示；内置工具使用 Go 整数解码，需统一 1.0/1e0 的表示。
-	if info.Origin == OriginBuiltin && normalizeIntegerNumbers(value) {
+	if changed {
 		normalized, err := json.Marshal(value)
 		if err != nil {
 			return "", fmt.Errorf("tool %s normalize arguments: %w", info.Name, err)
