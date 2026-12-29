@@ -48,6 +48,13 @@ func TestParsePrivateKey(t *testing.T) {
 			}
 		}
 	}
+	der, err := x509.MarshalECPrivateKey(ec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParsePrivateKey(string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})), ""); err != nil {
+		t.Fatalf("valid EC PEM: %v", err)
+	}
 	b, err := ssh.MarshalPrivateKeyWithPassphrase(ed, "", []byte(" passphrase "))
 	if err != nil {
 		t.Fatal(err)

@@ -83,6 +83,8 @@ func writeLoginError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errs.ErrTooManyAttempts):
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error(), "code": "key_busy"})
 		return
+	case errors.Is(err, bizwebshell.ErrECPrivateKey):
+		code = "invalid_ec_pem"
 	case errors.Is(err, bizwebshell.ErrPrivateKey):
 		code = "invalid_private_key"
 	case errors.Is(err, bizwebshell.ErrPassphraseRequired):

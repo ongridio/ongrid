@@ -28,6 +28,7 @@ const MaxPrivateKeyBytes = 32 << 10
 // contain attacker-controlled PEM labels and must never be returned verbatim.
 var (
 	ErrPrivateKey          = errors.New("invalid or unsupported SSH private key")
+	ErrECPrivateKey        = errors.New("cannot read this EC PEM key. Export the ECDSA key in OpenSSH format and try again")
 	ErrPassphraseRequired  = errors.New("this SSH private key requires a passphrase")
 	ErrPassphraseIncorrect = errors.New("incorrect SSH key passphrase")
 	ErrKeyWorkFactor       = errors.New("OpenSSH key exceeds the supported bcrypt work factor")
@@ -73,6 +74,11 @@ func ParsePrivateKey(text, passphrase string) (*PrivateKey, error) {
 		}
 	}
 	if err != nil {
+		// Some older EC PEM exporters omit the named curve. Leave key
+		// interpretation to x509 and suggest a supported encoding.
+		if block.Type == "EC PRIVATE KEY" {
+			return nil, ErrECPrivateKey
+		}
 		return nil, ErrPrivateKey
 	}
 	return newPrivateKey(raw)

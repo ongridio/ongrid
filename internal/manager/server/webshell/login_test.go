@@ -153,6 +153,12 @@ func TestPrivateKeyLogin(t *testing.T) {
 		t.Fatalf("saved after failure: %s", data)
 	}
 	input["ssh_user"] = "ops"
+	delete(input, "save_credential")
+	openLogin(t, server, input, "ready")
+	if data := loginRequest(t, routes, "GET", "credentials", nil, 200); !bytes.Contains(data, []byte(`"items":[]`)) {
+		t.Fatal("temporary key persisted without opt-in")
+	}
+	input["save_credential"] = true
 	openLogin(t, server, input, "ready")
 	var list struct{ Items []map[string]any }
 	data := loginRequest(t, routes, "GET", "credentials", nil, 200)
@@ -164,6 +170,11 @@ func TestPrivateKeyLogin(t *testing.T) {
 
 func TestInvalidLogin(t *testing.T) {
 	r := loginRoutes(t, "")
+	badPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte("unreadable")})
+	data := loginRequest(t, r, "POST", "tickets", map[string]any{"ssh_user": "ops", "ssh_private_key": string(badPEM)}, 400)
+	if !bytes.Contains(data, []byte(`"invalid_ec_pem"`)) {
+		t.Fatal("missing EC PEM guidance")
+	}
 	for _, body := range []map[string]any{
 		{"ssh_user": "root", "ssh_pass": "x", "ssh_private_key": ""},
 		{"ssh_user": "root", "ssh_pass": "x", "ssh_passphrase": "test-passphrase"},

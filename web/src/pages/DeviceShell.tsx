@@ -75,6 +75,7 @@ function clearSecrets(inputs: ConnectInputs) {
 
 function loginError(error: { code?: string; message: string }, tr: ReturnType<typeof useI18n>['tr']) {
   switch (error.code) {
+    case 'invalid_ec_pem': return tr('无法读取此 EC PEM 私钥。请在本机将 ECDSA 私钥导出为 OpenSSH 格式后重试。', 'Cannot read this EC PEM key. Export the ECDSA private key in OpenSSH format locally and try again.');
     case 'invalid_private_key': return tr('私钥格式无效，请使用 OpenSSH 或 PEM 私钥。', 'Provide a valid OpenSSH or PEM private key.');
     case 'passphrase_required': return tr('此私钥已加密，请输入私钥口令。', 'Enter the passphrase for this encrypted private key.');
     case 'incorrect_passphrase': return tr('私钥口令错误，请重试。', 'Incorrect private key passphrase. Try again.');
