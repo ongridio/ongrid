@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,116 @@ func TestSearchLogQLPagesPreservesQueryLogQLPublicLimit(t *testing.T) {
 	}
 	if searcher.requests[1].Limit != 500 || searcher.requests[1].Cursor != "next-page" {
 		t.Fatalf("second request = %#v", searcher.requests[1])
+	}
+}
+
+func TestServiceSearchSkipsInvalidPageAndPreservesSearchAfter(t *testing.T) {
+	const good = `{"_id":"good","_source":{"@timestamp":"1795660618725.408000"},"sort":[1795660618725408000,2]}`
+	closed := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_pit"):
+			io.WriteString(w, `{"id":"initial"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/_search":
+			var body struct {
+				After json.RawMessage     `json:"search_after"`
+				PIT   struct{ ID string } `json:"pit"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+			switch body.PIT.ID {
+			case "initial":
+				io.WriteString(w, `{"pit_id":"rotated","hits":{"hits":[
+					{"_id":"bad","_source":{"@timestamp":"invalid"},"sort":[1795660618725408001,1]},`+good+`]}}`)
+			case "rotated":
+				if string(body.After) != "[1795660618725408001,1]" {
+					t.Errorf("search_after = %s", body.After)
+				}
+				io.WriteString(w, `{"pit_id":"final","hits":{"hits":[`+good+`]}}`)
+			default:
+				t.Errorf("unexpected PIT %q", body.PIT.ID)
+			}
+		case r.Method == http.MethodDelete && r.URL.Path == "/_pit":
+			var body struct{ ID string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			select {
+			case closed <- body.ID:
+			default:
+				t.Error("PIT closed twice")
+			}
+			io.WriteString(w, `{"succeeded":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	service := NewService(queryLogQLRepo{selected: &model.Backend{
+		ID: 7, Generation: 2, Type: model.BackendTypeElasticsearch,
+		QueryEndpoint: server.URL, QueryCredentialRef: "query-ref", TLSInsecure: true,
+	}}, queryLogQLSecrets{"query-ref": {"api_key": "query-key"}}, nil)
+	end := time.Date(2026, 11, 26, 3, 0, 0, 0, time.UTC)
+	result, err := service.Search(t.Context(), logquery.SearchRequest{Start: end.Add(-time.Hour), End: end, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Records) != 1 || result.Records[0].ID != "good" || result.HasMore || result.NextCursor != "" {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(closed) != 1 || <-closed != "final" {
+		t.Fatal("did not close the last PIT")
+	}
+}
+
+func TestSearchElasticsearchPagesBoundsSkippedHits(t *testing.T) {
+	searcher := &queryLogQLPagedSearcher{}
+	for i := range maxExtraElasticsearchPages + 2 {
+		searcher.pages = append(searcher.pages, &logquery.SearchResult{
+			HasMore: true, NextCursor: strconv.Itoa(i),
+		})
+	}
+	result, err := searchElasticsearchPages(t.Context(), searcher, logquery.SearchRequest{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(searcher.requests) != maxExtraElasticsearchPages+1 || !result.HasMore || result.NextCursor != strconv.Itoa(maxExtraElasticsearchPages) || len(searcher.closed) != 0 {
+		t.Fatalf("result=%#v requests=%d closed=%v", result, len(searcher.requests), searcher.closed)
+	}
+}
+
+func TestSearchLogQLPagesContinuesAfterSkippedHits(t *testing.T) {
+	searcher := &queryLogQLPagedSearcher{pages: []*logquery.SearchResult{
+		{HasMore: true, NextCursor: "skipped-1"},
+		{HasMore: true, NextCursor: "skipped-2"},
+		{Records: []logquery.Record{{ID: "good"}}, HasMore: true, NextCursor: "last-pit"},
+	}}
+	result, err := searchLogQLPages(t.Context(), searcher, logquery.SearchRequest{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Records) != 1 || result.Records[0].ID != "good" || !result.HasMore || result.NextCursor != "" {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(searcher.requests) != 3 || searcher.requests[1].Cursor != "skipped-1" || searcher.requests[2].Cursor != "skipped-2" {
+		t.Fatalf("requests = %#v", searcher.requests)
+	}
+	if len(searcher.closed) != 1 || searcher.closed[0] != "last-pit" {
+		t.Fatalf("closed cursors = %#v", searcher.closed)
+	}
+}
+
+func TestSearchLogQLPagesRejectsStalledCursor(t *testing.T) {
+	for _, next := range []string{"", "unchanged"} {
+		searcher := &queryLogQLPagedSearcher{pages: []*logquery.SearchResult{
+			{HasMore: true, NextCursor: next},
+		}}
+		_, err := searchLogQLPages(t.Context(), searcher, logquery.SearchRequest{Cursor: "unchanged"}, 1)
+		if err == nil || len(searcher.closed) != 1 || searcher.closed[0] != "unchanged" {
+			t.Fatalf("next=%q err=%v closed=%v", next, err, searcher.closed)
+		}
 	}
 }
 

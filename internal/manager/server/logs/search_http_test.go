@@ -2,6 +2,8 @@ package logs
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -41,6 +43,45 @@ type cursorRecordingSearcher struct {
 func (s *cursorRecordingSearcher) CloseCursor(_ context.Context, cursor string) error {
 	s.closed = append(s.closed, cursor)
 	return nil
+}
+
+func TestSearchLogsInvalidObservedTimestampPreservesJSONResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_pit"):
+			io.WriteString(w, `{"id":"pit"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/_search":
+			io.WriteString(w, `{"hits":{"hits":[
+				{"_id":"bad-required","_source":{"@timestamp":"253402300800000"}},
+				{"_id":"good","_source":{"@timestamp":"1795660618725.408000","observed_timestamp":"253402300800000","body":{"text":"keep me"}}}
+			]}}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/_pit":
+			io.WriteString(w, `{"succeeded":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := logquery.NewElasticsearchClient(logquery.ElasticsearchConfig{
+		Endpoint: server.URL, APIKey: "test-key", AllowInsecureHTTP: true,
+	}, server.Client(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/logs/search", strings.NewReader(
+		`{"start":"2026-11-26T02:00:00Z","end":"2026-11-26T03:00:00Z"}`))
+	rec := httptest.NewRecorder()
+	backendTestRouter(NewHandlerWithSearcher(nil, client)).ServeHTTP(rec, req)
+	var response struct {
+		Data logquery.SearchResult `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%q error=%v", rec.Code, rec.Body.String(), err)
+	}
+	records := response.Data.Records
+	if len(records) != 1 || records[0].ID != "good" || records[0].Message != "keep me" || !records[0].ObservedTimestamp.IsZero() {
+		t.Fatalf("records = %#v", records)
+	}
 }
 
 func TestCloseSearchCursorReleasesBackendState(t *testing.T) {
