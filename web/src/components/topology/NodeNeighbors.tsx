@@ -3,6 +3,7 @@
 // the Incident "影响面" panel; cheap GET (relations + parallel
 // hydrate of the other-side names) keeps it dependency-free.
 import { useCallback, useEffect, useState } from 'react';
+import { serviceContext } from './services';
 import { Link } from 'react-router-dom';
 import { Loader2, Share2 } from 'lucide-react';
 import { ApiError } from '@/api/client';
@@ -185,7 +186,7 @@ function NeighborRow({
       )}
       <span className="min-w-0 flex-1 truncate text-zinc-200">
         {other?.name ?? `node #${otherID}`}
-        {other && <span className="ml-1 text-zinc-500">[{other.type}]</span>}
+        {other && <span className="ml-1 text-zinc-500">[{serviceContext(other) || other.type}]{other.service_active === false && tr(' · 近期无上报', ' · Inactive')}</span>}
       </span>
     </li>
   );

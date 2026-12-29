@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
 // runtimeTool 保留本轮 schema；撤销或替换后，旧引用不得开始新的调用。
@@ -31,13 +33,44 @@ func (rt *Runtime) versionedToolLocked(inner basetool.BaseTool, info, full *base
 	rt.toolVersions[info.Name] = rt.nextToolVersion
 	return &runtimeTool{inner: inner, runtime: rt, name: info.Name, version: rt.nextToolVersion, info: cloneToolInfo(info), fullInfo: cloneToolInfo(full)}
 }
-func (t *runtimeTool) Info(context.Context) (*basetool.ToolInfo, error) {
+func (t *runtimeTool) Info(ctx context.Context) (*basetool.ToolInfo, error) {
+	// Registration predates the chat's result-storage decision. The same
+	// version of this built-in exposes a smaller schema for inline results.
+	if t.name == aiopstools.ToolNameServePage && toolcapture.InlineResults(ctx) {
+		return t.inner.Info(ctx)
+	}
 	return cloneToolInfo(t.info), nil
 }
 
 // FullInfo 保留此执行版本的完整 schema，避免旧回合读到新版本参数。
-func (t *runtimeTool) FullInfo(context.Context) (*basetool.ToolInfo, error) {
+func (t *runtimeTool) FullInfo(ctx context.Context) (*basetool.ToolInfo, error) {
+	if t.name == aiopstools.ToolNameServePage && toolcapture.InlineResults(ctx) {
+		return t.Info(ctx)
+	}
 	return cloneToolInfo(t.fullInfo), nil
+}
+
+// expandToolSchemas 仅调整本轮过滤后的视图。ToolSearch 作为额外工具不计入阈值。
+// 小工具集或无法查询 Schema 的角色直接获取完整参数，保留原执行器和版本检查。
+func (rt *Runtime) expandToolSchemas(visible []basetool.BaseTool) {
+	rt.toolMu.RLock()
+	bag := rt.bag
+	rt.toolMu.RUnlock()
+	if bag != nil && len(visible)-1 > bag.Threshold() && hasTool(visible, aiopstools.ToolSearchToolName) {
+		return
+	}
+	for i, tool := range visible {
+		current, ok := tool.(*runtimeTool)
+		if !ok || len(current.info.ExecutionParameters) == 0 {
+			continue
+		}
+		view := *current
+		info := *current.info
+		info.Parameters = info.ExecutionParameters
+		info.ExecutionParameters = nil
+		view.info = &info
+		visible[i] = &view
+	}
 }
 
 // inspectToolBatch 在修改任何视图前校验整批元数据，错误不破坏现有工具。

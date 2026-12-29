@@ -93,10 +93,11 @@ func isNumericID(s string) bool {
 
 func (in *AppInput) validate() error {
 	provider := strings.ToLower(strings.TrimSpace(in.Provider))
+	in.Provider = provider
 	switch provider {
-	case model.ProviderFeishu, model.ProviderDingTalk, model.ProviderTelegram, model.ProviderSlack:
+	case model.ProviderFeishu, model.ProviderDingTalk, model.ProviderTelegram, model.ProviderSlack, model.ProviderWeCom:
 	default:
-		return fmt.Errorf("%w: provider must be feishu, dingtalk, telegram, or slack", errs.ErrInvalid)
+		return fmt.Errorf("%w: provider must be feishu, dingtalk, telegram, slack, or wecom", errs.ErrInvalid)
 	}
 	// Normalize + whitelist default_locale. Empty = no directive
 	// (LLM mirrors the user) — the legacy / "auto" mode. Anything outside
@@ -129,6 +130,9 @@ func (in *AppInput) validate() error {
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		return fmt.Errorf("%w: name required", errs.ErrInvalid)
+	}
+	if provider == model.ProviderWeCom {
+		return in.prepareWeCom()
 	}
 	// Webhook mode requires encrypt_key for signed/encrypted events;
 	// stream mode doesn't. Verify token is optional in both modes.
@@ -245,6 +249,9 @@ func (uc *UC) UpdateApp(ctx context.Context, id uint64, in AppInput) (*model.ImA
 	cur, err := uc.repo.GetApp(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if (cur.Provider == model.ProviderWeCom || in.Provider == model.ProviderWeCom) && (cur.Provider != in.Provider || cur.AppID != in.AppID) {
+		return nil, fmt.Errorf("%w: create a separate app for a different WeCom bot", errs.ErrInvalid)
 	}
 	cur.Provider = in.Provider
 	cur.Mode = in.Mode

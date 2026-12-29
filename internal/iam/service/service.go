@@ -10,6 +10,7 @@ import (
 	"github.com/ongridio/ongrid/internal/iam/biz/authz"
 	"github.com/ongridio/ongrid/internal/iam/biz/membership"
 	"github.com/ongridio/ongrid/internal/iam/biz/org"
+	"github.com/ongridio/ongrid/internal/iam/biz/sso"
 	biz "github.com/ongridio/ongrid/internal/iam/biz/user"
 	"github.com/ongridio/ongrid/internal/iam/model"
 )
@@ -19,6 +20,7 @@ import (
 // internal/iam/server is the only consumer.
 type Service struct {
 	user        *biz.Usecase
+	sso         *sso.Usecase
 	orgs        *org.Service
 	memberships *membership.Service
 	authz       *authz.Enforcer
@@ -31,6 +33,9 @@ type Service struct {
 func New(user *biz.Usecase, log *slog.Logger) *Service {
 	return &Service{user: user, log: log}
 }
+
+func (s *Service) SetSSO(uc *sso.Usecase) { s.sso = uc }
+func (s *Service) SSO() *sso.Usecase      { return s.sso }
 
 // SetOrgs wires the Org biz service post-construction.
 func (s *Service) SetOrgs(o *org.Service) { s.orgs = o }

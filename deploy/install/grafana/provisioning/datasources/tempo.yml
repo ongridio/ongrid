@@ -15,7 +15,10 @@ datasources:
     url: ${ONGRID_TRACE_QUERY_URL}
     isDefault: false
     editable: false
+    secureJsonData:
+      httpHeaderValue1: business
     jsonData:
+      httpHeaderName1: X-Scope-OrgID
       httpMethod: GET
       tracesToLogsV2:
         datasourceUid: ongrid-loki

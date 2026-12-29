@@ -26,6 +26,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -95,17 +96,21 @@ func (h *Handler) requireAdmin(next http.Handler) http.Handler {
 // ---------- DTOs ------------------------------------------------------------
 
 type nodeItem struct {
-	ID        uint64 `json:"id"`
-	Type      string `json:"type"`
-	Name      string `json:"name"`
-	Props     any    `json:"props,omitempty"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	ServiceActive *bool      `json:"service_active,omitempty"`
+	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+	ID            uint64     `json:"id"`
+	Type          string     `json:"type"`
+	Name          string     `json:"name"`
+	Props         any        `json:"props,omitempty"`
+	CreatedAt     string     `json:"created_at"`
+	UpdatedAt     string     `json:"updated_at"`
 }
 
 type nodeListResp struct {
-	Items []nodeItem `json:"items"`
-	Total int64      `json:"total"`
+	HiddenServices  int64      `json:"hidden_services,omitempty"`
+	ServiceSnapshot string     `json:"service_snapshot"`
+	Items           []nodeItem `json:"items"`
+	Total           int64      `json:"total"`
 }
 
 type createNodeReq struct {
@@ -167,15 +172,34 @@ type createRelationTypeReq struct {
 
 // ---------- Node handlers ---------------------------------------------------
 
+// service_scope=recent hides inactive APM nodes and their edges. Omission
+// and "all" retain the full inventory for historical and existing clients.
+func serviceScope(r *http.Request) (bool, error) {
+	switch r.URL.Query().Get("service_scope") {
+	case "", "all":
+		return false, nil
+	case "recent":
+		return true, nil
+	default:
+		return false, errors.Join(errs.ErrInvalid, errors.New("service_scope must be recent or all"))
+	}
+}
+
 func (h *Handler) listNodes(w http.ResponseWriter, r *http.Request) {
 	if _, ok := tenantctx.From(r.Context()); !ok {
 		writeErr(w, errs.ErrUnauthorized)
 		return
 	}
 	q := r.URL.Query()
+	recent, err := serviceScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := biz.NodeListFilter{
-		Type: q.Get("type"),
-		Q:    q.Get("q"),
+		RecentServices: recent,
+		Type:           q.Get("type"),
+		Q:              q.Get("q"),
 	}
 	if s := q.Get("limit"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil {
@@ -196,7 +220,12 @@ func (h *Handler) listNodes(w http.ResponseWriter, r *http.Request) {
 	for _, n := range rows {
 		out = append(out, toNodeItem(n))
 	}
-	writeJSON(w, http.StatusOK, nodeListResp{Items: out, Total: total})
+	hidden, err := h.uc.CountHiddenServices(r.Context(), f, total)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nodeListResp{Items: out, Total: total, HiddenServices: hidden, ServiceSnapshot: h.uc.ServiceSnapshotStatus()})
 }
 
 func (h *Handler) getNode(w http.ResponseWriter, r *http.Request) {
@@ -317,8 +346,14 @@ func (h *Handler) listRelations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	recent, err := serviceScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	f := biz.RelationListFilter{
-		Type: q.Get("type"),
+		RecentServices: recent,
+		Type:           q.Get("type"),
 	}
 	if s := q.Get("src_id"); s != "" {
 		if n, err := strconv.ParseUint(s, 10, 64); err == nil {
@@ -588,6 +623,7 @@ func toNodeTypeItem(nt *model.NodeType) nodeTypeItem {
 
 func toNodeItem(n *model.Node) nodeItem {
 	return nodeItem{
+		ServiceActive: n.ServiceActive, LastSeenAt: n.LastSeenAt,
 		ID:        n.ID,
 		Type:      n.Type,
 		Name:      n.Name,

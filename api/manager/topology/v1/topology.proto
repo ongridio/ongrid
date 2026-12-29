@@ -9,3 +9,23 @@ message UpdateClusterEnvironmentRequest {
     uint64 id = 1;
     string environment = 2;
 }
+
+// Optional query filter shared by GET /v1/topology/nodes and /relations.
+// "recent" excludes inactive discovered services before pagination. "all"
+// or an omitted value retains the complete inventory.
+message ServiceActivityFilter {
+  string service_scope = 1;
+}
+
+// Additional fields on a topology node. Status is absent until the first
+// successful sync and for manually managed nodes. Timestamps are RFC3339.
+message ServiceActivity {
+  optional bool service_active = 1;
+  string last_seen_at = 2;
+}
+
+// Additional metadata on GET /v1/topology/nodes (pending, current or stale).
+message ServiceSnapshot {
+  string service_snapshot = 1;
+  int64 hidden_services = 2;
+}

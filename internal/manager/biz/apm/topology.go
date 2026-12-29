@@ -3,6 +3,7 @@ package apm
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -26,9 +27,19 @@ or timestamp((traces_spanmetrics_calls_total{service!=""} > 0) and (
   or (traces_spanmetrics_calls_total{service!=""} unless traces_spanmetrics_calls_total{service!=""} offset 5m)
 ))
 ))`
-	series, err := s.instant(ctx, expression, now)
+	if s.prom == nil {
+		return nil, fmt.Errorf("%w: prometheus disabled", errs.ErrNotWiredYet)
+	}
+	result, err := s.prom.Query(ctx, expression, now)
+	if err != nil {
+		return nil, fmt.Errorf("apm: query service deployments: %w", err)
+	}
+	series, err := decodeSeries(result, "vector")
 	if err != nil {
 		return nil, err
+	}
+	if result.Incomplete || series == nil {
+		return nil, fmt.Errorf("%w: incomplete service deployment snapshot", errs.ErrInvalid)
 	}
 	if len(series) > 5000 {
 		return nil, fmt.Errorf("%w: service topology exceeds 5000 deployments", errs.ErrBudgetExceeded)
@@ -39,7 +50,8 @@ or timestamp((traces_spanmetrics_calls_total{service!=""} > 0) and (
 		if err != nil || seen == nil {
 			return nil, fmt.Errorf("%w: invalid service deployment timestamp", errs.ErrInvalid)
 		}
-		if *seen < float64(now.Add(-5*time.Minute).Unix()) {
+		observed := time.UnixMilli(int64(math.Round(*seen * 1000))).UTC()
+		if observed.Before(now.Add(-5 * time.Minute)) {
 			continue
 		}
 		var deviceID uint64
@@ -50,7 +62,10 @@ or timestamp((traces_spanmetrics_calls_total{service!=""} > 0) and (
 			}
 		}
 		id := identityFromLabels(item.Metric)
-		out = append(out, model.ServiceDeployment{ServiceName: id.ServiceName, ServiceNamespace: id.ServiceNamespace, Environment: id.Environment, DeviceID: deviceID})
+		out = append(out, model.ServiceDeployment{
+			ServiceName: id.ServiceName, ServiceNamespace: id.ServiceNamespace,
+			Environment: id.Environment, DeviceID: deviceID, LastSeenAt: observed,
+		})
 	}
 	return out, nil
 }

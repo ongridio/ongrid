@@ -9,16 +9,18 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+
 	pagesbiz "github.com/ongridio/ongrid/internal/manager/biz/pages"
 	pagesdata "github.com/ongridio/ongrid/internal/manager/data/pages"
 	"github.com/ongridio/ongrid/internal/manager/server/pages"
 	"github.com/ongridio/ongrid/internal/pkg/auth"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
 func TestPageRoutesAuthenticationSharingAndDeletion(t *testing.T) {
 	const secret = "page-test-secret"
 	s := pagesdata.FileStore{Dir: t.TempDir()}
-	id, path, err := s.SavePage(context.Background(), "Report", "<h1>Report</h1>")
+	id, path, err := s.SavePage(tenantctx.With(context.Background(), tenantctx.Tenant{UserID: 1}), "Report", "<h1>Report</h1>")
 	if err != nil {
 		t.Fatal(err)
 	}

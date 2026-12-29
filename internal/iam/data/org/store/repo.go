@@ -7,6 +7,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/ongridio/ongrid/internal/iam/model"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -17,6 +18,50 @@ type Repo struct {
 
 // NewRepo wraps a *gorm.DB.
 func NewRepo(db *gorm.DB) *Repo { return &Repo{db: db} }
+
+// SeedLegacyAccounts initializes an installation that didn't have organization
+// membership before migration. Create the org and all grants atomically.
+func (r *Repo) SeedLegacyAccounts(ctx context.Context, name, description string) error {
+	return dbx.Transaction(ctx, r.db, func(ctx context.Context) error {
+		db := dbx.WithContext(ctx, r.db)
+		// A conditional write serializes competing Managers. A failure later
+		// in this transaction rolls back the claim along with all grants.
+		claim := db.Model(&model.MembershipBootstrap{}).
+			Where("id = ? AND pending = ?", 1, true).Update("pending", false)
+		if claim.Error != nil {
+			return claim.Error
+		}
+		if claim.RowsAffected == 0 {
+			return nil
+		}
+		var count int64
+		if err := db.Model(&model.Org{}).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != 0 {
+			return nil
+		}
+		org := model.Org{Name: name, Description: description}
+		if err := db.Create(&org).Error; err != nil {
+			return err
+		}
+		var users []model.User
+		return db.Select("id", "role").FindInBatches(&users, 100, func(_ *gorm.DB, _ int) error {
+			rows := make([]model.OrgMembership, 0, len(users))
+			for _, user := range users {
+				role := model.MembershipRoleViewer
+				switch user.Role {
+				case model.RoleAdmin:
+					role = model.MembershipRoleAdmin
+				case model.RoleUser:
+					role = model.MembershipRoleMember
+				}
+				rows = append(rows, model.OrgMembership{UserID: user.ID, OrgID: org.ID, Role: role})
+			}
+			return db.Create(&rows).Error
+		}).Error
+	})
+}
 
 // Create inserts the org and writes back ID + timestamps.
 func (r *Repo) Create(ctx context.Context, o *model.Org) error {

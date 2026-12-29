@@ -78,7 +78,12 @@ describe('ConnectModal', () => {
     expect(first.send).toHaveBeenCalledTimes(1);
     expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 42, term: 'xterm-256color' }));
     terminalSize.rows = 38;
-    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'ready', recording: true, command_audit: true }) } as MessageEvent); });
+    expect(screen.getByText('已开启输出录制')).toBeInTheDocument();
+    // A legacy optimistic ready flag is insufficient. Wait for the actual Bash acknowledgement.
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
+    await act(async () => { await first.onmessage?.({ data: JSON.stringify({ type: 'command_audit', enabled: true }) } as MessageEvent); });
+    expect(screen.getByText('已启用命令审计')).toBeInTheDocument();
     expect(first.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
 
     const requestFullscreen = vi.fn().mockRejectedValue(new Error('denied'));
@@ -96,6 +101,8 @@ describe('ConnectModal', () => {
     expect(second.send).toHaveBeenCalledTimes(1);
     expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 38, term: 'xterm-256color' }));
     await act(async () => { await second.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    expect(screen.queryByText('已开启输出录制')).not.toBeInTheDocument();
+    expect(screen.queryByText('已启用命令审计')).not.toBeInTheDocument();
     expect(second.send).toHaveBeenLastCalledWith(JSON.stringify({ type: 'resize', cols: 132, rows: 38 }));
   });
 
@@ -186,6 +193,113 @@ describe('ConnectModal', () => {
     expect(screen.queryByText(/保存账户失败/)).not.toBeInTheDocument();
   });
 
+  it('仅通过票据提交私钥和口令，信任指纹后可以重试', async () => {
+    const tickets: unknown[] = [];
+    server.use(http.post('/api/v1/devices/42/shell/tickets', async ({ request }) => {
+      tickets.push(await request.json());
+      return HttpResponse.json({ ticket: 'key-ticket' });
+    }));
+    const socket = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    openShellSocket.mockReturnValue(socket);
+    renderShell();
+    fireEvent.click(await screen.findByLabelText('导入私钥'));
+    const key = '-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----';
+    fireEvent.change(screen.getByLabelText('SSH 私钥'), { target: { value: key } });
+    expect(screen.queryByDisplayValue(key)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('私钥口令（可选）'), { target: { value: ' passphrase ' } });
+    fireEvent.change(screen.getByLabelText('SSH 端口'), { target: { value: '2222' } });
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledWith('42', 'key-ticket'));
+    const input = { ssh_user: 'root', ssh_port: 2222, ssh_private_key: key, ssh_passphrase: ' passphrase ', save_credential: true };
+    expect(tickets[0]).toEqual(input);
+    act(() => { socket.onopen?.(new Event('open')); });
+    expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: 'open', cols: 132, rows: 42, term: 'xterm-256color' }));
+    act(() => { void socket.onmessage?.({ data: JSON.stringify({ type: 'host_key_unknown', fingerprint: 'SHA256:test' }) } as MessageEvent); });
+    await screen.findByRole('dialog', { name: '确认操作' });
+    act(() => { socket.onclose?.({ code: 1000 } as CloseEvent); });
+    fireEvent.click(screen.getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(tickets[1]).toEqual({ ...input, accept_host_key: 'SHA256:test' }));
+    expect(JSON.stringify(localStorage)).not.toContain('fixture');
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledTimes(2));
+    server.use(http.get('/api/v1/devices/42/shell/credentials', () => HttpResponse.json({
+      items: [{ id: 32, auth_type: 'private_key', ssh_user: 'root', ssh_port: 2222 }],
+    })));
+    act(() => { void socket.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    act(() => { socket.onclose?.({ code: 1011 } as CloseEvent); });
+    expect(await screen.findByText('已保存账户')).toBeInTheDocument();
+    expect(screen.queryByLabelText('SSH 私钥')).not.toBeInTheDocument();
+  });
+
+  it('识别公钥和过大文件，切换登录方式后清除私钥和保存选项', async () => {
+    renderShell();
+    fireEvent.click(await screen.findByLabelText('导入私钥'));
+    const select = (file: File) => fireEvent.change(screen.getByLabelText('选择私钥文件'), { target: { files: [file] } });
+    select(new File(['ssh-ed25519 fixture'], 'id_ed25519.pub'));
+    expect(await screen.findByText(/这是公钥/)).toBeInTheDocument();
+    select(new File(['a'.repeat(32769)], 'too-large'));
+    expect(screen.getByText(/32 KiB/)).toBeInTheDocument();
+    select(new File(['-----BEGIN RSA PRIVATE KEY-----\nfixture\n-----END RSA PRIVATE KEY-----'], 'id_rsa'));
+    expect(await screen.findByText('id_rsa')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('私钥口令（可选）'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByLabelText('密码登录'));
+    expect(screen.getByLabelText('密码')).toHaveValue('');
+    fireEvent.click(screen.getByLabelText('导入私钥'));
+    expect(screen.getByLabelText('私钥口令（可选）')).toHaveValue('');
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    expect(screen.getByText(/请选择文件或粘贴/)).toBeInTheDocument();
+    expect(openShellSocket).not.toHaveBeenCalled();
+  });
+
+  it('生成后仅展示公钥，连接时只提交保存的账户 ID', async () => {
+    let generated: unknown;
+    let ticket: unknown;
+    const publicKey = 'ssh-ed25519 test-public';
+    server.use(
+      http.post('/api/v1/devices/42/shell/credentials/generate', async ({ request }) => {
+        generated = await request.json();
+        return HttpResponse.json({ id: 18, auth_type: 'private_key', ssh_user: 'ops', ssh_port: 2222, public_key: publicKey }, { status: 201 });
+      }),
+      http.post('/api/v1/devices/42/shell/tickets', async ({ request }) => {
+        ticket = await request.json();
+        return HttpResponse.json({ ticket: 'saved-ticket' });
+      }),
+    );
+    openShellSocket.mockReturnValue({ readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() });
+    renderShell();
+    fireEvent.click(await screen.findByLabelText('生成密钥'));
+    fireEvent.change(screen.getByLabelText('OS 用户'), { target: { value: 'ops' } });
+    fireEvent.change(screen.getByLabelText('SSH 端口'), { target: { value: '2222' } });
+    fireEvent.click(screen.getByRole('button', { name: '生成并保存密钥' }));
+    expect(await screen.findByLabelText('SSH 公钥')).toHaveValue(publicKey);
+    expect(generated).toEqual({ ssh_user: 'ops', ssh_port: 2222 });
+    expect(screen.getByText(/authorized_keys/)).toBeInTheDocument();
+    expect(openShellSocket).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(ticket).toEqual({ credential_id: 18 }));
+  });
+
+  it('私钥解锁失败后提示具体原因并清除输入', async () => {
+    server.use(http.post('/api/v1/devices/42/shell/tickets', () =>
+      HttpResponse.json({ code: 'incorrect_passphrase', error: 'bad passphrase' }, { status: 400 })));
+    renderShell();
+    fireEvent.click(await screen.findByLabelText('导入私钥'));
+    fireEvent.change(screen.getByLabelText('SSH 私钥'), { target: { value: '-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----' } });
+    fireEvent.change(screen.getByLabelText('OS 用户'), { target: { value: 'ops' } });
+    fireEvent.change(screen.getByLabelText('SSH 端口'), { target: { value: '2222' } });
+    fireEvent.change(screen.getByLabelText('私钥口令（可选）'), { target: { value: 'wrong' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    expect(await screen.findByText(/私钥口令错误/)).toBeInTheDocument();
+    expect(await screen.findByLabelText('私钥口令（可选）')).toHaveValue('');
+    expect(screen.getByLabelText('SSH 私钥')).toHaveValue('');
+    expect(screen.getByLabelText('OS 用户')).toHaveValue('ops');
+    expect(screen.getByLabelText('SSH 端口')).toHaveValue('2222');
+    expect(openShellSocket).not.toHaveBeenCalled();
+  });
+
   it('SSH 失败时显示具体错误且不保存账户', async () => {
     let ticketBody: Record<string, unknown> | undefined;
     const socket = {
@@ -237,6 +351,22 @@ describe('ConnectModal', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认' }));
     await waitFor(() => expect(tickets).toHaveLength(2));
     expect(tickets[1]).toMatchObject({ ssh_pass: 'secret', accept_host_key: 'SHA256:test' });
+  });
+
+  it('SSH 隧道异常断开时保留终端页并提示重新连接', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    const socket = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() } as unknown as WebSocket;
+    openShellSocket.mockReturnValue(socket);
+    renderShell();
+    fireEvent.change(await screen.findByLabelText('密码'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    await waitFor(() => expect(openShellSocket).toHaveBeenCalledOnce());
+    await act(async () => { await socket.onmessage?.({ data: JSON.stringify({ type: 'ready' }) } as MessageEvent); });
+    act(() => { socket.onclose?.({ code: 1011 } as CloseEvent); });
+    expect(await screen.findByRole('alert')).toHaveTextContent('连接异常断开');
+    expect(screen.getByRole('button', { name: '连接' })).toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    expect(screen.queryByText('设备列表页')).not.toBeInTheDocument();
   });
 
   it('最外层 SSH 会话退出后离开终端页', async () => {

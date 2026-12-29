@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
+	iammodel "github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	aiopstoolsbase "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
@@ -35,12 +38,12 @@ import (
 	managersvck8s "github.com/ongridio/ongrid/internal/manager/service/k8s"
 	managersvcskill "github.com/ongridio/ongrid/internal/manager/service/skill"
 	"github.com/ongridio/ongrid/internal/pkg/config"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
 	"github.com/ongridio/ongrid/internal/pkg/notify"
 	"github.com/ongridio/ongrid/internal/pkg/runner"
 	"github.com/ongridio/ongrid/internal/pkg/secretbox"
 	"github.com/ongridio/ongrid/internal/pkg/workspace"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type extensionsModule struct {
@@ -116,6 +119,29 @@ func bootstrapExtensions(rootCtx context.Context, cfg *config.Config, log *slog.
 	// HLD-018 MCP client: external MCP servers config + connect/list-tools.
 	// Reuses the credential vault (secretUC) for server auth injection.
 	mcpUC := managerbizmcp.NewUsecase(managermcpdata.NewRepo(storage.db), storage.secretUC, log.With(slog.String("comp", "mcp")))
+	mcpUC.SetAccountDirectory(func(ctx context.Context, ids []uint64) (bool, error) {
+		if len(ids) == 1 {
+			user, err := iam.userUC.GetByID(ctx, ids[0])
+			if errors.Is(err, errs.ErrNotFound) {
+				return false, nil
+			}
+			return err == nil && user != nil && user.Status == iammodel.StatusActive, err
+		}
+		users, err := iam.userUC.List(ctx)
+		if err != nil {
+			return false, err
+		}
+		active := make(map[uint64]bool, len(users))
+		for _, user := range users {
+			active[user.ID] = user.Status == iammodel.StatusActive
+		}
+		for _, id := range ids {
+			if !active[id] {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 	mcpHandler := managerservermcp.NewHandler(mcpUC)
 	// HLD-018 + flow: MCP tools are schema-typed callables, so they're
 	// first-class deterministic flow nodes (unlike SKILL.md skills). Wire a
@@ -132,6 +158,7 @@ func bootstrapExtensions(rootCtx context.Context, cfg *config.Config, log *slog.
 	// actions (agent cloud-shell, etc.). Additive — empty until a producer
 	// proposes; producers register their execute-on-approve executor.
 	approvalUC := managerbizapproval.NewUsecase(managerapprovaldata.NewRepo(storage.db), log.With(slog.String("comp", "approval")))
+	approvalUC.SetToolResults(aiops.toolsReg.ToolResults())
 	runtime.humanApprovalBroker.SetUsecase(approvalUC)
 	approvalUC.RegisterExecutor(managersvcaiops.GenericToolApprovalKind, runtime.humanApprovalBroker.Execute)
 	managersvcaiops.RegisterRuntimeApprovalExecutor(approvalUC, managersvcaiops.GenericToolApprovalKind, contract.V3, runtime.humanApprovalBroker.Execute)
@@ -167,6 +194,7 @@ func bootstrapExtensions(rootCtx context.Context, cfg *config.Config, log *slog.
 	}).Register(approvalUC)
 	aiops.toolsReg.SetCloudBashProposer(managersvcaiops.CloudBashProposer{Usecase: approvalUC})
 	aiops.toolsReg.SetHostBashProposer(managersvcaiops.HostBashProposer{Usecase: approvalUC})
+	aiops.toolsReg.SetHostBashPolicyApprovalEnabledProvider(settings.settingSvc.AgentCommandPolicyApprovalEnabled)
 	// The Actions page is a read-only projection over two immutable audit
 	// sources: graph ReviewGate decisions and legacy human approvals.
 	k8sHandler := managerserverk8s.NewHandler(devices.k8sSvc, managersvck8s.NewActionAuditReader(aiops.mutatingProposalRepo, approvalUC))
@@ -176,7 +204,7 @@ func bootstrapExtensions(rootCtx context.Context, cfg *config.Config, log *slog.
 	aiops.toolsReg.SetNotificationSender(managersvcaiops.NotificationSender{Channels: alerts.alertRepo, Router: notifyRouter})
 	// send_im_message targets a real IM Bridge group by app + platform group ID.
 	// It does not reuse notification channels.
-	aiops.toolsReg.SetIMMessageSender(managersvcimbridge.IMMessageSender{Apps: aiops.imbridgeRepo})
+	aiops.toolsReg.SetIMMessageSender(managersvcimbridge.IMMessageSender{Apps: aiops.imbridgeRepo, WeCom: aiops.wecom.SendGroup})
 	// serve_page: the assistant can host a generated HTML report at an
 	// internal /pages/<token> URL. Pages live on the persistent volume; the
 	// route is registered on the mux below.
@@ -237,12 +265,12 @@ func bootstrapExtensions(rootCtx context.Context, cfg *config.Config, log *slog.
 			HumanApproval: runtime.humanApprovalBroker,
 		}
 		if err := rt.AppendToolBag([]aiopstoolsbase.BaseTool{
-			aiopstoolsdec.Wrap(aiopstools.NewBashToolWithProposer(tunnel.fbClient, devices.edgeUC, devices.deviceUC, managersvcaiops.HostBashProposer{Usecase: approvalUC}, log), cbDeps),
+			aiopstoolsdec.Wrap(aiopstools.NewBashToolWithProposer(tunnel.fbClient, devices.edgeUC, devices.deviceUC, managersvcaiops.HostBashProposer{Usecase: approvalUC}, settings.settingSvc.AgentCommandPolicyApprovalEnabled, log), cbDeps),
 			aiopstoolsdec.Wrap(aiopstools.NewCloudBashTool(managersvcaiops.CloudBashProposer{Usecase: approvalUC}, log), cbDeps),
 			aiopstoolsdec.Wrap(aiopstools.NewInstallSkillTool(managersvcaiops.InstallSkillProposer{Usecase: approvalUC}, log), cbDeps),
-			aiopstoolsdec.Wrap(aiopstools.NewServePageTool(pageStore, log), quickDeps),
+			aiopstoolsdec.Wrap(aiopstools.NewServePageTool(pageStore, aiops.results, log), quickDeps),
 			aiopstoolsdec.Wrap(aiopstools.NewSendNotificationTool(managersvcaiops.NotificationSender{Channels: alerts.alertRepo, Router: notifyRouter}, log), quickDeps),
-			aiopstoolsdec.Wrap(aiopstools.NewSendIMMessageTool(managersvcimbridge.IMMessageSender{Apps: aiops.imbridgeRepo}, log), quickDeps),
+			aiopstoolsdec.Wrap(aiopstools.NewSendIMMessageTool(managersvcimbridge.IMMessageSender{Apps: aiops.imbridgeRepo, WeCom: aiops.wecom.SendGroup}, log), quickDeps),
 		}); err != nil {
 			log.Error("append runtime extension tools failed", slog.Any("err", err))
 		}

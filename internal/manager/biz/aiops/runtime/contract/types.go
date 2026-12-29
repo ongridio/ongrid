@@ -70,6 +70,11 @@ type ToolEvent struct {
 	ResultJSON string
 }
 
+const (
+	EventGenerationProgress EventType = "generation_progress"
+	EventContextUsage       EventType = "context_usage"
+)
+
 // Event is the streaming envelope. Mirrors legacy agent.Event so the
 // service-layer adapter can copy fields one-to-one without a switch.
 //
@@ -78,6 +83,8 @@ type ToolEvent struct {
 // terminal state. The SPA / SSE adapter renders it as a separate frame
 // type next to assistant / tool / done.
 type Event struct {
+	Progress     *llm.GenerationProgress
+	ContextUsage *aiopsmodel.ContextUsage
 	Type         EventType
 	Assistant    *AssistantEvent
 	Tool         *ToolEvent
@@ -95,8 +102,9 @@ type Emit func(Event)
 
 // Request bundles every per-call input the runtime needs.
 type Request struct {
-	SessionID string
-	UserID    uint64
+	ReasoningEffort string
+	SessionID       string
+	UserID          uint64
 	// Role is the caller's system role (admin | user | viewer).
 	// gates the toolbag against this — viewer drops Class!=read so the
 	// LLM cannot reach mutating tools no matter what the persona allows.
@@ -182,6 +190,7 @@ type Worker struct {
 // SpawnRequest describes a worker to spawn. See AgentTool.InvokableRun
 // for the LLM-facing argument shape that produces this struct.
 type SpawnRequest struct {
+	ReasoningEffort string
 	// AgentName is the persona name (frontmatter `name`). Must be
 	// resolvable through the Runtime's AgentRegistry.
 	AgentName string

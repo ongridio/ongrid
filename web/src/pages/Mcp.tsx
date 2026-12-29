@@ -1,5 +1,5 @@
 import { useAssistantPage } from '@/lib/assistantPage';
-import { Label, Input, Textarea } from '@/components/ui';
+import { Checkbox, Label, Input, Textarea } from '@/components/ui';
 import { Hint } from '@/components/ui/Tooltip';
 import { Switch } from '@/components/ui/Switch';
 import { Select } from '@/components/ui/Select';
@@ -31,6 +31,7 @@ import {
   type McpServerInput,
   type McpTool,
 } from '@/api/mcp';
+import { listUsers, type UserListItem } from '@/api/users';
 import { listSecrets, type SecretView } from '@/api/secrets';
 import { Modal } from '@/components/Modal';
 import { Button, Card, Chip, EmptyStateCard, PageHeader } from '@/components/ui';
@@ -41,7 +42,7 @@ import { useI18n } from '@/i18n/locale';
 // whose tools join the Agent / Workflow toolbag. Tool calls require human
 // approval by default; a "trusted" server skips the gate (read-only only).
 //
-// Admin-only for create / update / delete; non-admins see the list read-only.
+// Only admins can manage registrations. Invocation has a separate account policy.
 // Style mirrors settings/Marketplace.tsx + settings/Secrets.tsx (Card /
 // Button / Chip / EmptyStateCard, zinc palette, tr() for every string).
 
@@ -59,6 +60,8 @@ function emptyInput(): McpServerInput {
     header_template: '',
     trusted: false,
     enabled: true,
+    access_mode: 'all',
+    allowed_user_ids: [],
   };
 }
 
@@ -334,6 +337,8 @@ function toInput(s: McpServer): McpServerInput {
     header_template: s.header_template,
     trusted: s.trusted,
     enabled: s.enabled,
+    access_mode: s.access_mode,
+    allowed_user_ids: s.allowed_user_ids,
   };
 }
 
@@ -365,9 +370,14 @@ function ServerRow({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <Server size={14} className="text-zinc-500" />
-            <span className="font-mono text-sm text-zinc-100">{server.name}</span>
+            <span className="min-w-0 break-all font-mono text-sm text-zinc-100">{server.name}</span>
             <Chip className="font-mono">{server.transport}</Chip>
             <StatusChip status={server.status} />
+            {server.access_mode === 'selected' && (
+              <Chip tone="info">{server.allowed_user_ids.length
+                ? tr(`限定 ${server.allowed_user_ids.length} 个账号`, server.allowed_user_ids.length === 1 ? '1 allowed account' : `${server.allowed_user_ids.length} allowed accounts`)
+                : tr('无人可调用', 'No callers')}</Chip>
+            )}
             {server.trusted && (
               <Chip tone="warning">
                 <ShieldCheck size={10} />
@@ -472,7 +482,33 @@ function ServerEditor({
   onSave: () => void;
 }) {
   const { tr } = useI18n();
-  const canSave = input.name.trim().length > 0 && input.endpoint.trim().length > 0 && !saving;
+  const [accounts, setAccounts] = useState<UserListItem[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [query, setQuery] = useState('');
+  const selected = input.access_mode === 'selected';
+  const ids = input.allowed_user_ids;
+  useEffect(() => {
+    if (!selected) return;
+    let active = true;
+    setAccounts(null);
+    setFailed(false);
+    listUsers().then(({ items }) => {
+      if (active) setAccounts((items ?? []).filter((account) => account.status === 'active'));
+    }).catch(() => {
+      if (active) setFailed(true);
+    });
+    return () => { active = false; };
+  }, [selected, attempt]);
+
+  const available = new Set(accounts?.map((account) => account.id));
+  const unavailable = accounts ? ids.filter((uid) => !available.has(uid)) : [];
+  const filter = query.trim().toLowerCase();
+  const matches = accounts?.filter((account) =>
+    [account.display_name, account.email, String(account.id)].some((s) => s?.toLowerCase().includes(filter)),
+  );
+  const canSave = input.name.trim().length > 0 && input.endpoint.trim().length > 0 && !saving &&
+    (!selected || (accounts !== null && unavailable.length === 0));
 
   return (
     <Modal
@@ -566,6 +602,80 @@ function ServerEditor({
             className={cn(inputClass, "font-mono")}
           />
         </Field>
+
+        <Field label={tr('调用权限', 'Who can call this server')}>
+          <Select
+            label={tr('调用权限', 'Who can call this server')}
+            className="w-full"
+            value={input.access_mode}
+            onValueChange={(value) => onChange({ access_mode: value === 'selected' ? 'selected' : 'all' })}
+          >
+            <option value="all">{tr('所有用户', 'All users')}</option>
+            <option value="selected">{tr('指定用户', 'Selected users')}</option>
+          </Select>
+        </Field>
+        {selected && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <Label htmlFor="mcp-account-filter">{tr('允许调用的账号', 'Allowed accounts')}</Label>
+              <span className="text-text-muted">{tr(`已选 ${ids.length} 个`, `${ids.length} selected`)}</span>
+            </div>
+            {failed ? (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs text-text">
+                {tr('账号加载失败，已保留选择。', 'Could not load accounts. Your selection is preserved.')}
+                <Button size="sm" variant="outline" onClick={() => setAttempt((n) => n + 1)}>{tr('重试', 'Retry')}</Button>
+              </div>
+            ) : !accounts ? (
+              <p role="status" className="text-xs text-text-muted">{tr('加载账号中…', 'Loading accounts…')}</p>
+            ) : (
+              <>
+                <Input
+                  id="mcp-account-filter"
+                  type="search"
+                  className="w-full"
+                  placeholder={tr('搜索姓名、邮箱或 ID', 'Search by name, email or ID')}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+                <div className="max-h-40 overflow-y-auto rounded-md border border-border divide-y divide-border">
+                  {matches?.map((account) => (
+                    <label key={account.id} className="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs text-text hover:bg-bg">
+                      <Checkbox
+                        checked={ids.includes(account.id)}
+                        aria-label={account.email}
+                        onCheckedChange={(checked) => onChange({
+                          allowed_user_ids: checked ? [...ids, account.id] : ids.filter((uid) => uid !== account.id),
+                        })}
+                      />
+                      <span className="min-w-0 break-all">
+                        {account.display_name && <span className="mr-2">{account.display_name}</span>}
+                        <span className="text-text-muted">{account.email}</span>
+                      </span>
+                    </label>
+                  ))}
+                  {!matches?.length && (
+                    <p className="p-3 text-xs text-text-muted">
+                      {filter ? tr('没有匹配的账号', 'No matching accounts') : tr('没有可用账号', 'No active accounts')}
+                    </p>
+                  )}
+                </div>
+                {unavailable.length > 0 && (
+                  <div role="alert" className="flex flex-wrap items-center gap-2 text-xs">
+                    {tr('请移除已停用或不存在的账号', 'Remove disabled or missing accounts')}
+                    <Button variant="outline" size="sm" onClick={() => onChange({ allowed_user_ids: ids.filter((uid) => available.has(uid)) })}>
+                      {tr('移除', 'Remove')} {unavailable.map((uid) => '#' + uid).join(', ')}
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+            <p className="text-xs text-text-muted">
+              {ids.length === 0
+                ? tr('尚未选择账号。保存后无人可调用此服务。', 'No accounts selected. Saving will block all calls.')
+                : tr('仅所选账号可在聊天和工作流中调用，免审服务也受此限制。', 'Only selected accounts can call this server in chat and workflows, including trusted calls.')}
+            </p>
+          </div>
+        )}
 
         <Toggle
           label={tr('Trusted（免审）', 'Trusted')}

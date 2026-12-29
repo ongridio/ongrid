@@ -139,7 +139,7 @@ func (d *ApprovalDelivery) tick(ctx context.Context) error {
 			provider := "unknown"
 			if t, e := d.repo.GetApprovalTarget(jobCtx, job.SessionID); e == nil {
 				switch t.Provider {
-				case "slack", "telegram", "feishu", "dingtalk":
+				case "slack", "telegram", "feishu", "dingtalk", "wecom":
 					provider = t.Provider
 				}
 			}

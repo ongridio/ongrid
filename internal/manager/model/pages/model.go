@@ -4,6 +4,7 @@ package pages
 // the operations UI can list pages with a title + timestamp without parsing
 // every document.
 type Metadata struct {
+	CreatedBy uint64 `json:"created_by,omitempty"`
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	CreatedAt string `json:"created_at"` // RFC3339

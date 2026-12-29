@@ -27,6 +27,7 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/graph/callbacks"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/toolreplay"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	aiopsmodel "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
@@ -57,6 +58,7 @@ const (
 // caller's job at construction time so the decorator deps (audit
 // sink, limiter, registerer) live exactly once per process.
 type Config struct {
+	Results *toolresult.Usecase
 	// SkillRegistry holds the parsed SKILL.md descriptors. May be
 	// empty (nil-safe ComposeSystemPrompt).
 	SkillRegistry *SkillRegistry
@@ -95,9 +97,7 @@ type Config struct {
 	// system prompt. Empty = none.
 	BasePrompt string
 
-	// HistoryLimit caps how many past messages we replay. 0 → 50
-	// (legacy default).
-	HistoryLimit int
+	ResolveWindow func(context.Context, string, string) (string, string, llm.WindowCapability)
 
 	// GraphCfg tunes the graph engine (max iterations, temperature,
 	// per-tool timeout).
@@ -120,26 +120,15 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// ToolBagProvider is the local mirror of tools.DeferredToolBagProvider —
-// chatruntime cannot import the tools package (cyclic: tools imports
-// nothing from chatruntime, but cmd-side wiring goes the other
-// direction and would close the loop). The shape is intentionally
-// identical so a *tools.ToolBag value satisfies this interface
-// directly without an adapter.
-//
-// — the runtime needs a handle on the unredacted tool
-// universe so future code paths (e.g. logging the active toolBag at
-// boot, exposing a /metrics list of registered tools) can introspect
-// what the LLM has access to even when deferral is on. Today the
-// handle is read-only — set once via SetToolBag, never mutated.
+// ToolBagProvider supplies the full catalog and its schema deferral threshold.
 type ToolBagProvider interface {
-	DeferredTools() []basetool.BaseTool
 	AllTools() []basetool.BaseTool
+	Threshold() int
 }
 
 // mutableToolBagProvider is intentionally optional so lightweight test
 // providers remain read-only. The concrete tools.ToolBag implements it and
-// keeps ToolSearch aligned with runtime-discovered MCP tools.
+// keeps the registry aligned with runtime-discovered MCP tools.
 type mutableToolBagProvider interface {
 	ToolBagProvider
 	UpsertTools([]basetool.BaseTool)
@@ -191,9 +180,6 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 	if cfg.ChatModel == nil {
 		return nil, errors.New("chatruntime: ChatModel is required")
 	}
-	if cfg.HistoryLimit <= 0 {
-		cfg.HistoryLimit = 50
-	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -239,16 +225,8 @@ func (rt *Runtime) SetAgentWriteEnabledProvider(fn func(ctx context.Context) boo
 	rt.cfg.AgentWriteEnabled = fn
 }
 
-// SetToolBag wires the unredacted ToolBag handle onto the Runtime so
-// downstream introspection (ToolSearch, future /metrics
-// surfaces) can query the full tool universe even when the LLM-facing
-// view is the deferred / redacted one. Idempotent; nil is a no-op so
-// tests can opt out without a panic.
-//
-// Note: the bag is INFORMATIONAL only. The graph still feeds the
-// LLM via cfg.ToolBag, which the caller assembles from
-// bag.SchemasForLLM() before calling NewRuntime — see
-// cmd/ongrid/main.go's buildAIOpsRuntime for the wiring.
+// SetToolBag snapshots full schemas for registered tool versions and provides
+// the deferral threshold. Executions retain the decorated cfg.ToolBag tools.
 func (rt *Runtime) SetToolBag(bag ToolBagProvider) {
 	if rt == nil {
 		return
@@ -419,7 +397,16 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	}
 
 	// 4. Load history (includes the just-appended user message).
-	history, err := rt.cfg.Sessions.ListMessages(ctx, sess.ID, rt.cfg.HistoryLimit)
+	var history []*aiopsmodel.Message
+	store, _ := rt.cfg.Sessions.(contextStore)
+	if store != nil {
+		if err := store.BeginContextTurn(ctx, sess.ID, userMsg.ID); err != nil {
+			return nil, err
+		}
+		history, err = store.ContextHistory(ctx, sess, userMsg)
+	} else {
+		history, err = rt.cfg.Sessions.ListMessages(ctx, sess.ID, 0)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("chatruntime: load history: %w", err)
 	}
@@ -473,7 +460,10 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	// the coordinator path now honors it too. Stale agent ids fall back
 	// to the global default with a log line — never crash a session.
 	basePrompt := rt.cfg.BasePrompt
-	runtimeToolBag := basetool.FilterWebSearch(ctx, rt.toolBagSnapshot())
+	runtimeToolBag := basetool.FilterMCP(ctx, basetool.FilterWebSearch(ctx, rt.toolBagSnapshot()), req.UserID)
+	if reader, ok := rt.cfg.Sessions.(archivedChatReader); ok {
+		runtimeToolBag = append(runtimeToolBag, basetool.WithValidation(archivedChatTool{reader, sess.ID, sess.UserID}))
+	}
 	if skillLoader != nil {
 		runtimeToolBag = append(runtimeToolBag, skillLoader)
 	}
@@ -531,6 +521,7 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 				slog.String("agent_id", personaName))
 		}
 	}
+	rt.expandToolSchemas(sessionToolBag)
 	// Tool exposure is governed by persona and permission policy above. Do
 	// not further prune it with request-keyword heuristics: the legacy kernel
 	// exposed its permitted registry schemas and relied on each tool's own
@@ -550,6 +541,8 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 			basePrompt = basePrompt + "\n\n" + catalog
 		}
 	}
+	sessionToolBag = skillLoader.bind(sessionToolBag, rt.cfg.CredentialBinder)
+	sessionToolBag = rt.cfg.Results.BindTools(ctx, toolresult.Scope{SessionID: sess.ID, UserID: sess.UserID}, sessionToolBag)
 	if digest := buildToolCapabilityDigest(sessionToolBag); digest != "" {
 		basePrompt = basePrompt + "\n\n" + digest
 	}
@@ -568,6 +561,51 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	//    today; an in-memory cache keyed on (toolBag identity, cfg)
 	//    is a future optimisation).
 	graphCfg := rt.cfg.GraphCfg
+	graphCfg.Context = rt.contextWindow(ctx, req.Provider, req.Model)
+	graphCfg.Context.SessionID = sess.ID
+	graphCfg.Context.Revision = sess.ContextRevision
+	if (sess.Provider == nil || *sess.Provider == graphCfg.Context.Provider) && (sess.Model == nil || *sess.Model == graphCfg.Context.Model) {
+		graphCfg.Context.Selected = sess.ContextWindow
+	}
+	if prev := sess.ContextUsage; prev != nil && prev.Provider == graphCfg.Context.Provider && prev.Model == graphCfg.Context.Model {
+		graphCfg.Context.Reported = prev.Reported
+		graphCfg.Context.LastBefore = prev.Before
+		graphCfg.Context.LastAfter = prev.After
+	}
+	if sess.ContextCheckpoint != nil {
+		graphCfg.Context.Summary = sess.ContextCheckpoint.Summary
+		graphCfg.Context.LastCompaction = sess.ContextCheckpoint.LastCompaction
+	}
+	if store != nil {
+		revision := sess.ContextRevision
+		graphCfg.Context.Save = func(ctx context.Context, id, summary string, saved aiopsmodel.ContextCompaction) error {
+			if id == "" {
+				id = userMsg.ID
+			}
+			for _, row := range history {
+				if row.ID == id {
+					ok, err := store.SaveContextCheckpoint(ctx, sess.ID, userMsg.ID, revision, aiopsmodel.ContextCheckpoint{FromID: id, FromTime: row.CreatedAt, Summary: summary, LastCompaction: &saved})
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return fmt.Errorf("context checkpoint superseded")
+					}
+					revision++
+					return nil
+				}
+			}
+			return fmt.Errorf("missing context boundary")
+		}
+	}
+	graphCfg.Context.Observe = func(ctx context.Context, u aiopsmodel.ContextUsage) {
+		emit(Event{Type: contract.EventContextUsage, ContextUsage: &u})
+		if store != nil && u.Status != "compacting" {
+			if e := store.SaveContextUsage(ctx, sess.ID, userMsg.ID, u); e != nil {
+				rt.log.Warn("save chat context usage", "error", e)
+			}
+		}
+	}
 	// Persona-level MaxTurns override — already honoured for workers
 	// via worker.go runWorker; mirror it here for the coordinator
 	// path so the default persona can have a tighter cap. Without
@@ -584,6 +622,7 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	//    rt.cfg.CallbackDeps. The SSE handler is appended via the
 	//    cutover layer's emitter when req.Emit != nil.
 	deps := rt.cfg.CallbackDeps
+	deps.BudgetChecker = nil // The window checks the prepared payload, including summary calls.
 	deps.AlertDraftGuard.UserText = req.UserText
 	deps.Persistence.SessionID = sess.ID
 	deps.Persistence.Model = strings.TrimSpace(req.Model)
@@ -598,7 +637,6 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	handlers := callbacks.NewDefaultHandlers(deps)
 	toolPersistence := callbacks.EnableSynchronousToolPersistence(handlers)
 	graphCfg.ToolPersistence = toolPersistence
-	sessionToolBag = skillLoader.bind(sessionToolBag, rt.cfg.CredentialBinder)
 	g, err := graph.BuildReActGraph(rt.cfg.ChatModel, sessionToolBag, graphCfg)
 	if err != nil {
 		return nil, fmt.Errorf("chatruntime: build graph: %w", err)
@@ -632,7 +670,17 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	//     model. When both are empty no option is added (default path
 	//     unchanged).
 	invokeOpts := []compose.Option{compose.WithCallbacks(handlers...)}
-	if mopts := chatModelOpts(req); len(mopts) > 0 {
+	mopts := chatModelOpts(req)
+	if req.Emit != nil {
+		guarded := callbacks.AlertDraftGuardFromHandlers(handlers) != nil
+		mopts = append(mopts, llm.WithGenerationProgress(func(p llm.GenerationProgress) {
+			if guarded {
+				p.Text = ""
+			}
+			emit(Event{Type: contract.EventGenerationProgress, Progress: &p})
+		}))
+	}
+	if len(mopts) > 0 {
 		invokeOpts = append(invokeOpts, compose.WithChatModelOption(mopts...))
 	}
 	invokeOpts = append(invokeOpts, compose.WithToolsNodeOption(
@@ -669,6 +717,7 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	// ("openai"), and installs without an OpenAI key see specialists
 	// fail with `provider "openai" not configured`.
 	ctx = basetool.WithLLMChoice(ctx, req.Provider, req.Model)
+	ctx = basetool.WithReasoningEffort(ctx, req.ReasoningEffort)
 	// HLD-019: attach the session id so cloud_bash can resolve a per-session
 	// agent workspace at exec time (files persist across commands in a session
 	// instead of running in a throwaway temp dir).
@@ -911,8 +960,7 @@ func isCancelIntent(userText string) bool {
 // callbacks.SSEEmitter the persistence/SSE chain consumes. The
 // adapter normalises the new event names back to the legacy ones
 // (SSEEventAssistantStart / SSEEventAssistantEnd → "assistant";
-// SSEEventAssistantDelta dropped — see PR-9 spec note about
-// IncludeDelta=false until the SPA catches up).
+// provider deltas travel separately as generation_progress).
 func (rt *Runtime) toCallbackEmitter(emit Emit, sessionID string) callbacks.SSEEmitter {
 	return func(ev callbacks.SSEEvent) {
 		switch ev.Type {
@@ -935,8 +983,7 @@ func (rt *Runtime) toCallbackEmitter(emit Emit, sessionID string) callbacks.SSEE
 			// count which matches the legacy "assistant" frame.
 			return
 		case callbacks.SSEEventAssistantDelta:
-			// Token-level streaming is gated behind a feature flag
-			// pending SPA support. Drop for now — see PR-9 spec.
+			// Provider progress has its own event. Avoid sending it twice.
 			return
 		case callbacks.SSEEventToolStart:
 			if ev.Tool == nil {
@@ -997,6 +1044,9 @@ func (rt *Runtime) toCallbackEmitter(emit Emit, sessionID string) callbacks.SSEE
 func imageInputParts(images []aiopsmodel.Attachment) []schema.MessageInputPart {
 	parts := make([]schema.MessageInputPart, 0, len(images))
 	for _, image := range images {
+		if len(image.Data) == 0 {
+			continue
+		}
 		data := base64.StdEncoding.EncodeToString(image.Data)
 		parts = append(parts, schema.MessageInputPart{
 			Type:  schema.ChatMessagePartTypeImageURL,
@@ -1032,15 +1082,15 @@ func buildEinoHistory(rows []*aiopsmodel.Message) []*schema.Message {
 	// AgentTool sub-agent spawns leave their parent assistant's tool_call
 	// slot dangling — strict providers (DeepSeek v4+) reject with
 	// HTTP 400 "insufficient tool messages following tool_calls message".
-	toolIdx := toolreplay.IndexToolMessagesByCallID(rows)
+	results := toolreplay.IndexTurnResults(rows, callIDs)
 	skipTool := make(map[int]bool)
 	out := make([]*schema.Message, 0, end)
 
-	// emitToolByCallID looks up the tool row matching callID in toolIdx,
+	// emitToolByCallID looks up the tool row paired with this assistant,
 	// appends it to out (as schema.Message), and marks it skipped so the
 	// natural-order iterator below doesn't re-emit it.
-	emitToolByCallID := func(callID string) {
-		j, ok := toolIdx[callID]
+	emitToolByCallID := func(assistantID, callID string) {
+		j, ok := results[assistantID][callID]
 		if !ok || j >= end {
 			// Tool result wasn't persisted (in flight) or sits in the
 			// trimmed trailing user range. Skip silently — the assistant
@@ -1061,14 +1111,19 @@ func buildEinoHistory(rows []*aiopsmodel.Message) []*schema.Message {
 		if tm.ToolName != nil {
 			tname = *tm.ToolName
 		}
-		out = append(out, &schema.Message{
+		msg := &schema.Message{
 			Role:       schema.RoleType(aiopsmodel.RoleTool),
 			Content:    content,
 			ToolCallID: tcID,
 			ToolName:   tname,
-		})
+		}
+		if tm.ResultID != nil {
+			msg.Extra = map[string]any{"result_id": *tm.ResultID}
+		}
+		out = append(out, msg)
 		skipTool[j] = true
 	}
+	var owner *schema.Message
 	for i := 0; i < end; i++ {
 		m := rows[i]
 		switch m.Role {
@@ -1081,32 +1136,50 @@ func buildEinoHistory(rows []*aiopsmodel.Message) []*schema.Message {
 				Content:               *m.Content,
 				UserInputMultiContent: imageInputParts(m.Attachments),
 			}
+			msg.Extra = map[string]any{"context_row": m.ID}
+			if m.Role == aiopsmodel.RoleUser {
+				owner = msg
+			}
+			for _, a := range m.Attachments {
+				if len(a.Data) == 0 {
+					msg.Content += "\n[Earlier image omitted: " + a.ID + "]"
+				}
+			}
 			out = append(out, msg)
 		case aiopsmodel.RoleAssistant:
 			calls, ok := callIDs[m.ID]
-			if len(m.ToolCalls) > 0 && !ok {
-				toolreplay.MarkDependentToolsForSkip(rows, i, len(m.ToolCalls), skipTool)
-				continue
+			toolIdx := results[m.ID]
+			complete := ok || len(m.ToolCalls) == 0
+			for _, call := range calls {
+				if j, found := toolIdx[call.ID]; !found || j >= end {
+					complete = false
+				}
 			}
-			// Precheck: every tool_call we'd emit must have a hoistable
-			// response inside the current window. If any is missing
-			// (parallel ToolsNode dropped an OnEnd → chat_tool_calls
-			// row written but no role=tool chat_messages row), drop the
-			// whole assistant turn + its dependent tools rather than
-			// send an envelope strict providers reject with HTTP 400
-			// "insufficient tool messages following tool_calls".
-			if ok && len(calls) > 0 {
-				complete := true
-				for _, tc := range calls {
-					if j, found := toolIdx[tc.ID]; !found || j >= end {
-						complete = false
-						break
+			var closed []string
+			for _, tc := range m.ToolCalls {
+				switch tc.Status {
+				case aiopsmodel.StatusSuccess, aiopsmodel.StatusError, aiopsmodel.StatusTimeout:
+					if !complete {
+						note := tc.ToolName + " (" + tc.Status + ")"
+						if tc.ResultID != nil {
+							note += " result_id=" + *tc.ResultID
+						}
+						closed = append(closed, note)
+					}
+				default:
+					if owner != nil && (tc.Status == aiopsmodel.StatusPending || !complete) {
+						owner.Extra["unfinished_context_turn"] = true
 					}
 				}
-				if !complete {
-					toolreplay.MarkDependentToolsForSkip(rows, i, len(calls), skipTool)
-					continue
+			}
+			if !complete {
+				// Strict providers require a result for each call in a batch.
+				// Keep the recorded terminal status without inventing tool output.
+				if len(closed) > 0 {
+					out = append(out, schema.AssistantMessage("Historical tool batch has incomplete responses: "+strings.Join(closed, ", "), nil))
 				}
+				toolreplay.MarkDependentToolsForSkip(rows, i, len(m.ToolCalls), skipTool)
+				continue
 			}
 			content := ""
 			if m.Content != nil {
@@ -1148,7 +1221,7 @@ func buildEinoHistory(rows []*aiopsmodel.Message) []*schema.Message {
 			// (e.g. long-running AgentTool finishing after later
 			// short tools).
 			for _, tc := range msg.ToolCalls {
-				emitToolByCallID(tc.ID)
+				emitToolByCallID(m.ID, tc.ID)
 			}
 		case aiopsmodel.RoleTool:
 			// Tool messages are emitted ONLY via hoisting (emitToolByCallID,
@@ -1215,6 +1288,9 @@ func chatModelOpts(req *Request) []model.Option {
 	}
 	if m := strings.TrimSpace(req.Model); m != "" {
 		opts = append(opts, model.WithModel(m))
+	}
+	if req.ReasoningEffort != "" {
+		opts = append(opts, llm.WithReasoningEffort(req.ReasoningEffort))
 	}
 	return opts
 }
@@ -1570,9 +1646,22 @@ func buildGraphErrorApology(err error) string {
 	if err == nil {
 		return "抱歉，处理消息时遇到未知错误。请换个问法再问一次。"
 	}
+	var idle *llm.StreamIdleError
+	if errors.As(err, &idle) {
+		return fmt.Sprintf("已连续 %.0f 秒未收到模型的新输出，本次生成已超时。可以重试或切换模型。", idle.Timeout.Seconds())
+	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {
+	case errors.Is(err, graph.ErrOutputLimit):
+		return "模型在完成本次回复前用完了单次输出额度。可以减少导出列数或分批生成。"
+	case errors.Is(err, graph.ErrEmptyReply):
+		return "模型结束了本轮生成，但没有返回正文或工具调用。请重试或切换模型。"
+	case strings.Contains(low, "context window exceeded:"):
+		detail, _, _ := strings.Cut(msg[strings.Index(low, "context window exceeded:"):], "\n")
+		return "本次请求超过上下文预算。请缩短当前输入或选择更大的窗口。 " + detail
+	case errors.Is(err, llm.ErrBudgetExceeded):
+		return "今日 LLM token 预算不足，无法继续调用。请联系管理员调整每日限额，或等待预算重置。"
 	// LLM hallucinated a tool name not in its actual schema (e.g.
 	// model "remembers" `get_host_load` from training even though
 	// only `query_devices / query_knowledge / ...` were presented).
@@ -1595,8 +1684,6 @@ func buildGraphErrorApology(err error) string {
 		return "我跑了很多轮工具调用还是没收敛 — 大概率是搜索路径走偏了。上面工具调用区已经有阶段性数据，可以直接看；也可以这样收敛：\n• 把问题缩小成「看 X 指标的 Y 现象」——给具体 metric / device 让我聚焦\n• 或者告诉我「已经看到 A / B / C，下一步从 D 这条线索查」\n• 也可以直接 @ 一个 specialist（如 @specialist-compute 看 CPU/内存）让专家接手"
 	case strings.Contains(low, "context canceled"), strings.Contains(low, "context deadline"):
 		return "本次请求超时或被取消。一般是上游 LLM / 设备响应慢。请稍后重试，或换简单的问法。"
-	case strings.Contains(low, "budget"):
-		return "今日 LLM 预算已用完。请联系 admin 调整配额或明天再试。"
 	// History replay produced a tool_calls envelope that the upstream
 	// provider rejected because one or more tool responses are missing
 	// from chat_messages (eino ToolsNode dropped an OnEnd in parallel

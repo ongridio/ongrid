@@ -5,6 +5,9 @@ import (
 	"net/http"
 
 	chi "github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	managerserveraudit "github.com/ongridio/ongrid/internal/manager/server/audit"
 	managermiddleware "github.com/ongridio/ongrid/internal/manager/server/middleware"
 	pagesserver "github.com/ongridio/ongrid/internal/manager/server/pages"
@@ -14,8 +17,6 @@ import (
 	"github.com/ongridio/ongrid/internal/pkg/config"
 	"github.com/ongridio/ongrid/internal/pkg/httpserver"
 	"github.com/ongridio/ongrid/internal/pkg/prom"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 type httpModule struct {
@@ -161,6 +162,7 @@ func buildHTTPServers(cfg *config.Config, log *slog.Logger, reg *prometheus.Regi
 
 		api.Group(func(protected chi.Router) {
 			protected.Use(auth.Middleware(iam.signer))
+			protected.Use(managermiddleware.ArtifactAccess(cfg.ArtifactAdminIDs))
 			external.tokens.Register(protected)
 			registerProtected(protected)
 		})

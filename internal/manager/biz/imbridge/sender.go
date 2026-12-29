@@ -18,6 +18,12 @@ type Sender interface {
 	SendText(ctx context.Context, receiveID, receiveIDType, text string) (messageID string, err error)
 }
 
+// ProgressSender refreshes an in-flight reply without editing a completed message.
+// A subsequent SendText ends the reply. Only visible assistant text is forwarded.
+type ProgressSender interface {
+	Progress(ctx context.Context, phase, text, locale string)
+}
+
 // MessageEditor is implemented by providers such as Feishu, Telegram,
 // and Slack. DingTalk's session webhook only creates messages, so it
 // intentionally does not implement this interface.

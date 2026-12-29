@@ -22,7 +22,7 @@ type SkillExecution struct {
 	CallerRole string          `gorm:"column:caller_role;size:16;not null"`
 	Class      skillcore.Class `gorm:"column:class;size:16;not null"`
 	ParamsJSON string          `gorm:"column:params_json;type:text;not null"`
-	ResultJSON string          `gorm:"column:result_json;type:text"`
+	ResultJSON string          `gorm:"column:result_json;type:longtext"`
 	Error      string          `gorm:"column:error;type:text"`
 	StartedAt  time.Time       `gorm:"column:started_at;not null;index:idx_skill_executions_started"`
 	FinishedAt time.Time       `gorm:"column:finished_at;not null"`

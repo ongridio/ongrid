@@ -42,8 +42,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
-	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 	"strings"
 	"sync"
 	"time"
@@ -54,11 +52,15 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v2/graph"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v2/graph/callbacks"
+	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	aiopsmodel "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 	"github.com/ongridio/ongrid/internal/pkg/tracing"
 )
 
@@ -304,6 +306,7 @@ func (rt *Runtime) SpawnWorker(ctx context.Context, req SpawnRequest) (*Worker, 
 		// coordinator. SendToWorker's runWorker callsite uses ctx as-is
 		// because SendTo inherits the coordinator's ctx directly.
 		workerCtx = basetool.WithLLMChoice(workerCtx, req.Provider, req.Model)
+		workerCtx = basetool.WithReasoningEffort(workerCtx, req.ReasoningEffort)
 		result, err := rt.runWorker(workerCtx, agentDef, sessID, req.Prompt, req.Locale, req.ParentEmit, id)
 
 		w.mu.Lock()
@@ -506,12 +509,18 @@ func (rt *Runtime) runWorker(ctx context.Context, agentDef *Agent, sessID, userT
 	// Workers are not an authorization bypass. The coordinator stamps the
 	// resolved gate on context; absent wiring fails closed so a direct spawn
 	// cannot expose mutating tools unexpectedly.
-	workerTools := filterToolsForAgentRole(basetool.FilterWebSearch(ctx, rt.toolBagSnapshot()), agentDef, false, !basetool.AgentWriteAllowedFromContext(ctx))
+	workerTools := filterToolsForAgentRole(basetool.FilterMCP(ctx, basetool.FilterWebSearch(ctx, rt.toolBagSnapshot()), session.UserID), agentDef, false, !basetool.AgentWriteAllowedFromContext(ctx))
+	rt.expandToolSchemas(workerTools)
 
 	// Thread the persona-filtered tool view onto ctx so ToolSearch
 	// (which runs inside the worker graph) only returns tools the
 	// worker persona is allowed to see. ctx is per-request (each
 	// worker has its own), so concurrent workers don't race.
+	var resultScope toolresult.Scope
+	if session != nil {
+		resultScope = toolresult.Scope{SessionID: sessID, UserID: session.UserID}
+	}
+	workerTools = rt.cfg.Results.BindTools(ctx, resultScope, workerTools)
 	ctx = basetool.WithFilteredTools(ctx, workerTools)
 
 	systemPrompt := ComposeSystemPrompt(rt.cfg.BasePrompt, nil, agentDef)
@@ -709,9 +718,8 @@ var alwaysAvailableTools = map[string]bool{
 // filterToolsForAgent applies the agent persona's whitelist + blacklist
 // against the runtime tool bag. Black wins :
 //
-//   - if Tools is empty, every tool is initially allowed (inherit from
-//     policy); otherwise only tools whose Info().Name appears in the
-//     whitelist are allowed.
+//   - An empty Tools list inherits the permitted catalog. ToolSearch remains
+//     available with a restricted list and only searches this turn's tools.
 //   - DisallowedTools is then subtracted. Pattern "*_skill" is a
 //     suffix wildcard supported for ergonomic blacklists (
 //     example).
@@ -788,9 +796,10 @@ func filterToolsForAgentRole(bag []basetool.BaseTool, agentDef *Agent, isCoordin
 					continue
 				}
 			}
-		} else if agentDef != nil && len(whitelist) > 0 && !whitelist[info.Name] {
+		} else if len(whitelist) > 0 && !whitelist[info.Name] && info.Name != aiopstools.ToolSearchToolName {
 			continue
 		}
+		// ToolSearch is available by default, but an explicit deny still wins.
 		if matchesAny(info.Name, blacklist) {
 			continue
 		}
@@ -984,6 +993,9 @@ func workerChatModelOpts(ctx context.Context) []model.Option {
 	if m := strings.TrimSpace(basetool.LLMModelFromContext(ctx)); m != "" {
 		opts = append(opts, model.WithModel(m))
 	}
+	if effort := basetool.ReasoningEffortFromContext(ctx); effort != "" {
+		opts = append(opts, llm.WithReasoningEffort(effort))
+	}
 	return opts
 }
 
@@ -992,6 +1004,9 @@ func workerChatModelOpts(ctx context.Context) []model.Option {
 func detachedWorkerContext(ctx context.Context) context.Context {
 	parent := trace.ContextWithSpanContext(context.Background(), trace.SpanContextFromContext(ctx))
 	parent = contract.WithVersion(parent, contract.VersionFromContext(ctx))
+	if tenantctx.SharedAccount(ctx) {
+		parent = tenantctx.WithSharedAccount(parent)
+	}
 	parent = basetool.WithWebSearchAllowed(parent, basetool.WebSearchAllowed(ctx))
 	parent = basetool.WithAgentWriteAllowed(parent, basetool.AgentWriteAllowedFromContext(ctx))
 	if tenant, ok := tenantctx.From(ctx); ok {

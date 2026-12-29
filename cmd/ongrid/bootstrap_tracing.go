@@ -17,7 +17,7 @@ type tracingModule struct {
 	agentTraceCallback *aiopsgraphcb.TraceHandler
 }
 
-func bootstrapTracing(rootCtx context.Context, log *slog.Logger, cleanup *startupCleanup) *tracingModule {
+func bootstrapTracing(rootCtx context.Context, log *slog.Logger, cleanup *startupCleanup, splitTenants bool) *tracingModule {
 	// Initialise OpenTelemetry tracing. The Tempo OTLP HTTP receiver
 	// lives at tempo:4318 inside the docker network; spanmetrics
 	// generator on Tempo derives traces_spanmetrics_*_total which the
@@ -43,6 +43,7 @@ func bootstrapTracing(rootCtx context.Context, log *slog.Logger, cleanup *startu
 		Endpoint:         otelEndpoint,
 		Insecure:         true,
 		SamplingRatio:    otelSamplingRatio,
+		SplitTenants:     splitTenants,
 	})
 	if err != nil {
 		log.Warn("tracing: init failed (continuing without OTel)", slog.Any("err", err))

@@ -64,8 +64,11 @@ func (s *Service) Search(ctx context.Context, req logquery.SearchRequest) (resul
 	// Product search windows own (start, end]. Backend search APIs use an
 	// inclusive lower bound, so exclude the start boundary explicitly.
 	req.Start = req.Start.Add(time.Nanosecond)
-	result, err = searcher.Search(ctx, req)
-	if err != nil || backend == nil || result.NextCursor == "" {
+	if backend == nil {
+		return searcher.Search(ctx, req)
+	}
+	result, err = searchElasticsearchPages(ctx, searcher, req, req.Limit)
+	if err != nil || result.NextCursor == "" {
 		return result, err
 	}
 	innerCursor := result.NextCursor
@@ -80,6 +83,58 @@ func (s *Service) Search(ctx context.Context, req logquery.SearchRequest) (resul
 		return nil, err
 	}
 	return result, nil
+}
+
+// Bound extra requests even if a stream contains only malformed hits.
+const maxExtraElasticsearchPages = 5
+
+// searchElasticsearchPages follows the last scanned hit, which can advance
+// even when decoding skipped every record. The caller owns the final cursor.
+func searchElasticsearchPages(ctx context.Context, searcher logquery.Searcher, req logquery.SearchRequest, desired int) (_ *logquery.SearchResult, retErr error) {
+	started := time.Now()
+	openCursor := req.Cursor
+	defer func() {
+		if retErr != nil {
+			if err := logquery.CloseCursor(context.WithoutCancel(ctx), searcher, openCursor); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("close Elasticsearch search cursor: %w", err))
+			}
+		}
+	}()
+	maxPages := (desired+logquery.MaxSearchLimit-1)/logquery.MaxSearchLimit + maxExtraElasticsearchPages
+	combined := &logquery.SearchResult{Records: make([]logquery.Record, 0, desired)}
+	for i := 0; i < maxPages; i++ {
+		req.Limit = min(logquery.MaxSearchLimit, desired-len(combined.Records))
+		page, err := searcher.Search(ctx, req)
+		if err != nil {
+			// ElasticsearchClient.Search closes the PIT on failed requests.
+			openCursor = ""
+			return nil, err
+		}
+		if page == nil {
+			return nil, errors.New("logquery: Elasticsearch returned an empty search page")
+		}
+		if page.HasMore && (page.NextCursor == "" || page.NextCursor == req.Cursor) {
+			return nil, errors.New("logquery: Elasticsearch pagination cursor did not advance")
+		}
+		openCursor = page.NextCursor
+		if len(page.Records) > req.Limit {
+			return nil, errors.New("logquery: Elasticsearch returned more records than requested")
+		}
+		if i == 0 {
+			combined.Backends = page.Backends
+			combined.TookMS = page.TookMS
+		} else {
+			combined.TookMS = time.Since(started).Milliseconds()
+		}
+		combined.Records = append(combined.Records, page.Records...)
+		combined.HasMore = page.HasMore
+		combined.NextCursor = page.NextCursor
+		if !page.HasMore || len(combined.Records) == desired {
+			break
+		}
+		req.Cursor = page.NextCursor
+	}
+	return combined, nil
 }
 
 // CloseCursor releases backend resources when a caller abandons pagination.
@@ -264,7 +319,7 @@ func (s *Service) elasticsearchClient(ctx context.Context, backend *model.Backen
 		return client, nil
 	}
 	s.mu.RUnlock()
-	apiKey, err := s.apiKey(ctx, backend.QueryCredentialRef)
+	apiKey, err := s.credential(ctx, backend.QueryCredentialRef, backendAuthType(backend))
 	if err != nil {
 		return nil, err
 	}

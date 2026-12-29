@@ -46,11 +46,11 @@ sudo ./install.sh
 `install.sh` 的执行过程：
 
 1. 自检 Docker 环境；非 root 自动 `sudo` 重入。
-2. 创建 `/opt/ongrid/`（可通过 `ONGRID_INSTALL_DIR` 覆盖）。
+2. 创建 `/opt/ongrid/`（可通过 `ONGRID_INSTALL_DIR` 覆盖）；若 `.env` 不存在则从 `.env.example` 创建，权限置 `600`。先解析数据和日志目录，再准备资源与挂载点。
 3. 从 CNB Release 直链下载一次性公共依赖压缩包和当前版本 `ongrid-edge` 裸二进制，校验附件 SHA-256、压缩包内部 manifest 和架构，在 staging 目录重建原有 `edge/` 单文件及一键升级 bundle；全部成功后再原子安装到 `/opt/ongrid/edge`。
 4. 拷贝 `docker-compose.yml`、`nginx.conf`、`prometheus.yml`、`grafana/`、`edge/`、`VERSION` 到安装目录。
 5. **生成自签 TLS 证书**（首次安装且 `certs/tls.crt` 不存在时）：通过临时 OpenSSL 配置生成 CN=ongrid、SAN 包含 `ongrid` / `localhost` / `127.0.0.1` 的 365 天证书，落到 `${INSTALL_DIR}/certs/`，私钥 `chmod 600`。脚本不交互，直接生成；末尾 banner 提示替换真证书。
-6. 若 `/opt/ongrid/.env` 不存在则从 `.env.example` 创建，并对空字段（`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`ONGRID_JWT_SECRET`、`ONGRID_ADMIN_PASSWORD`）生成随机值，文件权限置 `600`。
+6. 对 `.env` 中的空字段（`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`、`ONGRID_JWT_SECRET`、`ONGRID_ADMIN_PASSWORD`）生成随机值。
 7. 先渲染 Compose 配置并从 `docker.cnb.cool/ongridio/ongrid` 拉取全部精确镜像；任一镜像不可用即停止，不启动半套服务。
 8. `docker compose up -d` 启动 MySQL + ongrid + frontier + nginx + prometheus（ADR-009）。
 9. 轮询 `https://localhost:${ONGRID_HTTP_PORT}/healthz`（nginx 透传到 manager，`-k` 跳过自签校验）最多 60 秒。
@@ -170,7 +170,8 @@ v0.7.45 起所有有状态服务（MySQL / Prometheus / Loki / Tempo / qdrant / 
 ├── loki/         # Loki chunks (uid 10001)
 ├── tempo/        # Tempo blocks (uid 10001)
 ├── qdrant/       # 向量 collection (root)
-└── grafana/      # Grafana SQLite + plugins (uid 472)
+├── grafana/      # Grafana SQLite + plugins (uid 472)
+└── webshell-recordings/  # WebSSH 终端录像 (uid 65532, 0700)
 
 /var/log/ongrid/  # manager slog 输出，可被宿主机 Collector / Vector / Fluent Bit 直接抓取
 ```
@@ -179,6 +180,42 @@ v0.7.45 起所有有状态服务（MySQL / Prometheus / Loki / Tempo / qdrant / 
 
 - 把 `ONGRID_DATA_DIR` 指向独立 SSD / NVMe / NFS 挂载点；
 - 关键卷（`mysql`、`prometheus`）单独走快速本地盘，`loki` / `tempo` 走容量盘。
+
+数据和日志目录的解析优先级为 **shell 环境变量 → 安装目录下的 `.env` → 默认值**。脚本复用 Docker Compose 的解析规则，支持引号、空格、注释和变量引用；显式空值按 Compose 的 `${VAR:-default}` 使用默认目录。相对路径以安装目录为基准，路径不能包含换行。解析失败时停止，升级不会进入停栈步骤。
+
+持久配置请修改 `/opt/ongrid/.env`（自定义 `ONGRID_INSTALL_DIR` 时使用对应目录）：
+
+```dotenv
+ONGRID_DATA_DIR=/data/ongrid/data
+ONGRID_LOG_DIR=/data/ongrid/logs
+```
+
+安装和升级日志会打印最终目录。目录准备、镜像预检、启动和失败恢复都使用这些值。shell 环境变量只对本次执行生效，不会改写 `.env`。
+
+**从旧版本升级前，请核对实际挂载。** 旧脚本可能忽略仅写在 `.env` 中的目录。用以下命令查看当前 MySQL 数据源，确认它与准备使用的 `ONGRID_DATA_DIR/mysql` 一致。若不一致，请先将配置指向现有数据。升级不会自动搬迁已有的宿主机目录。回退到旧脚本时也要显式传入现有数据和日志目录。
+
+```bash
+sudo docker inspect ongrid-mysql --format '{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Source}}{{end}}{{end}}'
+```
+
+### WebSSH 命令审计与会话录像
+
+管理员打开「设备 → WebSSH 会话」，点击「命令审计」跨会话检索，或在已结束的会话行点击「命令」「回放」。升级前没有采集的内容无法补录。旧版 `.cast` 可继续回放，新录像保存为 `.cast.gz`，下载时返回解压后的 `.cast`。gzip 校验失败时不提供播放或下载。
+
+| Manager 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `ONGRID_WEBSHELL_COMMAND_RETENTION_DAYS` | `180` | 命令保留天数。设为 0 停止采集、查询和清理命令。 |
+| `ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS` | `30` | 录像保留天数。设为 0 停止录制、回放和清理录像。 |
+| `ONGRID_WEBSHELL_RECORDING_RATE_BYTES_PER_SECOND` | `8192` | 单会话录制速率，单位为字节/秒。设为 0 取消速率限制，仍保留文件上限。 |
+| `ONGRID_WEBSHELL_RECORDING_MAX_BYTES` | `10737418240` | 录像目录配额，默认 10 GiB，最小 17 MiB。 |
+
+修改 `.env` 后重建 Manager 容器。两项保留期分别接受 0 到 3650 的整数。只需命令审计时，将 `ONGRID_WEBSHELL_RECORDING_RETENTION_DAYS=0` 并保留命令配置。停用期间已有数据保留，重新开启后按当前保留期清理。
+
+- 命令来自交互式 Bash 的执行前事件。其他 Shell、嵌套会话、脚本内部操作，以及登录配置覆盖采集钩子的情况可能缺失。采集确认后才显示「已启用命令审计」。命令在数据库中加密，敏感参数尽量遮蔽。含 `<<` 或换行的命令会隐藏参数和多行正文。同一批中相同的脱敏文本合并显示次数。每会话最多保存 10,000 行或 4 MiB 命令正文，超限、写入持续失败或已确认采集的连接异常断开时会显示记录不完整。请保管好 Manager 的加密密钥和备份。
+- 录像只记录终端输出和窗口变化。两项功能都不采集原始按键。命令参数和远端回显仍可能含有密钥，gzip 文件可直接解压，请限制目录和备份的访问权限。
+- 大量刷屏时只省略超预算的录像片段，实时终端和命令审计继续运行。回放页面会提示省略量。每段录像最多 16 MiB（解压后）或 100,000 个事件，触顶则截断。
+- 录像保留天数是上限。启动及每小时清理过期文件，目录超过配额时按最后写入时间从旧到新删除已完成的录像。开新录像前也会检查配额和磁盘可用空间，预留在录会话所需的空间。若缓存显示空间不足，轮转前会重新核实目录用量，够用即停。若删除全部可清理录像仍不足，则保留未到期录像，跳过本次录制。命令记录和会话信息独立保存。
+- 降低配额可能立即触发清理。需要长期留存的录像请提前备份，已经清理的文件无法通过调高配额或回滚恢复。请监控磁盘空间和 Manager 日志中的 `webshell` 告警。
 
 ### 数据备份
 

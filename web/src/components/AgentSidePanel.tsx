@@ -6,7 +6,8 @@ import { MessageBubble } from '@/components/MessageBubble';
 import { Button, EmptyState, Textarea } from '@/components/ui';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@/components/ui/Dialog';
 import { useDialogs } from '@/components/ui/useDialogs';
-import { createSession, deleteSession, getMessages, listModels, listSessions, RejectedChatTurnError, streamMessage, updateSessionModel, type ChatMessage, type ChatSession, type ModelCatalog, type ModelSelection } from '@/api/chat';
+import { modelSelectionForCatalog, createSession, deleteSession, getMessages, listModels, listSessions, RejectedChatTurnError, streamMessage, updateSessionModel, type ContextUsage, type ChatMessage, type ChatSession, type ModelCatalog, type ModelSelection } from '@/api/chat';
+import { GenerationStatus, useGenerationPhase } from '@/components/GenerationStatus';
 import { ApiError } from '@/api/client';
 import { useI18n } from '@/i18n/locale';
 import { useAssistantSource, type AssistantPage } from '@/lib/assistantPage';
@@ -40,14 +41,17 @@ function FloatingAssistant() {
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
+  const [contextUsage,setContextUsage] = useState<ContextUsage>();
+  const [sessionVersion,setSessionVersion] = useState<string>();
   const [model, setModel] = useState<ModelSelection | null>(null);
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [catalogFailed, setCatalogFailed] = useState(false);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [webSearch, setWebSearch] = useState(false);
-  const selectedModel = model ?? (catalog?.default?.provider && catalog.default.model ? catalog.default : null);
+  const selectedModel = modelSelectionForCatalog(model ?? (catalog?.default?.provider && catalog.default.model ? catalog.default : null), catalog?.providers ?? []);
   const locked = busy || savingModel;
   const [status, setStatus] = useState('');
+  const [progress, setProgress] = useGenerationPhase();
   const [approval, setApproval] = useState('');
   const [error, setError] = useState('');
   const [unsupported, setUnsupported] = useState(false);
@@ -94,7 +98,7 @@ function FloatingAssistant() {
   }, [isHome]);
   useEffect(() => {
     if (open && scroller.current) scroller.current.scrollTop = messages.length ? scroller.current.scrollHeight : 0;
-  }, [open, history, messages, status]);
+  }, [open, history, messages, status, progress]);
   useEffect(() => {
     if (!open) { setHistory(false); setExpanded(false); }
     else if (!history && !narrow) input.current?.focus();
@@ -122,7 +126,7 @@ function FloatingAssistant() {
     setSavingModel(true);
     setError('');
     try {
-      await updateSessionModel(sessionId, next.provider, next.model);
+      await updateSessionModel(sessionId, next.provider, next.model, next.reasoning_effort, next.context_window_tokens);
       setModel(next);
       invalidateChatSessions();
     } catch (err) {
@@ -138,7 +142,8 @@ function FloatingAssistant() {
   }
   function clear() {
     setModel(null); setWebSearch(false);
-    setSessionId(''); setAnchor(null); setDraft(''); setMessages([]); setError(''); setStatus(''); setUncertain(false); setApproval('');
+    setProgress(undefined);
+    setContextUsage(undefined); setSessionVersion(undefined); setSessionId(''); setAnchor(null); setDraft(''); setMessages([]); setError(''); setStatus(''); setUncertain(false); setApproval('');
   }
   async function startNew() {
     if (active.current || savingModel) return;
@@ -184,19 +189,27 @@ function FloatingAssistant() {
           await deleteSession(session.id);
           throw new Error(tr('当前 Manager 不支持页面引用，请升级后重试，或移除引用后提问。', 'This Manager does not support page context. Upgrade it or remove the reference before sending.'));
         }
-        setModel(session.provider && session.model ? { provider: session.provider, model: session.model } : selectedModel);
-        sid = session.id; setSessionId(sid); invalidateChatSessions();
+        setModel(session.provider && session.model ? { provider: session.provider, model: session.model, reasoning_effort: session.reasoning_effort, context_window_tokens:session.context_window_tokens } : selectedModel);
+        sid = session.id; setSessionVersion(session.runtime_version); setSessionId(sid); invalidateChatSessions();
       }
       if (getChatTurnController(sid)) throw new Error(tr('请等待当前回复完成。', 'Wait for the current reply to finish.'));
       registerChatTurnController(sid, controller);
       setMessages(old => [...old, { id: 'user-' + old.length, role: 'user', content: question }, { id: 'reply-' + old.length, role: 'assistant' }]); setDraft(''); posted = true;
       setStatus(tr('助理正在分析…', 'Analyzing…'));
       let completed = false;
+      let partial = '';
       await streamMessage(sid, question, {
-        onAssistant: e => { if (e.content) updateAnswer(e.content); },
-        onToolStart: tool => setStatus(tr('正在调用 ', 'Using ') + tool.name),
-        onApprovalPending: e => { setApproval(e.approval_id); setStatus(tr('等待审批', 'Waiting for approval')); },
-        onDone: reply => { completed = true; if (reply.assistant_message?.content) updateAnswer(reply.assistant_message.content); },
+        onContextUsage: setContextUsage,
+        onProgress: event => {
+          if (controller.signal.aborted) return;
+          setStatus('');
+          setProgress(event);
+          if (event.text) { partial += event.text; updateAnswer(partial); }
+        },
+        onAssistant: e => { setProgress(undefined); partial = ''; if (e.content) updateAnswer(e.content); },
+        onToolStart: tool => { setProgress(undefined); setStatus(tr('正在调用 ', 'Using ') + tool.name); },
+        onApprovalPending: e => { setProgress(undefined); setApproval(e.approval_id); setStatus(tr('等待审批', 'Waiting for approval')); },
+        onDone: reply => { setProgress(undefined); completed = true; if (reply.assistant_message?.content) updateAnswer(reply.assistant_message.content); },
         onError: err => { throw err; },
       }, { locale, ...selectedModel, webSearchEnabled: webSearch }, controller.signal);
       if (!completed) throw new Error(tr('连接中断，请在完整会话核对结果。', 'Connection interrupted. Check the full conversation for the result.'));
@@ -216,6 +229,7 @@ function FloatingAssistant() {
       unregisterChatTurnController(sid, controller);
       active.current = null;
       if (transferred.current) { transferred.current = false; clear(); }
+      setProgress(undefined);
       setBusy(false);
       if (!controller.signal.aborted) { setStatus(''); setApproval(''); invalidateChatSessions(); }
     }
@@ -246,8 +260,8 @@ function FloatingAssistant() {
         {history && open ? <AssistantHistory currentId={sessionId} onBack={() => setHistory(false)}
           confirmSwitch={() => !draft.trim() || confirmAction(tr('放弃未发送的草稿并切换会话？', 'Discard the unsent draft and switch conversations?'))}
           onRestore={(session, items) => {
-            clear(); setSessionId(session.id); setMessages(items);
-            setModel(session.provider && session.model ? { provider: session.provider, model: session.model } : null);
+            clear(); setSessionVersion(session.runtime_version); setContextUsage(session.context_usage); setSessionId(session.id); setMessages(items);
+            setModel(session.provider && session.model ? { provider: session.provider, model: session.model, reasoning_effort: session.reasoning_effort, context_window_tokens:session.context_window_tokens } : null);
             setAnchor({ snapshot: session.page_context ?? null, route: location.key }); setHistory(false);
           }} /> : <>
         {changed && <div className="flex items-center justify-between gap-2 bg-card-soft px-4 py-2 text-xs">
@@ -271,11 +285,11 @@ function FloatingAssistant() {
           <div role="log" aria-live="polite" className="space-y-3 break-words px-4">
             {messages.filter(m => m.role !== 'system' && (m.role !== 'assistant' || m.content || m.tool_calls?.length)).map(m => <div key={m.id} className="first:pt-4">
               {m.role === 'assistant' && <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold"><img src="/favicon.svg" alt="" width={16} height={16}/>{tr('Ongrid 助理', 'Ongrid assistant')}</div>}
-              <MessageBubble message={m} sessionId={sessionId} hideActiveOperations/>
+              <MessageBubble message={m} messages={messages} sessionId={sessionId} hideActiveOperations/>
             </div>)}
           </div>
           <div className="px-4">
-          {status && <div role="status" className="mt-3 flex items-center gap-2 text-xs text-text-muted"><Loader2 size={13} className="animate-spin"/>{status}</div>}
+          {(progress || status) && <div role="status" className="mt-3 flex items-center gap-2 text-xs text-text-muted"><Loader2 size={13} className="animate-spin"/>{progress ? <GenerationStatus progress={progress} /> : status}</div>}
           {approval && <Button variant="link" onClick={() => {navigate('/approvals/' + encodeURIComponent(approval)); setOpen(false);}}>{tr('查看待审批操作', 'Review pending approval')}</Button>}
           {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
           {uncertain && <Button variant="link" onClick={fullChat}>{tr('在完整会话核对结果', 'Check result in full conversation')}</Button>}
@@ -292,10 +306,10 @@ function FloatingAssistant() {
           <div className="rounded-lg border border-border px-3 pb-2 pt-2.5 focus-within:border-accent">
             <Textarea ref={input} variant="inset" rows={2} className="block w-full resize-none text-sm" aria-label={tr('你的问题', 'Your question')} value={draft} onChange={e => edit(e.target.value)} onKeyDown={onKeyDown} title={tr('Shift + Enter 换行', 'Shift + Enter for a new line')} placeholder={tr('问问当前页面，或描述你的问题…', 'Ask about this view, or describe your question…')} disabled={busy || uncertain}/>
             <div className="mt-1 flex items-center gap-1">
-              <div className="flex min-w-0 flex-1 items-center gap-1">
+              <div className="og-composer-actions flex min-w-0 flex-1 flex-wrap items-center gap-1">
                 {catalogFailed ? <Button variant="link" onClick={() => setCatalogAttempt(n => n + 1)}>
                   {tr('重新加载模型', 'Reload models')}
-                </Button> : catalog ? <ModelDropdown providers={catalog.providers ?? []} selected={selectedModel} onPick={pickModel} disabled={locked}/>
+                </Button> : catalog ? <ModelDropdown contextEnabled={(sessionId ? sessionVersion : catalog.runtime_version) === 'v3'} usage={contextUsage} providers={catalog.providers ?? []} selected={selectedModel} onPick={pickModel} disabled={locked}/>
                   : <span role="status" className="text-xs text-text-muted">{tr('正在加载模型…', 'Loading models…')}</span>}
                 <WebSearchToggle enabled={webSearch} onToggle={setWebSearch} disabled={locked}/>
               </div>

@@ -16,8 +16,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	model "github.com/ongridio/ongrid/internal/manager/model/approval"
+	resultmodel "github.com/ongridio/ongrid/internal/manager/model/toolresult"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
 // Repo is the persistence contract.
@@ -41,6 +45,7 @@ type executorKey struct{ kind, runtimeVersion string }
 
 // Usecase is the inbox facade.
 type Usecase struct {
+	results    *toolresult.Usecase
 	authorizer Authorizer
 	executorMu sync.RWMutex
 	repo       Repo
@@ -107,6 +112,13 @@ func (u *Usecase) Propose(ctx context.Context, in ProposeInput) (*model.Approval
 		PayloadJSON: string(payload), Source: src, SessionID: in.SessionID,
 		Status: model.StatusPending, ProposedBy: in.ProposedBy,
 	}
+	if a.Source == model.SourceAgent && a.SessionID != "" && u.results != nil {
+		enabled, known := toolcapture.StorageMode(ctx)
+		if !known {
+			enabled = u.results.StorageEnabled(ctx)
+		}
+		a.StoreToolResult = enabled
+	}
 	if err := u.repo.Create(ctx, a); err != nil {
 		return nil, err
 	}
@@ -133,6 +145,22 @@ func (u *Usecase) Approve(ctx context.Context, approverID uint64, id string) (*m
 	if err := u.AuthorizeApproval(ctx, approverID); err != nil {
 		return nil, err
 	}
+
+	proposed, err := u.repo.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	storeResult := proposed.StoreToolResult && proposed.Source == model.SourceAgent && proposed.SessionID != ""
+	ctx = toolcapture.WithStorageMode(ctx, storeResult)
+	if storeResult {
+		if u.results == nil {
+			return nil, fmt.Errorf("result storage unavailable; approval was not executed")
+		}
+		if err = u.results.Preflight(ctx, toolresult.Scope{SessionID: proposed.SessionID, UserID: proposed.ProposedBy}); err != nil {
+			return nil, fmt.Errorf("result storage unavailable; approval was not executed: %w", err)
+		}
+		ctx = toolcapture.WithState(ctx)
+	}
 	now := time.Now().UTC()
 	if err := u.repo.Decide(ctx, id, map[string]any{
 		"status": model.StatusApproved, "approved_by": approverID, "decided_at": now,
@@ -151,6 +179,11 @@ func (u *Usecase) Approve(ctx context.Context, approverID uint64, id string) (*m
 	if exec == nil {
 		runErr = fmt.Errorf("approval executor for %q runtime %q is unavailable; submit a new request", a.Kind, a.RuntimeVersion)
 	} else {
+		// Approval authorizes the proposed action. It never lends the
+		// approver's connector permissions to the original caller.
+		if a.Kind == "mcp_call" {
+			ctx = artifact.WithActor(ctx, a.ProposedBy)
+		}
 		res, runErr = exec(ctx, a.PayloadJSON)
 	}
 	status := model.StatusExecuted
@@ -164,7 +197,23 @@ func (u *Usecase) Approve(ctx context.Context, approverID uint64, id string) (*m
 		}
 		res = string(payload)
 	}
-	if err := u.repo.SetResult(ctx, id, status, res, time.Now().UTC()); err != nil {
+
+	if storeResult {
+		until := time.Now().UTC().Add(90 * 24 * time.Hour)
+		res = u.results.Capture(ctx, toolresult.Scope{SessionID: a.SessionID, UserID: a.ProposedBy}, "approval:"+a.ID, a.Kind, res, runErr, []resultmodel.Reference{{Kind: "approval", ID: a.ID, RetainUntil: &until}})
+		_, a.ResultID, _ = toolcapture.Get(ctx)
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	var saveErr error
+	if writer, ok := u.repo.(interface {
+		SetStoredResult(context.Context, string, string, string, string, time.Time) error
+	}); ok {
+		saveErr = writer.SetStoredResult(writeCtx, id, status, res, a.ResultID, time.Now().UTC())
+	} else {
+		saveErr = u.repo.SetResult(writeCtx, id, status, res, time.Now().UTC())
+	}
+	if err := saveErr; err != nil {
 		return nil, fmt.Errorf("persist approval execution result: %w", err)
 	}
 	a, err = u.repo.Get(ctx, id)
@@ -210,3 +259,5 @@ func (u *Usecase) InvalidatePending(ctx context.Context, id, reason string) erro
 	}
 	return nil
 }
+
+func (u *Usecase) SetToolResults(results *toolresult.Usecase) { u.results = results }

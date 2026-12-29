@@ -16,6 +16,7 @@ import {
   AppWindow,
   Bot,
   LogOut,
+  KeyRound,
   Settings,
   UsersRound,
   ChartLine,
@@ -51,6 +52,7 @@ import { useUi } from '@/store/ui';
 import { useIncidentBadge } from '@/store/incidentBadge';
 import { useMe, usePermissions } from '@/store/me';
 import { listSettings } from '@/api/settings';
+import { request } from '@/api/client';
 
 type SidebarSectionItem = {
   key: string;
@@ -108,8 +110,15 @@ export function Sidebar() {
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setUserMenuOpen(false);
+    const session = useAuth.getState().loginKey;
+    try {
+      await request('POST', '/auth/logout', {}, { signal: AbortSignal.timeout(5000) });
+    } catch {
+      // Local sign-out must still work offline.
+    }
+    if (useAuth.getState().loginKey !== session) return;
     logout();
     navigate('/login');
   };
@@ -140,6 +149,13 @@ export function Sidebar() {
         </div>
       </div>
       <div className="my-1 h-px bg-zinc-800" />
+      <DropdownMenuItem
+        onClick={() => { setUserMenuOpen(false); navigate('/account/identities'); }}
+        className="flex w-full items-center gap-2 rounded-md px-3 py-1.5 text-[13px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+      >
+        <KeyRound size={14} />
+        <span>{tr('登录方式', 'Sign-in methods')}</span>
+      </DropdownMenuItem>
       {/* Language toggle — zh-CN ↔ en-US. tr() updates everywhere
           immediately because components subscribe via useI18n(). */}
       <DropdownMenuItem
@@ -264,13 +280,15 @@ export function Sidebar() {
           <Wrench size={16} />
         </Link>
         <div className="mt-auto flex flex-col items-center gap-2">
-          <Link
-            to="/settings/health"
-            aria-label={tr('设置', 'Settings')}
-            className="rounded-lg p-2 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
-          >
-            <Settings size={16} />
-          </Link>
+          {isAdmin && (
+            <Link
+              to="/settings/health"
+              aria-label={tr('设置', 'Settings')}
+              className="rounded-lg p-2 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <Settings size={16} />
+            </Link>
+          )}
           <DropdownMenu open={userMenuOpen} onOpenChange={setUserMenuOpen}>
             <DropdownMenuTrigger aria-label={tr('用户菜单', 'User menu')}
               aria-haspopup="menu"

@@ -6,37 +6,76 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	jsonschema "github.com/santhosh-tekuri/jsonschema/v5"
 )
 
-// normalizeIntegerNumbers 只规范化可精确表示为整数的 JSON 数字，绝不经过 float64。
-// 任意 JSON 是 Schema 适配边界的输入；业务执行器仍解码自己的类型化结构。
-func normalizeIntegerNumbers(value any) bool {
+// normalizeBuiltinNumbers 只对执行契约明确声明的 integer 转换数字字符串。
+// 不推断联合类型或自由字典的值。原生 JSON 数字仍精确处理 1.0/1e0 等整数表示。
+func normalizeBuiltinNumbers(value any, schema *jsonschema.Schema) (any, bool) {
+	for schema != nil && schema.Ref != nil {
+		schema = schema.Ref
+	}
 	changed := false
-	switch value := value.(type) {
+	switch v := value.(type) {
+	case json.Number:
+		n := integerLexeme(v)
+		return n, n != v
+	case string:
+		if schema == nil || len(schema.Types) != 1 || schema.Types[0] != "integer" {
+			return v, false
+		}
+		// 有符号参数与 uint64 设备 ID 都不能经过 float64。超出范围的字符串
+		// 保持原样，由后续 Schema 校验在实际调用前拒绝。
+		if strings.HasPrefix(v, "-") {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return json.Number(strconv.FormatInt(n, 10)), true
+			}
+		} else if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+			return json.Number(strconv.FormatUint(n, 10)), true
+		}
 	case map[string]any:
-		for key, item := range value {
-			if n, ok := item.(json.Number); ok {
-				if normalized := integerLexeme(n); normalized != n {
-					value[key] = normalized
-					changed = true
-				}
-			} else if normalizeIntegerNumbers(item) {
+		for key, item := range v {
+			var child *jsonschema.Schema
+			if schema != nil {
+				child = schema.Properties[key]
+			}
+			if normalized, ok := normalizeBuiltinNumbers(item, child); ok {
+				v[key] = normalized
 				changed = true
 			}
 		}
 	case []any:
-		for i, item := range value {
-			if n, ok := item.(json.Number); ok {
-				if normalized := integerLexeme(n); normalized != n {
-					value[i] = normalized
-					changed = true
-				}
-			} else if normalizeIntegerNumbers(item) {
+		for i, item := range v {
+			if normalized, ok := normalizeBuiltinNumbers(item, arrayItemSchema(schema, i)); ok {
+				v[i] = normalized
 				changed = true
 			}
 		}
 	}
-	return changed
+	return value, changed
+}
+
+func arrayItemSchema(schema *jsonschema.Schema, index int) *jsonschema.Schema {
+	if schema == nil {
+		return nil
+	}
+	if index < len(schema.PrefixItems) {
+		return schema.PrefixItems[index]
+	}
+	if schema.Items2020 != nil {
+		return schema.Items2020
+	}
+	// 旧版草案的 items 可以是单个 Schema 或按位置排列的元组。
+	switch items := schema.Items.(type) {
+	case *jsonschema.Schema:
+		return items
+	case []*jsonschema.Schema:
+		if index < len(items) {
+			return items[index]
+		}
+	}
+	return nil
 }
 
 func integerLexeme(number json.Number) json.Number {

@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	bizreport "github.com/ongridio/ongrid/internal/manager/biz/report"
+	"github.com/ongridio/ongrid/internal/manager/data/artifactquery"
 	model "github.com/ongridio/ongrid/internal/manager/model/report"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
@@ -39,7 +40,7 @@ func (r *Repo) CreateReport(ctx context.Context, rpt *model.Report) error {
 
 func (r *Repo) GetReport(ctx context.Context, id string) (*model.Report, error) {
 	var rpt model.Report
-	if err := r.db.WithContext(ctx).First(&rpt, "id = ?", id).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).First(&rpt, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}
@@ -53,12 +54,21 @@ func (r *Repo) UpdateReport(ctx context.Context, rpt *model.Report) error {
 }
 
 func (r *Repo) CreateSchedule(ctx context.Context, s *model.ReportSchedule) error {
-	return r.db.WithContext(ctx).Create(s).Error
+	if s == nil {
+		return gorm.ErrInvalidValue
+	}
+	// Shadow default:true so the INSERT preserves both independent switches.
+	row := struct {
+		Schedule     *model.ReportSchedule `gorm:"embedded"`
+		InAppVisible bool
+		Enabled      bool
+	}{Schedule: s, InAppVisible: s.InAppVisible, Enabled: s.Enabled}
+	return r.db.WithContext(ctx).Table(s.TableName()).Create(&row).Error
 }
 
 func (r *Repo) GetSchedule(ctx context.Context, id uint64) (*model.ReportSchedule, error) {
 	var s model.ReportSchedule
-	if err := r.db.WithContext(ctx).First(&s, "id = ?", id).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).First(&s, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}

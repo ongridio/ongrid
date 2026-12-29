@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"io"
 	"log/slog"
 	"reflect"
@@ -44,6 +45,7 @@ type APMSourceResolver interface {
 }
 
 type Service struct {
+	results           *toolresult.Usecase
 	checkPageIncident func(context.Context, Caller, uint64) error
 	apmSource         APMSourceResolver
 	runtime           RuntimeHandler
@@ -92,6 +94,43 @@ type modelCapabilityCatalog interface {
 }
 
 func (s *Service) SetModelCatalog(catalog modelCapabilityCatalog) { s.modelCatalog = catalog }
+
+func (s *Service) modelProviders(ctx context.Context) []llm.ProviderInfo {
+	if catalog, ok := s.modelCatalog.(interface {
+		ProvidersContext(context.Context) []llm.ProviderInfo
+	}); ok {
+		return catalog.ProvidersContext(ctx)
+	}
+	return s.modelCatalog.Providers()
+}
+
+func (s *Service) validateReasoningEffort(ctx context.Context, provider, model, effort string) error {
+	if effort == "" {
+		return nil
+	}
+	if s.modelCatalog != nil {
+		for _, entry := range s.modelProviders(ctx) {
+			if entry.ID == provider {
+				return entry.Reasoning(model).Validate(provider, model, effort)
+			}
+		}
+	}
+	return llm.ValidateReasoningEffort(provider, model, effort)
+}
+
+func (s *Service) validateWindow(ctx context.Context, version, provider, model string, window int) error {
+	if window == 0 {
+		return nil
+	}
+	if version == "v3" && s.modelCatalog != nil {
+		for _, p := range s.modelProviders(ctx) {
+			if p.ID == provider && p.ContextWindows[model].Supports(window) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: unsupported context window for this model", errs.ErrInvalid)
+}
 
 func (s *Service) UploadAttachment(ctx context.Context, caller Caller, sessionID, name, mimeType string, size int64, src io.Reader) (*model.Attachment, error) {
 	if caller.IsViewer() {
@@ -173,8 +212,10 @@ func (s *Service) ListMutatingProposals(ctx context.Context, caller Caller, f bi
 // the signature stays additive (callers don't break when a new field
 // like RelatedIncidentID lands).
 type CreateSessionInput struct {
-	PageContext *model.PageContext
-	APMSource   *model.APMSourceTarget
+	ContextWindow   int
+	ReasoningEffort *string
+	PageContext     *model.PageContext
+	APMSource       *model.APMSourceTarget
 
 	Title             string
 	Scope             []string
@@ -230,19 +271,37 @@ func (s *Service) CreateSession(ctx context.Context, caller Caller, in CreateSes
 	if (provider == "") != (selectedModel == "") {
 		return nil, fmt.Errorf("%w: provider and model must be supplied together", errs.ErrInvalid)
 	}
-	// The current direct-runtime compatibility path is v3. Production uses
-	// the router's validated default; no caller-facing version override yet.
-	version := chatruntime.V3
-	if selector, ok := s.runtime.(interface {
-		SessionVersion(context.Context) (chatruntime.Version, error)
-	}); ok {
-		var err error
-		version, err = selector.SessionVersion(ctx)
-		if err != nil {
-			return nil, err
+	effort := ""
+	if s.modelCatalog != nil {
+		if provider == "" {
+			provider, selectedModel = s.modelCatalog.Default()
+		}
+		if in.ReasoningEffort == nil {
+
+			for _, entry := range s.modelProviders(ctx) {
+				if entry.ID == provider {
+					effort = entry.DefaultEffort(selectedModel)
+					break
+				}
+			}
 		}
 	}
+	if in.ReasoningEffort != nil {
+		effort = *in.ReasoningEffort
+	}
+	if err := s.validateReasoningEffort(ctx, provider, selectedModel, effort); err != nil {
+		return nil, fmt.Errorf("%w: %v", errs.ErrInvalid, err)
+	}
+	version, err := s.SessionVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.validateWindow(ctx, string(version), provider, selectedModel, in.ContextWindow); err != nil {
+		return nil, err
+	}
 	sess := &model.Session{
+		ContextWindow:     in.ContextWindow,
+		ReasoningEffort:   effort,
 		RuntimeVersion:    string(version),
 		UserID:            caller.UserID,
 		Title:             title,
@@ -310,6 +369,15 @@ func (s *Service) ListMessages(ctx context.Context, caller Caller, sessionID str
 	if _, err := s.GetSession(ctx, caller, sessionID); err != nil {
 		return nil, err
 	}
+	return s.listMessageMetadata(ctx, sessionID)
+}
+
+func (s *Service) listMessageMetadata(ctx context.Context, sessionID string) ([]*model.Message, error) {
+	if reader, ok := s.sessions.(interface {
+		ListMessageMetadata(context.Context, string) ([]*model.Message, error)
+	}); ok {
+		return reader.ListMessageMetadata(ctx, sessionID)
+	}
 	return s.sessions.ListMessages(ctx, sessionID, 0)
 }
 
@@ -353,8 +421,9 @@ func (s *Service) RenameSession(ctx context.Context, caller Caller, sessionID st
 // UpdateSessionModel changes the persisted LLM route for one owned session.
 // Provider/model form a pair; accepting only one would create an ambiguous
 // route and could send a model slug to the wrong upstream.
-func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, sessionID string, provider string, selectedModel string) error {
-	if _, err := s.GetSession(ctx, caller, sessionID); err != nil {
+func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, sessionID string, provider string, selectedModel string, reasoningEffort string, window ...int) error {
+	sess, err := s.GetSession(ctx, caller, sessionID)
+	if err != nil {
 		return err
 	}
 	provider = strings.TrimSpace(provider)
@@ -362,7 +431,15 @@ func (s *Service) UpdateSessionModel(ctx context.Context, caller Caller, session
 	if (provider == "") != (selectedModel == "") {
 		return fmt.Errorf("%w: provider and model must be supplied together", errs.ErrInvalid)
 	}
-	return s.sessions.UpdateSessionModel(ctx, sessionID, provider, selectedModel)
+	if err := s.validateReasoningEffort(ctx, provider, selectedModel, reasoningEffort); err != nil {
+		return fmt.Errorf("%w: %v", errs.ErrInvalid, err)
+	}
+	if len(window) > 0 {
+		if err := s.validateWindow(ctx, sess.RuntimeVersion, provider, selectedModel, window[0]); err != nil {
+			return err
+		}
+	}
+	return s.sessions.UpdateSessionModel(ctx, sessionID, provider, selectedModel, reasoningEffort, window...)
 }
 
 // PostMessage runs one user turn through the agent and returns the final
@@ -438,8 +515,15 @@ func (s *Service) runChat(ctx context.Context, caller Caller, sessionID string, 
 	// Empty legacy session fields deliberately fall through to the router's
 	// deployment-wide default.
 	opts = resolveSessionRunOptions(sess, opts)
-	if err := s.validateImageContext(ctx, sessionID, &opts); err != nil {
-		return nil, &TurnRejectedError{err}
+	if opts.ReasoningEffort != nil {
+		if err := s.validateReasoningEffort(ctx, opts.Provider, opts.Model, *opts.ReasoningEffort); err != nil {
+			return nil, &TurnRejectedError{fmt.Errorf("%w: %v", errs.ErrInvalid, err)}
+		}
+	}
+	if sess.RuntimeVersion != string(chatruntime.V3) {
+		if err := s.validateImageContext(ctx, sessionID, &opts); err != nil {
+			return nil, &TurnRejectedError{err}
+		}
 	}
 
 	// HLD-021: detach the chat turn from the HTTP request lifecycle. A turn now
@@ -471,7 +555,7 @@ func (s *Service) validateImageContext(ctx context.Context, sessionID string, op
 	for _, attachment := range opts.Attachments {
 		total += attachment.Size
 	}
-	history, err := s.sessions.ListMessages(ctx, sessionID, 0)
+	history, err := s.listMessageMetadata(ctx, sessionID)
 	if err != nil {
 		return err
 	}
@@ -500,6 +584,10 @@ func resolveSessionRunOptions(sess *model.Session, opts chatprotocol.RunOptions)
 	}
 	if strings.TrimSpace(opts.Model) == "" && sess.Model != nil {
 		opts.Model = strings.TrimSpace(*sess.Model)
+	}
+	if opts.ReasoningEffort == nil && sess.Provider != nil && sess.Model != nil && opts.Provider == *sess.Provider && opts.Model == *sess.Model {
+		effort := sess.ReasoningEffort
+		opts.ReasoningEffort = &effort
 	}
 	return opts
 }
@@ -589,6 +677,9 @@ func (s *Service) runGraph(ctx context.Context, sess *model.Session, content str
 		Attachments:      opts.Attachments,
 		Emit:             graphEmit,
 	}
+	if opts.ReasoningEffort != nil {
+		req.ReasoningEffort = *opts.ReasoningEffort
+	}
 	reply, err := s.runtime.Handle(ctx, req)
 	if err != nil {
 		return nil, err
@@ -600,7 +691,7 @@ func (s *Service) runGraph(ctx context.Context, sess *model.Session, content str
 // chatprotocol.Event shape so the SSE handler can keep its existing
 // switch-on-Type code path untouched. Frame names stay byte-equal.
 func translateRuntimeEvent(ev chatruntime.Event) chatprotocol.Event {
-	out := chatprotocol.Event{Type: chatprotocol.EventType(ev.Type)}
+	out := chatprotocol.Event{Type: chatprotocol.EventType(ev.Type), ContextUsage: ev.ContextUsage, Progress: ev.Progress}
 	if ev.Assistant != nil {
 		out.Assistant = &chatprotocol.AssistantEvent{
 			Iteration:        ev.Assistant.Iteration,
@@ -684,4 +775,13 @@ func runtimeReplyToAgentReply(r *chatruntime.Reply) *chatprotocol.Reply {
 // requiring auth upstream.
 func (s *Service) UsageToday(ctx context.Context) (*biz.DailyUsage, error) {
 	return s.usage.Today(ctx)
+}
+
+func (s *Service) SessionVersion(ctx context.Context) (chatruntime.Version, error) {
+	if selector, ok := s.runtime.(interface {
+		SessionVersion(context.Context) (chatruntime.Version, error)
+	}); ok {
+		return selector.SessionVersion(ctx)
+	}
+	return chatruntime.V3, nil
 }

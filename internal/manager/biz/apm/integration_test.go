@@ -14,6 +14,7 @@ import (
 
 	"github.com/ongridio/ongrid/internal/pkg/promquery"
 	"github.com/ongridio/ongrid/internal/pkg/tracequery"
+	"github.com/ongridio/ongrid/internal/pkg/tracing"
 )
 
 // Run through scripts/apm-test/run.sh. Real OTLP -> Tempo 2.10 -> Prometheus
@@ -26,7 +27,7 @@ func TestOTLPIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	prom := promquery.New(base, nil)
-	traces := tracequery.New(os.Getenv("APM_TEST_TEMPO"), nil)
+	traces := tracequery.New(os.Getenv("APM_TEST_TEMPO"), nil).ForTenant(tracing.BusinessTenant)
 	svc := New(prom, traces, nil)
 	start := time.Now().Add(-time.Minute)
 	prod, stage, ns := "production", "staging", "trade"
@@ -53,13 +54,29 @@ func TestOTLPIntegration(t *testing.T) {
 					return map[string]any{"resource": map[string]any{"attributes": attrs}, "scopeSpans": []any{map[string]any{"spans": spans}}}
 				}
 				span := func(id, parent, name string, kind, status int, duration time.Duration) map[string]any {
-					return map[string]any{"traceId": traceID, "spanId": id, "parentSpanId": parent, "name": name, "kind": kind, "startTimeUnixNano": fmt.Sprint(stamp.UnixNano()), "endTimeUnixNano": fmt.Sprint(stamp.Add(duration).UnixNano()), "status": map[string]int{"code": status}}
+					s := map[string]any{"traceId": traceID, "spanId": id, "parentSpanId": parent, "name": name, "kind": kind, "startTimeUnixNano": fmt.Sprint(stamp.UnixNano()), "endTimeUnixNano": fmt.Sprint(stamp.Add(duration).UnixNano()), "status": map[string]int{"code": status}}
+					// The HTTP server queries require a method attribute. The
+					// internal and consumer spans must not match that selector.
+					if kind == 2 || kind == 3 {
+						s["attributes"] = []any{attr("http.request.method", "GET")}
+					}
+					return s
 				}
 				status := 1
 				if environment == prod && i == 0 {
 					status = 2
 				}
-				resources = append(resources, resource("apm-test-orders", []any{span("0000000000000001", "", "GET /orders/{id}", 2, status, 200*time.Millisecond), span("0000000000000002", "0000000000000001", "GET /db", 3, status, 100*time.Millisecond), span("0000000000000003", "0000000000000001", "internal", 1, 1, time.Millisecond), span("0000000000000004", "", "consume", 5, 1, 50*time.Millisecond)}))
+				// An uninstrumented peer yields a real virtual dependency. The
+				// anonymous "user" edge of the root is intentionally hidden.
+				peer := span("0000000000000006", "0000000000000001", "GET /catalog", 3, 1, 10*time.Millisecond)
+				peer["attributes"] = []any{attr("http.request.method", "GET"), attr("peer.service", "catalog")}
+				resources = append(resources, resource("apm-test-orders", []any{
+					span("0000000000000001", "", "GET /orders/{id}", 2, status, 200*time.Millisecond),
+					span("0000000000000002", "0000000000000001", "GET /db", 3, status, 100*time.Millisecond),
+					span("0000000000000003", "0000000000000001", "internal", 1, 1, time.Millisecond),
+					span("0000000000000004", "", "consume", 5, 1, 50*time.Millisecond),
+					peer,
+				}))
 				resources = append(resources, resource("apm-test-db", []any{span("0000000000000005", "0000000000000002", "GET /db", 2, status, 90*time.Millisecond)}))
 			}
 		}
@@ -72,6 +89,7 @@ func TestOTLPIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(tracing.TenantHeader, tracing.BusinessTenant)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -159,7 +177,7 @@ func TestOTLPIntegration(t *testing.T) {
 		if edge.Client.ServiceName == "apm-test-orders" && edge.Server.ServiceName == "apm-test-db" && edge.Client.Environment == prod && edge.Server.Environment == prod {
 			paired = true
 		}
-		if edge.ConnectionType == "virtual_node" {
+		if edge.ConnectionType == "virtual_node" && edge.Server.ServiceName == "catalog" {
 			virtual = true
 		}
 	}
@@ -243,6 +261,7 @@ func TestClusterMigrationTraceQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(tracing.TenantHeader, tracing.BusinessTenant)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -256,7 +275,7 @@ func TestClusterMigrationTraceQLIntegration(t *testing.T) {
 	namespace, environment := "compat", "test"
 	q.ServiceNamespace, q.Environment = &namespace, &environment
 	q.resourceScope = &ResourceScope{ClusterID: "132", K8sClusterID: "50"}
-	client := tracequery.New(os.Getenv("APM_TEST_TEMPO"), nil)
+	client := tracequery.New(os.Getenv("APM_TEST_TEMPO"), nil).ForTenant(tracing.BusinessTenant)
 	for {
 		result, err := client.SearchTraces(ctx, tracequery.SearchOptions{Query: TraceQL(q), Start: now.Add(-time.Minute), End: time.Now().Add(time.Second), Limit: 10})
 		if err != nil {

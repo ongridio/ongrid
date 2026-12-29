@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -53,11 +54,17 @@ type AppRepo interface {
 }
 
 type Handler struct {
+	wecomProbe  func(context.Context, *model.ImApp) error
 	interaction *bizbridge.Interaction
 	bridge      *bizbridge.Bridge
 	apps        AppRepo
 	uc          *bizbridge.UC
 	log         *slog.Logger
+}
+
+// SetWeComProbe checks the existing subscription. A second login would evict it.
+func (h *Handler) SetWeComProbe(probe func(context.Context, *model.ImApp) error) {
+	h.wecomProbe = probe
 }
 
 func NewHandler(bridge *bizbridge.Bridge, apps AppRepo, uc *bizbridge.UC, log *slog.Logger) *Handler {
@@ -392,7 +399,16 @@ type appPayload struct {
 	EncryptKey         string `json:"encrypt_key,omitempty"`
 	AllowFrom          string `json:"allow_from,omitempty"`
 	DefaultLocale      string `json:"default_locale,omitempty"`
-	Enabled            bool   `json:"enabled"`
+	Enabled            *bool  `json:"enabled"`
+}
+
+func (p appPayload) createInput() bizbridge.AppInput {
+	in := p.toInput()
+	if p.Enabled == nil {
+		// WeCom has always required an explicit opt-in on creation.
+		in.Enabled = !strings.EqualFold(strings.TrimSpace(p.Provider), model.ProviderWeCom)
+	}
+	return in
 }
 
 func (p appPayload) toInput() bizbridge.AppInput {
@@ -407,7 +423,7 @@ func (p appPayload) toInput() bizbridge.AppInput {
 		AllowFrom:          p.AllowFrom,
 		ApprovalTemplateID: p.ApprovalTemplateID,
 		DefaultLocale:      p.DefaultLocale,
-		Enabled:            p.Enabled,
+		Enabled:            p.Enabled != nil && *p.Enabled,
 	}
 }
 
@@ -454,7 +470,7 @@ func (h *Handler) createApp(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	app, err := h.uc.CreateApp(r.Context(), p.toInput())
+	app, err := h.uc.CreateApp(r.Context(), p.createInput())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -524,7 +540,11 @@ func (h *Handler) testApp(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	started := time.Now()
-	err = probeApp(ctx, app)
+	if app.Provider == model.ProviderWeCom && h.wecomProbe != nil {
+		err = h.wecomProbe(ctx, app)
+	} else {
+		err = probeApp(ctx, app)
+	}
 	out := appTestResult{Accepted: err == nil, LatencyMS: time.Since(started).Milliseconds()}
 	if err != nil {
 		out.Message = err.Error()
@@ -569,6 +589,10 @@ func (h *Handler) revealAppSecret(w http.ResponseWriter, r *http.Request) {
 	app, err := h.uc.GetApp(r.Context(), id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if app.Provider == model.ProviderWeCom {
+		http.Error(w, "WeCom bot secrets are write-only", http.StatusForbidden)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"app_secret": app.AppSecret})

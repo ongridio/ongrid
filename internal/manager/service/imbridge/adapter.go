@@ -8,6 +8,7 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/chatprotocol"
 	svcaiops "github.com/ongridio/ongrid/internal/manager/service/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
 // LLMDefaultProvider returns the cluster-wide default LLM provider id +
@@ -87,7 +88,7 @@ func (a *AiopsServiceAdapter) EnsureSession(ctx context.Context, ownerUserID uin
 // (the webhook handler returns 200 immediately).
 func (a *AiopsServiceAdapter) StreamMessage(ctx context.Context, sessionID string, userContent string, emit chatprotocol.Emit) error {
 	opts := a.runOptions(ctx)
-	_, err := a.svc.PostMessageStreamWithOpts(ctx, a.caller(), sessionID, userContent, emit, opts)
+	_, err := a.svc.PostMessageStreamWithOpts(tenantctx.WithSharedAccount(ctx), a.caller(), sessionID, userContent, emit, opts)
 	return err
 }
 

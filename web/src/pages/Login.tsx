@@ -1,9 +1,10 @@
 import { Button } from '@/components/ui/Button';
 import { Label, Input } from '@/components/ui';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { safeLoginReturn } from '@/lib/loginReturn';
-import { Loader2 } from 'lucide-react';
+import { loginDestination } from '@/lib/loginReturn';
+import { KeyRound, Loader2 } from 'lucide-react';
+import { loginOptions, ssoMessage, startSSO, type Identity } from '@/api/sso';
 import { login } from '@/api/auth';
 import { useAuth } from '@/store/auth';
 import { ApiError } from '@/api/client';
@@ -19,6 +20,26 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [providers, setProviders] = useState<Identity[]>([]);
+  const [starting, setStarting] = useState<number | null>(null);
+
+  useEffect(() => {
+    void loginOptions().then(res => setProviders(res.items)).catch(() => setProviders([]));
+    const reset = () => setStarting(null);
+    window.addEventListener('pageshow', reset);
+    return () => window.removeEventListener('pageshow', reset);
+  }, []);
+
+  async function signIn(id: number) {
+    setStarting(id);
+    setError(null);
+    try {
+      await startSSO(id, location.state?.from);
+    } catch (err) {
+      setError(ssoMessage(err));
+      setStarting(null);
+    }
+  }
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -26,15 +47,18 @@ export default function LoginPage() {
     setPending(true);
     try {
       const res = await login(email.trim(), password);
+      const role = res.user?.role ?? res.role ?? 'user';
       setSession({
         access_token: res.access_token,
         refresh_token: res.refresh_token,
-        role: res.user?.role ?? res.role ?? 'user',
+        role,
         email: res.user?.email ?? res.email ?? email.trim(),
       });
-      navigate(safeLoginReturn(location.state?.from), { replace: true });
+      navigate(loginDestination(location.state?.from, role), { replace: true });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && err.code === 'oidc_required') {
+        setError(tr('此账号仅允许单点登录，请使用管理员指定的入口。', 'Use the single sign-on provider required by your administrator.'));
+      } else if (err instanceof ApiError && err.status === 401) {
         setError(tr('邮箱或密码错误', 'Invalid email or password'));
       } else if (err instanceof ApiError) {
         setError(err.message || tr('登录失败，请稍后重试', 'Sign-in failed; please try again'));
@@ -115,7 +139,7 @@ export default function LoginPage() {
 
           <Button variant="primary"
             type="submit"
-            disabled={pending || !email || !password}
+            disabled={pending || starting !== null || !email || !password}
             aria-label={tr('登录', 'Sign in')}
             className="inline-flex w-full items-center justify-center gap-2 px-3 py-2 font-medium transition disabled:cursor-not-allowed"
           >
@@ -123,6 +147,22 @@ export default function LoginPage() {
             <span>{tr('登录', 'Sign in')}</span>
           </Button>
         </form>
+        {providers.length > 0 && (
+          <div className="mt-5 space-y-2 pb-1">
+            <div className="flex items-center gap-3 pb-2 text-xs text-zinc-400">
+              <span className="h-px flex-1 bg-zinc-800" />
+              {tr('单点登录', 'Single sign-on')}
+              <span className="h-px flex-1 bg-zinc-800" />
+            </div>
+            {providers.map(provider => (
+              <Button key={provider.id} variant="outline" className="w-full gap-2"
+                disabled={pending || starting !== null} onClick={() => void signIn(provider.id)}>
+                {starting === provider.id ? <Loader2 className="animate-spin" size={15} /> : <KeyRound size={15} />}
+                <span className="truncate">{tr('使用 ' + provider.name + ' 登录', 'Continue with ' + provider.name)}</span>
+              </Button>
+            ))}
+          </div>
+        )}
 
       </div>
     </div>

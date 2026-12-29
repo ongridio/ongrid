@@ -19,10 +19,11 @@ import (
 // Config is the top-level runtime configuration shared by ongrid and
 // ongrid-edge. Fields unused by one binary are simply ignored.
 type Config struct {
-	ExternalMCP ExternalMCPConfig
-	HTTPAddr    string
-	MetricsAddr string
-	TunnelAddr  string
+	ExternalMCP      ExternalMCPConfig
+	ArtifactAdminIDs map[uint64]bool
+	HTTPAddr         string
+	MetricsAddr      string
+	TunnelAddr       string
 
 	// PublicURL is the canonical https URL operators use to reach this
 	// manager from outside the docker network. Used to compose data
@@ -105,6 +106,8 @@ type LogsConfig struct {
 // Built-in deployments default URL to http://tempo:3200 via the manager
 // docker-compose env block.
 type TracesConfig struct {
+	// SplitTenants is opt-in for standalone/external Tempo deployments.
+	SplitTenants bool
 	// URL is the Tempo HTTP listener root the manager talks to for
 	// /api/search, /api/traces/<id>, and /api/search/tag/<tag>/values.
 	// env: ONGRID_TRACE_QUERY_URL; defaults from docker-compose env
@@ -471,7 +474,19 @@ type EdgeConfig struct {
 // It never returns a non-nil error in MVP; the signature leaves room
 // for future validation (e.g. required fields).
 func Load() (*Config, error) {
+	admins := make(map[uint64]bool)
+	for _, raw := range strings.Split(os.Getenv("ONGRID_ARTIFACT_ADMIN_IDS"), ",") {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("ONGRID_ARTIFACT_ADMIN_IDS must contain positive account IDs")
+		}
+		admins[id] = true
+	}
 	c := &Config{
+		ArtifactAdminIDs:        admins,
 		HTTPAddr:                getEnv("ONGRID_HTTP_ADDR", ":8080"),
 		MetricsAddr:             getEnv("ONGRID_METRICS_ADDR", ":9100"),
 		TunnelAddr:              getEnv("ONGRID_TUNNEL_ADDR", ":40012"),
@@ -480,8 +495,11 @@ func Load() (*Config, error) {
 		K8sEventMaxPerCluster:   getEnvInt("ONGRID_K8S_EVENT_MAX_PER_CLUSTER", 5000),
 		K8sEventCleanupInterval: getEnvDuration("ONGRID_K8S_EVENT_CLEANUP_INTERVAL", time.Hour),
 		Logs:                    LogsConfig{URL: getOptionalURL("ONGRID_LOG_QUERY_URL", "http://loki:3100")},
-		Traces:                  TracesConfig{URL: getOptionalURL("ONGRID_TRACE_QUERY_URL", "http://tempo:3200")},
-		Profiles:                ProfilesConfig{URL: getOptionalURL("ONGRID_PROFILE_QUERY_URL", "http://pyroscope:4040")},
+		Traces: TracesConfig{
+			URL:          getOptionalURL("ONGRID_TRACE_QUERY_URL", "http://tempo:3200"),
+			SplitTenants: getEnvBool("ONGRID_TEMPO_SPLIT_TENANTS", false),
+		},
+		Profiles: ProfilesConfig{URL: getOptionalURL("ONGRID_PROFILE_QUERY_URL", "http://pyroscope:4040")},
 		PacketCapture: PacketCaptureConfig{
 			RawDir:                      getEnv("ONGRID_PACKET_CAPTURE_RAW_DIR", ""),
 			ParserURL:                   getEnv("ONGRID_PACKET_PARSER_URL", ""),

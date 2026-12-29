@@ -42,6 +42,11 @@ var findTopologyNodeSchema = json.RawMessage(`{
       "description": "Optional exact-match filter on Node.Type (e.g. 'service', 'cluster', 'app', 'device'). Leave empty to search across all kinds.",
       "examples": ["service", "cluster", "app", "device", "rack"]
     },
+    "service_scope": {
+      "type": "string",
+      "enum": ["recent", "all"],
+      "description": "Use recent for live investigations, all (default) for historical lookups. Manual nodes are always included."
+    },
     "limit": {
       "type": "integer",
       "description": "Cap on returned rows. Default 20, max 50.",
@@ -52,15 +57,19 @@ var findTopologyNodeSchema = json.RawMessage(`{
 }`)
 
 type findTopologyNodeArgs struct {
-	Name  string `json:"name"`
-	Type  string `json:"type,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	ServiceScope string `json:"service_scope,omitempty"`
+	Name         string `json:"name"`
+	Type         string `json:"type,omitempty"`
+	Limit        int    `json:"limit,omitempty"`
 }
 
 type findTopologyNodeHit struct {
-	NodeID uint64 `json:"node_id"`
-	Name   string `json:"name"`
-	Type   string `json:"type"`
+	ServiceActive    *bool  `json:"service_active,omitempty"`
+	ServiceNamespace string `json:"service_namespace,omitempty"`
+	Environment      string `json:"environment,omitempty"`
+	NodeID           uint64 `json:"node_id"`
+	Name             string `json:"name"`
+	Type             string `json:"type"`
 }
 
 type findTopologyNodeResult struct {
@@ -102,6 +111,9 @@ func (t *FindTopologyNodeTool) InvokableRun(ctx context.Context, argsJSON string
 	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
 		return "", fmt.Errorf("find_topology_node: bad args: %w", err)
 	}
+	if in.ServiceScope != "" && in.ServiceScope != "recent" && in.ServiceScope != "all" {
+		return "", fmt.Errorf("find_topology_node: invalid service scope")
+	}
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
 		return "", fmt.Errorf("find_topology_node: name is required")
@@ -119,9 +131,10 @@ func (t *FindTopologyNodeTool) InvokableRun(ctx context.Context, argsJSON string
 	defer cancel()
 
 	nodes, total, err := t.topology.ListNodes(callCtx, topologybiz.NodeListFilter{
-		Type:  strings.TrimSpace(in.Type),
-		Q:     in.Name,
-		Limit: in.Limit,
+		Type:           strings.TrimSpace(in.Type),
+		RecentServices: in.ServiceScope == "recent",
+		Q:              in.Name,
+		Limit:          in.Limit,
 	})
 	if err != nil {
 		return "", fmt.Errorf("find_topology_node: list: %w", err)
@@ -129,11 +142,17 @@ func (t *FindTopologyNodeTool) InvokableRun(ctx context.Context, argsJSON string
 
 	hits := make([]findTopologyNodeHit, 0, len(nodes))
 	for _, n := range nodes {
-		hits = append(hits, findTopologyNodeHit{
-			NodeID: n.ID,
-			Name:   n.Name,
-			Type:   n.Type,
-		})
+		hit := findTopologyNodeHit{NodeID: n.ID, Name: n.Name, Type: n.Type, ServiceActive: n.ServiceActive}
+		if n.Type == "service" {
+			var props struct {
+				Namespace   string `json:"service_namespace"`
+				Environment string `json:"environment"`
+			}
+			if json.Unmarshal([]byte(n.PropsJSON), &props) == nil {
+				hit.ServiceNamespace, hit.Environment = props.Namespace, props.Environment
+			}
+		}
+		hits = append(hits, hit)
 	}
 
 	out := findTopologyNodeResult{

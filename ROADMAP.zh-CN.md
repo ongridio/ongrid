@@ -225,9 +225,7 @@ Ongrid 的护城河是 `geminio` 双向通道 + AI agent 能在客户机器上**
 - **F.4.1** `✓` Slack / Telegram / 飞书 双向（ADR-021 / ADR-031）
 - **F.4.2** `□` 钉钉 —— 把国内三件套补齐
 - **F.4.3** `□` Microsoft Teams —— 海外企业必备
-- **F.4.4** `□` 企业微信双向
-  - 当前只有 webhook outbound
-  - 想用 chat 下指令必须做 bot 模式
+- **F.4.4** `✓` [企业微信双向文本会话](docs/design/wecom-im.md)，使用智能机器人长连接
 
 ### F.5 日志 / 链路（Roadmap Step 5）
 

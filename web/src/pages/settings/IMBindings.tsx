@@ -74,7 +74,7 @@ export function IMBindings({ apps }: { apps: IMApp[] }) {
    <div className="flex flex-wrap gap-2">
     <Select aria-label={tr('绑定机器人','Bot to bind')} className="w-52 max-w-full" value={appID} onValueChange={value=>{setAppID(value);setChallenge(null);}} disabled={busy}>
      <option value="">{tr('选择机器人','Select a bot')}</option>
-     {apps.filter(a=>a.enabled && a.mode==='stream').map(a=><option key={a.id} value={a.id}>{a.name}</option>)}
+     {apps.filter(a=>a.enabled && a.mode==='stream' && a.provider!=='wecom').map(a=><option key={a.id} value={a.id}>{a.name}</option>)}
     </Select>
     <Button variant="primary" size="sm" disabled={!appID || busy} onClick={()=>void action(async()=>{const r=await request<Envelope<Challenge>>('POST','/im/bindings/challenges',{app_id:Number(appID)});setExpired(false);setChallenge(r.data);})}>{tr('开始绑定','Start binding')}</Button>
    </div>

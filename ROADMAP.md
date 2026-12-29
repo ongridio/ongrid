@@ -229,9 +229,7 @@ across sections.
 - **F.4.1** `✓` Slack / Telegram / Lark two-way (ADR-021 / ADR-031)
 - **F.4.2** `□` DingTalk — completes the CN big three
 - **F.4.3** `□` Microsoft Teams — overseas enterprise
-- **F.4.4** `□` WeCom (企业微信) two-way
-  - webhook-only today
-  - bot mode needed for chat-driven actions
+- **F.4.4** `✓` [WeCom (企业微信) two-way text chat](docs/design/wecom-im.md) via intelligent bot long connections
 
 ### F.5 Logs and traces (Roadmap Step 5)
 

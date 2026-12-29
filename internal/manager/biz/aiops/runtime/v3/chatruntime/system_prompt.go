@@ -103,6 +103,7 @@ func buildToolCapabilityDigest(tools []basetool.BaseTool) string {
 	}
 	rows := make([]capabilityDigestRow, 0, len(tools))
 	counts := map[string]int{}
+	canSearch := false
 	for _, t := range tools {
 		if t == nil {
 			continue
@@ -120,6 +121,9 @@ func buildToolCapabilityDigest(tools []basetool.BaseTool) string {
 			class = "read"
 		}
 		counts[origin+"/"+class]++
+		if info.Name == aiopstools.ToolSearchToolName {
+			canSearch = true
+		}
 		if info.Origin == "" && !isDigestBuiltin(info.Name) {
 			continue
 		}
@@ -195,7 +199,11 @@ func buildToolCapabilityDigest(tools []basetool.BaseTool) string {
 	if truncated > 0 {
 		b.WriteString("- ... ")
 		b.WriteString(fmt.Sprint(truncated))
-		b.WriteString(" more; use ToolSearch/select:<tool> if a schema is redacted or the exact tool is unclear.\n")
+		b.WriteString(" more.")
+		if canSearch {
+			b.WriteString(" Use ToolSearch/select:<tool> if a schema is redacted or the exact tool is unclear.")
+		}
+		b.WriteByte('\n')
 	}
 	return strings.TrimSpace(b.String())
 }

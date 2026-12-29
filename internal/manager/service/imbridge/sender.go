@@ -15,7 +15,8 @@ import (
 // group API; DingTalk's current integration can only reply to an inbound
 // session webhook and therefore rejects arbitrary group sends.
 type IMMessageSender struct {
-	Apps imAppGetter
+	Apps  imAppGetter
+	WeCom func(context.Context, *managerimbridgemodel.ImApp, string, string) error
 }
 
 type imAppGetter interface {
@@ -44,6 +45,11 @@ func (s IMMessageSender) SendIMGroupMessage(ctx context.Context, imAppID uint64,
 			return fmt.Errorf("build Slack IM client: %w", clientErr)
 		}
 		_, err = client.PostMessage(ctx, groupID, text)
+	case managerimbridgemodel.ProviderWeCom:
+		if s.WeCom == nil {
+			return fmt.Errorf("WeCom connection unavailable")
+		}
+		err = s.WeCom(ctx, app, groupID, text)
 	case managerimbridgemodel.ProviderDingTalk:
 		return fmt.Errorf("DingTalk does not support direct group sends yet; its current IM Bridge integration only replies to inbound session webhooks")
 	default:

@@ -4,6 +4,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"log/slog"
 	"os"
 	"strconv"
@@ -42,6 +43,7 @@ type ExecuteResult struct {
 // without that signal). alertUC is a narrow interface (AlertUsecase) so
 // tests can inject a fake without standing up the full alert biz repo.
 type Registry struct {
+	results     *toolresult.Usecase
 	skillRunner SkillRunner
 	caller      Caller
 	edges       *edgebiz.Usecase
@@ -95,7 +97,8 @@ type Registry struct {
 	cloudBashProposer CloudBashProposer
 	// hostBashProposer wires mutating host_bash commands to the same inline
 	// approval flow. nil → host_bash remains read-only only.
-	hostBashProposer HostBashProposer
+	hostBashProposer              HostBashProposer
+	hostBashPolicyApprovalEnabled func(context.Context) bool
 
 	// notificationSender wires send_notification to the channel store + notify
 	// router. Set post-construction; nil → the tool is not registered.
@@ -123,6 +126,11 @@ func (r *Registry) SetCloudBashProposer(p CloudBashProposer) { r.cloudBashPropos
 
 // SetHostBashProposer wires mutating host_bash commands to the approval inbox.
 func (r *Registry) SetHostBashProposer(p HostBashProposer) { r.hostBashProposer = p }
+
+// SetHostBashPolicyApprovalEnabledProvider wires the live opt-in setting.
+func (r *Registry) SetHostBashPolicyApprovalEnabledProvider(fn func(context.Context) bool) {
+	r.hostBashPolicyApprovalEnabled = fn
+}
 
 // SetNotificationSender wires send_notification → channel store + notify router.
 func (r *Registry) SetNotificationSender(s NotificationSender) { r.notificationSender = s }
@@ -241,7 +249,7 @@ const defaultDeferralThreshold = 30
 //   - Use bag.SchemasForLLM() when feeding the graph (this is what the
 //     ChatModel sees; deferral may be active).
 //   - Pass the *ToolBag itself into anything that needs the unredacted
-//     view (chatruntime.Runtime.SetToolBag, ToolSearch).
+//     view (chatruntime.Runtime.SetToolBag).
 //   - bag.Append(...) to bolt on extra tools post-construction
 //     (mirrors the previous slice-append semantics for
 //     AppendHostFilesTools).
@@ -407,7 +415,7 @@ func (r *Registry) BuildBaseTools() *ToolBag {
 	// approval proposer. Class stays "read" so diagnostic bash remains
 	// visible when writes are disabled.
 	if r.caller != nil && r.edges != nil && r.devices != nil {
-		out = append(out, NewBashToolWithProposer(r.caller, r.edges, r.devices, r.hostBashProposer, r.log))
+		out = append(out, NewBashToolWithProposer(r.caller, r.edges, r.devices, r.hostBashProposer, r.hostBashPolicyApprovalEnabled, r.log))
 	}
 
 	// cloud_bash — manager-side command runner (sibling of host_bash). Gated
@@ -423,7 +431,7 @@ func (r *Registry) BuildBaseTools() *ToolBag {
 		out = append(out, NewSendIMMessageTool(r.imMessageSender, r.log))
 	}
 	if r.pageStore != nil {
-		out = append(out, NewServePageTool(r.pageStore, r.log))
+		out = append(out, NewServePageTool(r.pageStore, r.results, r.log))
 	}
 
 	// 所有消费方共用完整静态目录，避免工作流画布漏掉 host-files。
@@ -438,6 +446,9 @@ func (r *Registry) BuildBaseTools() *ToolBag {
 	// ToolSearch is always registered. When deferral is off it's a
 	// harmless no-op (the LLM has full schemas anyway); when deferral
 	// is on it's the only path to a redacted tool's parameters.
-	bag = bag.WithExtra(NewToolSearchTool(bag, r.log))
+	bag = bag.WithExtra(NewToolSearchTool(r.log))
 	return bag
 }
+
+func (r *Registry) SetToolResults(u *toolresult.Usecase) { r.results = u }
+func (r *Registry) ToolResults() *toolresult.Usecase     { return r.results }

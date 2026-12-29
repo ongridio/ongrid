@@ -182,7 +182,7 @@ export default function TracesPage() {
   const [selectedTraceLoading, setSelectedTraceLoading] = useState(false);
   const [selectedTraceErr, setSelectedTraceErr] = useState<string | null>(null);
   const lastSearch = useRef<(typeof submitted & { start: string; end: string }) | null>(null);
-  const requestSeq = useRef(0);
+  const searchAbort = useRef<AbortController | null>(null);
   const detailRequestSeq = useRef(0);
 
   const resetTrace = useCallback(() => {
@@ -255,7 +255,9 @@ export default function TracesPage() {
   }, [openTrace, traceIdInput]);
 
   const fetchTraces = useCallback(async () => {
-    const seq = ++requestSeq.current;
+    searchAbort.current?.abort();
+    const controller = new AbortController();
+    searchAbort.current = controller;
     setLoading(true);
     setErr(null);
     try {
@@ -268,8 +270,8 @@ export default function TracesPage() {
         start,
         end,
         limit: PAGE_LIMIT,
-      });
-      if (seq !== requestSeq.current) return;
+      }, controller.signal);
+      if (controller.signal.aborted) return;
       lastSearch.current = {
         start, end, range: submitted.range, traceQL: submitted.traceQL,
         service: submitted.service, operation: submitted.operation, peer: submitted.peer,
@@ -281,48 +283,36 @@ export default function TracesPage() {
       incoming.sort((a, b) => b.startMs - a.startMs);
       setRows(incoming);
     } catch (e) {
-      if (seq !== requestSeq.current) return;
+      if (controller.signal.aborted) return;
       setErr(e instanceof ApiError ? e.message : (e as Error).message);
       lastSearch.current = null;
       setRows([]);
     } finally {
-      if (seq === requestSeq.current) setLoading(false);
+      if (searchAbort.current === controller) {
+        searchAbort.current = null;
+        setLoading(false);
+      }
     }
-  }, [submitted.range, submitted.service, submitted.operation, submitted.peer, submitted.scope, submitted.traceQL, submitted.quickFilter, absoluteStart, absoluteEnd]);
+  }, [submitted, absoluteStart, absoluteEnd]);
 
   useEffect(() => {
     if (!hasSearched) return;
     void fetchTraces();
+    return () => {
+      searchAbort.current?.abort();
+      searchAbort.current = null;
+    };
   }, [hasSearched, fetchTraces]);
 
-  // Live mode acts as a one-click "search + auto-poll". Toggling it on
-  // immediately commits the current draft filters as `submitted` and
-  // fires fetchTraces — operators don't have to click 查询 first. Then
-  // re-poll every 5 s. Off by default; ticking off cancels both the
-  // interval and any in-flight request via the sequence guard.
+  // The submitted-filter effect owns the initial search. Never queue a
+  // second batch of trace access checks behind a slow live refresh.
   const [live, setLive] = useState(false);
   useEffect(() => {
     if (!live) return;
-    setSubmitted({
-      range,
-      service: serviceFilter,
-      operation: operationFilter,
-      peer: peerFilter,
-      scope,
-      traceQL,
-      quickFilter,
-    });
-    setHasSearched(true);
-    void fetchTraces();
     const id = window.setInterval(() => {
-      void fetchTraces();
+      if (!searchAbort.current) void fetchTraces();
     }, 5000);
     return () => window.clearInterval(id);
-    // Intentionally omit draft state (range / serviceFilter / etc.)
-    // from deps — switching live ON snapshots the current draft once,
-    // subsequent edits don't restart the interval until the operator
-    // toggles live OFF then ON (matches the Logs page Live pattern).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, fetchTraces]);
 
   // Populate service + operation dropdowns from Tempo tags (best-effort;
@@ -439,7 +429,12 @@ export default function TracesPage() {
         actions={(
           <>
             <Hint content={live ? tr('停止 5 秒自动刷新', 'Stop auto-refresh (5 s)') : tr('每 5 秒自动刷新', 'Auto-refresh every 5 s')}><Button
-              onClick={() => setLive((value) => !value)}
+              onClick={() => {
+                if (!live) {
+                  setSubmitted({ range, service: serviceFilter, operation: operationFilter, peer: peerFilter, scope, traceQL, quickFilter });
+                }
+                setLive(!live);
+              }}
 
               className={cn(live && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300')}
             >
@@ -506,9 +501,6 @@ export default function TracesPage() {
                 value={{ range, start: range === 'custom' ? absoluteStart : undefined, end: range === 'custom' ? absoluteEnd : undefined }}
                 presets={RANGE_PRESETS.map((option) => ({ value: option.value, label: tr(option.labelZh, option.labelEn), durationMs: rangeToMs(option.value) }))}
                 onChange={(selection) => {
-                  if (selection.range === submitted.range && (selection.range === 'custom'
-                    ? selection.start === absoluteStart && selection.end === absoluteEnd
-                    : !absoluteStart && !absoluteEnd)) void fetchTraces();
                   const next = new URLSearchParams(searchParams);
                   if (selection.range === 'custom') {
                     next.set('start', selection.start);

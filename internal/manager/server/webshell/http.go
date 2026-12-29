@@ -60,18 +60,21 @@ type DeviceRepo = devicebiz.Repo
 
 // Handler bundles dependencies. *Handler is constructed once at boot.
 type Handler struct {
-	streamer Streamer
-	router   *bizwebshell.Router
-	audit    bizwebshell.Recorder
-	access   *bizwebshell.Access
-	devices  DeviceRepo
-	edges    edgebiz.Repo
-	authz    AuthzMW
-	log      *slog.Logger
-	upgrader websocket.Upgrader
-	mu       sync.Mutex
-	tickets  map[string]shellTicket
-	failures map[string]authFailures
+	streamer   Streamer
+	router     *bizwebshell.Router
+	audit      bizwebshell.Recorder
+	recordings bizwebshell.Recordings
+	commands   bizwebshell.CommandStore
+	access     *bizwebshell.Access
+	devices    DeviceRepo
+	edges      edgebiz.Repo
+	authz      AuthzMW
+	log        *slog.Logger
+	upgrader   websocket.Upgrader
+	mu         sync.Mutex
+	tickets    map[string]shellTicket
+	failures   map[string]authFailures
+	keyParses  chan struct{}
 }
 
 // NewHandler builds the HTTP handler.
@@ -95,8 +98,9 @@ func NewHandler(streamer Streamer, router *bizwebshell.Router, audit bizwebshell
 			Subprotocols:    []string{"ongrid.shell.v1"},
 			CheckOrigin:     sameOrigin,
 		},
-		tickets:  make(map[string]shellTicket),
-		failures: make(map[string]authFailures),
+		tickets:   make(map[string]shellTicket),
+		failures:  make(map[string]authFailures),
+		keyParses: make(chan struct{}, 4),
 	}
 }
 
@@ -129,6 +133,7 @@ func (h *Handler) Register(r chi.Router) {
 	}
 	r.With(mw).Post("/v1/devices/{device_id}/shell/tickets", h.issueTicket)
 	r.With(mw).Get("/v1/devices/{device_id}/shell/credentials", h.listCredentials)
+	r.With(mw).Post("/v1/devices/{device_id}/shell/credentials/generate", h.generateCredential)
 	r.With(mw).Delete("/v1/devices/{device_id}/shell/credentials/{credential_id}", h.deleteCredential)
 	r.With(mw).Delete("/v1/devices/{device_id}/shell/known-hosts/{port}", h.deleteKnownHost)
 
@@ -142,11 +147,13 @@ func (h *Handler) Register(r chi.Router) {
 		killMW = h.authz.Require("device:shell", "manage")
 	}
 	r.With(killMW).Delete("/v1/webshell/sessions/{id}", h.killSession)
+	r.With(killMW).Post("/v1/webshell/commands/search", h.searchCommands)
+	r.With(killMW).Get("/v1/webshell/sessions/{id}/recording", h.replay)
 }
 
 // RegisterPublic attaches the ticket-authenticated WebSocket endpoint. The
 // short-lived ticket is the only credential accepted here; JWTs in query
-// strings and SSH passwords in WebSocket frames are intentionally rejected.
+// strings and SSH secrets in WebSocket frames are intentionally rejected.
 func (h *Handler) RegisterPublic(r chi.Router) {
 	r.Get("/v1/devices/{device_id}/shell", h.openShell)
 }
@@ -166,7 +173,8 @@ type shellTicket struct {
 	DeviceID        uint64
 	EdgeID          uint64
 	SSHUser         string
-	Password        string
+	Password        string                  `json:"-"`
+	PrivateKey      *bizwebshell.PrivateKey `json:"-"`
 	Port            uint16
 	CredentialID    *uint64
 	SaveCredential  bool
@@ -219,55 +227,72 @@ func (h *Handler) issueTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("too many open shells (%d / %d) on this device", n, MaxSessionsPerDevice), http.StatusTooManyRequests)
 		return
 	}
-	var in struct {
-		CredentialID   uint64 `json:"credential_id"`
-		SSHUser        string `json:"ssh_user"`
-		SSHPass        string `json:"ssh_pass"`
-		SSHPort        uint16 `json:"ssh_port"`
-		SaveCredential bool   `json:"save_credential"`
-		AcceptHostKey  string `json:"accept_host_key"`
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
-		writeErr(w, errors.Join(errs.ErrInvalid, err))
+	var in loginInput
+	if !decodeLogin(w, r, &in) {
 		return
 	}
-	var credentialID *uint64
-	if in.CredentialID != 0 {
-		if in.SSHUser != "" || in.SSHPass != "" || in.SSHPort != 0 || in.SaveCredential {
-			writeErr(w, fmt.Errorf("%w: credential_id cannot be combined with manual login fields", errs.ErrInvalid))
-			return
-		}
-		credential, err := h.access.ResolveCredential(r.Context(), in.CredentialID, tenant.UserID, deviceID)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		in.SSHUser, in.SSHPass, in.SSHPort = credential.SSHUser, credential.Password, credential.SSHPort
-		credentialID = &credential.ID
-	}
-	in.SSHUser = strings.TrimSpace(in.SSHUser)
-	if in.SSHPort == 0 {
-		in.SSHPort = 22
-	}
-	if in.SSHUser == "" || len(in.SSHUser) > 64 || in.SSHPass == "" || len(in.SSHPass) > 4096 || len(in.AcceptHostKey) > 128 {
-		writeErr(w, fmt.Errorf("%w: invalid SSH login", errs.ErrInvalid))
+	ticket, err := h.resolveLogin(r.Context(), tenant.UserID, deviceID, in)
+	if err != nil {
+		writeLoginError(w, err)
 		return
 	}
-	token, expiresAt, err := h.mintTicket(shellTicket{
-		UserID: tenant.UserID, DeviceID: deviceID, EdgeID: edge.ID,
-		SSHUser: in.SSHUser, Password: in.SSHPass, Port: in.SSHPort,
-		CredentialID: credentialID, SaveCredential: in.SaveCredential, AcceptedHostKey: in.AcceptHostKey,
-		ClientIP: clientIP(r),
-	})
-	in.SSHPass = ""
+	ticket.EdgeID, ticket.ClientIP = edge.ID, clientIP(r)
+	token, expiresAt, err := h.mintTicket(ticket)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": token, "expires_at": expiresAt.Format(time.RFC3339)})
+}
+
+func decodeLogin(w http.ResponseWriter, r *http.Request, in any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(in); err != nil || dec.Decode(new(struct{})) != io.EOF {
+		// Field names and parsing errors could contain pasted secrets.
+		writeErr(w, fmt.Errorf("%w: invalid SSH login fields", errs.ErrInvalid))
+		return false
+	}
+	return true
+}
+
+// generateCredential requires device:shell exec and accepts only the target
+// account and port. The public half is returned so the owner can install it.
+// @Summary Generate and save a personal WebSSH key for this device
+// @Router /v1/devices/{device_id}/shell/credentials/generate [post]
+// @Success 201 {object} bizwebshell.CredentialView
+func (h *Handler) generateCredential(w http.ResponseWriter, r *http.Request) {
+	tenant, deviceID, ok := callerAndDevice(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		SSHUser string `json:"ssh_user"`
+		SSHPort uint16 `json:"ssh_port"`
+	}
+	if !decodeLogin(w, r, &in) {
+		return
+	}
+	if _, err := h.onlineEdge(r.Context(), deviceID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if in.SSHPort == 0 {
+		in.SSHPort = 22
+	}
+	view, err := h.access.GenerateKeyCredential(r.Context(), tenant.UserID, deviceID, in.SSHUser, in.SSHPort)
+	if err != nil {
+		if errors.Is(err, errs.ErrInvalid) {
+			writeErr(w, err)
+			return
+		}
+		code, message := saveError(err)
+		writeJSON(w, errs.HTTPStatus(err), map[string]string{"code": code, "error": message})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, view)
 }
 
 // listCredentials returns redacted personal login metadata.
@@ -284,6 +309,7 @@ func (h *Handler) listCredentials(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -345,7 +371,7 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid or expired shell ticket", http.StatusUnauthorized)
 		return
 	}
-	defer func() { ticket.Password = "" }()
+	defer ticket.clearSecrets()
 	if n := h.router.CountByUser(ticket.UserID); n >= MaxSessionsPerUser {
 		http.Error(w, fmt.Sprintf("too many open shells (%d / %d) for this user", n, MaxSessionsPerUser), http.StatusTooManyRequests)
 		return
@@ -405,6 +431,15 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Wire the bridge for admin Kill.
+	pumpDone := make(chan terminationCause, 4)
+	br.killHook = func(reason string) {
+		select {
+		case pumpDone <- terminationCause(reason):
+		default:
+		}
+	}
+
 	h.router.Register(sid, br, bizwebshell.ActiveSession{
 		SessionID: sid, OngridUserID: ticket.UserID, SSHUser: ticket.SSHUser,
 		SSHPort: ticket.Port, DeviceID: deviceID, EdgeID: ticket.EdgeID,
@@ -423,12 +458,9 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 	}
 	var hostKeyErr *bizwebshell.HostKeyError
 	observedFingerprint := ""
-	password := ticket.Password
-	ticket.Password = ""
-	defer func() { password = "" }()
 	sshCfg := &ssh.ClientConfig{
 		User:          ticket.SSHUser,
-		Auth:          []ssh.AuthMethod{ssh.Password(password)},
+		Auth:          []ssh.AuthMethod{ticket.authMethod()},
 		Timeout:       10 * time.Second,
 		ClientVersion: tunnel.WebshellSSHClientVersion(ticket.Port),
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
@@ -442,6 +474,7 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 	}
 	sshAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(ticket.Port)))
 	sshConn, sshChans, sshReqs, sshErr := ssh.NewClientConn(rwcAdapter{rwc: stream}, sshAddress, sshCfg)
+	sshCfg.Auth = nil
 	if observedFingerprint != "" {
 		if err := h.audit.SetHostFingerprint(r.Context(), sid, observedFingerprint); err != nil {
 			h.log.Warn("webshell: audit host fingerprint", slog.String("session_id", sid), slog.Any("err", err))
@@ -460,24 +493,31 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		failMsg := sshErr.Error()
+		response := map[string]any{"type": "auth_error"}
 		if strings.Contains(failMsg, "unable to authenticate") {
 			failMsg = "用户名或密码错误"
+			if ticket.PrivateKey != nil {
+				failMsg = "SSH server rejected the username or private key"
+				response["code"] = "private_key_rejected"
+			}
 			h.recordAuthFailure(ticket.UserID, deviceID, ticket.ClientIP)
 		} else if strings.Contains(failMsg, "target") && strings.Contains(failMsg, "not allowed") {
 			failMsg = fmt.Sprintf("该 Edge 暂不支持 SSH 端口 %d，请升级 Edge 后重试", ticket.Port)
 		}
-		br.sendText(map[string]any{"type": "auth_error", "message": failMsg})
+		response["message"] = failMsg
+		br.sendText(response)
 		h.closeAudit(sid, br, 0, wsmodel.TerminatedBySSHAuthFail)
 		br.closeWith(websocket.CloseNormalClosure, "ssh auth")
 		return
 	}
 	h.clearAuthFailures(ticket.UserID, deviceID, ticket.ClientIP)
 	if ticket.SaveCredential {
-		if _, err := h.access.CreateCredential(r.Context(), ticket.UserID, deviceID, ticket.SSHUser, password, ticket.Port); err != nil {
-			br.sendText(map[string]any{"type": "credential_save_error", "message": err.Error()})
+		if err := h.saveLogin(r.Context(), &ticket); err != nil {
+			code, message := saveError(err)
+			br.sendText(map[string]any{"type": "credential_save_error", "code": code, "message": message})
 		}
 	}
-	password = ""
+	ticket.clearSecrets()
 	sshClient := ssh.NewClient(sshConn, sshChans, sshReqs)
 	defer sshClient.Close()
 
@@ -503,20 +543,29 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 	stdin, _ := sess.StdinPipe()
 	stdout, _ := sess.StdoutPipe()
 	stderr, _ := sess.StderrPipe()
-	if err := sess.Shell(); err != nil {
+	audit, err := startShell(sess, h.commands, sid, h.log)
+	if err != nil {
 		br.sendText(map[string]any{"type": "auth_error", "message": "start shell: " + err.Error()})
 		h.closeAudit(sid, br, 0, wsmodel.TerminatedBySSHAuthFail)
 		br.closeWith(websocket.CloseNormalClosure, "start shell")
 		return
 	}
-	br.sendText(map[string]any{"type": "ready"})
-
-	// Wire the bridge for admin Kill.
-	pumpDone := make(chan terminationCause, 4)
-	br.killHook = func(reason string) {
-		select {
-		case pumpDone <- terminationCause(reason):
-		default:
+	stdout, stderr = audit.filter(stdout), audit.filter(stderr)
+	var recording bizwebshell.Recording
+	if h.recordings != nil {
+		recording, err = h.recordings.Start(r.Context(), sid, cols, rows)
+		if err != nil {
+			h.log.Warn("webshell: cannot start recording", "session_id", sid, "err", err)
+		}
+	}
+	br.wmu.Lock()
+	br.recording = recording
+	br.wmu.Unlock()
+	br.sendText(map[string]any{"type": "ready", "recording": recording != nil})
+	// A successful SSH exec does not imply that a Bash hook was installed.
+	if audit != nil {
+		audit.onReady = func() {
+			br.sendText(map[string]any{"type": "command_audit", "enabled": true})
 		}
 	}
 
@@ -525,8 +574,9 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 	//  - browser binary → stdin
 	//  - browser text → resize / close
 	//  - sess.Wait → exit code
-	go pumpReaderToBridge(br, stdout, h.router, sid)
-	go pumpReaderToBridge(br, stderr, h.router, sid)
+	var outputs sync.WaitGroup
+	outputs.Go(func() { pumpReaderToBridge(br, stdout, h.router, sid) })
+	outputs.Go(func() { pumpReaderToBridge(br, stderr, h.router, sid) })
 	go h.pumpBrowserToSSH(r.Context(), sid, br, stdin, sess, pumpDone)
 	go waitSSH(sess, br, pumpDone)
 	if IdleTimeout > 0 {
@@ -535,13 +585,44 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 
 	cause := <-pumpDone
 	exitCode := br.exitCode()
+	if cause == wsmodel.TerminatedByDisconnect {
+		// A pipe failure may win the race with Wait. No confirmed exit
+		// code is available in either case.
+		exitCode = -1
+	}
 
 	// Closing session triggers the surviving pumps to exit on EOF.
 	_ = sess.Close()
 	_ = sshClient.Close()
 	_ = stream.Close()
 
+	// Wait for both pipes to drain. SSH exit-status can precede the final
+	// stdout chunk and the browser leaves the page on the exit frame.
+	outputs.Wait()
+	if audit != nil {
+		// The buffered data was drained, but a broken transport can have
+		// cut off additional commands before they reached the SSH pipes.
+		br.wmu.Lock()
+		interrupted := cause == wsmodel.TerminatedByDisconnect || br.writeErr != nil
+		br.wmu.Unlock()
+		if interrupted && audit.ready.Load() {
+			audit.partial.Store(true)
+		}
+		audit.finish(h.commands, sid, h.log)
+	}
+	if recording != nil {
+		if err := recording.Close(); err != nil {
+			h.log.Warn("webshell: cannot finalize recording", "session_id", sid, "err", err)
+		}
+	}
 	h.closeAudit(sid, br, exitCode, string(cause))
+	if cause == wsmodel.TerminatedByDisconnect {
+		br.closeWith(websocket.CloseInternalServerErr, "SSH connection interrupted")
+		return
+	}
+	if cause == wsmodel.TerminatedBySSHExit {
+		br.OnExit(exitCode, "")
+	}
 	br.closeWith(websocket.CloseNormalClosure, "")
 }
 
@@ -554,25 +635,35 @@ func pumpReaderToBridge(br *bridge, r io.Reader, router *bizwebshell.Router, sid
 		n, err := r.Read(buf)
 		if n > 0 {
 			router.AddStdoutBytes(sid, uint64(n))
-			if writeErr := br.writeBinary(buf[:n]); writeErr != nil {
-				return
-			}
+			// writeLocked signals the first failed write. Continue consuming
+			// buffered SSH output for the recorder and the command filter.
+			_ = br.writeBinary(buf[:n])
 		}
 		if err != nil {
+			if err != io.EOF {
+				br.Kill(wsmodel.TerminatedByDisconnect)
+			}
 			return
 		}
 	}
 }
 
 func waitSSH(sess *ssh.Session, br *bridge, done chan<- terminationCause) {
-	exitErr := sess.Wait()
+	cause := terminationCause(wsmodel.TerminatedBySSHExit)
 	code := 0
-	if ee := (*ssh.ExitError)(nil); errors.As(exitErr, &ee) {
-		code = ee.ExitStatus()
+	if err := sess.Wait(); err != nil {
+		var exit *ssh.ExitError
+		if errors.As(err, &exit) {
+			code = exit.ExitStatus()
+		} else {
+			// ExitMissingError and transport errors give no remote status.
+			// An exit frame would close the browser as if the shell exited.
+			cause = wsmodel.TerminatedByDisconnect
+		}
 	}
-	br.OnExit(code, "")
+	atomic.StoreInt32(&br.exitC, int32(code))
 	select {
-	case done <- terminationCause(wsmodel.TerminatedBySSHExit):
+	case done <- cause:
 	default:
 	}
 }
@@ -643,7 +734,11 @@ func (h *Handler) pumpBrowserToSSH(parent context.Context, sid string, br *bridg
 			switch ctl.Type {
 			case "resize":
 				h.router.TouchInput(sid)
-				_ = sess.WindowChange(int(ctl.Rows), int(ctl.Cols))
+				if ctl.Rows > 0 && ctl.Cols > 0 {
+					if err := sess.WindowChange(int(ctl.Rows), int(ctl.Cols)); err == nil && br.recording != nil {
+						br.recording.Resize(ctl.Cols, ctl.Rows)
+					}
+				}
 			case "close":
 				select {
 				case done <- terminationCause(wsmodel.TerminatedByUser):
@@ -670,37 +765,62 @@ func (h *Handler) closeAudit(sid string, br *bridge, exitCode int, terminatedBy 
 	}
 }
 
-// listSessions returns active + recent (last 50) sessions.
+// listSessions returns active + recent sessions, with older pages for administrators.
 func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
-	if _, ok := tenantctx.From(r.Context()); !ok {
+	actor, ok := tenantctx.From(r.Context())
+	if !ok {
 		writeErr(w, errs.ErrUnauthorized)
 		return
 	}
-	hist, err := h.audit.List(r.Context(), 50)
+	const pageSize = 50
+	before := r.URL.Query().Get("before")
+	if before != "" {
+		if !canReplay(actor) {
+			writeErr(w, errs.ErrForbidden)
+			return
+		}
+		if _, err := uuid.Parse(before); err != nil {
+			writeErr(w, errs.ErrInvalid)
+			return
+		}
+	}
+	hist, err := h.audit.List(r.Context(), pageSize+1, before)
 	if err != nil {
 		writeErr(w, fmt.Errorf("list audit: %w", err))
 		return
 	}
+	nextBefore := ""
+	if len(hist) > pageSize {
+		hist = hist[:pageSize]
+		if canReplay(actor) {
+			nextBefore = hist[pageSize-1].ID
+		}
+	}
 	active := h.router.Active()
 	type row struct {
-		ID           string  `json:"id"`
-		OngridUserID uint64  `json:"ongrid_user_id"`
-		SSHUser      string  `json:"ssh_user"`
-		SSHPort      uint16  `json:"ssh_port"`
-		DeviceID     uint64  `json:"device_id"`
-		EdgeID       uint64  `json:"edge_id"`
-		StartedAt    string  `json:"started_at"`
-		EndedAt      *string `json:"ended_at,omitempty"`
-		BytesStdin   uint64  `json:"bytes_stdin"`
-		BytesStdout  uint64  `json:"bytes_stdout"`
-		ExitCode     int     `json:"exit_code"`
-		TerminatedBy string  `json:"terminated_by,omitempty"`
-		IsActive     bool    `json:"is_active"`
+		ID                 string  `json:"id"`
+		OngridUserID       uint64  `json:"ongrid_user_id"`
+		SSHUser            string  `json:"ssh_user"`
+		SSHPort            uint16  `json:"ssh_port"`
+		DeviceID           uint64  `json:"device_id"`
+		EdgeID             uint64  `json:"edge_id"`
+		StartedAt          string  `json:"started_at"`
+		EndedAt            *string `json:"ended_at,omitempty"`
+		BytesStdin         uint64  `json:"bytes_stdin"`
+		BytesStdout        uint64  `json:"bytes_stdout"`
+		ExitCode           int     `json:"exit_code"`
+		TerminatedBy       string  `json:"terminated_by,omitempty"`
+		IsActive           bool    `json:"is_active"`
+		RecordingAvailable bool    `json:"recording_available,omitempty"`
+		CommandAudit       string  `json:"command_audit,omitempty"`
 	}
 	out := make([]row, 0, len(active)+len(hist))
 	activeIDs := make(map[string]bool, len(active))
 	for _, s := range active {
 		activeIDs[s.SessionID] = true
+		if before != "" {
+			continue
+		}
 		out = append(out, row{
 			ID:           s.SessionID,
 			OngridUserID: s.OngridUserID,
@@ -722,26 +842,36 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
 			str := s.EndedAt.UTC().Format(time.RFC3339)
 			endedAt = &str
 		}
+		auditState := ""
+		if canReplay(actor) && h.commands != nil {
+			auditState = s.CommandAudit
+		}
 		out = append(out, row{
-			ID:           s.ID,
-			OngridUserID: s.OngridUserID,
-			SSHUser:      s.SSHUser,
-			SSHPort:      s.SSHPort,
-			DeviceID:     s.DeviceID,
-			EdgeID:       s.EdgeID,
-			StartedAt:    s.StartedAt.UTC().Format(time.RFC3339),
-			EndedAt:      endedAt,
-			BytesStdin:   s.BytesStdin,
-			BytesStdout:  s.BytesStdout,
-			ExitCode:     s.ExitCode,
-			TerminatedBy: s.TerminatedBy,
-			IsActive:     false,
+			CommandAudit:       auditState,
+			ID:                 s.ID,
+			OngridUserID:       s.OngridUserID,
+			SSHUser:            s.SSHUser,
+			SSHPort:            s.SSHPort,
+			DeviceID:           s.DeviceID,
+			EdgeID:             s.EdgeID,
+			StartedAt:          s.StartedAt.UTC().Format(time.RFC3339),
+			EndedAt:            endedAt,
+			BytesStdin:         s.BytesStdin,
+			BytesStdout:        s.BytesStdout,
+			ExitCode:           s.ExitCode,
+			TerminatedBy:       s.TerminatedBy,
+			IsActive:           false,
+			RecordingAvailable: s.EndedAt != nil && canReplay(actor) && h.recordings != nil && h.recordings.Available(s.ID),
 		})
 	}
-	body, _ := json.Marshal(map[string]any{"items": out, "total": len(out)})
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	result := map[string]any{"items": out, "total": len(out)}
+	if canReplay(actor) && h.commands != nil {
+		result["command_audit_enabled"] = true
+	}
+	if nextBefore != "" {
+		result["next_before"] = nextBefore
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // killSession terminates a live session by id (admin only via casbin).
@@ -789,14 +919,16 @@ type bridge struct {
 	conn *websocket.Conn
 	log  *slog.Logger
 
-	wmu sync.Mutex // gorilla docs require single concurrent writer
+	wmu       sync.Mutex // gorilla docs require single concurrent writer
+	recording bizwebshell.Recording
+	writeErr  error // first WebSocket failure, protected by wmu
 
 	stdin    uint64 // browser → edge bytes
 	exitOnce sync.Once
 	exit     chan struct{}
 	exitC    int32 // ssh exit code (last seen)
 
-	// killHook is wired by the request handler after register so the
+	// killHook is wired by the request handler before register so the
 	// router-routed Kill signal can break the pumpDone select.
 	killHook func(reason string)
 }
@@ -815,14 +947,31 @@ func (b *bridge) sendText(payload any) {
 	body, _ := json.Marshal(payload)
 	b.wmu.Lock()
 	defer b.wmu.Unlock()
-	_ = b.conn.WriteMessage(websocket.TextMessage, body)
+	_ = b.writeLocked(websocket.TextMessage, body)
+}
+
+// A failed gorilla connection cannot resume writes. Wake the owner once
+// to shut down SSH, then let both output pumps drain without more WS I/O.
+func (b *bridge) writeLocked(kind int, data []byte) error {
+	if b.writeErr == nil {
+		_ = b.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		b.writeErr = b.conn.WriteMessage(kind, data)
+		if b.writeErr != nil {
+			b.Kill(wsmodel.TerminatedByDisconnect)
+		}
+	}
+	return b.writeErr
 }
 
 // writeBinary pushes a stdout chunk as a binary WS frame.
 func (b *bridge) writeBinary(data []byte) error {
 	b.wmu.Lock()
 	defer b.wmu.Unlock()
-	return b.conn.WriteMessage(websocket.BinaryMessage, data)
+	// Capture stdout and stderr in the same order as the browser.
+	if b.recording != nil {
+		b.recording.Output(data)
+	}
+	return b.writeLocked(websocket.BinaryMessage, data)
 }
 
 // Sink interface implementations — kept so the Router contract still

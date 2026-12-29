@@ -85,6 +85,8 @@ processors:
 exporters:
   otlphttp/tempo:
     traces_endpoint: http://tempo:4318/v1/traces
+    headers:
+      X-Scope-OrgID: business
     compression: gzip
     sending_queue:
       queue_size: 1000

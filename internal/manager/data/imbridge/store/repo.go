@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/imbridge"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -75,7 +76,10 @@ func (r *Repo) GetAppByAppID(ctx context.Context, provider, appID string) (*mode
 }
 
 func (r *Repo) CreateApp(ctx context.Context, app *model.ImApp) error {
-	return r.db.WithContext(ctx).Create(app).Error
+	if app == nil {
+		return gorm.ErrInvalidValue
+	}
+	return dbx.CreateWithEnabled(r.db.WithContext(ctx), app, app.Enabled)
 }
 
 func (r *Repo) UpdateApp(ctx context.Context, app *model.ImApp) error {

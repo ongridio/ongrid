@@ -58,6 +58,8 @@ type Config struct {
 	// Defaults to 1.0 (sample everything) at our current scale; flip
 	// down to 0.1 if span volume becomes a problem.
 	SamplingRatio float64
+	// Route built-in conversation telemetry separately from business spans.
+	SplitTenants bool
 }
 
 // Shutdown gracefully drains the span buffer to the collector.
@@ -165,7 +167,7 @@ func Init(ctx context.Context, cfg Config) (Shutdown, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tracing: build resource: %w", err)
 	}
-	exporter, err := otlptracehttp.New(ctx, opts...)
+	exporter, err := newExporter(ctx, cfg.SplitTenants, opts)
 	if err != nil {
 		return nil, fmt.Errorf("tracing: build exporter: %w", err)
 	}

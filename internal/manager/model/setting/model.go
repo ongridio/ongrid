@@ -73,9 +73,13 @@ const (
 	// tools. Only "true" enables write tools; unset / any other value keeps the
 	// agent read-only (only Class=="read" tools exposed to the LLM).
 	KeyAgentWriteEnabled = "write_enabled"
+	// KeyAgentCommandPolicyApprovalEnabled allows policy-denied host commands
+	// to request human approval. Unset defaults to disabled.
+	KeyAgentCommandPolicyApprovalEnabled = "command_policy_approval_enabled"
+	KeyAgentToolResultStorageEnabled     = "tool_result_storage_enabled"
 	// KeyAgentRuntimeVersion selects the runtime for new sessions only.
 	KeyAgentRuntimeVersion = "runtime_version"
-	// KeyAgentLLMTimeoutSeconds bounds an assistant LLM request and report
+	// KeyAgentLLMTimeoutSeconds bounds assistant/workflow LLM requests and report
 	// generation in seconds. The typed setting accessor owns its default and
 	// range validation so callers cannot accidentally accept an unbounded value.
 	KeyAgentLLMTimeoutSeconds = "llm_timeout_seconds"

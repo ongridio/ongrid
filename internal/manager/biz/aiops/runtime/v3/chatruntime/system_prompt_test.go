@@ -146,7 +146,12 @@ func TestBuildToolCapabilityDigest_TruncatesLargeDynamicSets(t *testing.T) {
 		bag = append(bag, &originTool{name: fmt.Sprintf("mcp__srv__tool_%02d", i), class: "read", origin: basetool.OriginMCP})
 	}
 	got := buildToolCapabilityDigest(bag)
-	if !strings.Contains(got, "more; use ToolSearch") {
+	if !strings.Contains(got, "3 more.") || strings.Contains(got, "ToolSearch") {
+		t.Fatalf("digest should truncate without suggesting an unavailable tool, got:\n%s", got)
+	}
+	bag = append(bag, &originTool{name: "ToolSearch", class: "read"})
+	got = buildToolCapabilityDigest(bag)
+	if !strings.Contains(got, "Use ToolSearch/select:") {
 		t.Fatalf("digest should truncate and point to ToolSearch, got:\n%s", got)
 	}
 }

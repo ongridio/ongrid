@@ -38,8 +38,9 @@ func (r *MCPToolRefresher) Refresh(ctx context.Context, serverName string, srv *
 	if srv != nil && srv.Enabled {
 		rawTools = make([]aiopstoolsbase.BaseTool, 0, len(discovered))
 		graphTools = make([]aiopstoolsbase.BaseTool, 0, len(discovered))
+		visibility := &aiopstoolsbase.MCPVisibility{ServerID: srv.ID, List: r.caller.Usecase.VisibleServers}
 		for _, mt := range discovered {
-			raw := aiopstools.NewMCPTool(srv.Name, mt.Name, mt.Description, mt.InputSchema, srv.Trusted, r.caller, r.proposer, r.log)
+			raw := aiopstools.NewMCPTool(srv.Name, mt.Name, mt.Description, mt.ChatInputSchema(), srv.Trusted, r.caller, r.proposer, r.log).WithVisibility(visibility)
 			rawTools = append(rawTools, raw)
 			deps := r.deps
 			if !srv.Trusted {

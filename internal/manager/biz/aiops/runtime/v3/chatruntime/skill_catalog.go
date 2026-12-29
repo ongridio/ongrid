@@ -157,6 +157,10 @@ type skillBoundTool struct {
 	binder  CredentialBinder
 }
 
+func (t skillBoundTool) FullInfo(ctx context.Context) (*basetool.ToolInfo, error) {
+	return basetool.FullInfo(ctx, t.BaseTool)
+}
+
 func (t skillBoundTool) InvokableRun(ctx context.Context, raw string, opts ...basetool.InvokeOption) (string, error) {
 	refs := t.catalog.refs()
 	info, err := t.BaseTool.Info(ctx)

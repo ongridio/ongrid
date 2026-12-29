@@ -870,6 +870,7 @@ package-all: ## [release] 打 amd64 + arm64 两个生产安装包到 dist/out/
 test-release-package: ## [test] 校验安装 URL 与 Compose 发布包内容
 	$(MAKE) --no-print-directory test-edge-root-install
 	bash scripts/test-public-url.sh
+	bash scripts/test-install-data-directories.sh
 	bash scripts/test-upgrade-data-permissions.sh
 	bash scripts/test-install-asset-modes.sh
 	bash scripts/test-edge-upgrade-hook-guard.sh
@@ -921,6 +922,7 @@ test-web-ci-apm: ## Run the serial APM frontend CI tests (requires npm ci in web
 .PHONY: test-web-ci-platform
 test-web-ci-platform: ## Run the serial platform frontend CI tests (requires npm ci in web)
 	cd web && npm test -- --run --no-file-parallelism \
+		src/pages/AlertRules.test.tsx \
 		src/pages/Kubernetes.test.tsx src/pages/Edges.test.tsx \
 		src/pages/Dashboard.test.tsx src/pages/settings/Upgrade.test.tsx \
 		src/pages/settings/LLM.test.tsx src/pages/settings/CommunicationProviders.test.tsx \
@@ -931,6 +933,10 @@ test-web-ci-platform: ## Run the serial platform frontend CI tests (requires npm
 .PHONY: test-agent-runtime
 test-agent-runtime: ## 统一 Agent runtime 回归（tools 依赖 Linux cmdpolicy）
 	go test -race ./internal/manager/biz/aiops/... ./internal/manager/biz/approval ./internal/manager/service/aiops ./internal/manager/server/aiops ./internal/manager/biz/imbridge ./internal/manager/service/imbridge ./internal/manager/service/flow ./internal/manager/biz/report ./internal/manager/biz/alert/investigator ./internal/manager/biz/marketplace ./internal/manager/biz/agenttrace ./internal/manager/service/skill ./internal/skill/... ./cmd/ongrid
+
+.PHONY: test-rca-eval
+test-rca-eval: ## RCA 案例、回放和真实运行时链路回归（无需模型密钥）
+	go test -race ./tests/rcaeval
 
 .PHONY: build-host-identity-probe
 build-host-identity-probe: ## 构建 Host/Edge 隔离验收探针（不执行系统命令）

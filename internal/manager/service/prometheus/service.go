@@ -1,6 +1,7 @@
 package prometheus
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -23,8 +24,9 @@ const (
 )
 
 type Caller struct {
-	UserID uint64
-	Role   string
+	SessionID string
+	UserID    uint64
+	Role      string
 }
 
 type LaunchInput struct {
@@ -55,8 +57,9 @@ func (s *Service) BuildLaunch(caller Caller, in LaunchInput) (string, string, ti
 	}
 
 	ticket, err := s.signer.SignWithTTL(auth.Claims{
-		UserID: caller.UserID,
-		Role:   caller.Role,
+		SessionID: caller.SessionID,
+		UserID:    caller.UserID,
+		Role:      caller.Role,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject: promTicketSubject,
 		},
@@ -86,17 +89,18 @@ func (s *Service) BuildLaunch(caller Caller, in LaunchInput) (string, string, ti
 // /grafana auth subrequest hands the browser a fresh cookie. Returns
 // (newToken, newTTL, true) on success, ("", 0, false) on any error
 // (signer missing, token invalid/expired, wrong subject).
-func (s *Service) RefreshTicket(token string) (string, time.Duration, bool) {
+func (s *Service) RefreshTicket(ctx context.Context, token string) (string, time.Duration, bool) {
 	if s.signer == nil {
 		return "", 0, false
 	}
-	claims, err := s.signer.Verify(strings.TrimSpace(token))
+	claims, err := s.signer.VerifyTicket(ctx, strings.TrimSpace(token))
 	if err != nil || claims.Subject != promTicketSubject {
 		return "", 0, false
 	}
 	fresh, err := s.signer.SignWithTTL(auth.Claims{
-		UserID: claims.UserID,
-		Role:   claims.Role,
+		SessionID: claims.SessionID,
+		UserID:    claims.UserID,
+		Role:      claims.Role,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject: promTicketSubject,
 		},
@@ -115,7 +119,7 @@ func (s *Service) VerifyTicket(token string) error {
 	if token == "" {
 		return errs.ErrUnauthorized
 	}
-	claims, err := s.signer.Verify(token)
+	claims, err := s.signer.VerifyTicket(context.Background(), token)
 	if err != nil {
 		return errs.ErrUnauthorized
 	}

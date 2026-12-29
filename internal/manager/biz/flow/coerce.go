@@ -2,6 +2,7 @@ package flow
 
 import (
 	"encoding/json"
+	"io"
 	"strconv"
 	"strings"
 )
@@ -22,7 +23,7 @@ func CoerceArgsToSchema(argsStr string, schema json.RawMessage) string {
 		return argsStr
 	}
 	var args map[string]any
-	if json.Unmarshal([]byte(argsStr), &args) != nil {
+	if !decodeCoercionValue(argsStr, &args) {
 		return argsStr
 	}
 	changed := false
@@ -46,6 +47,14 @@ func CoerceArgsToSchema(argsStr string, schema json.RawMessage) string {
 	return string(b)
 }
 
+// Re-encoding one converted field must not round IDs elsewhere in the input.
+func decodeCoercionValue(raw string, dst any) bool {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var trailing any
+	return dec.Decode(dst) == nil && dec.Decode(&trailing) == io.EOF
+}
+
 func coerceValue(v any, typ string) (any, bool) {
 	switch typ {
 	case "array":
@@ -54,7 +63,7 @@ func coerceValue(v any, typ string) (any, bool) {
 		}
 		if str, isStr := v.(string); isStr {
 			var arr []any
-			if json.Unmarshal([]byte(strings.TrimSpace(str)), &arr) == nil {
+			if decodeCoercionValue(strings.TrimSpace(str), &arr) {
 				return arr, true // "[1, 2]" / "[{{ref}}]"-resolved → real array
 			}
 			return []any{str}, true
@@ -87,7 +96,7 @@ func coerceValue(v any, typ string) (any, bool) {
 	case "object":
 		if str, isStr := v.(string); isStr {
 			var m map[string]any
-			if json.Unmarshal([]byte(strings.TrimSpace(str)), &m) == nil {
+			if decodeCoercionValue(strings.TrimSpace(str), &m) {
 				return m, true
 			}
 		}

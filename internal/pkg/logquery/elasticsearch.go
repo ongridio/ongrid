@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +38,8 @@ type ElasticsearchConfig struct {
 	Endpoint          string
 	IndexPattern      string
 	APIKey            string
+	BasicUser         string
+	BasicPassword     string
 	AllowInsecureHTTP bool
 }
 
@@ -43,11 +47,11 @@ type ElasticsearchConfig struct {
 // the Elasticsearch REST API. It deliberately owns a fixed index pattern and
 // never accepts index names or raw query DSL from callers.
 type ElasticsearchClient struct {
-	endpoint     string
-	indexPattern string
-	apiKey       string
-	httpClient   *http.Client
-	log          *slog.Logger
+	endpoint      string
+	indexPattern  string
+	authorization string
+	httpClient    *http.Client
+	log           *slog.Logger
 }
 
 type elasticsearchCursor struct {
@@ -69,8 +73,21 @@ func NewElasticsearchClient(cfg ElasticsearchConfig, hc *http.Client, log *slog.
 	if err := validateElasticsearchIndexPattern(indexPattern); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
-		return nil, errors.New("logquery: Elasticsearch API key is required")
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if apiKey != "" && (cfg.BasicUser != "" || cfg.BasicPassword != "") {
+		return nil, errors.New("logquery: Elasticsearch API key and Basic Auth are mutually exclusive")
+	}
+	authRequest := &http.Request{Header: make(http.Header)}
+	if apiKey != "" {
+		if strings.ContainsAny(apiKey, " \t\r\n") {
+			return nil, errors.New("logquery: invalid Elasticsearch API key")
+		}
+		authRequest.Header.Set("Authorization", "ApiKey "+apiKey)
+	} else {
+		if cfg.BasicUser == "" || cfg.BasicPassword == "" || strings.ContainsAny(cfg.BasicUser, ":\r\n") {
+			return nil, errors.New("logquery: Elasticsearch API key or valid Basic Auth credentials are required")
+		}
+		authRequest.SetBasicAuth(cfg.BasicUser, cfg.BasicPassword)
 	}
 	if hc == nil {
 		hc = &http.Client{Timeout: defaultTimeout}
@@ -80,11 +97,11 @@ func NewElasticsearchClient(cfg ElasticsearchConfig, hc *http.Client, log *slog.
 		log = slog.Default()
 	}
 	return &ElasticsearchClient{
-		endpoint:     endpoint,
-		indexPattern: indexPattern,
-		apiKey:       strings.TrimSpace(cfg.APIKey),
-		httpClient:   hc,
-		log:          log,
+		endpoint:      endpoint,
+		indexPattern:  indexPattern,
+		authorization: authRequest.Header.Get("Authorization"),
+		httpClient:    hc,
+		log:           log,
 	}, nil
 }
 
@@ -140,21 +157,39 @@ func (c *ElasticsearchClient) Search(ctx context.Context, req SearchRequest) (_ 
 	if response.PIT != "" {
 		cursor.PITID = response.PIT
 	}
-	records := make([]Record, 0, min(len(response.Hits.Hits), req.Limit))
-	for i, hit := range response.Hits.Hits {
-		if i >= req.Limit {
-			break
-		}
+	// The extra hit only indicates whether another page is available.
+	hits := response.Hits.Hits[:min(len(response.Hits.Hits), req.Limit)]
+	records := make([]Record, 0, len(hits))
+	var firstBadID string
+	var firstErr error
+	for _, hit := range hits {
 		record, err := decodeElasticsearchRecord(hit.ID, hit.Source)
 		if err != nil {
-			return nil, err
+			if firstErr == nil {
+				firstBadID, firstErr = hit.ID, err
+			}
+			continue
 		}
 		records = append(records, record)
 	}
+	if firstErr != nil && c.log != nil {
+		// Bound warning volume even when every hit in the page is invalid.
+		c.log.WarnContext(ctx, "skip invalid Elasticsearch log hits",
+			slog.Int("skipped", len(hits)-len(records)),
+			slog.String("hit_id", firstBadID), slog.Any("err", firstErr))
+	}
 	hasMore := len(response.Hits.Hits) > req.Limit
 	var next string
-	if hasMore && len(response.Hits.Hits) >= req.Limit {
-		cursor.Sort = response.Hits.Hits[req.Limit-1].Sort
+	if hasMore {
+		// Advance past every scanned hit, even when none could be decoded.
+		// A renewed PIT ID alone does not mean the sort position advanced.
+		position := hits[len(hits)-1].Sort
+		if len(position) == 0 || slices.EqualFunc(position, cursor.Sort, func(a, b json.RawMessage) bool {
+			return bytes.Equal(a, b)
+		}) {
+			return nil, errors.New("logquery: Elasticsearch search position did not advance")
+		}
+		cursor.Sort = position
 		next, err = encodeCursor(cursor)
 		if err != nil {
 			return nil, err
@@ -470,7 +505,7 @@ func (c *ElasticsearchClient) Probe(ctx context.Context) (string, error) {
 	return info.Version, nil
 }
 
-// RequirePrivileges verifies the API key against the fixed product index
+// RequirePrivileges verifies the credential against the fixed product index
 // pattern owned by this client. Elasticsearch permits an API key to inspect
 // its own effective privileges, so this check does not require granting the
 // Edge write credential any cluster-wide monitoring permission.
@@ -517,9 +552,9 @@ func (c *ElasticsearchClient) RequirePrivileges(ctx context.Context, clusterPriv
 	}
 	sort.Strings(missing)
 	if len(missing) == 0 {
-		return errors.New("logquery: Elasticsearch API key lacks required privileges")
+		return errors.New("logquery: Elasticsearch credential lacks required privileges")
 	}
-	return fmt.Errorf("logquery: Elasticsearch API key lacks required privileges: %s", strings.Join(missing, ", "))
+	return fmt.Errorf("logquery: Elasticsearch credential lacks required privileges: %s", strings.Join(missing, ", "))
 }
 
 func (c *ElasticsearchClient) openPIT(ctx context.Context) (string, error) {
@@ -580,15 +615,8 @@ func buildElasticsearchSearchBody(req SearchRequest, cursor elasticsearchCursor)
 		},
 	}
 	if len(cursor.Sort) > 0 {
-		searchAfter := make([]any, 0, len(cursor.Sort))
-		for _, raw := range cursor.Sort {
-			var value any
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, errInvalidCursor
-			}
-			searchAfter = append(searchAfter, value)
-		}
-		body["search_after"] = searchAfter
+		// Preserve date_nanos and shard positions that do not fit in a float64.
+		body["search_after"] = cursor.Sort
 	}
 	return body, nil
 }
@@ -722,13 +750,16 @@ func elasticsearchFilterClausesWithStart(req SearchRequest, startOperator string
 
 func decodeElasticsearchRecord(id string, raw json.RawMessage) (Record, error) {
 	var source map[string]any
-	if err := json.Unmarshal(raw, &source); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&source); err != nil {
 		return Record{}, fmt.Errorf("logquery: decode Elasticsearch source: %w", err)
 	}
 	timestamp, err := parseElasticsearchTime(lookupPath(source, "@timestamp"))
 	if err != nil {
 		return Record{}, fmt.Errorf("logquery: decode Elasticsearch timestamp: %w", err)
 	}
+	// Invalid optional metadata has the same zero value as an absent field.
 	observed, _ := parseElasticsearchTime(lookupPath(source, "observed_timestamp"))
 	attrs := scalarMap(lookupPath(source, "attributes"))
 	rawResources := scalarMap(lookupPath(source, "resource.attributes"))
@@ -798,7 +829,7 @@ func (c *ElasticsearchClient) doJSONWithLimit(ctx context.Context, method, path 
 		return fmt.Errorf("logquery: build Elasticsearch request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "ApiKey "+c.apiKey)
+	req.Header.Set("Authorization", c.authorization)
 	req.Header.Set("User-Agent", "ongrid-logquery/0.2")
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -945,7 +976,12 @@ func int32Value(value any) int32 {
 	case float64:
 		return int32(typed)
 	case json.Number:
-		n, _ := typed.Int64()
+		// UseNumber preserves fractional timestamps, but severity_number
+		// can still be represented as an integral decimal (e.g. 17.0).
+		n, err := typed.Float64()
+		if err != nil {
+			return 0
+		}
 		return int32(n)
 	case string:
 		n, _ := strconv.ParseInt(typed, 10, 32)
@@ -956,27 +992,99 @@ func int32Value(value any) int32 {
 }
 
 func parseElasticsearchTime(value any) (time.Time, error) {
+	var parsed time.Time
+	var err error
 	switch typed := value.(type) {
 	case string:
-		if typed == "" {
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
 			return time.Time{}, errors.New("missing timestamp")
 		}
-		parsed, err := time.Parse(time.RFC3339Nano, typed)
+		parsed, err = time.Parse(time.RFC3339Nano, trimmed)
 		if err != nil {
-			return time.Time{}, err
+			parsed, err = parseDecimalEpochMillis(trimmed)
 		}
-		return parsed.UTC(), nil
 	case float64:
-		return time.UnixMilli(int64(typed)).UTC(), nil
+		parsed, err = epochMillisTime(typed)
 	case json.Number:
-		n, err := typed.Int64()
-		if err != nil {
-			return time.Time{}, err
-		}
-		return time.UnixMilli(n).UTC(), nil
+		parsed, err = parseDecimalEpochMillis(strings.TrimSpace(typed.String()))
 	default:
 		return time.Time{}, errors.New("missing timestamp")
 	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	// time.Time.MarshalJSON requires a four-digit year. An RFC3339 offset
+	// can push an otherwise valid local timestamp out of range in UTC.
+	parsed = parsed.UTC()
+	if year := parsed.Year(); year < 0 || year > 9999 {
+		return time.Time{}, errors.New("timestamp out of JSON range")
+	}
+	return parsed, nil
+}
+
+const maxElasticsearchUnixMillis = 9e15
+
+func parseDecimalEpochMillis(raw string) (time.Time, error) {
+	if raw == "" || strings.ContainsRune(raw, '_') {
+		return time.Time{}, errors.New("invalid timestamp")
+	}
+	if ts, ok, err := parsePlainDecimalEpochMillis(raw); ok {
+		return ts, err
+	}
+	ms, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return time.Time{}, errors.New("invalid timestamp")
+	}
+	return epochMillisTime(ms)
+}
+
+func parsePlainDecimalEpochMillis(raw string) (time.Time, bool, error) {
+	sign := int64(1)
+	digits := raw
+	if strings.HasPrefix(digits, "-") {
+		sign = -1
+		digits = digits[1:]
+	} else if strings.HasPrefix(digits, "+") {
+		digits = digits[1:]
+	}
+	intPart, fracPart, hasDot := strings.Cut(digits, ".")
+	if intPart == "" || !allASCIIDigits(intPart) || (hasDot && (fracPart == "" || !allASCIIDigits(fracPart))) {
+		return time.Time{}, false, nil
+	}
+	ms, err := strconv.ParseInt(intPart, 10, 64)
+	if err != nil || ms > maxElasticsearchUnixMillis {
+		return time.Time{}, true, errors.New("timestamp out of range")
+	}
+	ms *= sign
+	var extraNanos int64
+	scale := int64(100_000)
+	for i := 0; i < len(fracPart) && i < 6; i++ {
+		extraNanos += int64(fracPart[i]-'0') * scale
+		scale /= 10
+	}
+	return time.UnixMilli(ms).Add(time.Duration(sign * extraNanos)).UTC(), true, nil
+}
+
+func allASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func epochMillisTime(ms float64) (time.Time, error) {
+	if math.IsNaN(ms) || math.IsInf(ms, 0) {
+		return time.Time{}, errors.New("invalid numeric timestamp")
+	}
+	if ms < -maxElasticsearchUnixMillis || ms > maxElasticsearchUnixMillis {
+		return time.Time{}, errors.New("timestamp out of range")
+	}
+	msInt := int64(ms)
+	extraNanos := int64(math.Round((ms - float64(msInt)) * float64(time.Millisecond)))
+	return time.UnixMilli(msInt).Add(time.Duration(extraNanos)).UTC(), nil
 }
 
 func elasticsearchDuration(d time.Duration) string {

@@ -607,12 +607,10 @@ func (c *apiClient) doRaw(ctx context.Context, method, apiPath, contentType stri
 	if len(body) > 0 {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+apiPath, reader)
+	req, err := c.newRequest(ctx, method, apiPath, reader)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}

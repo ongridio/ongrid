@@ -2,17 +2,21 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/alert"
 	model "github.com/ongridio/ongrid/internal/manager/model/alert"
+	"github.com/ongridio/ongrid/internal/pkg/config"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/promquery"
 )
 
 func newTestRepo(t *testing.T) *Repo {
@@ -27,6 +31,124 @@ func newTestRepo(t *testing.T) *Repo {
 		t.Fatalf("Migrate: %v", err)
 	}
 	return NewRepo(db)
+}
+
+func TestSeedDisabledRulesAndChannels(t *testing.T) {
+	ctx := t.Context()
+	repo := newTestRepo(t)
+	cfg := config.AlertConfig{CPUPercent: 90}
+	require.NoError(t, SeedBuiltinRules(ctx, repo, cfg))
+	for _, key := range []string{"cpu_high_default", "swap_high", "fd_exhaustion"} {
+		rule, err := repo.GetRuleByKey(ctx, key)
+		require.NoError(t, err)
+		require.False(t, rule.Enabled, key)
+	}
+
+	// Re-seeding must still preserve the operator's choice.
+	rule, err := repo.GetRuleByKey(ctx, "cpu_high_default")
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateRuleEnabled(ctx, rule.ID, true))
+	require.NoError(t, SeedBuiltinRules(ctx, repo, cfg))
+	stored, err := repo.GetRuleByID(ctx, rule.ID)
+	require.NoError(t, err)
+	require.True(t, stored.Enabled)
+
+	channels := config.NotificationConfig{Webhook: config.NotifyWebhookConfig{
+		Name: "off", URL: "https://example.invalid/hook", Enabled: false,
+	}}
+	require.NoError(t, SeedChannelsFromConfig(ctx, repo, channels))
+	channel, err := repo.GetChannelByName(ctx, "off")
+	require.NoError(t, err)
+	require.False(t, channel.Enabled)
+}
+
+type builtinPreviewProm struct{}
+
+func (builtinPreviewProm) QueryRange(context.Context, string, time.Time, time.Time, time.Duration) (*promquery.InstantResult, error) {
+	return &promquery.InstantResult{ResultType: "matrix", Result: json.RawMessage("[]")}, nil
+}
+
+func TestBuiltinRulesCanBePreviewedAndSavedUnchanged(t *testing.T) {
+	ctx := t.Context()
+	repo := newTestRepo(t)
+	uc := biz.NewUsecase(repo, nil)
+	cfg := config.AlertConfig{CPUPercent: 90, MemPercent: 90, DiskUsedPercent: 90, Load1: 5}
+	if err := SeedBuiltinRules(ctx, repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := uc.ListRules(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformRules := map[string]bool{"scrape_down": false, "prom_ingest_fail": false}
+	for _, rule := range rules {
+		if rule.ScopeType == model.RuleScopeMonitoringPipeline {
+			platformRules[rule.RuleKey] = true
+		}
+		t.Run(rule.RuleKey, func(t *testing.T) {
+			var spec map[string]any
+			if err := json.Unmarshal([]byte(rule.ConditionsJSON), &spec); err != nil {
+				t.Fatal(err)
+			}
+			in := biz.RuleInput{
+				RuleKey: rule.RuleKey, Kind: rule.Kind, Name: rule.Name, ScopeType: rule.ScopeType,
+				JoinMode: rule.JoinMode, Severity: rule.Severity, Enabled: rule.Enabled, Spec: spec,
+			}
+			preview, err := biz.PreviewRule(ctx, biz.PreviewInput{Input: in}, biz.PreviewDeps{Prom: builtinPreviewProm{}})
+			if err != nil {
+				t.Errorf("preview: %v", err)
+			} else if preview.SkippedReason != "" {
+				t.Errorf("preview skipped: %s", preview.SkippedReason)
+			}
+			got, err := uc.UpdateRule(ctx, rule.ID, in)
+			if err != nil {
+				t.Fatalf("save: %v", err)
+			}
+			if got.SourceType != model.RuleSourceBuiltin || got.ScopeType != rule.ScopeType ||
+				got.Kind != rule.Kind || got.ConditionsJSON != rule.ConditionsJSON {
+				t.Fatalf("rule changed on save: before=%+v after=%+v", rule, got)
+			}
+		})
+	}
+	for key, found := range platformRules {
+		if !found {
+			t.Errorf("%s missing from monitoring_pipeline rules", key)
+		}
+	}
+}
+
+func TestBuiltinRuleUpdatePreservesRoutingAndAnnotations(t *testing.T) {
+	ctx := t.Context()
+	repo := newTestRepo(t)
+	uc := biz.NewUsecase(repo, nil)
+	annotations := `{"summary":"Investigate remote writes"}`
+	rule := &model.Rule{
+		RuleKey: "prom_ingest_fail", Name: "Prom write failures", Kind: model.RuleKindMetricRaw,
+		SourceType: model.RuleSourceBuiltin, ScopeType: model.RuleScopeMonitoringPipeline,
+		Severity: "critical", Enabled: true, AnnotationsJSON: &annotations,
+		ConditionsJSON: `{"expr":"failures >= 5"}`,
+	}
+	if err := repo.CreateRule(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	// A client changing notification policy can omit the built-in scope.
+	in := biz.RuleInput{
+		Kind: rule.Kind, Name: rule.Name, Severity: rule.Severity, Enabled: true,
+		Spec: map[string]any{"expr": "failures >= 5"}, NotifyWindowSeconds: 600, NotifyMinFires: 2,
+	}
+	got, err := uc.UpdateRule(ctx, rule.ID, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ScopeType != rule.ScopeType {
+		t.Errorf("scope changed to %q", got.ScopeType)
+	}
+	if got.AnnotationsJSON == nil || *got.AnnotationsJSON != annotations {
+		t.Error("rule annotations lost")
+	}
+	if got.NotifyWindowSeconds != 600 || got.NotifyMinFires != 2 {
+		t.Error("notification policy was not saved")
+	}
 }
 
 func TestIncidentEventRoundTrip(t *testing.T) {

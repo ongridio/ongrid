@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	model "github.com/ongridio/ongrid/internal/manager/model/flow"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
@@ -111,13 +112,32 @@ func (u *Usecase) Create(ctx context.Context, in CreateInput) (*model.Flow, erro
 	return f, nil
 }
 
+// editableDefinition keeps the owner of an event-triggered run in control
+// of its graph. Shared definitions can still be run manually as the caller.
+func (u *Usecase) editableDefinition(ctx context.Context, id uint64) (*model.Flow, error) {
+	f, err := u.repo.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if caller, bound := artifact.Caller(ctx); bound {
+		if f.CreatedBy == nil || *f.CreatedBy == 0 {
+			if !artifact.IsAdmin(ctx) {
+				return nil, errs.ErrForbidden
+			}
+		} else if *f.CreatedBy != caller {
+			return nil, errs.ErrForbidden
+		}
+	}
+	return f, nil
+}
+
 // Update replaces name/description/graph and bumps Version when the
 // graph actually changed.
 func (u *Usecase) Update(ctx context.Context, id uint64, in CreateInput) (*model.Flow, error) {
 	if u.repo == nil {
 		return nil, errs.ErrNotWiredYet
 	}
-	f, err := u.repo.Get(ctx, id)
+	f, err := u.editableDefinition(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +163,7 @@ func (u *Usecase) SetEnabled(ctx context.Context, id uint64, enabled bool) error
 	if u.repo == nil {
 		return errs.ErrNotWiredYet
 	}
-	f, err := u.repo.Get(ctx, id)
+	f, err := u.editableDefinition(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -172,6 +192,9 @@ func (u *Usecase) List(ctx context.Context, limit, offset int) ([]*model.Flow, i
 func (u *Usecase) Delete(ctx context.Context, id uint64) error {
 	if u.repo == nil {
 		return errs.ErrNotWiredYet
+	}
+	if _, err := u.editableDefinition(ctx, id); err != nil {
+		return err
 	}
 	return u.repo.Delete(ctx, id)
 }
@@ -208,7 +231,7 @@ func (u *Usecase) TestNode(ctx context.Context, flowID uint64, nodeType string, 
 			}
 		}
 	}
-	if reason := u.testRunSideEffect(nodeType, configJSON); reason != "" {
+	if reason := u.testRunSideEffect(ctx, nodeType, configJSON); reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}
 	rc := &RunContext{Trigger: triggerInput, Nodes: nodesCtx, Vars: map[string]any{}}
@@ -227,7 +250,7 @@ func (u *Usecase) TestNode(ctx context.Context, flowID uint64, nodeType string, 
 // mutate the world — side-effecting nodes are validated only when the whole
 // flow runs. Read-class tool / agent / llm / condition / set / transform
 // nodes stay test-runnable.
-func (u *Usecase) testRunSideEffect(nodeType string, configJSON json.RawMessage) string {
+func (u *Usecase) testRunSideEffect(ctx context.Context, nodeType string, configJSON json.RawMessage) string {
 	switch nodeType {
 	case NodeNotify:
 		return "notify node delivers a real message and cannot be test-run; run the whole flow to validate it"
@@ -239,7 +262,7 @@ func (u *Usecase) testRunSideEffect(nodeType string, configJSON json.RawMessage)
 		if cfg.Tool == "" {
 			return ""
 		}
-		for _, t := range u.ListTools() {
+		for _, t := range u.ListTools(ctx) {
 			if t.Name != cfg.Tool {
 				continue
 			}
@@ -322,6 +345,15 @@ func (u *Usecase) triggerRun(ctx context.Context, id uint64, entryType string, e
 		}
 	}
 
+	// Event and cron runs execute as the definition owner. A manual
+	// run always belongs to the person who launched it.
+	if entryType != NodeTriggerManual {
+		by = f.CreatedBy
+	}
+	var actor uint64
+	if by != nil {
+		actor = *by
+	}
 	tb, _ := json.Marshal(input)
 	if input == nil {
 		tb = []byte("{}")
@@ -344,8 +376,10 @@ func (u *Usecase) triggerRun(ctx context.Context, id uint64, entryType string, e
 	// Detach from the request context — the run must outlive it (same
 	// rationale as the chat workCtx fix: a closed connection must not
 	// cancel in-flight work).
-	go func() {
-		bg := context.Background()
+	// Keep the response immutable while the worker updates its own copy.
+	workerRun := *run
+	go func(run *model.FlowRun) {
+		bg := artifact.WithActor(context.Background(), actor)
 		status, execErr := u.engine.Execute(bg, run, g, entryType, entryNodeIDs...)
 		fin := time.Now().UTC()
 		run.Status = status
@@ -356,7 +390,7 @@ func (u *Usecase) triggerRun(ctx context.Context, id uint64, entryType string, e
 		if err := u.runs.UpdateRun(bg, run); err != nil {
 			u.log.Warn("flow run finalize failed", slog.String("run_id", run.ID), slog.Any("err", err))
 		}
-	}()
+	}(&workerRun)
 	return run, nil
 }
 

@@ -127,9 +127,12 @@ func testAgentTracingRealGraphModelAndTool(t *testing.T, capture, large bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	session := &aiopsmodel.Session{ID: "conversation-1", UserID: 7}
+	session := &aiopsmodel.Session{ID: "conversation-1", UserID: 7, ContextWindow: 1_000_000}
 	runtime, err := NewRuntime(Config{
 		Sessions: newMemSessions(session), ChatModel: chatModel.(einomodel.ToolCallingChatModel),
+		ResolveWindow: func(context.Context, string, string) (string, string, llm.WindowCapability) {
+			return "custom", "requested-model", llm.WindowCapability{Total: 1_000_000}
+		},
 		BasePrompt:   basePrompt,
 		ToolBag:      []basetool.BaseTool{&fakeTool{name: "query_traceql", schema: `{"type":"object","properties":{}}`}},
 		GraphCfg:     graph.Config{MaxIterations: 5},
@@ -235,6 +238,11 @@ func testAgentTracingRealGraphModelAndTool(t *testing.T, capture, large bool) {
 		t.Fatalf("normalize: trace=%v err=%v", normalized, err)
 	}
 	run := normalized.Runs[0]
+	for _, step := range normalized.Steps {
+		if step.Kind == "llm" && step.Attributes["ongrid.llm.reasoning_effort"] != "default" {
+			t.Errorf("model request effort lost through callback and normalization: %v", step.Attributes["ongrid.llm.reasoning_effort"])
+		}
+	}
 	if run.Usage.TotalTokens == nil || *run.Usage.TotalTokens != 100 || run.Usage.Conflict || run.ContentAvailable != capture {
 		t.Fatalf("official callback must preserve the capture policy and exactly 100 tokens: %+v", run)
 	}

@@ -13,6 +13,7 @@ export type ImageAttachment = {
 };
 
 export type ToolCallSummary = {
+  result_id?: string;
   id?: string; // server tool_call_id (UUID); absent on history-replay rows
   name: string;
   device_id?: number;
@@ -29,6 +30,7 @@ export type ToolCallSummary = {
 };
 
 export type ChatMessage = {
+  result_id?: string;
   // Server ids are UUIDs (post-2026-05 change); we still accept the
   // optimistic-render synthetic ids that the client mints locally —
   // those are short non-UUID strings ("user-<ts>", "tool-<id>", …).
@@ -49,7 +51,21 @@ export type ChatMessage = {
   tool_call?: ToolCallSummary;
 };
 
+export type ContextUsage = {
+  provider: string; model: string; window: number; input_budget: number; estimated: number;
+  known: boolean; output_reserve: number; reported?: number; tools: number; instructions: number; tool_results: number;
+  status: 'ready' | 'compacting' | 'compacted' | 'deferred' | 'over_limit'; before?: number; after?: number;
+  last_compaction?: { mode: 'summary' | 'excerpt'; saved_at: string; before: number; after: number };
+};
+
+export function getSessionContext(id: string, signal?: AbortSignal) {
+  return request<Pick<ChatSession, 'context_usage' | 'context_window_tokens' | 'runtime_version'>>(
+    'GET', `/chat/sessions/${encodeURIComponent(id)}/context`, undefined, { signal });
+}
+
 export type ChatSession = {
+  context_usage?: ContextUsage;
+  context_window_tokens?: number;
   page_context?: AssistantPage;
   runtime_version?: string;
   apm_source?: { trace_id: string; repo_id: string; source_directory: string; revision: string; commit_sha: string; error?: string };
@@ -60,6 +76,7 @@ export type ChatSession = {
   agent_id?: string | null;
   provider?: string | null;
   model?: string | null;
+  reasoning_effort?: string;
   created_at?: string;
   updated_at?: string;
   closed_at?: string | null;
@@ -92,7 +109,13 @@ export function listSessions(params?: { related_incident_id?: number }) {
   return request<{ items: ChatSession[]; total: number }>('GET', `/chat/sessions${qs}`);
 }
 
+// Older UI preferences may still contain the removed off choice.
+export function chatReasoningEffort(effort?: string) {
+  return effort === 'none' ? '' : effort;
+}
+
 export function createSession(input: {
+  context_window_tokens?: number;
   page_context?: AssistantPage;
   apm_source?: { trace_id: string; service_name: string; service_namespace: string; environment: string; service_version: string; instance_id: string };
   title: string;
@@ -101,8 +124,9 @@ export function createSession(input: {
   agent_id?: string;
   provider?: string;
   model?: string;
+  reasoning_effort?: string;
 }) {
-  return request<ChatSession>('POST', '/chat/sessions', input);
+  return request<ChatSession>('POST', '/chat/sessions', { ...input, reasoning_effort: chatReasoningEffort(input.reasoning_effort) });
 }
 
 export function renameSession(sessionId: string, title: string) {
@@ -113,8 +137,8 @@ export function renameSession(sessionId: string, title: string) {
   );
 }
 
-export function updateSessionModel(sessionId: string, provider: string, model: string) {
-  return request<void>('PATCH', `/chat/sessions/${encodeURIComponent(sessionId)}`, { provider, model });
+export function updateSessionModel(sessionId: string, provider: string, model: string, reasoning_effort = '', context_window_tokens?: number) {
+  return request<void>('PATCH', `/chat/sessions/${encodeURIComponent(sessionId)}`, { provider, model, reasoning_effort: chatReasoningEffort(reasoning_effort), context_window_tokens });
 }
 
 // stopSession interrupts the session's in-flight turn server-side (the SPA
@@ -186,6 +210,7 @@ export type SendOptions = {
   mentions?: Mention[];
   provider?: string;
   model?: string;
+  reasoning_effort?: string;
   // When true, the agent exposes its manager-scoped `web_search` skill
   // to the LLM for this turn. Default omitted = false; the agent stays
   // on internal data so a chat about CPU usage doesn't gratuitously
@@ -196,14 +221,23 @@ export type SendOptions = {
   locale?: string;
 };
 
-export function postMessage(sessionId: string | number, content: string, opts: SendOptions = {}) {
+// Match the Manager's maxMessageBodyBytes, including JSON escaping and options.
+export const MAX_CHAT_BODY_BYTES = 1024 * 1024;
+
+export function chatMessageBody(content: string, opts: SendOptions) {
   const body: Record<string, unknown> = { content };
   if (opts.provider) body.provider = opts.provider;
   if (opts.model) body.model = opts.model;
+  if (opts.reasoning_effort !== undefined) body.reasoning_effort = chatReasoningEffort(opts.reasoning_effort);
   if (opts.mentions && opts.mentions.length > 0) body.mentions = opts.mentions;
   if (opts.webSearchEnabled) body.web_search_enabled = true;
   if (opts.locale) body.locale = opts.locale;
   if (opts.attachmentIds && opts.attachmentIds.length > 0) body.attachment_ids = opts.attachmentIds;
+  return body;
+}
+
+export function postMessage(sessionId: string | number, content: string, opts: SendOptions = {}) {
+  const body = chatMessageBody(content, opts);
   return request<PostMessageResponse>(
     'POST',
     `/chat/sessions/${encodeURIComponent(String(sessionId))}/messages`,
@@ -222,16 +256,42 @@ export function searchMentions(params: { q: string; type?: MentionType; limit?: 
   return request<{ items: MentionItem[] }>('GET', `/aiops/mentions/search${suffix}`);
 }
 
+export type ReasoningCapability = {
+  levels: string[];
+  mode: string;
+  source: 'provider' | 'builtin' | 'fallback' | 'configuration';
+  default_level?: string;
+};
+
+export type WindowCapability = { total?: number; input?: number; output?: number; source?: string; auto: number; options?: number[] | null };
+
 export type LLMProvider = {
+  context_windows?: Record<string, WindowCapability>;
+  reasoning_capabilities?: Record<string, ReasoningCapability>;
+  reasoning_efforts?: Record<string, string[]>;
   id: string;
   label: string;
   models: string[];
   model?: string;
+  reasoning_effort?: string;
 };
 
-export type ModelSelection = { provider: string; model: string };
+export type ModelSelection = { provider: string; model: string; reasoning_effort?: string; context_window_tokens?: number };
+
+export function modelSelectionForCatalog(selection: ModelSelection | null, providers: LLMProvider[]): ModelSelection | null {
+  if (!selection) return null;
+  const { provider: providerID } = selection;
+  const provider = providers.find(item => item.id === providerID);
+  if (selection.context_window_tokens && !provider?.context_windows?.[selection.model]?.options?.includes(selection.context_window_tokens)) selection = { ...selection, context_window_tokens: 0 };
+  const levels = provider?.reasoning_capabilities?.[selection.model]?.levels ?? provider?.reasoning_efforts?.[selection.model];
+  const effort = chatReasoningEffort(selection.reasoning_effort);
+  if (effort && levels && !levels.includes(effort)) return { ...selection, reasoning_effort: '' };
+  return selection;
+}
+
 
 export type ModelCatalog = {
+  runtime_version?: string;
   providers: LLMProvider[];
   default: ModelSelection;
 };
@@ -293,7 +353,16 @@ export type ApprovalPendingStreamEvent = {
 // Only a rejection before runtime dispatch guarantees that resubmission is safe.
 export class RejectedChatTurnError extends ApiError {}
 
+export type GenerationProgress = {
+  phase: 'reasoning' | 'text' | 'tool';
+  tool?: string;
+  bytes: number;
+  text?: string;
+};
+
 export type StreamCallbacks = {
+  onProgress?: (progress: GenerationProgress) => void;
+  onContextUsage?: (usage: ContextUsage) => void;
   onAssistant?: (e: AssistantStreamEvent) => void;
   onToolStart?: (e: ToolStreamEvent) => void;
   onToolEnd?: (e: ToolStreamEvent) => void;
@@ -323,18 +392,10 @@ export async function streamMessage(
   const token = getToken();
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
-  const body: Record<string, unknown> = { content };
-  if (opts.provider) body.provider = opts.provider;
-  if (opts.model) body.model = opts.model;
-  if (opts.mentions && opts.mentions.length > 0) body.mentions = opts.mentions;
-  if (opts.webSearchEnabled) body.web_search_enabled = true;
-  if (opts.locale) body.locale = opts.locale;
-  if (opts.attachmentIds && opts.attachmentIds.length > 0) body.attachment_ids = opts.attachmentIds;
-
   const res = await fetch(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify(chatMessageBody(content, opts)),
     signal,
   });
 
@@ -392,6 +453,12 @@ function dispatchFrame(raw: string, cbs: StreamCallbacks) {
     return;
   }
   switch (event) {
+    case 'generation_progress':
+      cbs.onProgress?.(payload as GenerationProgress);
+      break;
+    case 'context_usage':
+      cbs.onContextUsage?.(payload as ContextUsage);
+      break;
     case 'assistant':
       cbs.onAssistant?.(payload as AssistantStreamEvent);
       break;

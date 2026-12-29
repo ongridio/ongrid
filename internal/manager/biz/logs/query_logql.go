@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/ongridio/ongrid/internal/pkg/logquery"
 )
@@ -48,50 +47,15 @@ func (s *Service) QueryLogQL(ctx context.Context, opts logquery.QueryRangeOption
 	return combined, nil
 }
 
-func searchLogQLPages(ctx context.Context, searcher logquery.Searcher, req logquery.SearchRequest, desired int) (_ *logquery.SearchResult, retErr error) {
-	started := time.Now()
-	openCursor := req.Cursor
-	defer func() {
-		if err := logquery.CloseCursor(context.WithoutCancel(ctx), searcher, openCursor); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("close Elasticsearch search cursor: %w", err))
-		}
-	}()
-	combined := &logquery.SearchResult{
-		Records:  make([]logquery.Record, 0, desired),
-		Backends: []string{},
+func searchLogQLPages(ctx context.Context, searcher logquery.Searcher, req logquery.SearchRequest, desired int) (*logquery.SearchResult, error) {
+	result, err := searchElasticsearchPages(ctx, searcher, req, desired)
+	if err != nil {
+		return nil, err
 	}
-	for len(combined.Records) < desired {
-		req.Limit = min(logquery.MaxSearchLimit, desired-len(combined.Records))
-		page, err := searcher.Search(ctx, req)
-		if err != nil {
-			return nil, err
-		}
-		if page == nil {
-			return nil, errors.New("logquery: Elasticsearch returned an empty search page")
-		}
-		openCursor = page.NextCursor
-		if len(page.Records) > req.Limit {
-			return nil, errors.New("logquery: Elasticsearch returned more records than requested")
-		}
-		combined.Records = append(combined.Records, page.Records...)
-		if len(combined.Backends) == 0 {
-			combined.Backends = append(combined.Backends, page.Backends...)
-		}
-		if !page.HasMore {
-			break
-		}
-		if len(page.Records) == 0 {
-			return nil, errors.New("logquery: Elasticsearch page reports more records without returning progress")
-		}
-		if page.NextCursor == "" {
-			return nil, fmt.Errorf("logquery: Elasticsearch page reports more records without a cursor")
-		}
-		if len(combined.Records) >= desired {
-			combined.HasMore = true
-			break
-		}
-		req.Cursor = page.NextCursor
+	// Unlike structured search, query_logql cannot hand a cursor to its caller.
+	if err := logquery.CloseCursor(context.WithoutCancel(ctx), searcher, result.NextCursor); err != nil {
+		return nil, fmt.Errorf("close Elasticsearch search cursor: %w", err)
 	}
-	combined.TookMS = time.Since(started).Milliseconds()
-	return combined, nil
+	result.NextCursor = ""
+	return result, nil
 }

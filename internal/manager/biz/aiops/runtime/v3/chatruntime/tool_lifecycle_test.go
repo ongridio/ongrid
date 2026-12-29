@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,8 +11,11 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/schema"
+	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	model "github.com/ongridio/ongrid/internal/manager/model/aiops"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
 func TestRuntimeRemovedOrReplacedToolRejectsStaleReference(t *testing.T) {
@@ -152,15 +154,27 @@ func TestToolSearchKeepsTurnSchemaAcrossRefresh(t *testing.T) {
 	}
 	rt.SetToolBag(bag)
 	before := rt.toolBagSnapshot()
+	results := &toolresult.Usecase{}
+	inline := results.BindTools(t.Context(), toolresult.Scope{}, before)
+	results.SetStorageEnabled(func(context.Context) bool { return true })
+	saved := results.BindTools(t.Context(), toolresult.Scope{SessionID: "s"}, before)
+	skill := (&skillCatalogTool{}).bind(before, nil)
+	skill = results.BindTools(t.Context(), toolresult.Scope{SessionID: "s"}, skill)
 	fresh := &fakeTool{name: old.name, schema: `{"type":"object","properties":{"new_param":{"type":"string"}}}`}
 	if err := rt.ReplaceToolSource("mcp__test__", []basetool.BaseTool{fresh}, []basetool.BaseTool{fresh}); err != nil {
 		t.Fatal(err)
 	}
-	search := aiopstools.NewToolSearchTool(bag, nil)
+	search := aiopstools.NewToolSearchTool(nil)
 	for _, tc := range []struct {
 		view []basetool.BaseTool
 		want string
-	}{{before, "old_param"}, {rt.toolBagSnapshot(), "new_param"}} {
+	}{
+		{before, "old_param"},
+		{inline, "old_param"},
+		{saved, "old_param"},
+		{skill, "old_param"},
+		{results.BindTools(t.Context(), toolresult.Scope{}, rt.toolBagSnapshot()), "new_param"},
+	} {
 		result, err := search.InvokableRun(basetool.WithFilteredTools(context.Background(), tc.view), `{"query":"select:mcp__test__search"}`)
 		if err != nil {
 			t.Fatal(err)
@@ -226,4 +240,40 @@ func TestInvalidToolSourceUpdatePreservesExistingViews(t *testing.T) {
 	if _, err := NewRuntime(Config{Sessions: newMemSessions(nil), ChatModel: newScriptedChatModel(), ToolBag: []basetool.BaseTool{old, old}}); err == nil {
 		t.Fatal("startup accepted duplicate tools")
 	}
+}
+
+func TestRegisteredServePageUsesTurnStorageMode(t *testing.T) {
+	ctx := t.Context()
+	results := &toolresult.Usecase{}
+	rt, err := NewRuntime(Config{Sessions: newMemSessions(nil), ChatModel: newScriptedChatModel()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.AppendToolBag([]basetool.BaseTool{aiopstools.NewServePageTool(nil, results, nil)}); err != nil {
+		t.Fatal(err)
+	}
+	registered := rt.toolBagSnapshot()
+	bound := results.BindTools(ctx, toolresult.Scope{}, registered)
+	check := func(info *basetool.ToolInfo, err error, wantTable bool) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var params struct {
+			Properties map[string]json.RawMessage
+			Required   []string
+		}
+		if err := json.Unmarshal(info.Parameters, &params); err != nil {
+			t.Fatal(err)
+		}
+		if _, has := params.Properties["table"]; has != wantTable || len(params.Required) != 1 || params.Required[0] != "html" || params.Properties["html"] == nil {
+			t.Fatalf("unexpected serve_page schema for saved=%v: %s", wantTable, info.Parameters)
+		}
+	}
+	info, err := bound[0].Info(ctx)
+	check(info, err, false)
+	info, err = basetool.FullInfo(ctx, bound[0])
+	check(info, err, false)
+	info, err = registered[0].Info(toolcapture.WithStorageMode(ctx, true))
+	check(info, err, true)
 }

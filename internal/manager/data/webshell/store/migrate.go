@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -14,11 +15,15 @@ import (
 
 // Migrate runs AutoMigrate for the webshell_sessions table.
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(&webshell.Session{}, &webshell.Credential{}, &webshell.KnownHost{})
+	return db.AutoMigrate(&webshell.Session{}, &webshell.Credential{}, &webshell.KnownHost{}, &webshell.Command{})
 }
 
 func (r *Repo) CreateCredential(ctx context.Context, credential *webshell.Credential) error {
-	return r.db.WithContext(ctx).Create(credential).Error
+	err := r.db.WithContext(ctx).Create(credential).Error
+	if err != nil && (errors.Is(err, gorm.ErrDuplicatedKey) || strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "Duplicate entry")) {
+		return errs.ErrConflict
+	}
+	return err
 }
 
 func (r *Repo) ListCredentials(ctx context.Context, userID, deviceID uint64) ([]*webshell.Credential, error) {
@@ -126,14 +131,18 @@ type CloseInput struct {
 	TerminatedBy string
 }
 
-// List returns the most recent N sessions, newest first.
-func (r *Repo) List(ctx context.Context, limit int) ([]*webshell.Session, error) {
+// List orders by ID as a tiebreaker when multiple sessions start in the same second.
+func (r *Repo) List(ctx context.Context, limit int, before string) ([]*webshell.Session, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var out []*webshell.Session
-	if err := r.db.WithContext(ctx).
-		Order("started_at desc").Limit(limit).
+	q := r.db.WithContext(ctx)
+	if before != "" {
+		cursor := r.db.Model(&webshell.Session{}).Select("started_at, id").Where("id = ?", before)
+		q = q.Where("(started_at, id) < (?)", cursor)
+	}
+	if err := q.Order("started_at desc, id desc").Limit(limit).
 		Find(&out).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil

@@ -11,7 +11,9 @@ import (
 	"gorm.io/gorm"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/flow"
+	"github.com/ongridio/ongrid/internal/manager/data/artifactquery"
 	model "github.com/ongridio/ongrid/internal/manager/model/flow"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -24,7 +26,10 @@ func NewRepo(db *gorm.DB) *Repo { return &Repo{db: db} }
 var _ biz.Repo = (*Repo)(nil)
 
 func (r *Repo) Create(ctx context.Context, f *model.Flow) error {
-	return r.db.WithContext(ctx).Create(f).Error
+	if f == nil {
+		return gorm.ErrInvalidValue
+	}
+	return dbx.CreateWithEnabled(r.db.WithContext(ctx), f, f.Enabled)
 }
 
 func (r *Repo) Update(ctx context.Context, f *model.Flow) error {
@@ -91,7 +96,7 @@ func (r *RunRepo) UpdateRun(ctx context.Context, run *model.FlowRun) error {
 
 func (r *RunRepo) GetRun(ctx context.Context, id string) (*model.FlowRun, error) {
 	var run model.FlowRun
-	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&run).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).Where("id = ?", id).First(&run).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}
@@ -102,7 +107,7 @@ func (r *RunRepo) GetRun(ctx context.Context, id string) (*model.FlowRun, error)
 
 func (r *RunRepo) ListRuns(ctx context.Context, flowID uint64, limit int) ([]*model.FlowRun, error) {
 	var out []*model.FlowRun
-	q := r.db.WithContext(ctx).Order("created_at DESC").Limit(limit)
+	q := artifactquery.ForCaller(ctx, r.db).Order("created_at DESC").Limit(limit)
 	if flowID > 0 {
 		q = q.Where("flow_id = ?", flowID)
 	}
@@ -122,7 +127,8 @@ func (r *RunRepo) UpdateNode(ctx context.Context, n *model.FlowRunNode) error {
 
 func (r *RunRepo) ListNodes(ctx context.Context, runID string) ([]*model.FlowRunNode, error) {
 	var out []*model.FlowRunNode
-	if err := r.db.WithContext(ctx).Where("run_id = ?", runID).Order("id ASC").Find(&out).Error; err != nil {
+	runs := artifactquery.ForCaller(ctx, r.db).Model(&model.FlowRun{}).Select("id").Where("id = ?", runID)
+	if err := r.db.WithContext(ctx).Where("run_id IN (?)", runs).Order("id ASC").Find(&out).Error; err != nil {
 		return nil, err
 	}
 	return out, nil

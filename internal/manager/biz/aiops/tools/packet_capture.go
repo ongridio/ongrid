@@ -10,8 +10,11 @@ import (
 	"strings"
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	pcapbiz "github.com/ongridio/ongrid/internal/manager/biz/packetcapture"
 	pcapmodel "github.com/ongridio/ongrid/internal/manager/model/packetcapture"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
 const (
@@ -66,7 +69,7 @@ func (t *GetPacketCaptureSessionTool) Info(context.Context) (*basetool.ToolInfo,
 	return &basetool.ToolInfo{Name: ToolNameGetPCAPSession, Description: "Read a coordinated multi-edge packet capture session for diagnosis. Returns member capture status, normalized cross-edge flows, and merged packet metadata timeline; never returns raw PCAP payloads.", WhenToUse: "Use when the user asks to analyze, compare, or explain a packet capture session. Call this before making network-loss or latency claims.", Parameters: GetPacketCaptureSessionSchema, Class: "read"}, nil
 }
 
-func (t *GetPacketCaptureSessionTool) InvokableRun(ctx context.Context, argsJSON string, _ ...basetool.InvokeOption) (string, error) {
+func (t *GetPacketCaptureSessionTool) InvokableRun(ctx context.Context, argsJSON string, opts ...basetool.InvokeOption) (string, error) {
 	if t.uc == nil {
 		return "", fmt.Errorf("%s: packet capture usecase not configured", ToolNameGetPCAPSession)
 	}
@@ -76,9 +79,18 @@ func (t *GetPacketCaptureSessionTool) InvokableRun(ctx context.Context, argsJSON
 	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
 		return "", fmt.Errorf("%s: bad args: %w", ToolNameGetPCAPSession, err)
 	}
+	ctx = artifact.WithActor(ctx, basetool.ResolveOptions(opts).UserID)
 	detail, err := t.uc.GetSession(ctx, strings.TrimSpace(in.SessionID))
 	if err != nil {
 		return "", err
+	}
+	// A bridge account can own many independent IM threads. A personal
+	// capture or another conversation is outside the active thread.
+	if tenantctx.SharedAccount(ctx) {
+		sessionID := basetool.SessionIDFromContext(ctx)
+		if sessionID == "" || detail == nil || detail.Session == nil || detail.Session.ChatSessionID != sessionID {
+			return "", errs.ErrNotFound
+		}
 	}
 	body, err := json.Marshal(map[string]any{"session": detail.Session, "captures": detail.Captures, "analysis": detail.Analysis})
 	if err != nil {
@@ -175,6 +187,7 @@ func (t *CapturePCAPTool) InvokableRun(ctx context.Context, argsJSON string, opt
 		return "", fmt.Errorf("%s: bad args: %w", ToolNameCapturePCAP, err)
 	}
 	resolved := basetool.ResolveOptions(opts)
+	ctx = artifact.WithActor(ctx, resolved.UserID)
 	source := pcapbiz.SourceChat
 	switch basetool.ArtifactSourceFromContext(ctx) {
 	case basetool.ArtifactSourceWorkflow:

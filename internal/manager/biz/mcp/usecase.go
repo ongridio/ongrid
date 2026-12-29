@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	model "github.com/ongridio/ongrid/internal/manager/model/mcp"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
@@ -30,6 +31,7 @@ type Repo interface {
 	Get(ctx context.Context, id uint64) (*model.Server, error)
 	GetByName(ctx context.Context, name string) (*model.Server, error)
 	List(ctx context.Context) ([]*model.Server, error)
+	ListAccess(ctx context.Context, userID uint64) ([]*model.Server, error)
 	Update(ctx context.Context, id uint64, patch *model.Server) error
 	Delete(ctx context.Context, id uint64) error
 	SetStatus(ctx context.Context, id uint64, status, lastErr string) error
@@ -50,6 +52,8 @@ type ToolChangeHook func(ctx context.Context, serverName string, server *model.S
 
 // Usecase is the MCP-server-registration facade.
 type Usecase struct {
+	accounts            AccountDirectory
+	callSlots           chan struct{}
 	repo                Repo
 	secrets             SecretResolver
 	log                 *slog.Logger
@@ -82,7 +86,8 @@ func NewUsecase(repo Repo, secrets SecretResolver, log *slog.Logger) *Usecase {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Usecase{repo: repo, secrets: secrets, log: log, registrationChanges: make(chan struct{}, 1), commitGate: make(chan struct{}, 1), latestProbe: make(map[uint64]uint64), manualProbes: make(map[uint64]int)}
+	return &Usecase{repo: repo, secrets: secrets, log: log, registrationChanges: make(chan struct{}, 1),
+		callSlots: make(chan struct{}, 2), commitGate: make(chan struct{}, 1), latestProbe: make(map[uint64]uint64), manualProbes: make(map[uint64]int)}
 }
 
 // RegistrationChanges 唤醒唯一的发现 supervisor。合并连续变更，由消费者重新读取
@@ -115,6 +120,9 @@ func (u *Usecase) Create(ctx context.Context, s *model.Server) (*model.Server, e
 	if err := normalizeAndValidate(s); err != nil {
 		return nil, err
 	}
+	if err := u.normalizeAccess(ctx, s, true); err != nil {
+		return nil, err
+	}
 	if err := u.repo.Create(ctx, s); err != nil {
 		return nil, err
 	}
@@ -126,6 +134,9 @@ func (u *Usecase) Create(ctx context.Context, s *model.Server) (*model.Server, e
 func (u *Usecase) Update(ctx context.Context, id uint64, patch *model.Server) error {
 	if patch == nil {
 		return fmt.Errorf("%w: nil patch", errs.ErrInvalid)
+	}
+	if err := u.normalizeAccess(ctx, patch, false); err != nil {
+		return err
 	}
 	if err := normalizeAndValidate(patch); err != nil {
 		return err
@@ -213,10 +224,8 @@ func (u *Usecase) ListEnabled(ctx context.Context) ([]*model.Server, error) {
 	return out, nil
 }
 
-// CallTool connects to the named server and invokes one tool, returning the
-// flattened text content. Used by the MCP tool adapter (trusted path) and by
-// the mcp_call approval executor (post-approval). Errors when the server is
-// unknown, unreachable, or the tool reports isError.
+// CallTool runs an explicitly configured workflow node as its initiator.
+// Chat callers use CallTrusted or the approval executor below.
 func (u *Usecase) CallTool(ctx context.Context, serverName, toolName string, args map[string]any) (string, error) {
 	return u.CallToolRevision(ctx, serverName, toolName, args, "")
 }
@@ -224,12 +233,30 @@ func (u *Usecase) CallTool(ctx context.Context, serverName, toolName string, arg
 // CallToolRevision prevents a pending approval from following a replaced endpoint,
 // credential or tool schema. Empty revision is reserved for existing direct callers.
 func (u *Usecase) CallToolRevision(ctx context.Context, serverName, toolName string, args map[string]any, revision string) (string, error) {
+	return u.call(ctx, serverName, toolName, args, revision, false)
+}
+
+// CallTrusted rejects a stale direct-call adapter if trust was revoked.
+func (u *Usecase) CallTrusted(ctx context.Context, serverName, toolName string, args map[string]any) (string, error) {
+	return u.call(ctx, serverName, toolName, args, "", true)
+}
+
+func (u *Usecase) call(ctx context.Context, serverName, toolName string, args map[string]any, revision string, trustedOnly bool) (string, error) {
+	if u.callSlots != nil {
+		select {
+		case u.callSlots <- struct{}{}:
+			defer func() { <-u.callSlots }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 	s, err := u.repo.GetByName(ctx, serverName)
 	if err != nil {
 		return "", err
 	}
-	if !s.Enabled {
-		return "", fmt.Errorf("%w: MCP server is disabled", errs.ErrForbidden)
+	actor, _ := artifact.Caller(ctx)
+	if !u.allowed(ctx, s, actor) || (trustedOnly && !s.Trusted) {
+		return "", fmt.Errorf("%w: MCP call not permitted", errs.ErrForbidden)
 	}
 	if revision != "" {
 		current, err := u.serverRevision(ctx, s)
@@ -247,6 +274,29 @@ func (u *Usecase) CallToolRevision(ctx context.Context, serverName, toolName str
 	if err := cli.Initialize(ctx); err != nil {
 		return "", err
 	}
+	if _, requested := args[mcpclient.AllPagesArgument]; requested {
+		catalog, err := cachedTools(s.ToolsCacheJSON)
+		if err != nil {
+			return "", err
+		}
+		var native bool
+		for _, t := range catalog {
+			if t.Name != toolName {
+				continue
+			}
+			if mcpclient.CanCollect(t) {
+				return cli.Collect(ctx, t, args)
+			}
+			var schema struct{ Properties map[string]json.RawMessage }
+			if json.Unmarshal(t.InputSchema, &schema) == nil {
+				_, native = schema.Properties[mcpclient.AllPagesArgument]
+			}
+			break
+		}
+		if !native {
+			return "", fmt.Errorf("tool %q does not advertise all-pages collection; refresh its schema or request one page", toolName)
+		}
+	}
 	res, err := cli.CallTool(ctx, toolName, args)
 	if err != nil {
 		return "", err
@@ -254,7 +304,7 @@ func (u *Usecase) CallToolRevision(ctx context.Context, serverName, toolName str
 	if res.IsError {
 		return "", fmt.Errorf("mcp tool %s/%s reported error: %s", serverName, toolName, res.TextContent())
 	}
-	return res.TextContent(), nil
+	return res.ModelContent(ctx)
 }
 
 // Revision returns an opaque identity without exposing resolved credentials.
@@ -288,7 +338,8 @@ func (u *Usecase) serverRevision(ctx context.Context, s *model.Server) (string, 
 		Name, Transport, Endpoint, Credential, Headers, Tools string
 		Enabled, Trusted                                      bool
 		Fields                                                map[string]string
-	}{s.ID, s.Name, s.Transport, s.Endpoint, s.Credential, s.HeaderTemplateJSON, s.ToolsCacheJSON, s.Enabled, s.Trusted, fields})
+		SelectedUsers                                         []uint64 `json:",omitempty"`
+	}{s.ID, s.Name, s.Transport, s.Endpoint, s.Credential, s.HeaderTemplateJSON, s.ToolsCacheJSON, s.Enabled, s.Trusted, fields, s.AllowedUserIDs})
 	if err != nil {
 		return "", fmt.Errorf("encode MCP revision: %w", err)
 	}

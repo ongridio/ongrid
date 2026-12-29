@@ -20,14 +20,14 @@ type ToolCatalog struct {
 	MCP      *MCPSource
 }
 
-func (c ToolCatalog) ListTools() []managerbizflow.ToolMeta {
+func (c ToolCatalog) ListTools(ctx context.Context) []managerbizflow.ToolMeta {
 	bag := c.Registry.BuildBaseTools()
 	if bag == nil {
 		return nil
 	}
 	all := bag.AllTools()
 	out := make([]managerbizflow.ToolMeta, 0, len(all))
-	ctx := context.Background()
+
 	for _, t := range all {
 		if t == nil {
 			continue

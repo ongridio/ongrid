@@ -49,11 +49,8 @@ import (
 // shipping a phantom full-schema for a tool we haven't reasoned
 // through).
 //
-// ToolSearch itself is intentionally NOT listed here — when deferral
-// kicks in BuildBaseTools attaches it via WithExtra so it's force-loaded
-// with a full schema (the LLM needs ToolSearch's schema to actually
-// call ToolSearch). Below threshold the bag never partitions, so
-// ToolSearch sits in the same flat slice as everything else.
+// BuildBaseTools attaches ToolSearch via WithExtra so its own schema is
+// always complete and it does not count toward the threshold.
 var tierByName = map[string]string{
 	// core (always full schema).
 	"load_skill":              "core",
@@ -156,18 +153,9 @@ func CoreToolNames(all []basetool.BaseTool) []string {
 	return out
 }
 
-// ToolBag is the partitioned tool collection. core + deferred together
-// equal the universe of tools the agent has access to. When deferred is
-// empty, deferral is OFF (toolBag size ≤ threshold) and SchemasForLLM
-// returns the full schema for every tool; when deferred is non-empty,
-// deferral is ON and SchemasForLLM swaps each deferred tool through the
-// redactedTool wrapper.
-//
-// extras is the WithExtra slot — typically just ToolSearch itself — and
-// is appended to core unconditionally so the LLM always sees its full
-// schema when deferral is active. extras is an empty slice when
-// deferral is off (the bag is already flat) so callers can chain
-// WithExtra without triggering accidental dual-listing.
+// ToolBag partitions the registry into core, deferred and always-loaded
+// extras. Chat runtimes apply permissions and may expand deferred schemas
+// for the smaller set of tools visible in a single turn.
 type ToolBag struct {
 	mu        sync.RWMutex
 	core      []basetool.BaseTool
@@ -248,9 +236,8 @@ func (b *ToolBag) SchemasForLLM() []basetool.BaseTool {
 	return out
 }
 
-// AllTools returns every tool in the bag (core + extras + deferred),
-// each in its UNREDACTED form. Used by ToolSearch so it can hand back a
-// full schema for any tool the LLM asks about.
+// AllTools returns the unredacted catalog for registration and inventory.
+// ToolSearch only reads tool versions bound to the current turn.
 func (b *ToolBag) AllTools() []basetool.BaseTool {
 	if b == nil {
 		return nil
@@ -264,10 +251,7 @@ func (b *ToolBag) AllTools() []basetool.BaseTool {
 	return out
 }
 
-// DeferredTools returns only the redacted-by-default tier — the slice
-// that SchemasForLLM wraps in redactedTool. Used by ToolSearch to bias
-// "select:..."-less keyword queries toward tools that actually need
-// their schema fetched (the others are already fully exposed).
+// DeferredTools returns the tier that SchemasForLLM initially redacts.
 func (b *ToolBag) DeferredTools() []basetool.BaseTool {
 	if b == nil {
 		return nil
@@ -291,7 +275,7 @@ func (b *ToolBag) IsDeferring() bool {
 	return b.deferring
 }
 
-// Threshold returns the configured deferral threshold. Logging-only.
+// Threshold returns the configured deferral threshold, excluding extras.
 func (b *ToolBag) Threshold() int {
 	if b == nil {
 		return 0
@@ -301,11 +285,7 @@ func (b *ToolBag) Threshold() int {
 	return b.threshold
 }
 
-// WithExtra appends a tool to the always-loaded slot. Used by
-// BuildBaseTools to register ToolSearch after construction (chicken-
-// and-egg: ToolSearch needs the bag as its DeferredToolBagProvider, the
-// bag has to exist before ToolSearch can be built). Returns the same
-// bag so callers can chain.
+// WithExtra appends a tool such as ToolSearch outside the deferral threshold.
 func (b *ToolBag) WithExtra(t basetool.BaseTool) *ToolBag {
 	if b == nil || t == nil {
 		return b
@@ -349,7 +329,7 @@ func (b *ToolBag) Append(t basetool.BaseTool) *ToolBag {
 // ReplaceToolsByNamePrefix replaces the dynamic tools whose wire name begins
 // with prefix. MCP uses one prefix per server, so updating or deleting one
 // registration cannot remove another server's tools. The caller provides the
-// unwrapped tools; this bag remains ToolSearch's authoritative catalog.
+// unwrapped tools for future registrations.
 func (b *ToolBag) ReplaceToolsByNamePrefix(prefix string, replacements []basetool.BaseTool) {
 	if b == nil || strings.TrimSpace(prefix) == "" {
 		return

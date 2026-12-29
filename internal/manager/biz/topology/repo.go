@@ -10,6 +10,7 @@ package topology
 
 import (
 	"context"
+	"time"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/topology"
 )
@@ -20,10 +21,11 @@ import (
 // substring match on Name. Limit / Offset: pagination; Limit==0 means
 // unbounded (callers should normally cap themselves).
 type NodeListFilter struct {
-	Type   string
-	Q      string
-	Limit  int
-	Offset int
+	RecentServices bool
+	Type           string
+	Q              string
+	Limit          int
+	Offset         int
 }
 
 // RelationListFilter narrows Relation.List results. All fields are
@@ -31,16 +33,19 @@ type NodeListFilter struct {
 // SrcOrDstID matches rows where either endpoint equals the id — used
 // by the per-node neighbour listing.
 type RelationListFilter struct {
-	SrcID      uint64
-	DstID      uint64
-	SrcOrDstID uint64
-	Type       string
-	Limit      int
-	Offset     int
+	RecentServices bool
+	SrcID          uint64
+	DstID          uint64
+	SrcOrDstID     uint64
+	Type           string
+	Limit          int
+	Offset         int
 }
 
 // NodeRepo is the persistence contract for Node rows.
 type NodeRepo interface {
+	Transaction(context.Context, func(context.Context) error) error
+	SetServiceActivity(ctx context.Context, active map[uint64]time.Time, inactive []uint64) error
 	// EnsureForDevice 原子地读取或创建设备的节点关联。
 	EnsureForDevice(ctx context.Context, deviceID uint64, name string) (*model.Node, error)
 	Create(ctx context.Context, n *model.Node) error

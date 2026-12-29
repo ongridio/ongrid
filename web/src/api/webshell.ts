@@ -7,7 +7,7 @@
 //   DELETE /api/v1/webshell/sessions/{id}                (admin kill)
 //
 // Auth: an authenticated REST call first mints a one-time 30-second ticket;
-// only that capability appears in the WebSocket URL. SSH passwords never
+// only that capability appears in the WebSocket URL. SSH secrets never
 // travel in WebSocket frames and JWTs never appear in query strings.
 //
 // The caller is responsible for setting `binaryType = 'arraybuffer'`,
@@ -71,9 +71,10 @@ export type ShellControlFrameOut =
 // `ready` confirms the SSH session is up; `auth_error` is retryable and
 // top-level SSH `exit` leaves the terminal page.
 export type ShellControlFrameIn =
-  | { type: 'ready' }
-  | { type: 'auth_error'; message: string }
-  | { type: 'credential_save_error'; message: string }
+  | { type: 'ready'; recording?: boolean }
+  | { type: 'command_audit'; enabled: boolean }
+  | { type: 'auth_error'; message: string; code?: string }
+  | { type: 'credential_save_error'; message: string; code?: string }
   | { type: 'host_key_unknown'; fingerprint: string }
   | { type: 'host_key_changed'; fingerprint: string; expected: string }
   | { type: 'exit'; exit_code: number; message?: string };
@@ -115,15 +116,26 @@ export type ShellSession = {
   exit_code: number;
   terminated_by?: WebshellTerminatedBy | string;
   is_active: boolean;
+  recording_available?: boolean;
+  command_audit?: 'bash' | 'partial' | 'unavailable';
 };
 
 export type ShellSessionListResp = {
   items: ShellSession[];
   total: number;
+  next_before?: string;
+  command_audit_enabled?: boolean;
 };
 
-export function listShellSessions(): Promise<ShellSessionListResp> {
-  return request<ShellSessionListResp>('GET', '/webshell/sessions');
+export function listShellSessions(before?: string): Promise<ShellSessionListResp> {
+  const query = before ? '?before=' + encodeURIComponent(before) : '';
+  return request<ShellSessionListResp>('GET', '/webshell/sessions' + query);
+}
+
+export function fetchShellRecording(id: string, signal: AbortSignal): Promise<string> {
+  return request<string>('GET', `/webshell/sessions/${encodeURIComponent(id)}/recording`, undefined, {
+    signal, headers: { Accept: 'application/x-asciicast' },
+  });
 }
 
 export function killShellSession(id: string): Promise<void> {
@@ -131,6 +143,8 @@ export function killShellSession(id: string): Promise<void> {
 }
 
 export type ShellCredential = {
+  auth_type?: 'password' | 'private_key';
+  public_key?: string;
   id: number;
   ssh_user: string;
   ssh_port: number;
@@ -142,6 +156,8 @@ export type ShellTicketInput = {
   credential_id?: number;
   ssh_user?: string;
   ssh_pass?: string;
+  ssh_private_key?: string;
+  ssh_passphrase?: string;
   ssh_port?: number;
   save_credential?: boolean;
   accept_host_key?: string;
@@ -149,6 +165,13 @@ export type ShellTicketInput = {
 
 export function createShellTicket(deviceId: number | string, input: ShellTicketInput) {
   return request<{ ticket: string; expires_at: string }>('POST', `/devices/${encodeURIComponent(String(deviceId))}/shell/tickets`, input);
+}
+
+export function generateShellCredential(deviceId: number | string, sshUser: string, port: number) {
+  return request<ShellCredential>('POST', `/devices/${encodeURIComponent(String(deviceId))}/shell/credentials/generate`, {
+    ssh_user: sshUser,
+    ssh_port: port,
+  });
 }
 
 export function listShellCredentials(deviceId: number | string) {
@@ -161,4 +184,21 @@ export function deleteShellCredential(deviceId: number | string, credentialId: n
 
 export function resetShellKnownHost(deviceId: number | string, port: number) {
   return request<void>('DELETE', `/devices/${encodeURIComponent(String(deviceId))}/shell/known-hosts/${port}`);
+}
+
+export type ShellCommand = {
+  id: number;
+  session_id: string;
+  ongrid_user_id: number;
+  ssh_user: string;
+  device_id: number;
+  occurred_at: string;
+  command: string;
+  occurrences?: number;
+};
+
+export function searchShellCommands(session: string | undefined, query: string, before: number, signal: AbortSignal) {
+  return request<{ items: ShellCommand[]; next_before?: number }>('POST', '/webshell/commands/search', {
+    session_id: session, query, before,
+  }, { signal });
 }

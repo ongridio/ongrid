@@ -32,7 +32,9 @@ import (
 	biz "github.com/ongridio/ongrid/internal/manager/biz/aiops"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/chatprotocol"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/mentions"
+	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/chatruntime"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	model "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -43,13 +45,14 @@ import (
 // AIOpsService is the narrow service contract the handler depends on.
 // *svc.Service satisfies it by structural typing; tests swap in a fake.
 type AIOpsService interface {
+	GetSession(context.Context, svc.Caller, string) (*model.Session, error)
 	CreateSession(ctx context.Context, caller svc.Caller, in svc.CreateSessionInput) (*model.Session, error)
 	ListSessions(ctx context.Context, caller svc.Caller, limit, offset int, relatedIncidentID *uint64) ([]*model.Session, error)
 	ListMessages(ctx context.Context, caller svc.Caller, sessionID string) ([]*model.Message, error)
 	CloseSession(ctx context.Context, caller svc.Caller, sessionID string) error
 	DeleteSession(ctx context.Context, caller svc.Caller, sessionID string) error
 	RenameSession(ctx context.Context, caller svc.Caller, sessionID string, title string) error
-	UpdateSessionModel(ctx context.Context, caller svc.Caller, sessionID string, provider string, model string) error
+	UpdateSessionModel(ctx context.Context, caller svc.Caller, sessionID string, provider string, model string, reasoningEffort string, window ...int) error
 	PostMessage(ctx context.Context, caller svc.Caller, sessionID string, content string) (*chatprotocol.Reply, error)
 	PostMessageWithOpts(ctx context.Context, caller svc.Caller, sessionID string, content string, opts chatprotocol.RunOptions) (*chatprotocol.Reply, error)
 	PostMessageStream(ctx context.Context, caller svc.Caller, sessionID string, content string, emit chatprotocol.Emit) (*chatprotocol.Reply, error)
@@ -154,6 +157,10 @@ func (h *Handler) SetOperationActions(operations OperationReader, execute Operat
 func (h *Handler) Register(r chi.Router) {
 	r.Post("/v1/chat/sessions", h.createSession)
 	r.Get("/v1/chat/sessions", h.listSessions)
+	r.Get("/v1/chat/sessions/{id}/context", h.getContext)
+	r.Get("/v1/chat/sessions/{id}/tool-results/{resultID}", h.toolResult)
+	r.Get("/v1/chat/sessions/{id}/tool-results/{resultID}/{resultAction}", h.toolResult)
+	r.Post("/v1/chat/sessions/{id}/tool-results/{resultID}/{resultAction}", h.toolResult)
 	r.Post("/v1/chat/sessions/{id}/messages", h.postMessage)
 	r.Post("/v1/chat/sessions/{id}/attachments", h.uploadAttachment)
 	r.Get("/v1/chat/sessions/{id}/attachments/{attachmentID}", h.getAttachment)
@@ -195,7 +202,7 @@ func (h *Handler) getOperation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errs.ErrNotWiredYet)
 		return
 	}
-	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, caller.Role == "admin")
+	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, artifact.IsAdmin(r.Context()))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -224,7 +231,7 @@ func (h *Handler) executeOperationAction(w http.ResponseWriter, r *http.Request)
 		writeErr(w, errs.ErrNotWiredYet)
 		return
 	}
-	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, caller.Role == "admin")
+	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, artifact.IsAdmin(r.Context()))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -311,12 +318,14 @@ func operationArtifactDTOs(items []*model.OperationArtifact) []operationArtifact
 }
 
 type createSessionReq struct {
-	PageContext *model.PageContext     `json:"page_context,omitempty"`
-	APMSource   *model.APMSourceTarget `json:"apm_source,omitempty"`
-	Title       string                 `json:"title"`
-	Scope       []string               `json:"scope,omitempty"`
-	Provider    string                 `json:"provider,omitempty"`
-	Model       string                 `json:"model,omitempty"`
+	ContextWindow   int                    `json:"context_window_tokens,omitempty"`
+	ReasoningEffort *string                `json:"reasoning_effort,omitempty"`
+	PageContext     *model.PageContext     `json:"page_context,omitempty"`
+	APMSource       *model.APMSourceTarget `json:"apm_source,omitempty"`
+	Title           string                 `json:"title"`
+	Scope           []string               `json:"scope,omitempty"`
+	Provider        string                 `json:"provider,omitempty"`
+	Model           string                 `json:"model,omitempty"`
 	// RelatedIncidentID links the session back to an alert incident.
 	// Set by the IncidentDetail "深入诊断" button so the per-incident
 	// agent-timeline panel can list this session under the incident.
@@ -328,6 +337,9 @@ type createSessionReq struct {
 }
 
 type sessionDTO struct {
+	ContextWindow     int                   `json:"context_window_tokens,omitempty"`
+	ContextUsage      *model.ContextUsage   `json:"context_usage,omitempty"`
+	ReasoningEffort   string                `json:"reasoning_effort,omitempty"`
 	PageContext       *model.PageContext    `json:"page_context,omitempty"`
 	RuntimeVersion    string                `json:"runtime_version,omitempty"`
 	APMSource         *model.APMSourceScope `json:"apm_source,omitempty"`
@@ -350,6 +362,7 @@ type listSessionsResp struct {
 }
 
 type postMessageReq struct {
+	ReasoningEffort  *string        `json:"reasoning_effort,omitempty"`
 	Content          string         `json:"content"`
 	AttachmentIDs    []string       `json:"attachment_ids,omitempty"`
 	Provider         string         `json:"provider,omitempty"`
@@ -446,6 +459,7 @@ type postMessageResp struct {
 }
 
 type toolExecutionDTO struct {
+	ResultID     string  `json:"result_id,omitempty"`
 	Name         string  `json:"name"`
 	Status       string  `json:"status"`
 	Error        string  `json:"error,omitempty"`
@@ -456,6 +470,7 @@ type toolExecutionDTO struct {
 }
 
 type messageDTO struct {
+	ResultID    string             `json:"result_id,omitempty"`
 	ToolCall    *toolExecutionDTO  `json:"tool_call,omitempty"`
 	ID          string             `json:"id"`
 	Role        string             `json:"role"`
@@ -532,6 +547,8 @@ func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
 		AgentID:           req.AgentID,
 		Provider:          req.Provider,
 		Model:             req.Model,
+		ContextWindow:     req.ContextWindow,
+		ReasoningEffort:   req.ReasoningEffort,
 	})
 	if err != nil {
 		writeErr(w, err)
@@ -756,6 +773,7 @@ func (h *Handler) postMessage(w http.ResponseWriter, r *http.Request) {
 	opts := chatprotocol.RunOptions{
 		Provider:         req.Provider,
 		Model:            req.Model,
+		ReasoningEffort:  req.ReasoningEffort,
 		Mentions:         toAgentMentions(req.Mentions),
 		WebSearchEnabled: req.WebSearchEnabled,
 		Locale:           req.Locale,
@@ -810,6 +828,7 @@ func (h *Handler) postMessageStream(w http.ResponseWriter, r *http.Request) {
 	opts := chatprotocol.RunOptions{
 		Provider:         req.Provider,
 		Model:            req.Model,
+		ReasoningEffort:  req.ReasoningEffort,
 		Mentions:         toAgentMentions(req.Mentions),
 		WebSearchEnabled: req.WebSearchEnabled,
 		Locale:           req.Locale,
@@ -880,6 +899,10 @@ func eventName(t chatprotocol.EventType) string {
 
 func eventPayload(sessionID string, e chatprotocol.Event) any {
 	switch e.Type {
+	case chatprotocol.EventGenerationProgress:
+		return e.Progress
+	case chatprotocol.EventContextUsage:
+		return e.ContextUsage
 	case chatprotocol.EventAssistant:
 		if e.Assistant == nil {
 			return map[string]any{"session_id": sessionID}
@@ -995,6 +1018,25 @@ func writeSSE(w http.ResponseWriter, f http.Flusher, name string, payload any) {
 	f.Flush()
 }
 
+func (h *Handler) getContext(w http.ResponseWriter, r *http.Request) {
+	caller, ok := callerFromCtx(r.Context())
+	if !ok {
+		writeErr(w, errs.ErrUnauthorized)
+		return
+	}
+	id, err := parseID(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	sess, err := h.svc.GetSession(r.Context(), caller, id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"context_window_tokens": sess.ContextWindow, "context_usage": sess.ContextUsage, "runtime_version": sess.RuntimeVersion})
+}
+
 func (h *Handler) listMessages(w http.ResponseWriter, r *http.Request) {
 	caller, ok := callerFromCtx(r.Context())
 	if !ok {
@@ -1065,9 +1107,11 @@ func (h *Handler) closeSession(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateSessionReq struct {
-	Title    *string `json:"title,omitempty"`
-	Provider *string `json:"provider,omitempty"`
-	Model    *string `json:"model,omitempty"`
+	ContextWindow   *int    `json:"context_window_tokens,omitempty"`
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
+	Title           *string `json:"title,omitempty"`
+	Provider        *string `json:"provider,omitempty"`
+	Model           *string `json:"model,omitempty"`
 }
 
 // @Summary Update chat session title or model route
@@ -1092,7 +1136,7 @@ func (h *Handler) updateSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errors.Join(errs.ErrInvalid, err))
 		return
 	}
-	if req.Title == nil && req.Provider == nil && req.Model == nil {
+	if req.Title == nil && req.Provider == nil && req.Model == nil && req.ReasoningEffort == nil && req.ContextWindow == nil {
 		writeErr(w, fmt.Errorf("%w: no session fields supplied", errs.ErrInvalid))
 		return
 	}
@@ -1102,12 +1146,20 @@ func (h *Handler) updateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.Provider != nil || req.Model != nil {
+	if req.Provider != nil || req.Model != nil || req.ReasoningEffort != nil || req.ContextWindow != nil {
 		if req.Provider == nil || req.Model == nil {
 			writeErr(w, fmt.Errorf("%w: provider and model must be supplied together", errs.ErrInvalid))
 			return
 		}
-		if err := h.svc.UpdateSessionModel(r.Context(), caller, id, *req.Provider, *req.Model); err != nil {
+		effort := ""
+		if req.ReasoningEffort != nil {
+			effort = *req.ReasoningEffort
+		}
+		var window []int
+		if req.ContextWindow != nil {
+			window = []int{*req.ContextWindow}
+		}
+		if err := h.svc.UpdateSessionModel(r.Context(), caller, id, *req.Provider, *req.Model, effort, window...); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -1230,32 +1282,83 @@ func (h *Handler) listModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errs.ErrUnauthorized)
 		return
 	}
+	type windowDTO struct {
+		llm.WindowCapability
+		Options []int `json:"options"`
+		Auto    int   `json:"auto"`
+	}
 	type providerDTO struct {
-		ID     string   `json:"id"`
-		Label  string   `json:"label"`
-		Models []string `json:"models"`
-		Model  string   `json:"model,omitempty"`
+		ContextWindows        map[string]windowDTO               `json:"context_windows,omitempty"`
+		ReasoningCapabilities map[string]llm.ReasoningCapability `json:"reasoning_capabilities,omitempty"`
+		ReasoningEfforts      map[string][]string                `json:"reasoning_efforts,omitempty"`
+		ID                    string                             `json:"id"`
+		Label                 string                             `json:"label"`
+		Models                []string                           `json:"models"`
+		Model                 string                             `json:"model,omitempty"`
 	}
 	type defaultDTO struct {
-		Provider string `json:"provider"`
-		Model    string `json:"model"`
+		ReasoningEffort string `json:"reasoning_effort"`
+		Provider        string `json:"provider"`
+		Model           string `json:"model"`
 	}
 	type respDTO struct {
-		Providers []providerDTO `json:"providers"`
-		Default   defaultDTO    `json:"default"`
+		RuntimeVersion string        `json:"runtime_version,omitempty"`
+		Providers      []providerDTO `json:"providers"`
+		Default        defaultDTO    `json:"default"`
 	}
 	out := respDTO{Providers: []providerDTO{}}
+	if s, ok := h.svc.(interface {
+		SessionVersion(context.Context) (contract.Version, error)
+	}); ok {
+		if v, e := s.SessionVersion(r.Context()); e == nil {
+			out.RuntimeVersion = string(v)
+		}
+	}
 	if h.catalog != nil {
-		for _, p := range h.catalog.Providers() {
+		var providers []llm.ProviderInfo
+		if catalog, ok := h.catalog.(interface {
+			ProvidersContext(context.Context) []llm.ProviderInfo
+		}); ok {
+			providers = catalog.ProvidersContext(r.Context())
+		} else {
+			providers = h.catalog.Providers()
+		}
+		for _, p := range providers {
+			efforts := make(map[string][]string)
+			capabilities := make(map[string]llm.ReasoningCapability)
+			for _, model := range append(append([]string(nil), p.Models...), p.Model) {
+				if model == "" {
+					continue
+				}
+				capability := p.Reasoning(model)
+				capabilities[model] = capability
+				if levels := capability.Levels; len(levels) > 0 {
+					efforts[model] = levels
+				}
+			}
+			windows := map[string]windowDTO{}
+			for id, c := range p.ContextWindows {
+				auto, _, _ := c.Budget(0)
+				windows[id] = windowDTO{c, c.Options(), auto}
+			}
 			out.Providers = append(out.Providers, providerDTO{
-				ID:     p.ID,
-				Label:  p.Label,
-				Models: p.Models,
-				Model:  p.Model,
+				ContextWindows:        windows,
+				ReasoningCapabilities: capabilities,
+				ReasoningEfforts:      efforts,
+				ID:                    p.ID,
+				Label:                 p.Label,
+				Models:                p.Models,
+				Model:                 p.Model,
 			})
 		}
 		defID, defModel := h.catalog.Default()
 		out.Default = defaultDTO{Provider: defID, Model: defModel}
+		for _, provider := range providers {
+			if provider.ID == defID {
+				out.Default.ReasoningEffort = provider.DefaultEffort(defModel)
+				break
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1274,9 +1377,11 @@ func toSessionDTO(s *model.Session) sessionDTO {
 		AgentID:           s.AgentID,
 		Provider:          s.Provider,
 		Model:             s.Model,
-		CreatedAt:         s.CreatedAt,
-		UpdatedAt:         s.UpdatedAt,
-		ClosedAt:          s.ClosedAt,
+		ContextWindow:     s.ContextWindow, ContextUsage: s.ContextUsage,
+		ReasoningEffort: s.ReasoningEffort,
+		CreatedAt:       s.CreatedAt,
+		UpdatedAt:       s.UpdatedAt,
+		ClosedAt:        s.ClosedAt,
 	}
 	if s.ScopeJSON != nil && *s.ScopeJSON != "" {
 		var scope []string
@@ -1297,6 +1402,9 @@ func toMessageDTO(m *model.Message) messageDTO {
 	if m.Content != nil {
 		out.Content = *m.Content
 	}
+	if m.ResultID != nil {
+		out.ResultID = *m.ResultID
+	}
 	if m.ToolCallID != nil {
 		out.ToolCallID = *m.ToolCallID
 	}
@@ -1308,6 +1416,9 @@ func toMessageDTO(m *model.Message) messageDTO {
 	}
 	if tc := m.ToolExecution; tc != nil {
 		x := &toolExecutionDTO{Name: tc.ToolName, Status: tc.Status, ArgumentsRaw: tc.ArgumentsJSON, DeviceID: tc.DeviceID}
+		if tc.ResultID != nil {
+			x.ResultID = *tc.ResultID
+		}
 		if tc.Error != nil {
 			x.Error = *tc.Error
 		}

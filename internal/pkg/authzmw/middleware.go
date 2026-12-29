@@ -74,6 +74,11 @@ func (m *Middleware) Require(obj, act string) func(http.Handler) http.Handler {
 				http.Error(w, errs.ErrUnauthorized.Error(), http.StatusUnauthorized)
 				return
 			}
+			// A legacy member grant must not override the platform read-only role.
+			if t.Role == "viewer" && act != "read" {
+				http.Error(w, errs.ErrForbidden.Error(), http.StatusForbidden)
+				return
+			}
 			if t.IsSuperuser {
 				next.ServeHTTP(w, r)
 				return

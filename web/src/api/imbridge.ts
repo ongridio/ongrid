@@ -1,14 +1,15 @@
 import { request } from './client';
 
 // IM bridge app CRUD — admin endpoints for managing Feishu / DingTalk /
-// Telegram / Slack bot registrations. Default mode is `stream` so manager
+// Telegram / Slack / WeCom bot registrations. Default mode is `stream` so manager
 // dials out; webhook is fallback for inbound-only environments.
 // Telegram is stream-only (getUpdates long-poll, ADR-031); Slack is
 // stream-only (Socket Mode WebSocket — same proxy-friendly philosophy).
 // Both REQUIRE allow_from for safety: Telegram bots are publicly reachable
 // by username, Slack bots respond to any workspace member by default.
 
-export type IMProvider = 'feishu' | 'dingtalk' | 'telegram' | 'slack';
+// WeCom uses exact member IDs and chat:<group ID> entries. Empty enables ID lookup only.
+export type IMProvider = 'feishu' | 'dingtalk' | 'telegram' | 'slack' | 'wecom';
 export type IMMode = 'stream' | 'webhook';
 
 // What the manager's stream supervisor last observed for one app's long

@@ -5,9 +5,7 @@
 // workers.
 package basetool
 
-import (
-	"context"
-)
+import "context"
 
 type filteredToolsCtxKeyT struct{}
 
@@ -24,10 +22,28 @@ func WithFilteredTools(ctx context.Context, tools []BaseTool) context.Context {
 	return context.WithValue(ctx, filteredToolsCtxKey, tools)
 }
 
-// FilteredToolsFromContext retrieves the persona-filtered tool slice from
-// ctx, if any. Returns nil when no filtering was applied (caller should
-// fall back to the full tool universe).
+// FilteredToolsFromContext returns the authorized view for this turn.
+// A missing view grants no search access.
 func FilteredToolsFromContext(ctx context.Context) []BaseTool {
 	v, _ := ctx.Value(filteredToolsCtxKey).([]BaseTool)
 	return v
+}
+
+// FullInfo preserves the schema of the bound tool version through per-turn
+// wrappers. Tools without a separate snapshot carry their own execution schema.
+func FullInfo(ctx context.Context, tool BaseTool) (*ToolInfo, error) {
+	read := tool.Info
+	if snapshot, ok := tool.(interface {
+		FullInfo(context.Context) (*ToolInfo, error)
+	}); ok {
+		read = snapshot.FullInfo
+	}
+	info, err := read(ctx)
+	if err != nil || info == nil || len(info.ExecutionParameters) == 0 {
+		return info, err
+	}
+	full := *info
+	full.Parameters = info.ExecutionParameters
+	full.ExecutionParameters = nil
+	return &full, nil
 }

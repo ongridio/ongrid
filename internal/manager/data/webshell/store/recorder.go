@@ -31,8 +31,8 @@ func (a Recorder) Close(ctx context.Context, sessionID string, endedAt time.Time
 	})
 }
 
-func (a Recorder) List(ctx context.Context, limit int) ([]*wsmodel.Session, error) {
-	return a.repo.List(ctx, limit)
+func (a Recorder) List(ctx context.Context, limit int, before string) ([]*wsmodel.Session, error) {
+	return a.repo.List(ctx, limit, before)
 }
 
 func NewRecorder(repo *Repo) Recorder { return Recorder{repo: repo} }

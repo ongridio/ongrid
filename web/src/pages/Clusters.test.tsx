@@ -6,13 +6,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import ClustersPage, { DeviceClusterDetailPage } from "./Clusters";
 import { server } from "@/test/msw-server";
 
-const permissions = vi.hoisted(() => ({ isAdmin: true }));
+const permissions = vi.hoisted(() => ({ isAdmin: true, member: false }));
 
 vi.mock("@/store/me", () => ({
   usePermissions: () => ({
     isAdmin: permissions.isAdmin,
-    canMutate: permissions.isAdmin,
-    role: permissions.isAdmin ? "admin" : "user",
+    canMutate: permissions.isAdmin || permissions.member,
+    role: permissions.isAdmin ? "admin" : permissions.member ? "user" : "viewer",
   }),
 }));
 
@@ -95,6 +95,7 @@ describe("device cluster pages", () => {
   beforeEach(() => {
     localStorage.setItem("ongrid-locale", "zh-CN");
     permissions.isAdmin = true;
+    permissions.member = false;
     installBaseHandlers();
   });
 
@@ -458,6 +459,48 @@ describe("device cluster pages", () => {
     await waitFor(() =>
       expect(within(dialog).getByText("排队中")).toBeInTheDocument(),
     );
+  });
+
+  it("loads both cluster types and host details without requesting write-only profiles as a viewer", async () => {
+    permissions.isAdmin = false;
+    let requests = 0;
+    server.use(http.get("/api/v1/edge-enrollment-profiles", () => {
+      requests++;
+      return new HttpResponse("forbidden", { status: 403 });
+    }));
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/clusters"]}>
+        <Routes>
+          <Route path="/clusters" element={<ClustersPage />} />
+          <Route path="/clusters/:clusterId" element={<DeviceClusterDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByRole("link", { name: "k8s-prod" });
+    await user.click(screen.getByRole("link", { name: "bare-metal-prod" }));
+    await screen.findByRole("heading", { name: "成员设备" });
+    expect(requests).toBe(0);
+    expect(screen.queryByText("有效安装批次")).not.toBeInTheDocument();
+    expect(screen.queryByText("安装批次")).not.toBeInTheDocument();
+  });
+
+  it("keeps host details available when a user's organization denies enrollment profiles", async () => {
+    permissions.isAdmin = false;
+    permissions.member = true;
+    server.use(http.get("/api/v1/edge-enrollment-profiles", () => new HttpResponse("forbidden", { status: 403 })));
+    renderDetail();
+    await screen.findByRole("heading", { name: "成员设备" });
+    expect(screen.queryByText("有效安装批次")).not.toBeInTheDocument();
+    expect(screen.queryByText("安装批次")).not.toBeInTheDocument();
+  });
+
+  it("keeps permitted installation batches visible to members without delete controls", async () => {
+    permissions.isAdmin = false;
+    permissions.member = true;
+    renderDetail();
+    expect(await screen.findByText("prod rollout")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /删除安装批次/ })).not.toBeInTheDocument();
   });
 
   it("hides write actions from non-admin users", async () => {

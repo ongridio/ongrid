@@ -16,6 +16,8 @@ import (
 	"github.com/cloudwego/eino/compose"
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
+	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
 )
 
 // MCPCaller runs an MCP tool synchronously (trusted-server path).
@@ -30,15 +32,16 @@ type MCPProposer interface {
 
 // MCPTool is the BaseTool wrapping one (server, tool) pair.
 type MCPTool struct {
-	server   string
-	bareName string // the MCP tool's own name
-	wireName string // mcp__<server>__<tool>
-	desc     string
-	schema   json.RawMessage
-	trusted  bool
-	caller   MCPCaller
-	proposer MCPProposer
-	log      *slog.Logger
+	visibility *basetool.MCPVisibility
+	server     string
+	bareName   string // the MCP tool's own name
+	wireName   string // mcp__<server>__<tool>
+	desc       string
+	schema     json.RawMessage
+	trusted    bool
+	caller     MCPCaller
+	proposer   MCPProposer
+	log        *slog.Logger
 }
 
 // NewMCPTool builds the adapter. schema is the MCP tool's inputSchema (raw
@@ -55,6 +58,12 @@ func NewMCPTool(server, bareName, desc string, schema json.RawMessage, trusted b
 		proposer: proposer,
 		log:      log,
 	}
+}
+
+// WithVisibility binds this registration before publishing its tools.
+func (t *MCPTool) WithVisibility(v *basetool.MCPVisibility) *MCPTool {
+	t.visibility = v
+	return t
 }
 
 // MCPToolNamePrefix is the wire-name prefix every MCP tool carries. Callers
@@ -82,26 +91,8 @@ func sanitizeMCPSeg(s string) string {
 	return b.String()
 }
 
-// MCPToolClass infers an MCP tool's risk class from its name. MCP servers
-// rarely set the readOnlyHint annotation, so we read the verb: pure-read
-// queries (k8s list/get/log/top/stats/view/...) are "read" and can be
-// single-node test-run; anything naming a mutating verb — or unknown — stays
-// "destructive" so it is gated to full-flow runs / approval. Decoupled from the
-// server's `trusted` flag, which governs only the sync-vs-approval run path.
-func MCPToolClass(bareName string) string {
-	n := strings.ToLower(bareName)
-	for _, v := range []string{"delete", "remove", "create", "apply", "exec", "scale", "restart", "patch", "update", "drain", "cordon", "rollout", "evict", "kill", "destroy", "stop", "start", "attach", "write"} {
-		if strings.Contains(n, v) {
-			return "destructive"
-		}
-	}
-	for _, v := range []string{"list", "get", "read", "view", "describe", "log", "top", "stat", "status", "summary", "event", "watch", "search", "info", "query", "show", "fetch", "inspect", "config", "cat", "tail", "head"} {
-		if strings.Contains(n, v) {
-			return "read"
-		}
-	}
-	return "destructive"
-}
+// MCPToolClass returns the execution class used by the chat and flow adapters.
+func MCPToolClass(bareName string) string { return mcpclient.ToolClass(bareName) }
 
 func (t *MCPTool) Info(_ context.Context) (*basetool.ToolInfo, error) {
 	class := MCPToolClass(t.bareName)
@@ -120,6 +111,7 @@ func (t *MCPTool) Info(_ context.Context) (*basetool.ToolInfo, error) {
 		Parameters:   schema,
 		Class:        class,
 		Confirmation: basetool.ConfirmationSelfManaged,
+		MCP:          t.visibility,
 		Origin:       basetool.OriginMCP, // runtime-discovered → routed to specialists, not the coordinator
 	}, nil
 }
@@ -135,7 +127,7 @@ func (t *MCPTool) InvokableRun(ctx context.Context, argsJSON string, opts ...bas
 		if t.caller == nil {
 			return "", fmt.Errorf("mcp %s: caller not wired", t.wireName)
 		}
-		return t.caller.CallMCPTool(ctx, t.server, t.bareName, args)
+		return t.caller.CallMCPTool(artifact.WithActor(ctx, basetool.ResolveOptions(opts).UserID), t.server, t.bareName, args)
 	}
 	if t.proposer == nil {
 		return "", fmt.Errorf("mcp %s: approval not wired", t.wireName)
