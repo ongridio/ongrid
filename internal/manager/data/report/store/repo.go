@@ -53,7 +53,16 @@ func (r *Repo) UpdateReport(ctx context.Context, rpt *model.Report) error {
 }
 
 func (r *Repo) CreateSchedule(ctx context.Context, s *model.ReportSchedule) error {
-	return r.db.WithContext(ctx).Create(s).Error
+	if s == nil {
+		return gorm.ErrInvalidValue
+	}
+	// Shadow default:true so the INSERT preserves both independent switches.
+	row := struct {
+		Schedule     *model.ReportSchedule `gorm:"embedded"`
+		InAppVisible bool
+		Enabled      bool
+	}{Schedule: s, InAppVisible: s.InAppVisible, Enabled: s.Enabled}
+	return r.db.WithContext(ctx).Table(s.TableName()).Create(&row).Error
 }
 
 func (r *Repo) GetSchedule(ctx context.Context, id uint64) (*model.ReportSchedule, error) {

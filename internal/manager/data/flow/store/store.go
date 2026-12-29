@@ -12,6 +12,7 @@ import (
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/flow"
 	model "github.com/ongridio/ongrid/internal/manager/model/flow"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -24,7 +25,10 @@ func NewRepo(db *gorm.DB) *Repo { return &Repo{db: db} }
 var _ biz.Repo = (*Repo)(nil)
 
 func (r *Repo) Create(ctx context.Context, f *model.Flow) error {
-	return r.db.WithContext(ctx).Create(f).Error
+	if f == nil {
+		return gorm.ErrInvalidValue
+	}
+	return dbx.CreateWithEnabled(r.db.WithContext(ctx), f, f.Enabled)
 }
 
 func (r *Repo) Update(ctx context.Context, f *model.Flow) error {

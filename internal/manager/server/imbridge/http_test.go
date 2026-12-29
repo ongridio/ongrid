@@ -9,6 +9,26 @@ import (
 	model "github.com/ongridio/ongrid/internal/manager/model/imbridge"
 )
 
+func TestAppPayloadEnabledDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		body           string
+		create, update bool
+	}{
+		{`{"provider":"feishu"}`, true, false},
+		{`{"provider":"feishu","enabled":false}`, false, false},
+		{`{"provider":" WeCom "}`, false, false},
+		{`{"provider":"wecom","enabled":true}`, true, true},
+	} {
+		var p appPayload
+		if err := json.Unmarshal([]byte(tc.body), &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.createInput().Enabled != tc.create || p.toInput().Enabled != tc.update {
+			t.Errorf("unexpected enabled flag for %s", tc.body)
+		}
+	}
+}
+
 // The stream block is opt-in: an app the supervisor has not observed yet
 // must not look like a stopped client, so the field stays out of the JSON.
 func TestToAppDTOWithStream(t *testing.T) {

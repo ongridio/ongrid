@@ -335,7 +335,7 @@ func (r *Repo) UpsertChannelByName(ctx context.Context, in *model.Channel) (*mod
 	var existing model.Channel
 	err := dbx.WithContext(ctx, r.db).Where("name = ?", in.Name).First(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if err := dbx.WithContext(ctx, r.db).Create(in).Error; err != nil {
+		if err := r.CreateChannel(ctx, in); err != nil {
 			return nil, err
 		}
 		return in, nil
@@ -463,7 +463,7 @@ func (r *Repo) CreateRule(ctx context.Context, in *model.Rule) error {
 	if in == nil {
 		return errs.ErrInvalid
 	}
-	return dbx.WithContext(ctx, r.db).Create(in).Error
+	return dbx.CreateWithEnabled(dbx.WithContext(ctx, r.db), in, in.Enabled)
 }
 
 func (r *Repo) GetRuleByID(ctx context.Context, id uint64) (*model.Rule, error) {
@@ -555,7 +555,7 @@ func (r *Repo) UpsertBuiltinRule(ctx context.Context, in *model.Rule) (*model.Ru
 	var existing model.Rule
 	err := dbx.WithContext(ctx, r.db).Where("rule_key = ?", in.RuleKey).First(&existing).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if err := dbx.WithContext(ctx, r.db).Create(in).Error; err != nil {
+		if err := r.CreateRule(ctx, in); err != nil {
 			return nil, err
 		}
 		return in, nil
@@ -670,7 +670,7 @@ func (r *Repo) CreateChannel(ctx context.Context, in *model.Channel) error {
 	if in == nil {
 		return errs.ErrInvalid
 	}
-	return dbx.WithContext(ctx, r.db).Create(in).Error
+	return dbx.CreateWithEnabled(dbx.WithContext(ctx, r.db), in, in.Enabled)
 }
 
 func (r *Repo) GetChannelByID(ctx context.Context, id uint64) (*model.Channel, error) {

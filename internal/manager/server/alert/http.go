@@ -643,7 +643,7 @@ func (h *Handler) createChannel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req channelReq
+	req := channelReq{Enabled: true}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, errors.Join(errs.ErrInvalid, err))
 		return
@@ -786,7 +786,7 @@ func (h *Handler) createRule(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req ruleReq
+	req := ruleReq{Enabled: true}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, errors.Join(errs.ErrInvalid, err))
 		return
