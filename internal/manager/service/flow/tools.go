@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	aiopstoolsbase "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	aiopstoolsdec "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/decorators"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	managerbizflow "github.com/ongridio/ongrid/internal/manager/biz/flow"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type ToolInvoker struct {
@@ -93,7 +95,8 @@ func (s *ToolInvoker) InvokeTool(ctx context.Context, name string, args json.Raw
 	if info, ierr := t.Info(ctx); ierr == nil && len(info.Parameters) > 0 {
 		argsStr = managerbizflow.CoerceArgsToSchema(argsStr, info.Parameters)
 	}
-	out, err := t.InvokableRun(ctx, argsStr)
+	owner, _ := artifact.Caller(ctx)
+	out, err := t.InvokableRun(ctx, argsStr, aiopstoolsbase.WithUserID(owner))
 	if err != nil {
 		return nil, err
 	}

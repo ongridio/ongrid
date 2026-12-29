@@ -34,6 +34,7 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/mentions"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/chatruntime"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	model "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	svc "github.com/ongridio/ongrid/internal/manager/service/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -201,7 +202,7 @@ func (h *Handler) getOperation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errs.ErrNotWiredYet)
 		return
 	}
-	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, caller.Role == "admin")
+	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, artifact.IsAdmin(r.Context()))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -230,7 +231,7 @@ func (h *Handler) executeOperationAction(w http.ResponseWriter, r *http.Request)
 		writeErr(w, errs.ErrNotWiredYet)
 		return
 	}
-	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, caller.Role == "admin")
+	op, err := h.operations.GetOwned(r.Context(), chi.URLParam(r, "id"), caller.UserID, artifact.IsAdmin(r.Context()))
 	if err != nil {
 		writeErr(w, err)
 		return

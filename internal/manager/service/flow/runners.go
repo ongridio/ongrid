@@ -8,6 +8,7 @@ import (
 
 	aiopschatruntime "github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	managerbizalert "github.com/ongridio/ongrid/internal/manager/biz/alert"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	managermodelalert "github.com/ongridio/ongrid/internal/manager/model/alert"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
 	"github.com/ongridio/ongrid/internal/pkg/notify"
@@ -26,7 +27,9 @@ type agentWorkerSpawner interface {
 type AgentRunner struct{ Runtime agentWorkerSpawner }
 
 func (s AgentRunner) RunAgent(ctx context.Context, persona, prompt string) (string, error) {
+	owner, _ := artifact.Caller(ctx)
 	w, err := s.Runtime.SpawnWorker(ctx, aiopschatruntime.SpawnRequest{
+		OwnerUserID: owner,
 		AgentName:   persona,
 		Prompt:      prompt,
 		Background:  false, // sync — the flow engine owns concurrency

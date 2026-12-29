@@ -7,6 +7,7 @@ import (
 	"gorm.io/gorm"
 
 	bizreport "github.com/ongridio/ongrid/internal/manager/biz/report"
+	"github.com/ongridio/ongrid/internal/manager/data/artifactquery"
 	model "github.com/ongridio/ongrid/internal/manager/model/report"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
@@ -38,7 +39,7 @@ func (r *Repo) CountReports(ctx context.Context, f bizreport.ReportFilter) (int6
 }
 
 func (r *Repo) reportListQuery(ctx context.Context, f bizreport.ReportFilter) *gorm.DB {
-	q := r.db.WithContext(ctx).Model(&model.Report{})
+	q := artifactquery.ForCaller(ctx, r.db).Model(&model.Report{})
 	if f.Status != "" {
 		q = q.Where("status = ?", f.Status)
 	}
@@ -55,7 +56,7 @@ func (r *Repo) reportListQuery(ctx context.Context, f bizreport.ReportFilter) *g
 }
 
 func (r *Repo) DeleteReport(ctx context.Context, id string) error {
-	res := r.db.WithContext(ctx).Where("id = ?", id).Delete(&model.Report{})
+	res := artifactquery.ForCaller(ctx, r.db).Where("id = ?", id).Delete(&model.Report{})
 	if res.Error != nil {
 		return res.Error
 	}
@@ -80,7 +81,7 @@ func (r *Repo) ListSchedules(ctx context.Context, ownerID uint64, all bool) ([]*
 }
 
 func (r *Repo) DeleteSchedule(ctx context.Context, id uint64) error {
-	res := r.db.WithContext(ctx).Where("id = ?", id).Delete(&model.ReportSchedule{})
+	res := artifactquery.ForCaller(ctx, r.db).Where("id = ?", id).Delete(&model.ReportSchedule{})
 	if res.Error != nil {
 		return res.Error
 	}
