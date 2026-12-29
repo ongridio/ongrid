@@ -30,6 +30,7 @@
   {"method":"DELETE","path":"/v1/users/{id}/sessions/{session_id}","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"GET","path":"/v1/iam/sso/providers","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"POST","path":"/v1/iam/sso/providers","reason":"Interactive login, identity and session management remain console-only."},
+  {"method":"DELETE","path":"/v1/iam/sso/providers/{id}","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"POST","path":"/v1/iam/sso/providers/{id}/test","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"POST","path":"/v1/iam/sso/test/complete","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"GET","path":"/v1/iam/sso/providers/{id}/members","reason":"Interactive login, identity and session management remain console-only."},

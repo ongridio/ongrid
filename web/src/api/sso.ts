@@ -47,6 +47,8 @@ export const loginOptions = () =>
 export const listProviders = () => request<{ items: Provider[] }>('GET', '/iam/sso/providers');
 export const saveProvider = (provider: Provider, secret: string) =>
   request<Provider>('POST', '/iam/sso/providers', { ...provider, client_secret: secret });
+export const deleteProvider = (id: number, version: number) =>
+  request<void>('DELETE', '/iam/sso/providers/' + id, { version });
 export const identities = () =>
   request<{ items: Identity[]; can_edit: boolean; required: boolean }>('GET', '/me/identities');
 export const listMembers = (id: number) =>

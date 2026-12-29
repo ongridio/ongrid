@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -22,6 +23,8 @@ import (
 const LoginTTL = 5 * time.Minute
 
 var ErrProvider = errors.New("identity provider unavailable")
+var ErrProviderEnabled = fmt.Errorf("%w: provider is enabled", errs.ErrConflict)
+var ErrProviderLinked = fmt.Errorf("%w: provider has linked accounts", errs.ErrConflict)
 
 type Repo interface {
 	Sessions(context.Context, uint64) ([]model.LoginSession, error)
@@ -29,6 +32,7 @@ type Repo interface {
 	Providers(context.Context, bool) ([]model.SSOProvider, error)
 	Provider(context.Context, uint64) (*model.SSOProvider, error)
 	Save(context.Context, *model.SSOProvider) error
+	DeleteProvider(ctx context.Context, id, version uint64) error
 	RegistrationOrgsExist(context.Context, []uint64) (bool, error)
 	Start(context.Context, *model.SSOTransaction) error
 	Consume(context.Context, string, string, uint64) (*model.SSOTransaction, error)
@@ -60,6 +64,13 @@ func New(repo Repo, memberships Memberships) *Usecase {
 
 func (u *Usecase) Providers(ctx context.Context, enabledOnly bool) ([]model.SSOProvider, error) {
 	return u.repo.Providers(ctx, enabledOnly)
+}
+
+func (u *Usecase) DeleteProvider(ctx context.Context, id, version uint64) error {
+	if id == 0 || version == 0 {
+		return errs.ErrInvalid
+	}
+	return u.repo.DeleteProvider(ctx, id, version)
 }
 
 func (u *Usecase) Sessions(ctx context.Context, userID uint64) ([]model.LoginSession, error) {

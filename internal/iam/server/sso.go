@@ -41,6 +41,10 @@ func ssoFailure(err error) (int, string) {
 		status, code = http.StatusBadGateway, "userinfo_failed"
 	case errors.Is(err, sso.ErrProvider):
 		status, code = http.StatusBadGateway, "provider_unavailable"
+	case errors.Is(err, sso.ErrProviderEnabled):
+		code = "provider_enabled"
+	case errors.Is(err, sso.ErrProviderLinked):
+		code = "provider_linked"
 	case errors.Is(err, errs.ErrConflict):
 		code = "conflict"
 	case errors.Is(err, errs.ErrForbidden):
@@ -180,6 +184,34 @@ func (h *Handler) manageSSO(w http.ResponseWriter, r *http.Request) {
 	}
 	auditctx.SetAuditEvent(r, auditctx.Event{Action: auditctx.ActionSettingUpdate, ResourceType: auditctx.ResourceSetting, ResourceID: "sso/" + strconv.FormatUint(in.ID, 10), Status: auditctx.StatusSuccess})
 	writeJSON(w, http.StatusOK, in.SSOProvider)
+}
+
+// DELETE /v1/iam/sso/providers/{id}. Active admins supply the version
+// they confirmed. Returns 204 on deletion or 409 if the provider is in use or changed.
+func (h *Handler) deleteSSOProvider(w http.ResponseWriter, r *http.Request) {
+	if h.ssoAdmin(w, r) == 0 {
+		return
+	}
+	id, err := parseID(r)
+	if err != nil {
+		ssoError(w, err)
+		return
+	}
+	var in struct {
+		Version uint64 `json:"version"`
+	}
+	if !ssoInput(w, r, &in) {
+		return
+	}
+	if err := h.svc.SSO().DeleteProvider(r.Context(), id, in.Version); err != nil {
+		ssoError(w, err)
+		return
+	}
+	auditctx.SetAuditEvent(r, auditctx.Event{
+		Action: auditctx.ActionSettingDelete, ResourceType: auditctx.ResourceSetting,
+		ResourceID: "sso/" + strconv.FormatUint(id, 10), Status: auditctx.StatusSuccess,
+	})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) publicSSO(w http.ResponseWriter, r *http.Request) {
