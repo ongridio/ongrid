@@ -17,9 +17,11 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+
 	v3 "github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/graph"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	mcpbiz "github.com/ongridio/ongrid/internal/manager/biz/mcp"
 	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"github.com/ongridio/ongrid/internal/manager/data/pages"
@@ -363,7 +365,7 @@ func TestServePageChecksSavedSourceBeforePublishing(t *testing.T) {
 			t.Fatalf("invalid filter %s: %v", tc.filter, err)
 		}
 	}
-	if got, err := store.List(ctx); err != nil || len(got) != 0 {
+	if got, err := store.List(artifact.WithActor(ctx, scope.UserID)); err != nil || len(got) != 0 {
 		t.Fatalf("pages before success: %v %v", got, err)
 	}
 	id := capture(t, u, scope, `{"content":[{"text":"{\"items\":[{\"id\":9007199254740993}]}"}]}`)

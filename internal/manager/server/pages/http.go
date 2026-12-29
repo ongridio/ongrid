@@ -7,6 +7,7 @@ import (
 	"time"
 
 	chi "github.com/go-chi/chi/v5"
+
 	pagesbiz "github.com/ongridio/ongrid/internal/manager/biz/pages"
 	pagesmodel "github.com/ongridio/ongrid/internal/manager/model/pages"
 )
@@ -16,6 +17,7 @@ type Store interface {
 	List(context.Context) ([]pagesmodel.Metadata, error)
 	Delete(context.Context, string) error
 	ReadPageHTML(string) ([]byte, error)
+	ReadOwnedPageHTML(context.Context, string) ([]byte, error)
 }
 
 type Handler struct {
@@ -54,7 +56,7 @@ func (h *Handler) RegisterProtected(r chi.Router) {
 	})
 	r.Delete("/v1/pages/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := h.store.Delete(r.Context(), chi.URLParam(r, "id")); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.NotFound(w, r)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -67,7 +69,7 @@ func (h *Handler) RegisterProtected(r chi.Router) {
 			http.NotFound(w, r)
 			return
 		}
-		b, err := h.store.ReadPageHTML(id)
+		b, err := h.store.ReadOwnedPageHTML(r.Context(), id)
 		if err != nil {
 			http.NotFound(w, r)
 			return
@@ -78,7 +80,7 @@ func (h *Handler) RegisterProtected(r chi.Router) {
 	// login-free) — mirrors POST /v1/reports/{id}/share.
 	r.Post("/v1/pages/{id}/share", func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
-		if _, err := h.store.ReadPageHTML(id); err != nil {
+		if _, err := h.store.ReadOwnedPageHTML(r.Context(), id); err != nil {
 			http.NotFound(w, r)
 			return
 		}

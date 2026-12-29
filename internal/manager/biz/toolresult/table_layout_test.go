@@ -10,6 +10,7 @@ import (
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"github.com/ongridio/ongrid/internal/manager/data/pages"
 	"github.com/ongridio/ongrid/internal/pkg/resultset"
@@ -147,7 +148,7 @@ func TestModelAuthoredPagePublication(t *testing.T) {
 			t.Fatalf("output size check: %v", err)
 		}
 	})
-	if existing, err := store.List(ctx); err != nil || len(existing) != 0 {
+	if existing, err := store.List(artifact.WithActor(ctx, scope.UserID)); err != nil || len(existing) != 0 {
 		t.Fatalf("invalid pages persisted: %v %v", existing, err)
 	}
 	layout := `<!doctype html><main><h1>Inventory</h1><p><span data-ongrid-count="source_rows">999</span>/<span data-ongrid-count="excluded_rows"></span>/<span data-ongrid-count="exported_rows"></span></p><ul>` + row + `</ul></main>`
@@ -254,14 +255,14 @@ func TestChatInventoryRequiresSourceForHTMLList(t *testing.T) {
 			if !strings.Contains(out, "bind the intended result") {
 				t.Fatalf("unbound list response: %s", out)
 			}
-			if existing, err := store.List(ctx); err != nil || len(existing) != 0 {
+			if existing, err := store.List(artifact.WithActor(ctx, scope.UserID)); err != nil || len(existing) != 0 {
 				t.Fatal("unverified list published", err)
 			}
 			// An unrelated prose document in the same run and a standalone table
 			// in a fresh run do not inherit the collection requirement.
 			call(bag[1], `{"html":"<h1>Instructions</h1><p>Read the runbook.</p>"}`)
 			call(u.BindTools(t.Context(), scope, []basetool.BaseTool{page})[0], unverified)
-			if existing, err := store.List(ctx); err != nil || len(existing) != 2 {
+			if existing, err := store.List(artifact.WithActor(ctx, scope.UserID)); err != nil || len(existing) != 2 {
 				t.Fatal("unexpected standalone publication result", err)
 			}
 		})

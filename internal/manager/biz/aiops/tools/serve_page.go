@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
@@ -137,6 +138,7 @@ func (t *ServePageTool) InvokableRun(ctx context.Context, argsJSON string, opts 
 	if strings.TrimSpace(in.HTML) == "" {
 		return "", fmt.Errorf("serve_page: html is required")
 	}
+	ctx = artifact.WithActor(ctx, basetool.ResolveOptions(opts).UserID)
 	id, _, err := t.store.SavePage(ctx, in.Title, in.HTML)
 	if err != nil {
 		return "", fmt.Errorf("serve_page: %w", err)

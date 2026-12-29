@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	bizpacketcapture "github.com/ongridio/ongrid/internal/manager/biz/packetcapture"
+	"github.com/ongridio/ongrid/internal/manager/data/artifactquery"
 	model "github.com/ongridio/ongrid/internal/manager/model/packetcapture"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
@@ -101,7 +102,7 @@ func (r *Repo) Create(ctx context.Context, capture *model.Capture) error {
 
 func (r *Repo) Get(ctx context.Context, id uint64) (*model.Capture, error) {
 	var capture model.Capture
-	if err := r.db.WithContext(ctx).First(&capture, "id = ?", id).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).First(&capture, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}
@@ -116,7 +117,7 @@ func (r *Repo) GetByArtifactID(ctx context.Context, artifactID string) (*model.C
 		return nil, fmt.Errorf("packet capture: artifact id required: %w", errs.ErrInvalid)
 	}
 	var capture model.Capture
-	if err := r.db.WithContext(ctx).
+	if err := artifactquery.ForCaller(ctx, r.db).
 		Where("artifact_id = ? AND state = ? AND parsed_json <> ''", artifactID, model.StateReady).
 		First(&capture).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -129,7 +130,7 @@ func (r *Repo) GetByArtifactID(ctx context.Context, artifactID string) (*model.C
 
 func (r *Repo) GetByIdempotencyKey(ctx context.Context, key string) (*model.Capture, error) {
 	var capture model.Capture
-	if err := r.db.WithContext(ctx).First(&capture, "request_idempotency_key = ?", key).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).First(&capture, "request_idempotency_key = ?", key).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}
@@ -145,7 +146,7 @@ func (r *Repo) List(ctx context.Context, filter bizpacketcapture.ListFilter) ([]
 	if filter.Offset < 0 {
 		filter.Offset = 0
 	}
-	db := r.db.WithContext(ctx).Model(&model.Capture{}).Where("state = ? AND parsed_json <> ''", model.StateReady)
+	db := artifactquery.ForCaller(ctx, r.db).Model(&model.Capture{}).Where("state = ? AND parsed_json <> ''", model.StateReady)
 	if filter.EdgeID != 0 {
 		db = db.Where("edge_id = ?", filter.EdgeID)
 	}
@@ -181,7 +182,7 @@ func (r *Repo) CreateSession(ctx context.Context, session *model.Session) error 
 
 func (r *Repo) GetSession(ctx context.Context, publicID string) (*model.Session, error) {
 	var session model.Session
-	if err := r.db.WithContext(ctx).Where("public_id = ?", strings.TrimSpace(publicID)).First(&session).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).Where("public_id = ?", strings.TrimSpace(publicID)).First(&session).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}
@@ -197,7 +198,7 @@ func (r *Repo) ListSessions(ctx context.Context, limit, offset int) ([]*model.Se
 	if offset < 0 {
 		offset = 0
 	}
-	db := r.db.WithContext(ctx).Model(&model.Session{})
+	db := artifactquery.ForCaller(ctx, r.db).Model(&model.Session{})
 	var total int64
 	if err := db.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("packet capture: count sessions: %w", err)
@@ -211,7 +212,7 @@ func (r *Repo) ListSessions(ctx context.Context, limit, offset int) ([]*model.Se
 
 func (r *Repo) ListBySessionID(ctx context.Context, sessionID uint64) ([]*model.Capture, error) {
 	var captures []*model.Capture
-	if err := r.db.WithContext(ctx).Where("session_id = ?", sessionID).Order("id ASC").Find(&captures).Error; err != nil {
+	if err := artifactquery.ForCaller(ctx, r.db).Where("session_id = ?", sessionID).Order("id ASC").Find(&captures).Error; err != nil {
 		return nil, fmt.Errorf("packet capture: list session captures: %w", err)
 	}
 	return captures, nil
@@ -227,7 +228,7 @@ func (r *Repo) CountCapturesBySessionIDs(ctx context.Context, sessionIDs []uint6
 		Count     int64
 	}
 	var rows []row
-	if err := r.db.WithContext(ctx).
+	if err := artifactquery.ForCaller(ctx, r.db).
 		Model(&model.Capture{}).
 		Select("session_id, COUNT(*) AS count").
 		Where("session_id IN ?", sessionIDs).
@@ -242,7 +243,7 @@ func (r *Repo) CountCapturesBySessionIDs(ctx context.Context, sessionIDs []uint6
 }
 
 func (r *Repo) SetSessionAnalysis(ctx context.Context, id uint64, state, analysisJSON string) error {
-	res := r.db.WithContext(ctx).Model(&model.Session{}).Where("id = ?", id).Updates(map[string]any{"state": state, "analysis_json": analysisJSON})
+	res := artifactquery.ForCaller(ctx, r.db).Model(&model.Session{}).Where("id = ?", id).Updates(map[string]any{"state": state, "analysis_json": analysisJSON})
 	if res.Error != nil {
 		return fmt.Errorf("packet capture: set session analysis: %w", res.Error)
 	}
@@ -277,7 +278,7 @@ func (r *Repo) MarkSessionCompletionNotified(ctx context.Context, id uint64, at 
 }
 
 func (r *Repo) SetSessionOperation(ctx context.Context, id uint64, operationID string) error {
-	res := r.db.WithContext(ctx).Model(&model.Session{}).Where("id = ?", id).Update("operation_id", strings.TrimSpace(operationID))
+	res := artifactquery.ForCaller(ctx, r.db).Model(&model.Session{}).Where("id = ?", id).Update("operation_id", strings.TrimSpace(operationID))
 	if res.Error != nil {
 		return fmt.Errorf("packet capture: set session operation: %w", res.Error)
 	}
@@ -291,7 +292,7 @@ func (r *Repo) Delete(ctx context.Context, id uint64) error {
 	if id == 0 {
 		return fmt.Errorf("packet capture: delete input: %w", errs.ErrInvalid)
 	}
-	res := r.db.WithContext(ctx).Delete(&model.Capture{}, id)
+	res := artifactquery.ForCaller(ctx, r.db).Delete(&model.Capture{}, id)
 	if res.Error != nil {
 		return fmt.Errorf("packet capture: delete: %w", res.Error)
 	}
@@ -313,7 +314,7 @@ func (r *Repo) Transition(ctx context.Context, id uint64, from []string, to stri
 		updates[key] = value
 	}
 	updates["state"] = to
-	res := r.db.WithContext(ctx).Model(&model.Capture{}).Where("id = ? AND state IN ?", id, from).Updates(updates)
+	res := artifactquery.ForCaller(ctx, r.db).Model(&model.Capture{}).Where("id = ? AND state IN ?", id, from).Updates(updates)
 	if res.Error != nil {
 		return fmt.Errorf("packet capture: transition: %w", res.Error)
 	}
@@ -327,7 +328,7 @@ func (r *Repo) SetRawObject(ctx context.Context, id uint64, objectKey, sha256Hex
 	if id == 0 || strings.TrimSpace(objectKey) == "" || strings.TrimSpace(sha256Hex) == "" || sizeBytes == 0 {
 		return fmt.Errorf("packet capture: set raw object input: %w", errs.ErrInvalid)
 	}
-	res := r.db.WithContext(ctx).Model(&model.Capture{}).Where("id = ?", id).Updates(map[string]any{
+	res := artifactquery.ForCaller(ctx, r.db).Model(&model.Capture{}).Where("id = ?", id).Updates(map[string]any{
 		"raw_object_key": objectKey,
 		"raw_sha256":     strings.ToLower(sha256Hex),
 		"captured_bytes": sizeBytes,
@@ -345,7 +346,7 @@ func (r *Repo) SetParsedArtifact(ctx context.Context, id uint64, artifactID stri
 	if id == 0 || strings.TrimSpace(artifactID) == "" || strings.TrimSpace(parsedJSON) == "" {
 		return fmt.Errorf("packet capture: set parsed artifact input: %w", errs.ErrInvalid)
 	}
-	res := r.db.WithContext(ctx).Model(&model.Capture{}).Where("id = ?", id).Updates(map[string]any{
+	res := artifactquery.ForCaller(ctx, r.db).Model(&model.Capture{}).Where("id = ?", id).Updates(map[string]any{
 		"artifact_id":  artifactID,
 		"parsed_json":  parsedJSON,
 		"error_code":   "",

@@ -19,10 +19,11 @@ import (
 // Config is the top-level runtime configuration shared by ongrid and
 // ongrid-edge. Fields unused by one binary are simply ignored.
 type Config struct {
-	ExternalMCP ExternalMCPConfig
-	HTTPAddr    string
-	MetricsAddr string
-	TunnelAddr  string
+	ExternalMCP      ExternalMCPConfig
+	ArtifactAdminIDs map[uint64]bool
+	HTTPAddr         string
+	MetricsAddr      string
+	TunnelAddr       string
 
 	// PublicURL is the canonical https URL operators use to reach this
 	// manager from outside the docker network. Used to compose data
@@ -473,7 +474,19 @@ type EdgeConfig struct {
 // It never returns a non-nil error in MVP; the signature leaves room
 // for future validation (e.g. required fields).
 func Load() (*Config, error) {
+	admins := make(map[uint64]bool)
+	for _, raw := range strings.Split(os.Getenv("ONGRID_ARTIFACT_ADMIN_IDS"), ",") {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("ONGRID_ARTIFACT_ADMIN_IDS must contain positive account IDs")
+		}
+		admins[id] = true
+	}
 	c := &Config{
+		ArtifactAdminIDs:        admins,
 		HTTPAddr:                getEnv("ONGRID_HTTP_ADDR", ":8080"),
 		MetricsAddr:             getEnv("ONGRID_METRICS_ADDR", ":9100"),
 		TunnelAddr:              getEnv("ONGRID_TUNNEL_ADDR", ":40012"),

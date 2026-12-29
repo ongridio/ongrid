@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	bizreport "github.com/ongridio/ongrid/internal/manager/biz/report"
 	model "github.com/ongridio/ongrid/internal/manager/model/report"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -223,7 +224,7 @@ func (h *Handler) listSchedules(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errs.ErrUnauthorized)
 		return
 	}
-	rows, err := h.uc.ListSchedules(r.Context(), t.UserID, t.Role != roleViewer)
+	rows, err := h.uc.ListSchedules(r.Context(), t.UserID, artifact.IsAdmin(r.Context()))
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -7,10 +7,13 @@ import (
 	"testing"
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
 func TestFileStoreLayoutsAndMetadata(t *testing.T) {
 	ctx := basetool.WithArtifactSource(context.Background(), basetool.ArtifactSourceWorkflow)
+	ctx = artifact.GrantAdmin(tenantctx.With(ctx, tenantctx.Tenant{UserID: 1, Role: "admin"}), map[uint64]bool{1: true})
 	s := FileStore{Dir: t.TempDir()}
 	id, url, err := s.SavePage(ctx, " Report ", "<title>Report</title>")
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	model "github.com/ongridio/ongrid/internal/manager/model/report"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
@@ -38,10 +39,10 @@ type taskDTO struct {
 	ID         string     `json:"id"`   // "report-schedule:<n>" | "oneoff:<uuid>"
 	Kind       string     `json:"kind"` // "recurring_report" | "oneoff"
 	Title      string     `json:"title"`
-	ReportKind string     `json:"report_kind"`          // daily/weekly/monthly
-	Trigger    string     `json:"trigger"`              // "cron · tz" | "一次性"
-	Enabled    bool       `json:"enabled"`              // recurring on/off; oneoff always true
-	Status     string     `json:"status"`               // oneoff status; recurring derived
+	ReportKind string     `json:"report_kind"` // daily/weekly/monthly
+	Trigger    string     `json:"trigger"`     // "cron · tz" | "一次性"
+	Enabled    bool       `json:"enabled"`     // recurring on/off; oneoff always true
+	Status     string     `json:"status"`      // oneoff status; recurring derived
 	NextFireAt *time.Time `json:"next_fire_at,omitempty"`
 	ScheduleID *uint64    `json:"schedule_id,omitempty"` // recurring: numeric id for CRUD
 	CreatedAt  time.Time  `json:"created_at"`
@@ -84,7 +85,7 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := []taskDTO{}
-	scheds, err := h.uc.ListSchedules(r.Context(), t.UserID, t.Role != roleViewer)
+	scheds, err := h.uc.ListSchedules(r.Context(), t.UserID, artifact.IsAdmin(r.Context()))
 	if err != nil {
 		writeErr(w, err)
 		return
