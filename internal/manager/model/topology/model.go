@@ -51,9 +51,13 @@ type Node struct {
 	Type      string `gorm:"size:32;not null;index:idx_nodes_type_name,priority:1"`
 	Name      string `gorm:"size:255;not null;index:idx_nodes_type_name,priority:2"`
 	PropsJSON string `gorm:"type:text;not null;column:props_jsonb"`
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	DeletedAt gorm.DeletedAt `gorm:"index"`
+	// Only discovery writes these. NULL preserves manual resources and
+	// unclassified nodes during the first sync after an upgrade.
+	ServiceActive *bool
+	LastSeenAt    *time.Time `gorm:"precision:3"`
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	DeletedAt     gorm.DeletedAt `gorm:"index"`
 }
 
 // TableName pins the table name so cross-module reads can hit a known

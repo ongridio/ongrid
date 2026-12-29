@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/topology"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
@@ -17,6 +18,7 @@ import (
 // directly so all validation lives in one place.
 type Usecase struct {
 	serviceDevices      ServiceDeviceResolver
+	lastServiceSync     atomic.Int64
 	clusterDevices      ClusterDeviceResolver
 	nodes               NodeRepo
 	relations           RelationRepo
@@ -195,6 +197,17 @@ func (u *Usecase) ListNodes(ctx context.Context, f NodeListFilter) ([]*model.Nod
 		return nil, 0, err
 	}
 	return items, total, nil
+}
+
+// CountHiddenServices counts matching inactive services before pagination.
+// Non-service kinds are unaffected by the activity filter.
+func (u *Usecase) CountHiddenServices(ctx context.Context, f NodeListFilter, visible int64) (int64, error) {
+	if !f.RecentServices || (f.Type != "" && f.Type != "service") {
+		return 0, nil
+	}
+	f.RecentServices = false
+	all, err := u.nodes.Count(ctx, f)
+	return max(0, all-visible), err
 }
 
 // DeleteNode removes a node. Caller is expected to have already cut

@@ -67,3 +67,46 @@ it.each(['图谱', '节点 + 关系'])('%s keeps synced and cluster membership r
   expect(screen.queryByRole('button', { name: '删除节点' })).not.toBeInTheDocument();
   expect(screen.getByRole('link', { name: '查看服务' })).toHaveAttribute('href', '/apm?service_name=reported-service&service_namespace=shop&environment=prod');
 });
+
+it('shares activity scope across tabs, counts visible nodes and retains unbound services', async () => {
+  const user = userEvent.setup();
+  const nodes = [
+    { id: 1, type: 'device', name: 'host' },
+    { id: 2, type: 'service', name: 'deployed' },
+    { id: 3, type: 'service', name: 'unbound', service_active: true, props: { source: 'apm' } },
+    { id: 4, type: 'service', name: 'archived', service_active: false, props: { source: 'apm', environment: 'qa', service_namespace: 'billing' } },
+  ];
+  const edges: string[] = [];
+  server.use(
+    http.get('/api/v1/topology/nodes', ({ request }) => {
+      const recent = new URL(request.url).searchParams.get('service_scope') === 'recent';
+      const items = recent ? nodes.slice(0, 3) : nodes;
+      return HttpResponse.json({ items, total: items.length, hidden_services: recent ? 1 : 0, service_snapshot: recent ? 'current' : 'stale' });
+    }),
+    http.get('/api/v1/topology/relations', ({ request }) => {
+      edges.push(new URL(request.url).searchParams.get('service_scope') ?? '');
+      return HttpResponse.json({ items: [{ id: 1, src_id: 2, dst_id: 1, type: 'deployed_on' }], total: 1 });
+    }),
+    http.get('/api/v1/topology/node-types', () => HttpResponse.json({ items: [] })),
+    http.get('/api/v1/topology/relation-types', () => HttpResponse.json({ items: [] })),
+  );
+  render(<MemoryRouter><TopologyPage /></MemoryRouter>);
+  expect(await screen.findByText('3 节点 · 1 关系')).toBeVisible();
+  expect(screen.getByText('unbound')).toBeVisible();
+  expect(screen.getByText('已隐藏 1 个近期无上报的服务')).toBeVisible();
+  expect(screen.queryByText('archived')).toBeNull();
+  await user.click(screen.getByRole('checkbox'));
+  expect(screen.getByText('2 节点 · 1 关系')).toBeVisible();
+  expect(screen.queryByText('unbound')).toBeNull();
+  await user.click(screen.getByRole('checkbox'));
+  await user.click(screen.getByRole('button', { name: '全部服务' }));
+  expect(await screen.findByText('4 节点 · 1 关系')).toBeVisible();
+  expect(screen.getByText('服务同步延迟，显示上次成功同步的结果')).toBeVisible();
+  expect(edges).toEqual(['recent', 'all']);
+  await user.click(screen.getByRole('tab', { name: '节点 + 关系' }));
+  expect(await screen.findByText('archived')).toBeVisible();
+  expect(screen.getByText('qa / billing')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '近 5 分钟活跃' }));
+  expect(await screen.findByText('共 3 个节点')).toBeVisible();
+  expect(screen.queryByText('archived')).toBeNull();
+});

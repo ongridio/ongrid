@@ -171,7 +171,10 @@ func TestFindTopologyNodeSubstring(t *testing.T) {
 	_, orderID, _, _ := seedGraph(t, uc)
 	tool := aiopstools.NewFindTopologyNodeTool(uc, nil)
 
-	out, err := tool.InvokableRun(context.Background(), `{"name":"order"}`)
+	if _, err := tool.InvokableRun(t.Context(), `{"name":"order","service_scope":"bad"}`); err == nil {
+		t.Fatal("expected unsupported service scope to fail")
+	}
+	out, err := tool.InvokableRun(context.Background(), `{"name":"order","service_scope":"recent"}`)
 	if err != nil {
 		t.Fatalf("invoke: %v", err)
 	}

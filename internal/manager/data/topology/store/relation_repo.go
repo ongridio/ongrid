@@ -128,6 +128,11 @@ func (r *RelationRepo) Delete(ctx context.Context, id uint64) error {
 // the caller sets it, we ignore the more-specific endpoints to keep
 // the SQL straightforward).
 func applyRelationFilter(q *gorm.DB, f biz.RelationListFilter) *gorm.DB {
+	if f.RecentServices {
+		// Apply the same visibility to both endpoints before limit and count.
+		q = q.Where("NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = relations.src_id AND n.service_active = ?)", false).
+			Where("NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = relations.dst_id AND n.service_active = ?)", false)
+	}
 	if f.SrcOrDstID != 0 {
 		q = q.Where("src_id = ? OR dst_id = ?", f.SrcOrDstID, f.SrcOrDstID)
 	} else {

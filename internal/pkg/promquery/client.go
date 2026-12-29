@@ -22,6 +22,8 @@ import (
 // the AI tool can hand it straight back to the model without losing any
 // shape (matrix vs vector vs scalar).
 type InstantResult struct {
+	// Snapshot consumers must not prune resources on a partial response.
+	Incomplete bool            `json:"-"`
 	ResultType string          `json:"resultType"`
 	Result     json.RawMessage `json:"result"`
 }
@@ -87,6 +89,8 @@ func newClient(r BaseURLResolver, hc *http.Client, log *slog.Logger) *Client {
 // promResponse is the wire envelope; status="success" means data is valid.
 // Errors are surfaced via errorType / error fields and a non-2xx status.
 type promResponse struct {
+	Warnings  []string        `json:"warnings"`
+	Partial   bool            `json:"isPartial"`
 	Status    string          `json:"status"`
 	Data      json.RawMessage `json:"data,omitempty"`
 	ErrorType string          `json:"errorType,omitempty"`
@@ -166,5 +170,6 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) (*InstantRes
 	if err := json.Unmarshal(env.Data, &ir); err != nil {
 		return nil, fmt.Errorf("promquery: decode data: %w", err)
 	}
+	ir.Incomplete = env.Partial || len(env.Warnings) > 0
 	return &ir, nil
 }

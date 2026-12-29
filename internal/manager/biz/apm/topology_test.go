@@ -3,12 +3,17 @@ package apm
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ongridio/ongrid/internal/pkg/promquery"
 )
 
 func TestServiceDeploymentsUseCurrentTelemetryAndDeviceIdentity(t *testing.T) {
@@ -23,7 +28,7 @@ func TestServiceDeploymentsUseCurrentTelemetryAndDeviceIdentity(t *testing.T) {
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("deployments = %+v, %v", rows, err)
 	}
-	if rows[0].DeviceID != 42 || rows[1].Environment != "stage" || rows[2].DeviceID != 0 {
+	if !rows[0].LastSeenAt.Equal(time.Unix(1790, 0)) || rows[0].DeviceID != 42 || rows[1].Environment != "stage" || rows[2].DeviceID != 0 {
 		t.Fatalf("identity changed: %+v", rows)
 	}
 	for _, part := range []string{"timestamp(", "topk(5001", "service_namespace", "deployment_environment_name", "device_id", "traces_spanmetrics_calls_total"} {
@@ -39,6 +44,24 @@ func TestServiceDeploymentsUseCurrentTelemetryAndDeviceIdentity(t *testing.T) {
 	p.result = `[{"metric":{"service":"bad","device_id":"not-an-id"},"value":[1800,"1790"]}]`
 	if _, err := s.ServiceDeployments(t.Context(), time.Unix(1800, 0)); err == nil {
 		t.Fatal("invalid device ID accepted")
+	}
+}
+
+func TestServiceDeploymentsRejectIncompleteSnapshots(t *testing.T) {
+	for _, body := range []string{
+		`{"status":"success","warnings":["partial response"],"data":{"resultType":"vector","result":[]}}`,
+		`{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[]}}`,
+		`{"status":"success","data":{"resultType":"vector","result":null}}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		svc := New(promquery.New(server.URL, slog.Default()), nil, nil)
+		_, err := svc.ServiceDeployments(t.Context(), time.Now())
+		server.Close()
+		if err == nil {
+			t.Fatalf("incomplete snapshot accepted: %s", body)
+		}
 	}
 }
 
