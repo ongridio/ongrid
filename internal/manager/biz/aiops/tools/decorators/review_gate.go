@@ -478,12 +478,9 @@ func isCreateConfigAction(action string) bool {
 // "Decision: approve|reject" exactly so this decorator's parser
 // works.
 func buildReviewerPrompt(toolName, toolClass, argsJSON string, operatorUID uint64) string {
-	// Re-encode argsJSON through json.Indent for readability; if the
-	// input isn't valid JSON, fall back verbatim.
-	var pretty []byte
-	if buf, err := indentJSON([]byte(argsJSON)); err == nil {
-		pretty = buf
-	} else {
+	// Format the original JSON without rounding integer IDs through float64.
+	pretty, err := json.MarshalIndent(json.RawMessage(argsJSON), "", "  ")
+	if err != nil {
 		pretty = []byte(argsJSON)
 	}
 	var b strings.Builder
@@ -509,16 +506,6 @@ func buildReviewerPrompt(toolName, toolClass, argsJSON string, operatorUID uint6
 	b.WriteString("如果没有 `get_sop_text` 工具，按 SRE 通用经验判断：")
 	b.WriteString("有 SOP 工具就调；没有就基于 reviewer.md system prompt 的三条门控（SOP / 并行操作 / 回滚路径）做判断。\n")
 	return b.String()
-}
-
-// indentJSON pretty-prints raw JSON for embedding in the prompt;
-// returns the original bytes when input isn't valid JSON.
-func indentJSON(raw []byte) ([]byte, error) {
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, err
-	}
-	return json.MarshalIndent(v, "", "  ")
 }
 
 // parseReviewerDecision scans the reviewer's output for a line

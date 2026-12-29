@@ -71,6 +71,28 @@ func (f *fakeTool) InvokableRun(ctx context.Context, argsJSON string, opts ...ba
 	return f.result, nil
 }
 
+func TestIntegerIDMatchesAcrossReviewApprovalAuditAndExecution(t *testing.T) {
+	inner := &fakeTool{name: "update_device", class: "write", result: "ok",
+		params: json.RawMessage(`{"type":"object","properties":{"device_id":{"type":"integer","minimum":1}}}`)}
+	reviewer := &fakeReviewSpawner{plannedRes: &ReviewSpawnResult{Result: "Decision: approve"}}
+	approval := &fakeHumanApprovalProposer{execute: true}
+	audit := &fakeAuditSink{}
+	tool := Wrap(inner, Deps{Registerer: prometheus.NewRegistry(), ReviewSpawner: reviewer, HumanApproval: approval, Audit: audit})
+	if _, err := tool.InvokableRun(t.Context(), `{"device_id":"0"}`); err == nil || reviewer.calls != 0 || approval.calls != 0 || inner.calls != 0 {
+		t.Fatal("invalid id reached review, approval or execution")
+	}
+	const want = `{"device_id":9007199254740993}`
+	if _, err := tool.InvokableRun(t.Context(), `{"device_id":"9007199254740993"}`); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(reviewer.gotPrompt, `"device_id": 9007199254740993`) {
+		t.Fatalf("reviewer saw a different device: %s", reviewer.gotPrompt)
+	}
+	if approval.request.ArgsJSON != want || len(audit.starts) != 1 || audit.starts[0].ArgsJSON != want || inner.gotArgs != want {
+		t.Fatalf("approval=%s audit=%v execution=%s", approval.request.ArgsJSON, audit.starts, inner.gotArgs)
+	}
+}
+
 func TestTimeout_Fires(t *testing.T) {
 	inner := &fakeTool{name: "slow", delay: 50 * time.Millisecond, respectCtx: true, result: "ok"}
 	wrapped := WithTimeout(inner, 5*time.Millisecond)
