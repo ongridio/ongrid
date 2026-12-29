@@ -2,11 +2,13 @@ package chatruntime
 
 import (
 	"context"
+	"testing"
+
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
-	"go.opentelemetry.io/otel/trace"
-	"testing"
 )
 
 func TestDetachedWorkerContextPreservesAuthorizationWithoutRequestState(t *testing.T) {
@@ -23,7 +25,13 @@ func TestDetachedWorkerContextPreservesAuthorizationWithoutRequestState(t *testi
 		ctx = tenantctx.WithSlot(ctx)
 		identity := tenantctx.Tenant{UserID: 42, Role: "admin", IsSuperuser: true}
 		tenantctx.SetOnSlot(ctx, identity)
+		if allowed {
+			ctx = tenantctx.WithSharedAccount(ctx)
+		}
 		worker := detachedWorkerContext(ctx)
+		if tenantctx.SharedAccount(worker) != allowed {
+			t.Fatal("worker changed the channel identity")
+		}
 		cancel()
 		tenantctx.SetOnSlot(ctx, tenantctx.Tenant{UserID: 99})
 		if worker.Err() != nil || worker.Done() != nil {

@@ -37,7 +37,7 @@ const userAgent = {
 };
 
 const listURL = '/api/v1/skills';
-const mcpListURL = '/api/v1/mcp/servers';
+const mcpListURL = '/api/v1/mcp/catalog';
 
 describe('AgentsPage', () => {
   beforeEach(() => {
@@ -95,10 +95,8 @@ describe('AgentsPage', () => {
       http.get(listURL, () => HttpResponse.json({ items: [{ key: 'query_promql' }], total: 1 })),
       http.get(mcpListURL, () => HttpResponse.json({
         items: [{
-          ID: 1,
-          Name: 'demo-operations',
-          Enabled: true,
-          ToolsCacheJSON: JSON.stringify([{ name: 'get_service_health', description: 'Read health.' }]),
+          name: 'demo-operations',
+          tools: [{ wire_name: 'mcp__demo_operations__get_service_health', description: 'Read health.' }],
         }],
         total: 1,
       })),

@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
+	iammodel "github.com/ongridio/ongrid/internal/iam/model"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/contract"
 	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	aiopstoolsbase "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
@@ -35,12 +38,12 @@ import (
 	managersvck8s "github.com/ongridio/ongrid/internal/manager/service/k8s"
 	managersvcskill "github.com/ongridio/ongrid/internal/manager/service/skill"
 	"github.com/ongridio/ongrid/internal/pkg/config"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
 	"github.com/ongridio/ongrid/internal/pkg/notify"
 	"github.com/ongridio/ongrid/internal/pkg/runner"
 	"github.com/ongridio/ongrid/internal/pkg/secretbox"
 	"github.com/ongridio/ongrid/internal/pkg/workspace"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type extensionsModule struct {
@@ -116,6 +119,29 @@ func bootstrapExtensions(rootCtx context.Context, cfg *config.Config, log *slog.
 	// HLD-018 MCP client: external MCP servers config + connect/list-tools.
 	// Reuses the credential vault (secretUC) for server auth injection.
 	mcpUC := managerbizmcp.NewUsecase(managermcpdata.NewRepo(storage.db), storage.secretUC, log.With(slog.String("comp", "mcp")))
+	mcpUC.SetAccountDirectory(func(ctx context.Context, ids []uint64) (bool, error) {
+		if len(ids) == 1 {
+			user, err := iam.userUC.GetByID(ctx, ids[0])
+			if errors.Is(err, errs.ErrNotFound) {
+				return false, nil
+			}
+			return err == nil && user != nil && user.Status == iammodel.StatusActive, err
+		}
+		users, err := iam.userUC.List(ctx)
+		if err != nil {
+			return false, err
+		}
+		active := make(map[uint64]bool, len(users))
+		for _, user := range users {
+			active[user.ID] = user.Status == iammodel.StatusActive
+		}
+		for _, id := range ids {
+			if !active[id] {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
 	mcpHandler := managerservermcp.NewHandler(mcpUC)
 	// HLD-018 + flow: MCP tools are schema-typed callables, so they're
 	// first-class deterministic flow nodes (unlike SKILL.md skills). Wire a

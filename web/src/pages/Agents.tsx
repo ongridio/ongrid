@@ -49,7 +49,7 @@ import {
   type UserAgentInput,
 } from '@/api/agents';
 import { listSkills } from '@/api/skills';
-import { listMcpServers, parseToolsCache } from '@/api/mcp';
+import { listMcpCatalog } from '@/api/mcp';
 import { createSession } from '@/api/chat';
 import { ApiError } from '@/api/client';
 import { tr as trInline, useI18n } from '@/i18n/locale';
@@ -631,7 +631,7 @@ function AgentEditor({
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.allSettled([listSkills(), listMcpServers()])
+    void Promise.allSettled([listSkills(), listMcpCatalog()])
       .then(([skillsResult, serversResult]) => {
         if (cancelled) return;
         const skills = skillsResult.status === 'fulfilled' ? skillsResult.value.items ?? [] : [];
@@ -641,10 +641,9 @@ function AgentEditor({
           source: 'skill' as const,
         }));
         const mcp = servers
-          .filter((server) => server.enabled)
           .flatMap((server) =>
-            parseToolsCache(server.tools_cache).map((tool) => ({
-              key: mcpToolWireName(server.name, tool.name),
+            server.tools.map((tool) => ({
+              key: tool.wire_name,
               source: 'mcp' as const,
               server: server.name,
               description: tool.description,
@@ -841,22 +840,6 @@ type ToolOption = {
   server?: string;
   description?: string;
 };
-
-// Must mirror tools.MCPToolName: persisted server and MCP tool names do not
-// have an API-level wire-name field, while agent allowlists use that name.
-function mcpToolWireName(server: string, tool: string): string {
-  return `mcp__${sanitizeMcpSegment(server)}__${sanitizeMcpSegment(tool)}`;
-}
-
-function sanitizeMcpSegment(value: string): string {
-  let out = '';
-  for (const char of value.trim()) {
-    if (/^[a-z0-9]$/.test(char)) out += char;
-    else if (/^[A-Z]$/.test(char)) out += char.toLowerCase();
-    else out += '_';
-  }
-  return out;
-}
 
 function Field({
   label,

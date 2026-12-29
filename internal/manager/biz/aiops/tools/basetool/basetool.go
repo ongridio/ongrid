@@ -90,6 +90,9 @@ type ToolInfo struct {
 	// tools out of the coordinator's hands — it delegates them to a
 	// specialist instead of wielding a sprawling, ever-growing set itself.
 	Origin string
+
+	// MCP is metadata used only when building a per-account tool bag.
+	MCP *MCPVisibility `json:"-"`
 }
 
 const (

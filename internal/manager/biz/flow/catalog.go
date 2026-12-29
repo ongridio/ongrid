@@ -10,7 +10,10 @@
 // ToolInvoker / Notifier.
 package flow
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+)
 
 // ToolMeta describes one BaseTool for the node palette.
 type ToolMeta struct {
@@ -28,7 +31,7 @@ type ToolMeta struct {
 // main.go over tools.Registry.BuildBaseTools().AllTools(). nil-safe:
 // when unwired the flow-tools API returns an empty list.
 type ToolCatalog interface {
-	ListTools() []ToolMeta
+	ListTools(context.Context) []ToolMeta
 }
 
 // WithToolCatalog wires the palette source. Returns the usecase for
@@ -41,11 +44,11 @@ func (u *Usecase) WithToolCatalog(c ToolCatalog) *Usecase {
 // ListTools returns the tool-node palette. Empty when no catalog is
 // wired (LLM/tools runtime unavailable) — the canvas still works, the
 // tool drawer just shows no presets.
-func (u *Usecase) ListTools() []ToolMeta {
+func (u *Usecase) ListTools(ctx context.Context) []ToolMeta {
 	if u.catalog == nil {
 		return nil
 	}
-	return u.catalog.ListTools()
+	return u.catalog.ListTools(ctx)
 }
 
 // ListNodeTypes returns every registered node-type spec — the frontend

@@ -33,7 +33,7 @@ func (u *Usecase) GenerateGraph(ctx context.Context, prompt string) (CreateInput
 	if prompt == "" {
 		return CreateInput{}, fmt.Errorf("%w: prompt required", errs.ErrInvalid)
 	}
-	out, err := u.llm.RunLLM(ctx, genSystemPrompt(u.ListTools()), prompt)
+	out, err := u.llm.RunLLM(ctx, genSystemPrompt(u.ListTools(ctx)), prompt)
 	if err != nil {
 		return CreateInput{}, err
 	}

@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Bot, Check, ChevronRight, ExternalLink, Globe, Paperclip, Plug, Plus, Wrench } from 'lucide-react';
 import { agentLabel, listAgents } from '@/api/agents';
-import { listMcpServers } from '@/api/mcp';
+import { useAuth } from '@/store/auth';
+import { listMcpCatalog } from '@/api/mcp';
 import { listSkills, localizedSkill } from '@/api/skills';
 import {
   Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup,
@@ -35,7 +36,7 @@ const catalogs = {
     return (items ?? []).map(s => ({ id: s.key, label: localizedSkill(s).name || s.key }));
   },
   async connectors() {
-    return (await listMcpServers()).filter(s => s.enabled).map(s => ({ id: s.name, label: s.name }));
+    return (await listMcpCatalog()).map(s => ({ id: s.name, label: s.name }));
   },
 };
 
@@ -70,6 +71,7 @@ type Props = {
 
 export function ChatActionsMenu({ disabled, onAddFiles, webSearchEnabled, onWebSearchToggle, onReference }: Props) {
   const { tr } = useI18n();
+  const isAdmin = useAuth((state) => state.role === 'admin');
   const label = tr('更多操作', 'More actions');
   return (
     <DropdownMenu>
@@ -104,10 +106,12 @@ export function ChatActionsMenu({ disabled, onAddFiles, webSearchEnabled, onWebS
         <Submenu label={tr('连接器', 'Connectors')} icon={Plug}>
           <CatalogItems kind="connectors" empty={tr('暂无已启用的连接器', 'No enabled connectors')}
             onPick={id => onReference(tr(`请使用连接器「${id}」。`, `Please use the ${id} connector.`))} />
-          <DropdownMenuSeparator />
-          <DropdownMenuItem render={<a href="/mcp" target="_blank" rel="noopener noreferrer" />}>
-            {tr('查看 MCP 连接器', 'View MCP connectors')}<ExternalLink size={13} className="ml-auto text-text-muted" />
-          </DropdownMenuItem>
+          {isAdmin && <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem render={<a href="/mcp" target="_blank" rel="noopener noreferrer" />}>
+              {tr('查看 MCP 连接器', 'View MCP connectors')}<ExternalLink size={13} className="ml-auto text-text-muted" />
+            </DropdownMenuItem>
+          </>}
         </Submenu>
       </DropdownMenuContent>
     </DropdownMenu>

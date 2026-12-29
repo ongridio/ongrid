@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/graph/callbacks"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/toolreplay"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	aiopsmodel "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
@@ -460,7 +460,7 @@ func (rt *Runtime) Handle(ctx context.Context, req *Request) (result *Reply, ret
 	// the coordinator path now honors it too. Stale agent ids fall back
 	// to the global default with a log line — never crash a session.
 	basePrompt := rt.cfg.BasePrompt
-	runtimeToolBag := basetool.FilterWebSearch(ctx, rt.toolBagSnapshot())
+	runtimeToolBag := basetool.FilterMCP(ctx, basetool.FilterWebSearch(ctx, rt.toolBagSnapshot()), req.UserID)
 	if reader, ok := rt.cfg.Sessions.(archivedChatReader); ok {
 		runtimeToolBag = append(runtimeToolBag, basetool.WithValidation(archivedChatTool{reader, sess.ID, sess.UserID}))
 	}

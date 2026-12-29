@@ -53,6 +53,10 @@ func (f *fakeRepo) GetByName(_ context.Context, name string) (*model.Server, err
 	return nil, errs.ErrNotFound
 }
 
+func (f *fakeRepo) ListAccess(ctx context.Context, _ uint64) ([]*model.Server, error) {
+	return f.List(ctx)
+}
+
 func (f *fakeRepo) List(_ context.Context) ([]*model.Server, error) {
 	out := make([]*model.Server, 0, len(f.rows))
 	for _, s := range f.rows {
@@ -73,6 +77,10 @@ func (f *fakeRepo) Update(_ context.Context, id uint64, patch *model.Server) err
 	s.HeaderTemplateJSON = patch.HeaderTemplateJSON
 	s.Trusted = patch.Trusted
 	s.Enabled = patch.Enabled
+	if patch.AccessMode != "" {
+		s.AccessMode = patch.AccessMode
+		s.AllowedUserIDs = patch.AllowedUserIDs
+	}
 	return nil
 }
 

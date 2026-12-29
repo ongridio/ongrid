@@ -20,7 +20,7 @@ func TestWorkflowPaletteAndInvokerIncludeHostFiles(t *testing.T) {
 	reg := tools.NewRegistry(catalogCaller{}, edgebiz.NewUsecase(nil, nil, nil, slog.Default()), &devicebiz.Usecase{}, nil, nil, nil, nil, slog.Default())
 	catalog := ToolCatalog{Registry: reg}
 	palette := map[string]bool{}
-	for _, entry := range catalog.ListTools() {
+	for _, entry := range catalog.ListTools(t.Context()) {
 		palette[entry.Name] = true
 	}
 	invoker := NewToolInvoker(reg, nil)
