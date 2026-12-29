@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -156,24 +157,39 @@ func (c *ElasticsearchClient) Search(ctx context.Context, req SearchRequest) (_ 
 	if response.PIT != "" {
 		cursor.PITID = response.PIT
 	}
-	records := make([]Record, 0, min(len(response.Hits.Hits), req.Limit))
-	for i, hit := range response.Hits.Hits {
-		if i >= req.Limit {
-			break
-		}
+	// The extra hit only indicates whether another page is available.
+	hits := response.Hits.Hits[:min(len(response.Hits.Hits), req.Limit)]
+	records := make([]Record, 0, len(hits))
+	var firstBadID string
+	var firstErr error
+	for _, hit := range hits {
 		record, err := decodeElasticsearchRecord(hit.ID, hit.Source)
 		if err != nil {
-			if c.log != nil {
-				c.log.WarnContext(ctx, "skip invalid Elasticsearch log hit", slog.String("hit_id", hit.ID), slog.Any("err", err))
+			if firstErr == nil {
+				firstBadID, firstErr = hit.ID, err
 			}
 			continue
 		}
 		records = append(records, record)
 	}
+	if firstErr != nil && c.log != nil {
+		// Bound warning volume even when every hit in the page is invalid.
+		c.log.WarnContext(ctx, "skip invalid Elasticsearch log hits",
+			slog.Int("skipped", len(hits)-len(records)),
+			slog.String("hit_id", firstBadID), slog.Any("err", firstErr))
+	}
 	hasMore := len(response.Hits.Hits) > req.Limit
 	var next string
-	if hasMore && len(response.Hits.Hits) >= req.Limit {
-		cursor.Sort = response.Hits.Hits[req.Limit-1].Sort
+	if hasMore {
+		// Advance past every scanned hit, even when none could be decoded.
+		// A renewed PIT ID alone does not mean the sort position advanced.
+		position := hits[len(hits)-1].Sort
+		if len(position) == 0 || slices.EqualFunc(position, cursor.Sort, func(a, b json.RawMessage) bool {
+			return bytes.Equal(a, b)
+		}) {
+			return nil, errors.New("logquery: Elasticsearch search position did not advance")
+		}
+		cursor.Sort = position
 		next, err = encodeCursor(cursor)
 		if err != nil {
 			return nil, err
@@ -599,15 +615,8 @@ func buildElasticsearchSearchBody(req SearchRequest, cursor elasticsearchCursor)
 		},
 	}
 	if len(cursor.Sort) > 0 {
-		searchAfter := make([]any, 0, len(cursor.Sort))
-		for _, raw := range cursor.Sort {
-			var value any
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return nil, errInvalidCursor
-			}
-			searchAfter = append(searchAfter, value)
-		}
-		body["search_after"] = searchAfter
+		// Preserve date_nanos and shard positions that do not fit in a float64.
+		body["search_after"] = cursor.Sort
 	}
 	return body, nil
 }
@@ -741,13 +750,16 @@ func elasticsearchFilterClausesWithStart(req SearchRequest, startOperator string
 
 func decodeElasticsearchRecord(id string, raw json.RawMessage) (Record, error) {
 	var source map[string]any
-	if err := json.Unmarshal(raw, &source); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&source); err != nil {
 		return Record{}, fmt.Errorf("logquery: decode Elasticsearch source: %w", err)
 	}
 	timestamp, err := parseElasticsearchTime(lookupPath(source, "@timestamp"))
 	if err != nil {
 		return Record{}, fmt.Errorf("logquery: decode Elasticsearch timestamp: %w", err)
 	}
+	// Invalid optional metadata has the same zero value as an absent field.
 	observed, _ := parseElasticsearchTime(lookupPath(source, "observed_timestamp"))
 	attrs := scalarMap(lookupPath(source, "attributes"))
 	rawResources := scalarMap(lookupPath(source, "resource.attributes"))
@@ -964,7 +976,12 @@ func int32Value(value any) int32 {
 	case float64:
 		return int32(typed)
 	case json.Number:
-		n, _ := typed.Int64()
+		// UseNumber preserves fractional timestamps, but severity_number
+		// can still be represented as an integral decimal (e.g. 17.0).
+		n, err := typed.Float64()
+		if err != nil {
+			return 0
+		}
 		return int32(n)
 	case string:
 		n, _ := strconv.ParseInt(typed, 10, 32)
@@ -975,37 +992,49 @@ func int32Value(value any) int32 {
 }
 
 func parseElasticsearchTime(value any) (time.Time, error) {
+	var parsed time.Time
+	var err error
 	switch typed := value.(type) {
 	case string:
 		trimmed := strings.TrimSpace(typed)
 		if trimmed == "" {
 			return time.Time{}, errors.New("missing timestamp")
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
-			return parsed.UTC(), nil
+		parsed, err = time.Parse(time.RFC3339Nano, trimmed)
+		if err != nil {
+			parsed, err = parseDecimalEpochMillis(trimmed)
 		}
-		return parseDecimalEpochMillis(trimmed)
 	case float64:
-		return epochMillisTime(typed)
+		parsed, err = epochMillisTime(typed)
 	case json.Number:
-		return parseDecimalEpochMillis(strings.TrimSpace(typed.String()))
+		parsed, err = parseDecimalEpochMillis(strings.TrimSpace(typed.String()))
 	default:
 		return time.Time{}, errors.New("missing timestamp")
 	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	// time.Time.MarshalJSON requires a four-digit year. An RFC3339 offset
+	// can push an otherwise valid local timestamp out of range in UTC.
+	parsed = parsed.UTC()
+	if year := parsed.Year(); year < 0 || year > 9999 {
+		return time.Time{}, errors.New("timestamp out of JSON range")
+	}
+	return parsed, nil
 }
 
 const maxElasticsearchUnixMillis = 9e15
 
 func parseDecimalEpochMillis(raw string) (time.Time, error) {
 	if raw == "" || strings.ContainsRune(raw, '_') {
-		return time.Time{}, fmt.Errorf("invalid timestamp %q", raw)
+		return time.Time{}, errors.New("invalid timestamp")
 	}
 	if ts, ok, err := parsePlainDecimalEpochMillis(raw); ok {
 		return ts, err
 	}
 	ms, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("invalid timestamp %q", raw)
+		return time.Time{}, errors.New("invalid timestamp")
 	}
 	return epochMillisTime(ms)
 }

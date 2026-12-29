@@ -589,6 +589,12 @@ func TestParseElasticsearchTime(t *testing.T) {
 		{name: "inf", input: "Inf", wantErr: true},
 		{name: "underscore", input: "1_000", wantErr: true},
 		{name: "overflow", input: "1e20", wantErr: true},
+		{name: "year 10000", input: "253402300800000", wantErr: true},
+		{name: "unquoted year 10000", input: float64(253402300800000), wantErr: true},
+		{name: "before year zero", input: json.Number("-62167219200000.000001"), wantErr: true},
+		{name: "offset after year 9999", input: "9999-12-31T23:59:59-01:00", wantErr: true},
+		{name: "offset before year zero", input: "0000-01-01T00:00:00+01:00", wantErr: true},
+		{name: "last nanosecond", input: "253402300799999.999999", want: time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)},
 		{name: "invalid string", input: "not-a-timestamp", wantErr: true},
 		{name: "nil", input: nil, wantErr: true},
 	}
@@ -634,6 +640,21 @@ func TestDecodeElasticsearchRecordNumericTimestampString(t *testing.T) {
 	}
 }
 
+func TestDecodeElasticsearchRecordPreservesNumericTimestampPrecision(t *testing.T) {
+	raw := json.RawMessage(`{"@timestamp":1795660618725.408000,"observed_timestamp":253402300799999.999999,"severity_number":17.0}`)
+	record, err := decodeElasticsearchRecord("numeric", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.UnixMilli(1795660618725).Add(408000 * time.Nanosecond)
+	if !record.Timestamp.Equal(want) || record.ObservedTimestamp.Year() != 9999 || record.ObservedTimestamp.Nanosecond() != 999999999 {
+		t.Fatalf("timestamp=%v observed=%v", record.Timestamp, record.ObservedTimestamp)
+	}
+	if record.SeverityNumber != 17 {
+		t.Fatalf("severity_number = %d, want 17", record.SeverityNumber)
+	}
+}
+
 func TestElasticsearchClient_SearchSkipsMalformedHitsAndPreservesPagination(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
@@ -674,7 +695,7 @@ func TestElasticsearchClient_SearchSkipsMalformedHitsAndPreservesPagination(t *t
 	if !result.HasMore || result.NextCursor == "" {
 		t.Fatalf("HasMore=%v NextCursor=%q, want preserved pagination", result.HasMore, result.NextCursor)
 	}
-	if !strings.Contains(logBuf.String(), "skip invalid Elasticsearch log hit") || !strings.Contains(logBuf.String(), "bad-2") {
+	if !strings.Contains(logBuf.String(), "skip invalid Elasticsearch log hit") || !strings.Contains(logBuf.String(), "bad-2") || !strings.Contains(logBuf.String(), "skipped=1") {
 		t.Fatalf("warning log missing skipped hit context: %s", logBuf.String())
 	}
 }
