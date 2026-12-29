@@ -23,6 +23,7 @@
   {"method":"POST","path":"/v1/auth/sso/{id}/start","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"POST","path":"/v1/auth/sso/complete","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"POST","path":"/v1/auth/logout","reason":"Interactive login, identity and session management remain console-only."},
+  {"method":"GET","path":"/v1/mcp/catalog","reason":"Console chat and assistant pickers use this account-specific catalog. External tokens retain their own tool discovery scopes."},
   {"method":"GET","path":"/v1/me/sessions","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"DELETE","path":"/v1/me/sessions/{session_id}","reason":"Interactive login, identity and session management remain console-only."},
   {"method":"GET","path":"/v1/users/{id}/sessions","reason":"Interactive login, identity and session management remain console-only."},

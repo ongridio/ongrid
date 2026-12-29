@@ -9,6 +9,7 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
 	pcapbiz "github.com/ongridio/ongrid/internal/manager/biz/packetcapture"
 	pcapmodel "github.com/ongridio/ongrid/internal/manager/model/packetcapture"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 	"github.com/ongridio/ongrid/internal/pkg/tunnel"
 )
 
@@ -17,6 +18,7 @@ type fakePacketCaptureCreator struct {
 	sessionIn    pcapbiz.CreateSessionInput
 	refresh      func(*pcapmodel.Capture) *pcapmodel.Capture
 	emptySession bool
+	chatSession  string
 }
 
 func fakePacketCaptureOperation(context.Context, PacketCaptureOperationInput) (PacketCaptureOperation, error) {
@@ -68,7 +70,7 @@ func (f *fakePacketCaptureCreator) Refresh(_ context.Context, id uint64) (*pcapm
 }
 
 func (f *fakePacketCaptureCreator) GetSession(_ context.Context, id string) (*pcapbiz.SessionDetail, error) {
-	return &pcapbiz.SessionDetail{Session: &pcapmodel.Session{PublicID: id}, Analysis: pcapbiz.SessionAnalysis{}}, nil
+	return &pcapbiz.SessionDetail{Session: &pcapmodel.Session{PublicID: id, ChatSessionID: f.chatSession}, Analysis: pcapbiz.SessionAnalysis{}}, nil
 }
 
 func TestGetPacketCaptureSessionToolReturnsSessionAnalysis(t *testing.T) {
@@ -244,5 +246,16 @@ func TestCapturePCAPToolUsesWorkflowSourceFromContext(t *testing.T) {
 	}
 	if creator.in.Source != pcapbiz.SourceWorkflow {
 		t.Fatalf("source = %q, want workflow", creator.in.Source)
+	}
+}
+
+func TestSharedChannelCaptureStaysInThread(t *testing.T) {
+	tool := NewGetPacketCaptureSessionTool(&fakePacketCaptureCreator{chatSession: "same"})
+	for _, thread := range []string{"", "other", "same"} {
+		ctx := basetool.WithSessionID(tenantctx.WithSharedAccount(t.Context()), thread)
+		_, err := tool.InvokableRun(ctx, `{"session_id":"capture"}`, basetool.WithUserID(1))
+		if (err == nil) != (thread == "same") {
+			t.Fatalf("thread %q: %v", thread, err)
+		}
 	}
 }

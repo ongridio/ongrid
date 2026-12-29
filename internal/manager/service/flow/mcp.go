@@ -40,7 +40,7 @@ func (m *MCPSource) enumerate(ctx context.Context) []mcpEntry {
 	if m == nil || m.Usecase == nil {
 		return nil
 	}
-	servers, err := m.Usecase.ListEnabled(ctx)
+	servers, err := m.Usecase.ListCallable(ctx)
 	if err != nil {
 		return nil
 	}
@@ -102,7 +102,7 @@ func (m *MCPSource) call(ctx context.Context, wire string, args json.RawMessage)
 	if m == nil || m.Usecase == nil {
 		return nil, fmt.Errorf("unknown tool %q", wire)
 	}
-	servers, err := m.Usecase.ListEnabled(ctx)
+	servers, err := m.Usecase.ListCallable(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: list servers: %w", err)
 	}

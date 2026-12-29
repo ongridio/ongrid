@@ -27,13 +27,15 @@ func (r *Repo) Create(ctx context.Context, s *model.Server) error {
 	if s == nil || strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("%w: name required", errs.ErrInvalid)
 	}
-	if err := dbx.CreateWithEnabled(r.db.WithContext(ctx), s, s.Enabled); err != nil {
-		if isDup(err) {
-			return fmt.Errorf("%w: mcp server %q already exists", errs.ErrConflict, s.Name)
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := dbx.CreateWithEnabled(tx, s, s.Enabled); err != nil {
+			if isDup(err) {
+				return fmt.Errorf("%w: mcp server %q already exists", errs.ErrConflict, s.Name)
+			}
+			return err
 		}
-		return err
-	}
-	return nil
+		return insertGrants(tx, s.ID, s)
+	})
 }
 
 // Get returns one server by id.
@@ -43,6 +45,9 @@ func (r *Repo) Get(ctx context.Context, id uint64) (*model.Server, error) {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, errs.ErrNotFound
 		}
+		return nil, err
+	}
+	if err := loadGrants(r.db.WithContext(ctx), []*model.Server{&s}); err != nil {
 		return nil, err
 	}
 	return &s, nil
@@ -57,6 +62,9 @@ func (r *Repo) GetByName(ctx context.Context, name string) (*model.Server, error
 		}
 		return nil, err
 	}
+	if err := loadGrants(r.db.WithContext(ctx), []*model.Server{&s}); err != nil {
+		return nil, err
+	}
 	return &s, nil
 }
 
@@ -66,7 +74,23 @@ func (r *Repo) List(ctx context.Context) ([]*model.Server, error) {
 	if err := r.db.WithContext(ctx).Order("name ASC").Find(&out).Error; err != nil {
 		return nil, err
 	}
+	if err := loadGrants(r.db.WithContext(ctx), out); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// ListAccess projects just the invocation policy for chat turns. Do not
+// load tool schemas, header templates or other accounts' grants here.
+func (r *Repo) ListAccess(ctx context.Context, userID uint64) ([]*model.Server, error) {
+	var servers []*model.Server
+	if err := r.db.WithContext(ctx).Select("id", "access_mode", "enabled").Where("enabled = ?", true).Find(&servers).Error; err != nil {
+		return nil, err
+	}
+	if err := loadGrants(r.db.WithContext(ctx).Where("user_id = ?", userID), servers); err != nil {
+		return nil, err
+	}
+	return servers, nil
 }
 
 // Update writes the editable fields from patch by id. Status / LastError /
@@ -86,24 +110,81 @@ func (r *Repo) Update(ctx context.Context, id uint64, patch *model.Server) error
 		"trusted":              patch.Trusted,
 		"enabled":              patch.Enabled,
 	}
-	res := r.db.WithContext(ctx).Model(&model.Server{}).Where("id = ?", id).Updates(fields)
-	if res.Error != nil {
-		return res.Error
+	// Older clients omit the policy. Never replace it with an implicit all.
+	if patch.AccessMode != "" {
+		fields["access_mode"] = patch.AccessMode
 	}
-	if res.RowsAffected == 0 {
-		return errs.ErrNotFound
-	}
-	return nil
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&model.Server{}).Where("id = ?", id).Updates(fields)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			// MySQL can report zero changed rows on a grant-only edit.
+			var count int64
+			if err := tx.Model(&model.Server{}).Where("id = ?", id).Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				return errs.ErrNotFound
+			}
+		}
+		if patch.AccessMode == "" {
+			return nil
+		}
+		if err := tx.Where("server_id = ?", id).Delete(&model.ServerUser{}).Error; err != nil {
+			return err
+		}
+		return insertGrants(tx, id, patch)
+	})
 }
 
 // Delete removes a server by id.
 func (r *Repo) Delete(ctx context.Context, id uint64) error {
-	res := r.db.WithContext(ctx).Where("id = ?", id).Delete(&model.Server{})
-	if res.Error != nil {
-		return res.Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Where("id = ?", id).Delete(&model.Server{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errs.ErrNotFound
+		}
+		return tx.Where("server_id = ?", id).Delete(&model.ServerUser{}).Error
+	})
+}
+
+func insertGrants(tx *gorm.DB, id uint64, s *model.Server) error {
+	if s.AccessMode != model.AccessSelected || len(s.AllowedUserIDs) == 0 {
+		return nil
 	}
-	if res.RowsAffected == 0 {
-		return errs.ErrNotFound
+	rows := make([]model.ServerUser, 0, len(s.AllowedUserIDs))
+	for _, uid := range s.AllowedUserIDs {
+		rows = append(rows, model.ServerUser{ServerID: id, UserID: uid})
+	}
+	return tx.CreateInBatches(rows, 250).Error
+}
+
+// Fetch the allowlists in a single query, also when listing many servers.
+func loadGrants(db *gorm.DB, servers []*model.Server) error {
+	byID := make(map[uint64]*model.Server)
+	var ids []uint64
+	for _, s := range servers {
+		if s.AccessMode == model.AccessSelected {
+			ids = append(ids, s.ID)
+			byID[s.ID] = s
+			s.AllowedUserIDs = []uint64{}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var grants []model.ServerUser
+	if err := db.Where("server_id IN ?", ids).Order("user_id").Find(&grants).Error; err != nil {
+		return err
+	}
+	for _, g := range grants {
+		s := byID[g.ServerID]
+		s.AllowedUserIDs = append(s.AllowedUserIDs, g.UserID)
 	}
 	return nil
 }

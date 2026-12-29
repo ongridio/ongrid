@@ -231,7 +231,7 @@ func (u *Usecase) TestNode(ctx context.Context, flowID uint64, nodeType string, 
 			}
 		}
 	}
-	if reason := u.testRunSideEffect(nodeType, configJSON); reason != "" {
+	if reason := u.testRunSideEffect(ctx, nodeType, configJSON); reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}
 	rc := &RunContext{Trigger: triggerInput, Nodes: nodesCtx, Vars: map[string]any{}}
@@ -250,7 +250,7 @@ func (u *Usecase) TestNode(ctx context.Context, flowID uint64, nodeType string, 
 // mutate the world — side-effecting nodes are validated only when the whole
 // flow runs. Read-class tool / agent / llm / condition / set / transform
 // nodes stay test-runnable.
-func (u *Usecase) testRunSideEffect(nodeType string, configJSON json.RawMessage) string {
+func (u *Usecase) testRunSideEffect(ctx context.Context, nodeType string, configJSON json.RawMessage) string {
 	switch nodeType {
 	case NodeNotify:
 		return "notify node delivers a real message and cannot be test-run; run the whole flow to validate it"
@@ -262,7 +262,7 @@ func (u *Usecase) testRunSideEffect(nodeType string, configJSON json.RawMessage)
 		if cfg.Tool == "" {
 			return ""
 		}
-		for _, t := range u.ListTools() {
+		for _, t := range u.ListTools(ctx) {
 			if t.Name != cfg.Tool {
 				continue
 			}

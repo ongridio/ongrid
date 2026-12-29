@@ -418,7 +418,7 @@ func (h *Handler) listTools(w http.ResponseWriter, r *http.Request) {
 	if !h.authed(w, r) {
 		return
 	}
-	metas := h.uc.ListTools()
+	metas := h.uc.ListTools(r.Context())
 	items := make([]toolMetaDTO, 0, len(metas))
 	for _, m := range metas {
 		items = append(items, toolMetaDTO{

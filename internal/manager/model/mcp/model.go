@@ -16,6 +16,10 @@ import "time"
 // Server is one registered external MCP server. Name is the tool prefix
 // applied to every tool this server exposes, so it must be unique.
 type Server struct {
+	// AccessMode controls invocation only. Server management still requires admin.
+	AccessMode     string   `gorm:"size:16;not null;default:all"`
+	AllowedUserIDs []uint64 `gorm:"-"`
+
 	ID uint64 `gorm:"primaryKey;autoIncrement"`
 
 	// Name is the unique label and tool-name prefix (e.g. "github" →
@@ -61,3 +65,16 @@ type Server struct {
 
 // TableName pins the schema name across future package renames.
 func (Server) TableName() string { return "mcp_servers" }
+
+const (
+	AccessAll      = "all"
+	AccessSelected = "selected"
+)
+
+// ServerUser stores explicit invocation grants, independent of the creator.
+type ServerUser struct {
+	ServerID uint64 `gorm:"primaryKey;autoIncrement:false"`
+	UserID   uint64 `gorm:"primaryKey;autoIncrement:false"`
+}
+
+func (ServerUser) TableName() string { return "mcp_server_users" }

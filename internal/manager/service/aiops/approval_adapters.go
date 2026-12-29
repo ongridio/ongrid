@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
-	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +16,8 @@ import (
 	managerbizmcp "github.com/ongridio/ongrid/internal/manager/biz/mcp"
 	managerbizsecret "github.com/ongridio/ongrid/internal/manager/biz/secret"
 	approvalmodel "github.com/ongridio/ongrid/internal/manager/model/approval"
+	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
+	"github.com/ongridio/ongrid/internal/pkg/toolcapture"
 )
 
 // cloudBashPayload is the approval payload for a queued cloud_bash command.
@@ -302,7 +302,7 @@ type mcpCallPayload struct {
 type MCPCaller struct{ Usecase *managerbizmcp.Usecase }
 
 func (s MCPCaller) CallMCPTool(ctx context.Context, server, tool string, args map[string]any) (string, error) {
-	return s.Usecase.CallTool(ctx, server, tool, args)
+	return s.Usecase.CallTrusted(ctx, server, tool, args)
 }
 
 // MCPProposer queues an MCP call into the human approval inbox (default,
@@ -316,7 +316,7 @@ func (s MCPProposer) ProposeMCPCallAndAwait(ctx context.Context, server, tool st
 	var revision string
 	if s.MCP != nil {
 		var err error
-		revision, err = s.MCP.Revision(ctx, server)
+		revision, err = s.MCP.ProposalRevision(ctx, server, userID)
 		if err != nil {
 			return "", err
 		}

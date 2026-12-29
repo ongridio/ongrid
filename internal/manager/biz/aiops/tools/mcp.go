@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
 )
 
@@ -31,15 +32,16 @@ type MCPProposer interface {
 
 // MCPTool is the BaseTool wrapping one (server, tool) pair.
 type MCPTool struct {
-	server   string
-	bareName string // the MCP tool's own name
-	wireName string // mcp__<server>__<tool>
-	desc     string
-	schema   json.RawMessage
-	trusted  bool
-	caller   MCPCaller
-	proposer MCPProposer
-	log      *slog.Logger
+	visibility *basetool.MCPVisibility
+	server     string
+	bareName   string // the MCP tool's own name
+	wireName   string // mcp__<server>__<tool>
+	desc       string
+	schema     json.RawMessage
+	trusted    bool
+	caller     MCPCaller
+	proposer   MCPProposer
+	log        *slog.Logger
 }
 
 // NewMCPTool builds the adapter. schema is the MCP tool's inputSchema (raw
@@ -56,6 +58,12 @@ func NewMCPTool(server, bareName, desc string, schema json.RawMessage, trusted b
 		proposer: proposer,
 		log:      log,
 	}
+}
+
+// WithVisibility binds this registration before publishing its tools.
+func (t *MCPTool) WithVisibility(v *basetool.MCPVisibility) *MCPTool {
+	t.visibility = v
+	return t
 }
 
 // MCPToolNamePrefix is the wire-name prefix every MCP tool carries. Callers
@@ -103,6 +111,7 @@ func (t *MCPTool) Info(_ context.Context) (*basetool.ToolInfo, error) {
 		Parameters:   schema,
 		Class:        class,
 		Confirmation: basetool.ConfirmationSelfManaged,
+		MCP:          t.visibility,
 		Origin:       basetool.OriginMCP, // runtime-discovered → routed to specialists, not the coordinator
 	}, nil
 }
@@ -118,7 +127,7 @@ func (t *MCPTool) InvokableRun(ctx context.Context, argsJSON string, opts ...bas
 		if t.caller == nil {
 			return "", fmt.Errorf("mcp %s: caller not wired", t.wireName)
 		}
-		return t.caller.CallMCPTool(ctx, t.server, t.bareName, args)
+		return t.caller.CallMCPTool(artifact.WithActor(ctx, basetool.ResolveOptions(opts).UserID), t.server, t.bareName, args)
 	}
 	if t.proposer == nil {
 		return "", fmt.Errorf("mcp %s: approval not wired", t.wireName)

@@ -13,6 +13,8 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	pcapbiz "github.com/ongridio/ongrid/internal/manager/biz/packetcapture"
 	pcapmodel "github.com/ongridio/ongrid/internal/manager/model/packetcapture"
+	"github.com/ongridio/ongrid/internal/pkg/errs"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 )
 
 const (
@@ -81,6 +83,14 @@ func (t *GetPacketCaptureSessionTool) InvokableRun(ctx context.Context, argsJSON
 	detail, err := t.uc.GetSession(ctx, strings.TrimSpace(in.SessionID))
 	if err != nil {
 		return "", err
+	}
+	// A bridge account can own many independent IM threads. A personal
+	// capture or another conversation is outside the active thread.
+	if tenantctx.SharedAccount(ctx) {
+		sessionID := basetool.SessionIDFromContext(ctx)
+		if sessionID == "" || detail == nil || detail.Session == nil || detail.Session.ChatSessionID != sessionID {
+			return "", errs.ErrNotFound
+		}
 	}
 	body, err := json.Marshal(map[string]any{"session": detail.Session, "captures": detail.Captures, "analysis": detail.Analysis})
 	if err != nil {

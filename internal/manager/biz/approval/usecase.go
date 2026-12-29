@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/artifact"
 	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	model "github.com/ongridio/ongrid/internal/manager/model/approval"
 	resultmodel "github.com/ongridio/ongrid/internal/manager/model/toolresult"
@@ -178,6 +179,11 @@ func (u *Usecase) Approve(ctx context.Context, approverID uint64, id string) (*m
 	if exec == nil {
 		runErr = fmt.Errorf("approval executor for %q runtime %q is unavailable; submit a new request", a.Kind, a.RuntimeVersion)
 	} else {
+		// Approval authorizes the proposed action. It never lends the
+		// approver's connector permissions to the original caller.
+		if a.Kind == "mcp_call" {
+			ctx = artifact.WithActor(ctx, a.ProposedBy)
+		}
 		res, runErr = exec(ctx, a.PayloadJSON)
 	}
 	status := model.StatusExecuted

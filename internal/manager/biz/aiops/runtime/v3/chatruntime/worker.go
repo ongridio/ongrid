@@ -42,8 +42,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
-	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 	"strings"
 	"sync"
 	"time"
@@ -59,8 +57,10 @@ import (
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/runtime/v3/graph/callbacks"
 	aiopstools "github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools/basetool"
+	"github.com/ongridio/ongrid/internal/manager/biz/toolresult"
 	aiopsmodel "github.com/ongridio/ongrid/internal/manager/model/aiops"
 	"github.com/ongridio/ongrid/internal/pkg/llm"
+	"github.com/ongridio/ongrid/internal/pkg/tenantctx"
 	"github.com/ongridio/ongrid/internal/pkg/tracing"
 )
 
@@ -471,7 +471,7 @@ func (rt *Runtime) runWorker(ctx context.Context, agentDef *Agent, sessID, userT
 	// Workers are not an authorization bypass. The coordinator stamps the
 	// resolved gate on context; absent wiring fails closed so a direct spawn
 	// cannot expose mutating tools unexpectedly.
-	workerBag := basetool.FilterWebSearch(ctx, rt.toolBagSnapshot())
+	workerBag := basetool.FilterMCP(ctx, basetool.FilterWebSearch(ctx, rt.toolBagSnapshot()), session.UserID)
 	activeSkills, skillLoader, skillCatalog := rt.cfg.SkillRegistry.catalog(userText, Policy{AllowedClasses: []string{"*"}})
 	ctx = basetool.WithBoundCredentials(ctx, nil)
 	ctx = basetool.WithSkillAssets(ctx, nil)
@@ -997,6 +997,9 @@ func workerChatModelOpts(ctx context.Context) []model.Option {
 func detachedWorkerContext(ctx context.Context) context.Context {
 	parent := trace.ContextWithSpanContext(context.Background(), trace.SpanContextFromContext(ctx))
 	parent = contract.WithVersion(parent, contract.VersionFromContext(ctx))
+	if tenantctx.SharedAccount(ctx) {
+		parent = tenantctx.WithSharedAccount(parent)
+	}
 	parent = basetool.WithWebSearchAllowed(parent, basetool.WebSearchAllowed(ctx))
 	parent = basetool.WithAgentWriteAllowed(parent, basetool.AgentWriteAllowedFromContext(ctx))
 	if tenant, ok := tenantctx.From(ctx); ok {

@@ -1,6 +1,6 @@
 // Package mcp exposes /v1/mcp/servers — the external MCP server
-// registration CRUD + connection-probe surface (HLD-018). Every route is
-// admin-only.
+// registration CRUD + connection-probe surface (HLD-018). The separate
+// GET /v1/mcp/catalog route returns a caller-specific tool projection.
 //
 // Permissions (all requireAdmin):
 //   - POST   /v1/mcp/servers            create
@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/ongridio/ongrid/internal/manager/biz/aiops/tools"
 	model "github.com/ongridio/ongrid/internal/manager/model/mcp"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 	"github.com/ongridio/ongrid/internal/pkg/mcpclient"
@@ -34,6 +35,7 @@ type Service interface {
 	Delete(ctx context.Context, id uint64) error
 	Get(ctx context.Context, id uint64) (*model.Server, error)
 	List(ctx context.Context) ([]*model.Server, error)
+	ListCallable(ctx context.Context) ([]*model.Server, error)
 	TestConnection(ctx context.Context, id uint64) ([]mcpclient.Tool, error)
 }
 
@@ -48,6 +50,7 @@ func NewHandler(svc Service) *Handler { return &Handler{svc: svc} }
 // Register attaches the routes under a chi.Router that already has the auth
 // middleware in front of it (see cmd/ongrid).
 func (h *Handler) Register(r chi.Router) {
+	r.Get("/v1/mcp/catalog", h.catalog)
 	r.Post("/v1/mcp/servers", h.create)
 	r.Get("/v1/mcp/servers", h.list)
 	r.Get("/v1/mcp/servers/{id}", h.get)
@@ -56,22 +59,68 @@ func (h *Handler) Register(r chi.Router) {
 	r.Post("/v1/mcp/servers/{id}/test", h.test)
 }
 
+// GET /v1/mcp/catalog serves the chat picker and assistant editor. Expose
+// only names and descriptions, never endpoints, templates, grants or schemas.
+func (h *Handler) catalog(w http.ResponseWriter, r *http.Request) {
+	caller, ok := callerFromRequest(r)
+	if !ok || caller.UserID == 0 {
+		writeErr(w, errs.ErrUnauthorized)
+		return
+	}
+	servers, err := h.svc.ListCallable(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	type tool struct {
+		WireName    string `json:"wire_name"`
+		Description string `json:"description"`
+	}
+	type item struct {
+		Name  string `json:"name"`
+		Tools []tool `json:"tools"`
+	}
+	items := make([]item, 0, len(servers))
+	for _, s := range servers {
+		var cached []mcpclient.Tool
+		if s.ToolsCacheJSON != "" && json.Unmarshal([]byte(s.ToolsCacheJSON), &cached) != nil {
+			continue
+		}
+		row := item{Name: s.Name, Tools: make([]tool, 0, len(cached))}
+		for _, t := range cached {
+			if t.Name == "" || (caller.Role == "viewer" && mcpclient.ToolClass(t.Name) != "read") {
+				continue
+			}
+			row.Tools = append(row.Tools, tool{WireName: tools.MCPToolName(s.Name, t.Name), Description: t.Description})
+		}
+		if len(row.Tools) > 0 {
+			items = append(items, row)
+		}
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
 // serverInput is the editable subset of model.Server accepted on create /
 // update. Status / tools cache / timestamps are server-owned.
 type serverInput struct {
-	Name               string `json:"name"`
-	Transport          string `json:"transport"`
-	Endpoint           string `json:"endpoint"`
-	Command            string `json:"command"`
-	ArgsJSON           string `json:"args_json"`
-	Credential         string `json:"credential"`
-	HeaderTemplateJSON string `json:"header_template_json"`
-	Trusted            bool   `json:"trusted"`
-	Enabled            bool   `json:"enabled"`
+	AccessMode         string   `json:"access_mode"`
+	AllowedUserIDs     []uint64 `json:"allowed_user_ids"`
+	Name               string   `json:"name"`
+	Transport          string   `json:"transport"`
+	Endpoint           string   `json:"endpoint"`
+	Command            string   `json:"command"`
+	ArgsJSON           string   `json:"args_json"`
+	Credential         string   `json:"credential"`
+	HeaderTemplateJSON string   `json:"header_template_json"`
+	Trusted            bool     `json:"trusted"`
+	Enabled            bool     `json:"enabled"`
 }
 
 func (in serverInput) toModel() *model.Server {
 	return &model.Server{
+		AccessMode:         in.AccessMode,
+		AllowedUserIDs:     in.AllowedUserIDs,
 		Name:               in.Name,
 		Transport:          in.Transport,
 		Endpoint:           in.Endpoint,

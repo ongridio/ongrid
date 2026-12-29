@@ -30,6 +30,8 @@ export interface McpServer {
   /** Trusted servers skip the human-approval gate on tool calls. */
   trusted: boolean;
   enabled: boolean;
+  access_mode: 'all' | 'selected';
+  allowed_user_ids: number[];
   /** last probe outcome: 'ok' | 'error' | '' (never probed). */
   status: string;
   last_error: string;
@@ -51,11 +53,17 @@ export interface McpServerInput {
   header_template: string;
   trusted: boolean;
   enabled: boolean;
+  access_mode: 'all' | 'selected';
+  allowed_user_ids: number[];
 }
 
 // ---------- internal wire shapes ------------------------------------------
 
 type RawMcpServer = {
+  AccessMode?: string;
+  access_mode?: string;
+  AllowedUserIDs?: number[];
+  allowed_user_ids?: number[];
   ID?: number;
   id?: number;
   Name?: string;
@@ -101,6 +109,8 @@ function normaliseServer(raw: RawMcpServer): McpServer {
       pick(raw.header_template, raw.header_template_json, raw.HeaderTemplateJSON) ?? '',
     trusted: pick(raw.trusted, raw.Trusted) ?? false,
     enabled: pick(raw.enabled, raw.Enabled) ?? false,
+    access_mode: (pick(raw.access_mode, raw.AccessMode) ?? 'all') === 'all' ? 'all' : 'selected',
+    allowed_user_ids: pick(raw.allowed_user_ids, raw.AllowedUserIDs) ?? [],
     status: pick(raw.status, raw.Status) ?? '',
     last_error: pick(raw.last_error, raw.LastError) ?? '',
     tools_cache: pick(raw.tools_cache, raw.tools_cache_json, raw.ToolsCacheJSON) ?? '',
@@ -117,6 +127,8 @@ function toWire(input: McpServerInput): Record<string, unknown> {
     header_template_json: input.header_template,
     trusted: input.trusted,
     enabled: input.enabled,
+    access_mode: input.access_mode,
+    allowed_user_ids: input.access_mode === 'selected' ? input.allowed_user_ids : [],
   };
 }
 
@@ -147,6 +159,16 @@ type ListResp = {
   total?: number;
   Total?: number;
 };
+
+type McpCatalogEntry = {
+  name: string;
+  tools: { wire_name: string; description: string }[];
+};
+
+export async function listMcpCatalog(): Promise<McpCatalogEntry[]> {
+  const result = await request<{ items: McpCatalogEntry[] }>('GET', '/mcp/catalog');
+  return result.items ?? [];
+}
 
 export async function listMcpServers(): Promise<McpServer[]> {
   const r = await request<ListResp>('GET', '/mcp/servers');
