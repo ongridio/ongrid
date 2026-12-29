@@ -7,7 +7,7 @@
 //   DELETE /api/v1/webshell/sessions/{id}                (admin kill)
 //
 // Auth: an authenticated REST call first mints a one-time 30-second ticket;
-// only that capability appears in the WebSocket URL. SSH passwords never
+// only that capability appears in the WebSocket URL. SSH secrets never
 // travel in WebSocket frames and JWTs never appear in query strings.
 //
 // The caller is responsible for setting `binaryType = 'arraybuffer'`,
@@ -73,8 +73,8 @@ export type ShellControlFrameOut =
 export type ShellControlFrameIn =
   | { type: 'ready'; recording?: boolean }
   | { type: 'command_audit'; enabled: boolean }
-  | { type: 'auth_error'; message: string }
-  | { type: 'credential_save_error'; message: string }
+  | { type: 'auth_error'; message: string; code?: string }
+  | { type: 'credential_save_error'; message: string; code?: string }
   | { type: 'host_key_unknown'; fingerprint: string }
   | { type: 'host_key_changed'; fingerprint: string; expected: string }
   | { type: 'exit'; exit_code: number; message?: string };
@@ -143,6 +143,8 @@ export function killShellSession(id: string): Promise<void> {
 }
 
 export type ShellCredential = {
+  auth_type?: 'password' | 'private_key';
+  public_key?: string;
   id: number;
   ssh_user: string;
   ssh_port: number;
@@ -154,6 +156,8 @@ export type ShellTicketInput = {
   credential_id?: number;
   ssh_user?: string;
   ssh_pass?: string;
+  ssh_private_key?: string;
+  ssh_passphrase?: string;
   ssh_port?: number;
   save_credential?: boolean;
   accept_host_key?: string;
@@ -161,6 +165,13 @@ export type ShellTicketInput = {
 
 export function createShellTicket(deviceId: number | string, input: ShellTicketInput) {
   return request<{ ticket: string; expires_at: string }>('POST', `/devices/${encodeURIComponent(String(deviceId))}/shell/tickets`, input);
+}
+
+export function generateShellCredential(deviceId: number | string, sshUser: string, port: number) {
+  return request<ShellCredential>('POST', `/devices/${encodeURIComponent(String(deviceId))}/shell/credentials/generate`, {
+    ssh_user: sshUser,
+    ssh_port: port,
+  });
 }
 
 export function listShellCredentials(deviceId: number | string) {

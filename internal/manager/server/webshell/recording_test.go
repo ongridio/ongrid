@@ -49,6 +49,17 @@ func recordingSSH(t *testing.T, password string, run func(ssh.Channel, <-chan *s
 
 func sessionSSH(t *testing.T, password, requestType string, run func(ssh.Channel, <-chan *ssh.Request, []byte)) (localSSH, string) {
 	t.Helper()
+	config := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+		if string(pass) != password {
+			return nil, errors.New("bad password")
+		}
+		return nil, nil
+	}}
+	return serveSSH(t, config, requestType, run)
+}
+
+func serveSSH(t *testing.T, config *ssh.ServerConfig, requestType string, run func(ssh.Channel, <-chan *ssh.Request, []byte)) (localSSH, string) {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -57,12 +68,6 @@ func sessionSSH(t *testing.T, password, requestType string, run func(ssh.Channel
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := &ssh.ServerConfig{PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-		if string(pass) != password {
-			return nil, errors.New("bad password")
-		}
-		return nil, nil
-	}}
 	config.AddHostKey(signer)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -70,12 +75,7 @@ func sessionSSH(t *testing.T, password, requestType string, run func(ssh.Channel
 	}
 	stopped := make(chan struct{})
 	t.Cleanup(func() { ln.Close(); <-stopped })
-	go func() {
-		defer close(stopped)
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	handle := func(conn net.Conn) {
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 		server, channels, requests, err := ssh.NewServerConn(conn, config)
@@ -100,6 +100,16 @@ func sessionSSH(t *testing.T, password, requestType string, run func(ssh.Channel
 					return
 				}
 			}
+		}
+	}
+	go func() {
+		defer close(stopped)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			handle(conn)
 		}
 	}()
 	return localSSH(ln.Addr().String()), ssh.FingerprintSHA256(signer.PublicKey())

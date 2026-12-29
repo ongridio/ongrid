@@ -24,6 +24,8 @@ type AccessRepo interface {
 }
 
 type CredentialView struct {
+	PublicKey  string     `json:"public_key,omitempty"`
+	AuthType   string     `json:"auth_type"`
 	ID         uint64     `json:"id"`
 	SSHUser    string     `json:"ssh_user"`
 	SSHPort    uint16     `json:"ssh_port"`
@@ -32,10 +34,11 @@ type CredentialView struct {
 }
 
 type ResolvedCredential struct {
-	ID       uint64
-	SSHUser  string
-	SSHPort  uint16
-	Password string
+	ID         uint64
+	SSHUser    string
+	SSHPort    uint16
+	Password   string      `json:"-"`
+	PrivateKey *PrivateKey `json:"-"`
 }
 
 type HostKeyError struct {
@@ -83,15 +86,28 @@ func (a *Access) ResolveCredential(ctx context.Context, id, userID, deviceID uin
 	if err != nil {
 		return nil, err
 	}
-	password, err := secretbox.Decrypt(row.PasswordCiphertext)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt SSH credential: %w", err)
+	resolved := &ResolvedCredential{ID: row.ID, SSHUser: row.SSHUser, SSHPort: row.SSHPort}
+	if row.PrivateKeyCiphertext != nil {
+		key, err := secretbox.Decrypt(*row.PrivateKeyCiphertext)
+		// Legacy plaintext fallback is only valid for passwords.
+		if err != nil || key == *row.PrivateKeyCiphertext || row.PasswordCiphertext != "" {
+			return nil, fmt.Errorf("%w: cannot decrypt saved SSH key", errs.ErrInvalid)
+		}
+		resolved.PrivateKey, err = ParsePrivateKey(key, "")
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid saved SSH key", errs.ErrInvalid)
+		}
+	} else {
+		resolved.Password, err = secretbox.Decrypt(row.PasswordCiphertext)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt SSH credential: %w", err)
+		}
 	}
 	now := time.Now().UTC()
 	if err := a.repo.MarkCredentialUsed(ctx, id, userID, deviceID, now); err != nil {
 		return nil, fmt.Errorf("mark SSH credential used: %w", err)
 	}
-	return &ResolvedCredential{ID: row.ID, SSHUser: row.SSHUser, SSHPort: row.SSHPort, Password: password}, nil
+	return resolved, nil
 }
 
 func (a *Access) DeleteCredential(ctx context.Context, id, userID, deviceID uint64) error {
@@ -130,5 +146,9 @@ func (a *Access) DeleteKnownHost(ctx context.Context, userID, deviceID uint64, p
 }
 
 func credentialView(row *wsmodel.Credential) *CredentialView {
-	return &CredentialView{ID: row.ID, SSHUser: row.SSHUser, SSHPort: row.SSHPort, LastUsedAt: row.LastUsedAt, CreatedAt: row.CreatedAt}
+	authType := "password"
+	if row.PrivateKeyCiphertext != nil {
+		authType = "private_key"
+	}
+	return &CredentialView{ID: row.ID, SSHUser: row.SSHUser, SSHPort: row.SSHPort, AuthType: authType, PublicKey: row.PublicKey, LastUsedAt: row.LastUsedAt, CreatedAt: row.CreatedAt}
 }
