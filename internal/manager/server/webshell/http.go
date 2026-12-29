@@ -74,6 +74,7 @@ type Handler struct {
 	mu         sync.Mutex
 	tickets    map[string]shellTicket
 	failures   map[string]authFailures
+	keyParses  chan struct{}
 }
 
 // NewHandler builds the HTTP handler.
@@ -97,8 +98,9 @@ func NewHandler(streamer Streamer, router *bizwebshell.Router, audit bizwebshell
 			Subprotocols:    []string{"ongrid.shell.v1"},
 			CheckOrigin:     sameOrigin,
 		},
-		tickets:  make(map[string]shellTicket),
-		failures: make(map[string]authFailures),
+		tickets:   make(map[string]shellTicket),
+		failures:  make(map[string]authFailures),
+		keyParses: make(chan struct{}, 4),
 	}
 }
 
@@ -131,6 +133,7 @@ func (h *Handler) Register(r chi.Router) {
 	}
 	r.With(mw).Post("/v1/devices/{device_id}/shell/tickets", h.issueTicket)
 	r.With(mw).Get("/v1/devices/{device_id}/shell/credentials", h.listCredentials)
+	r.With(mw).Post("/v1/devices/{device_id}/shell/credentials/generate", h.generateCredential)
 	r.With(mw).Delete("/v1/devices/{device_id}/shell/credentials/{credential_id}", h.deleteCredential)
 	r.With(mw).Delete("/v1/devices/{device_id}/shell/known-hosts/{port}", h.deleteKnownHost)
 
@@ -150,7 +153,7 @@ func (h *Handler) Register(r chi.Router) {
 
 // RegisterPublic attaches the ticket-authenticated WebSocket endpoint. The
 // short-lived ticket is the only credential accepted here; JWTs in query
-// strings and SSH passwords in WebSocket frames are intentionally rejected.
+// strings and SSH secrets in WebSocket frames are intentionally rejected.
 func (h *Handler) RegisterPublic(r chi.Router) {
 	r.Get("/v1/devices/{device_id}/shell", h.openShell)
 }
@@ -170,7 +173,8 @@ type shellTicket struct {
 	DeviceID        uint64
 	EdgeID          uint64
 	SSHUser         string
-	Password        string
+	Password        string                  `json:"-"`
+	PrivateKey      *bizwebshell.PrivateKey `json:"-"`
 	Port            uint16
 	CredentialID    *uint64
 	SaveCredential  bool
@@ -223,55 +227,72 @@ func (h *Handler) issueTicket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("too many open shells (%d / %d) on this device", n, MaxSessionsPerDevice), http.StatusTooManyRequests)
 		return
 	}
-	var in struct {
-		CredentialID   uint64 `json:"credential_id"`
-		SSHUser        string `json:"ssh_user"`
-		SSHPass        string `json:"ssh_pass"`
-		SSHPort        uint16 `json:"ssh_port"`
-		SaveCredential bool   `json:"save_credential"`
-		AcceptHostKey  string `json:"accept_host_key"`
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
-		writeErr(w, errors.Join(errs.ErrInvalid, err))
+	var in loginInput
+	if !decodeLogin(w, r, &in) {
 		return
 	}
-	var credentialID *uint64
-	if in.CredentialID != 0 {
-		if in.SSHUser != "" || in.SSHPass != "" || in.SSHPort != 0 || in.SaveCredential {
-			writeErr(w, fmt.Errorf("%w: credential_id cannot be combined with manual login fields", errs.ErrInvalid))
-			return
-		}
-		credential, err := h.access.ResolveCredential(r.Context(), in.CredentialID, tenant.UserID, deviceID)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		in.SSHUser, in.SSHPass, in.SSHPort = credential.SSHUser, credential.Password, credential.SSHPort
-		credentialID = &credential.ID
-	}
-	in.SSHUser = strings.TrimSpace(in.SSHUser)
-	if in.SSHPort == 0 {
-		in.SSHPort = 22
-	}
-	if in.SSHUser == "" || len(in.SSHUser) > 64 || in.SSHPass == "" || len(in.SSHPass) > 4096 || len(in.AcceptHostKey) > 128 {
-		writeErr(w, fmt.Errorf("%w: invalid SSH login", errs.ErrInvalid))
+	ticket, err := h.resolveLogin(r.Context(), tenant.UserID, deviceID, in)
+	if err != nil {
+		writeLoginError(w, err)
 		return
 	}
-	token, expiresAt, err := h.mintTicket(shellTicket{
-		UserID: tenant.UserID, DeviceID: deviceID, EdgeID: edge.ID,
-		SSHUser: in.SSHUser, Password: in.SSHPass, Port: in.SSHPort,
-		CredentialID: credentialID, SaveCredential: in.SaveCredential, AcceptedHostKey: in.AcceptHostKey,
-		ClientIP: clientIP(r),
-	})
-	in.SSHPass = ""
+	ticket.EdgeID, ticket.ClientIP = edge.ID, clientIP(r)
+	token, expiresAt, err := h.mintTicket(ticket)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": token, "expires_at": expiresAt.Format(time.RFC3339)})
+}
+
+func decodeLogin(w http.ResponseWriter, r *http.Request, in any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(in); err != nil || dec.Decode(new(struct{})) != io.EOF {
+		// Field names and parsing errors could contain pasted secrets.
+		writeErr(w, fmt.Errorf("%w: invalid SSH login fields", errs.ErrInvalid))
+		return false
+	}
+	return true
+}
+
+// generateCredential requires device:shell exec and accepts only the target
+// account and port. The public half is returned so the owner can install it.
+// @Summary Generate and save a personal WebSSH key for this device
+// @Router /v1/devices/{device_id}/shell/credentials/generate [post]
+// @Success 201 {object} bizwebshell.CredentialView
+func (h *Handler) generateCredential(w http.ResponseWriter, r *http.Request) {
+	tenant, deviceID, ok := callerAndDevice(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		SSHUser string `json:"ssh_user"`
+		SSHPort uint16 `json:"ssh_port"`
+	}
+	if !decodeLogin(w, r, &in) {
+		return
+	}
+	if _, err := h.onlineEdge(r.Context(), deviceID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if in.SSHPort == 0 {
+		in.SSHPort = 22
+	}
+	view, err := h.access.GenerateKeyCredential(r.Context(), tenant.UserID, deviceID, in.SSHUser, in.SSHPort)
+	if err != nil {
+		if errors.Is(err, errs.ErrInvalid) {
+			writeErr(w, err)
+			return
+		}
+		code, message := saveError(err)
+		writeJSON(w, errs.HTTPStatus(err), map[string]string{"code": code, "error": message})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, view)
 }
 
 // listCredentials returns redacted personal login metadata.
@@ -288,6 +309,7 @@ func (h *Handler) listCredentials(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -349,7 +371,7 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid or expired shell ticket", http.StatusUnauthorized)
 		return
 	}
-	defer func() { ticket.Password = "" }()
+	defer ticket.clearSecrets()
 	if n := h.router.CountByUser(ticket.UserID); n >= MaxSessionsPerUser {
 		http.Error(w, fmt.Sprintf("too many open shells (%d / %d) for this user", n, MaxSessionsPerUser), http.StatusTooManyRequests)
 		return
@@ -436,12 +458,9 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 	}
 	var hostKeyErr *bizwebshell.HostKeyError
 	observedFingerprint := ""
-	password := ticket.Password
-	ticket.Password = ""
-	defer func() { password = "" }()
 	sshCfg := &ssh.ClientConfig{
 		User:          ticket.SSHUser,
-		Auth:          []ssh.AuthMethod{ssh.Password(password)},
+		Auth:          []ssh.AuthMethod{ticket.authMethod()},
 		Timeout:       10 * time.Second,
 		ClientVersion: tunnel.WebshellSSHClientVersion(ticket.Port),
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
@@ -455,6 +474,7 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 	}
 	sshAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(ticket.Port)))
 	sshConn, sshChans, sshReqs, sshErr := ssh.NewClientConn(rwcAdapter{rwc: stream}, sshAddress, sshCfg)
+	sshCfg.Auth = nil
 	if observedFingerprint != "" {
 		if err := h.audit.SetHostFingerprint(r.Context(), sid, observedFingerprint); err != nil {
 			h.log.Warn("webshell: audit host fingerprint", slog.String("session_id", sid), slog.Any("err", err))
@@ -473,24 +493,31 @@ func (h *Handler) openShell(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		failMsg := sshErr.Error()
+		response := map[string]any{"type": "auth_error"}
 		if strings.Contains(failMsg, "unable to authenticate") {
 			failMsg = "用户名或密码错误"
+			if ticket.PrivateKey != nil {
+				failMsg = "SSH server rejected the username or private key"
+				response["code"] = "private_key_rejected"
+			}
 			h.recordAuthFailure(ticket.UserID, deviceID, ticket.ClientIP)
 		} else if strings.Contains(failMsg, "target") && strings.Contains(failMsg, "not allowed") {
 			failMsg = fmt.Sprintf("该 Edge 暂不支持 SSH 端口 %d，请升级 Edge 后重试", ticket.Port)
 		}
-		br.sendText(map[string]any{"type": "auth_error", "message": failMsg})
+		response["message"] = failMsg
+		br.sendText(response)
 		h.closeAudit(sid, br, 0, wsmodel.TerminatedBySSHAuthFail)
 		br.closeWith(websocket.CloseNormalClosure, "ssh auth")
 		return
 	}
 	h.clearAuthFailures(ticket.UserID, deviceID, ticket.ClientIP)
 	if ticket.SaveCredential {
-		if _, err := h.access.CreateCredential(r.Context(), ticket.UserID, deviceID, ticket.SSHUser, password, ticket.Port); err != nil {
-			br.sendText(map[string]any{"type": "credential_save_error", "message": err.Error()})
+		if err := h.saveLogin(r.Context(), &ticket); err != nil {
+			code, message := saveError(err)
+			br.sendText(map[string]any{"type": "credential_save_error", "code": code, "message": message})
 		}
 	}
-	password = ""
+	ticket.clearSecrets()
 	sshClient := ssh.NewClient(sshConn, sshChans, sshReqs)
 	defer sshClient.Close()
 

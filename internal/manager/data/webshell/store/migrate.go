@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -18,7 +19,11 @@ func Migrate(db *gorm.DB) error {
 }
 
 func (r *Repo) CreateCredential(ctx context.Context, credential *webshell.Credential) error {
-	return r.db.WithContext(ctx).Create(credential).Error
+	err := r.db.WithContext(ctx).Create(credential).Error
+	if err != nil && (errors.Is(err, gorm.ErrDuplicatedKey) || strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "Duplicate entry")) {
+		return errs.ErrConflict
+	}
+	return err
 }
 
 func (r *Repo) ListCredentials(ctx context.Context, userID, deviceID uint64) ([]*webshell.Credential, error) {

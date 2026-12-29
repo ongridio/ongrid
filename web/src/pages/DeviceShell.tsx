@@ -1,3 +1,4 @@
+import { PrivateKeyInput, PublicKeyPanel } from './WebSSHKeyFields';
 import { useAssistantPage } from '@/lib/assistantPage';
 import { Label, Radio, Input } from '@/components/ui';
 import { useDialogs } from '@/components/ui/useDialogs';
@@ -16,8 +17,8 @@ import { Checkbox } from '@/components/ui/Checkbox';
 //      top-level SSH `exit` → leave the terminal page.
 //
 // Security:
-//   - Manual passwords live only in component state and the ticket request.
-//   - Saved passwords are encrypted server-side and never returned to the UI.
+//   - Manual secrets live only in component state and the ticket request.
+//   - Saved credentials are encrypted server-side and never returned to the UI.
 //   - onbeforeunload sends a polite `{type:"close"}` so the manager can
 //     finalize the audit row without waiting for TCP timeout.
 
@@ -44,6 +45,7 @@ import { getEdge, listEdges, type Edge } from '@/api/edges';
 import {
   createShellTicket,
   deleteShellCredential,
+  generateShellCredential,
   listShellCredentials,
   openShellSocket,
   resetShellKnownHost,
@@ -58,10 +60,36 @@ import { Card, EmptyState, PageHeader } from '@/components/ui';
 type ConnectInputs = {
   user: string;
   password: string;
+  privateKey?: string;
+  passphrase?: string;
   port: number;
   credentialId?: number;
   saveCredential?: boolean;
 };
+
+function clearSecrets(inputs: ConnectInputs) {
+  inputs.password = '';
+  inputs.privateKey = undefined;
+  inputs.passphrase = undefined;
+}
+
+function loginError(error: { code?: string; message: string }, tr: ReturnType<typeof useI18n>['tr']) {
+  switch (error.code) {
+    case 'invalid_ec_pem': return tr('无法读取此 EC PEM 私钥。请在本机将 ECDSA 私钥导出为 OpenSSH 格式后重试。', 'Cannot read this EC PEM key. Export the ECDSA private key in OpenSSH format locally and try again.');
+    case 'invalid_private_key': return tr('私钥格式无效，请使用 OpenSSH 或 PEM 私钥。', 'Provide a valid OpenSSH or PEM private key.');
+    case 'passphrase_required': return tr('此私钥已加密，请输入私钥口令。', 'Enter the passphrase for this encrypted private key.');
+    case 'incorrect_passphrase': return tr('私钥口令错误，请重试。', 'Incorrect private key passphrase. Try again.');
+    case 'key_busy': return tr('Manager 正在处理其他私钥，请稍后重试。', 'Manager is busy processing keys. Try again shortly.');
+    case 'key_work_factor': return tr('此私钥的 bcrypt 轮数超过 256，暂不支持。', 'This key exceeds the limit of 256 bcrypt rounds.');
+    case 'private_key_rejected': return tr('服务器拒绝了该用户名或私钥，请核对目标账户的公钥。', 'The server rejected the username or key. Check the authorized public key.');
+    case 'credential_exists': return tr('此账户已有保存的凭据，请先检查已保存账户。', 'This login already exists. Check your saved accounts.');
+    case 'key_storage_unavailable': return tr('请先为 Manager 配置 ONGRID_SECRET_KEY 或持久化的 JWT 密钥。', 'Configure ONGRID_SECRET_KEY or a persistent JWT secret on Manager first.');
+    case 'save_failed': return tr('无法保存 SSH 账户。', 'Could not save the SSH account.');
+    default: return error.message;
+  }
+}
+
+type KeyRetry = Pick<ConnectInputs, 'user' | 'port'>;
 
 type ConnState =
   | { kind: 'idle' }
@@ -114,6 +142,7 @@ export function DeviceShell() {
   const [edge, setEdge] = useState<Edge | null>(null);
   const [edgeError, setEdgeError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(true);
+  const [retryKey, setRetryKey] = useState<KeyRetry>();
   const [conn, setConn] = useState<ConnState>({ kind: 'idle' });
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -149,6 +178,7 @@ export function DeviceShell() {
   // outliving any single render is the whole point of this page.
   const termRef = useRef<XTerminalApi | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const attemptRef = useRef(0);
   const shellReadyRef = useRef(false);
   // Latest cols/rows reported by xterm. We need them when sending the
   // first `open` frame (called from a callback that doesn't have direct
@@ -229,6 +259,7 @@ export function DeviceShell() {
   // Tear down the socket. Caller decides whether to also dispose the
   // terminal — usually we keep it so the user can read final output.
   const teardown = useCallback(() => {
+    attemptRef.current++;
     shellReadyRef.current = false;
     sendCloseOnce();
     const ws = wsRef.current;
@@ -265,10 +296,10 @@ export function DeviceShell() {
     window.addEventListener('beforeunload', onUnload);
     return () => {
       window.removeEventListener('beforeunload', onUnload);
-      // Final teardown when page actually unmounts (route change).
-      onUnload();
+      // Invalidate pending tickets and host confirmations on navigation.
+      teardown();
     };
-  }, [sendCloseOnce]);
+  }, [deviceId, sendCloseOnce, teardown]);
 
   // openConnection: wire WS handshake to the open frame. Called from the
   // modal Connect button.
@@ -276,6 +307,7 @@ export function DeviceShell() {
     async (inputs: ConnectInputs, acceptHostKey = '') => {
       // Tear down any previous socket (e.g. user hit "重连").
       teardown();
+      const attempt = attemptRef.current;
       closedSentRef.current = false;
 
       setConn({ kind: 'connecting' });
@@ -287,15 +319,18 @@ export function DeviceShell() {
           ? { credential_id: inputs.credentialId, accept_host_key: acceptHostKey || undefined }
           : {
             ssh_user: inputs.user,
-            ssh_pass: inputs.password,
+            ...(inputs.privateKey
+              ? { ssh_private_key: inputs.privateKey, ssh_passphrase: inputs.passphrase || undefined }
+              : { ssh_pass: inputs.password }),
             ssh_port: inputs.port,
             save_credential: inputs.saveCredential,
             accept_host_key: acceptHostKey || undefined,
           });
         ticket = issued.ticket;
       } catch (err) {
-        inputs.password = '';
-        const message = (err as Error).message || tr('创建终端连接失败', 'Failed to create terminal connection');
+        clearSecrets(inputs);
+        if (attempt !== attemptRef.current) return;
+        const message = loginError(err as Error, tr) || tr('创建终端连接失败', 'Failed to create terminal connection');
         writeBanner(ansiRed(message));
         setConnectionError(message);
         setConn({ kind: 'closed', reason: 'ticket' });
@@ -303,6 +338,10 @@ export function DeviceShell() {
         return;
       }
 
+      if (attempt !== attemptRef.current) {
+        clearSecrets(inputs);
+        return;
+      }
       const ws = openShellSocket(deviceId, ticket);
       wsRef.current = ws;
       const encoder = new TextEncoder();
@@ -336,7 +375,8 @@ export function DeviceShell() {
         if (!frame || typeof frame.type !== 'string') return;
         switch (frame.type) {
           case 'ready': {
-            inputs.password = '';
+            clearSecrets(inputs);
+            setRetryKey(undefined);
             shellReadyRef.current = true;
             termRef.current?.fit();
             setConn({ kind: 'open', recording: frame.recording });
@@ -348,15 +388,15 @@ export function DeviceShell() {
             break;
           case 'credential_save_error':
             writeBanner(ansiRed(tr(
-              `SSH 已连接，但保存账户失败：${frame.message}`,
-              `SSH connected, but saving the account failed: ${frame.message}`,
+              `SSH 已连接，但保存账户失败：${loginError(frame, tr)}`,
+              `SSH connected, but saving the account failed: ${loginError(frame, tr)}`,
             )));
             break;
           case 'auth_error': {
-            inputs.password = '';
+            clearSecrets(inputs);
             const message = tr(
-              `SSH 认证失败：${frame.message || '用户名或密码错误'}`,
-              `SSH auth failed: ${frame.message || 'invalid username or password'}`,
+              `SSH 认证失败：${loginError(frame, tr) || '用户名或密码错误'}`,
+              `SSH auth failed: ${loginError(frame, tr) || 'invalid username or password'}`,
             );
             writeBanner(ansiRed(message));
             setConnectionError(message);
@@ -368,20 +408,20 @@ export function DeviceShell() {
           case 'host_key_unknown': {
             // The socket may close while the asynchronous dialog is open.
             const retryInputs = { ...inputs };
+            clearSecrets(inputs);
             const trusted = await confirmAction(tr(
               `首次连接此 SSH 服务。确认信任主机指纹？\n${frame.fingerprint}`,
               `First connection to this SSH service. Trust this host key?\n${frame.fingerprint}`,
             ));
-            if (wsRef.current && wsRef.current !== ws) {
-              retryInputs.password = '';
+            if (attempt !== attemptRef.current) {
+              clearSecrets(retryInputs);
               break;
             }
             if (trusted) {
               teardown();
               void openConnectionRef.current(retryInputs, frame.fingerprint);
             } else {
-              retryInputs.password = '';
-              inputs.password = '';
+              clearSecrets(retryInputs);
               setConnectionError(tr('未信任 SSH 主机指纹，连接已取消', 'SSH host key was not trusted; connection cancelled'));
               setConn({ kind: 'closed', reason: 'host-key' });
               setModalOpen(true);
@@ -389,7 +429,7 @@ export function DeviceShell() {
             break;
           }
           case 'host_key_changed': {
-            inputs.password = '';
+            clearSecrets(inputs);
             const message = tr(
               `SSH 主机指纹已变化，已阻止连接。原指纹：${frame.expected}，当前：${frame.fingerprint}`,
               `SSH host key changed; connection blocked. Expected: ${frame.expected}, actual: ${frame.fingerprint}`,
@@ -401,7 +441,7 @@ export function DeviceShell() {
             break;
           }
           case 'exit':
-            inputs.password = '';
+            clearSecrets(inputs);
             closeTerminalPage();
             break;
         }
@@ -415,10 +455,10 @@ export function DeviceShell() {
       };
 
       ws.onclose = (ev) => {
+        clearSecrets(inputs);
         if (wsRef.current !== ws) return;
         const tunnelDropped = shellReadyRef.current && ev.code === 1011;
         shellReadyRef.current = false;
-        inputs.password = '';
         if (!closedSentRef.current && (ev.code === 1006 || tunnelDropped)) {
           const message = tr('连接异常断开', 'Connection dropped unexpectedly');
           writeBanner(ansiRed(message));
@@ -467,11 +507,12 @@ export function DeviceShell() {
     termRef.current = api;
   }, []);
 
-  // Modal submit handler. Password is dropped on the floor after this returns.
+  // Closing the form unmounts its local credential fields.
   const handleConnect = useCallback(
     (inputs: ConnectInputs) => {
+      setRetryKey(inputs.privateKey ? { user: inputs.user, port: inputs.port } : undefined);
       setModalOpen(false);
-      openConnection(inputs);
+      void openConnection(inputs);
     },
     [openConnection],
   );
@@ -479,6 +520,8 @@ export function DeviceShell() {
   const handleReconnect = useCallback(() => {
     teardown();
     setConn({ kind: 'idle' });
+    setConnectionError(null);
+    setRetryKey(undefined);
     setModalOpen(true);
   }, [teardown]);
 
@@ -573,6 +616,7 @@ export function DeviceShell() {
 
       <ConnectModal
         open={modalOpen}
+        retryKey={retryKey}
         deviceId={deviceId}
         title={tr(`连接到 ${hostname}`, `Connect to ${hostname}`)}
         connectionError={connectionError}
@@ -591,49 +635,47 @@ export function DeviceShell() {
   );
 }
 
-// ConnectModal collects ssh user / password / port. We keep it inline so
-// the password lifetime is bounded by this component's mount window.
-export function ConnectModal({
-  open,
-  deviceId,
-  title,
-  connectionError,
-  onSubmit,
-  onCancel,
-}: {
+type ConnectProps = {
   open: boolean;
+  retryKey?: KeyRetry;
   deviceId: string;
   title: string;
   connectionError?: string | null;
   onSubmit(inputs: ConnectInputs): void;
   onCancel(): void;
-}) {
+};
+
+type LoginMethod = 'password' | 'generate' | 'import';
+
+// Drop all form state (including file reads) on close or device change.
+export function ConnectModal(props: ConnectProps) {
+  return props.open ? <ConnectForm key={props.deviceId} {...props} /> : null;
+}
+
+function ConnectForm({ deviceId, title, connectionError, onSubmit, onCancel, retryKey }: ConnectProps) {
   const { confirmAction, dialog } = useDialogs();
   const { tr } = useI18n();
-  const [user, setUser] = useState('root');
+  const [user, setUser] = useState(retryKey?.user ?? 'root');
   const [password, setPassword] = useState('');
-  const [port, setPort] = useState<string>('22');
-  const [err, setErr] = useState<string | null>(null);
+  const [method, setMethod] = useState<LoginMethod>(retryKey ? 'import' : 'password');
+  const [privateKey, setPrivateKey] = useState('');
+  const [passphrase, setPassphrase] = useState('');
+  const [port, setPort] = useState(String(retryKey?.port ?? 22));
+  const [err, setErr] = useState<string | null>(connectionError ?? null);
   const [credentials, setCredentials] = useState<ShellCredential[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [saveCredential, setSaveCredential] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
     let cancelled = false;
-    setErr(null);
-    setUser('root');
-    setPassword('');
-    setSelected(null);
-    setLoading(true);
     void listShellCredentials(deviceId)
       .then((result) => {
         if (cancelled) return;
         const items = result.items ?? [];
         setCredentials(items);
-        setSelected(items[0] ? String(items[0].id) : 'new');
+        setSelected(items[0] && !(retryKey && connectionError) ? String(items[0].id) : 'new');
       })
       .catch((cause) => {
         if (cancelled) return;
@@ -647,18 +689,27 @@ export function ConnectModal({
     return () => {
       cancelled = true;
     };
-  }, [open, deviceId]);
+  }, [deviceId, retryKey, connectionError]);
 
-  if (!open) return null;
+  const generating = selected === 'new' && method === 'generate';
+  const account = credentials.find((item) => String(item.id) === selected);
+  const changeMethod = (next: LoginMethod) => {
+    setMethod(next);
+    setPassword('');
+    setPrivateKey('');
+    setPassphrase('');
+    setSaveCredential(false);
+    setErr(null);
+  };
 
-  const submit = () => {
-    if (selected && selected !== 'new') {
-      const credential = credentials.find((item) => String(item.id) === selected);
-      if (!credential) {
+  const submit = async () => {
+    if (busy || loading || !selected) return;
+    if (selected !== 'new') {
+      if (!account) {
         setErr(tr('保存的凭据不存在，请刷新后重试', 'Saved credential no longer exists; refresh and retry'));
         return;
       }
-      onSubmit({ user: credential.ssh_user, password: '', port: credential.ssh_port, credentialId: credential.id });
+      onSubmit({ user: account.ssh_user, password: '', port: account.ssh_port, credentialId: account.id });
       return;
     }
     const u = user.trim();
@@ -666,8 +717,12 @@ export function ConnectModal({
       setErr(tr('请输入 OS 用户名', 'Please enter the OS username'));
       return;
     }
-    if (!password) {
+    if (method === 'password' && !password) {
       setErr(tr('请输入密码', 'Please enter the password'));
+      return;
+    }
+    if (method === 'import' && !privateKey) {
+      setErr(tr('请选择文件或粘贴 SSH 私钥。', 'Choose a file or paste an SSH private key.'));
       return;
     }
     const p = Number(port || '22');
@@ -675,12 +730,32 @@ export function ConnectModal({
       setErr(tr('端口必须在 1-65535 之间', 'Port must be between 1 and 65535'));
       return;
     }
-    onSubmit({ user: u, password, port: p, saveCredential });
-    setPassword('');
+    if (generating) {
+      setBusy(true);
+      setErr(null);
+      try {
+        const created = await generateShellCredential(deviceId, u, p);
+        setCredentials([created, ...credentials]);
+        setSelected(String(created.id));
+      } catch (cause) {
+        setErr(loginError(cause as Error, tr));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    onSubmit({
+      user: u, password, port: p, saveCredential,
+      ...(method === 'import' ? { privateKey, passphrase } : {}),
+    });
   };
 
   const removeCredential = async (credential: ShellCredential) => {
-    if (!(await confirmAction(tr(`删除账户“${credential.ssh_user}”？`, `Delete account “${credential.ssh_user}”?`)))) return;
+    const target = `${credential.ssh_user} · ${credential.ssh_port}`;
+    const message = credential.auth_type === 'private_key'
+      ? tr(`删除 ${target} 的私钥？请另行从目标机移除对应公钥。`, `Delete the private key for ${target}? Remove the matching public key from the host separately.`)
+      : tr(`删除密码账户“${target}”？`, `Delete password account “${target}”?`);
+    if (!(await confirmAction(message))) return;
     setBusy(true);
     try {
       await deleteShellCredential(deviceId, credential.id);
@@ -711,14 +786,14 @@ export function ConnectModal({
       open
       onClose={onCancel}
       title={title}
-      size="sm"
+      size="md"
       footer={
         <>
           <Button variant="ghost" onClick={onCancel}>
             {tr('取消', 'Cancel')}
           </Button>
           <Button variant="primary" onClick={() => void submit()} disabled={busy || loading || !selected}>
-            {busy ? tr('连接中…', 'Connecting…') : tr('连接', 'Connect')}
+            {busy ? tr('处理中…', 'Working…') : generating ? tr('生成并保存密钥', 'Generate and save key') : tr('连接', 'Connect')}
           </Button>
         </>
       }
@@ -746,7 +821,6 @@ export function ConnectModal({
                   >
                     <Label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 px-3 py-2.5">
                       <Radio
-
                         name="webssh-account"
                         value={credential.id}
                         checked={checked}
@@ -755,7 +829,12 @@ export function ConnectModal({
                       />
                       <UserRound size={16} className="shrink-0 text-zinc-500" />
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-xs font-medium text-zinc-100">{credential.ssh_user}</span>
+                        <span className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                          <span className="truncate">{credential.ssh_user}</span>
+                          <span className="shrink-0 text-[11px] text-zinc-400">
+                            {credential.auth_type === 'private_key' ? tr('私钥', 'Private key') : tr('密码', 'Password')}
+                          </span>
+                        </span>
                         <span className="mt-0.5 block text-[11px] text-zinc-500">127.0.0.1 · {tr('端口', 'Port')} {credential.ssh_port}</span>
                       </span>
                     </Label>
@@ -785,15 +864,17 @@ export function ConnectModal({
                 );
               })}
             </div>
+            {account?.public_key && (
+              <PublicKeyPanel key={account.id} publicKey={account.public_key} user={account.ssh_user} />
+            )}
             <Button variant="outline" size="sm"
               type="button"
+              disabled={busy}
               onClick={() => {
                 setSelected('new');
                 setUser('root');
-                setPassword('');
                 setPort('22');
-                setSaveCredential(false);
-                setErr(null);
+                changeMethod('password');
               }}
               className="flex w-full items-center justify-center gap-1.5 px-3 py-2.5 font-medium transition-colors"
             >
@@ -808,9 +889,10 @@ export function ConnectModal({
             {credentials.length > 0 && (
               <Button variant="subtle" size="sm"
                 type="button"
+                disabled={busy}
                 onClick={() => {
                   setSelected(String(credentials[0].id));
-                  setErr(null);
+                  changeMethod('password');
                 }}
                 className="flex items-center gap-1"
               >
@@ -829,6 +911,8 @@ export function ConnectModal({
                 </Label>
                 <Input
                   id="webssh-user"
+                  disabled={busy}
+                  maxLength={64}
                   autoFocus
                   autoComplete="off"
                   value={user}
@@ -842,6 +926,7 @@ export function ConnectModal({
                 </Label>
                 <Input
                   id="webssh-port"
+                  disabled={busy}
                   inputMode="numeric"
                   value={port}
                   onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
@@ -850,47 +935,72 @@ export function ConnectModal({
                 />
               </div>
             </div>
-            <div>
-              <Label htmlFor="webssh-pass" className="mb-1 block text-[11px] text-zinc-500">
-                {tr('密码', 'Password')}
-              </Label>
-              <Input
-                id="webssh-pass"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void submit();
-                }}
-              />
+            <div role="radiogroup" aria-label={tr('登录方式', 'Login method')} className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              {([
+                ['password', tr('密码登录', 'Password')],
+                ['generate', tr('生成密钥', 'Generate key')],
+                ['import', tr('导入私钥', 'Import key')],
+              ] as const).map(([value, label]) => (
+                <Label key={value} className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
+                  <Radio name="webssh-method" value={value} checked={method === value} disabled={busy} onChange={() => changeMethod(value)} />
+                  {label}
+                </Label>
+              ))}
             </div>
-            <Label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
-              <Checkbox
-
-                checked={saveCredential}
-                onCheckedChange={(checkedValue) => setSaveCredential(checkedValue)}
-                className="h-3.5 w-3.5"
-              />
-              {tr('保存此账户，下次可直接登录', 'Save this account for one-click login next time')}
-            </Label>
+            {generating ? (
+              <p className="text-xs leading-5 text-zinc-400">
+                {tr('Manager 将为此设备账户生成专用 Ed25519 密钥，加密保存私钥。请将生成的公钥添加到目标机后再连接。',
+                  'Manager will generate a dedicated Ed25519 key for this account and store the private key encrypted. Add the public key to the host before connecting.')}
+              </p>
+            ) : (
+              <>
+                {method === 'import' && (
+                  <PrivateKeyInput onChange={(value) => { setPrivateKey(value); setPassphrase(''); }} onError={setErr} />
+                )}
+                <div>
+                  <Label htmlFor="webssh-pass" className="mb-1 block text-xs text-zinc-400">
+                    {method === 'password' ? tr('密码', 'Password') : tr('私钥口令（可选）', 'Passphrase (optional)')}
+                  </Label>
+                  <Input
+                    key={method}
+                    id="webssh-pass"
+                    type="password"
+                    autoComplete={method === 'password' ? 'current-password' : 'off'}
+                    value={method === 'password' ? password : passphrase}
+                    onChange={(e) => method === 'password' ? setPassword(e.target.value) : setPassphrase(e.target.value)}
+                    className="w-full"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void submit();
+                    }}
+                  />
+                </div>
+                <Label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                  <Checkbox
+                    checked={saveCredential}
+                    onCheckedChange={setSaveCredential}
+                    className="h-3.5 w-3.5 shrink-0"
+                  />
+                  {method === 'password' ? tr('保存此账户，下次可直接登录', 'Save this account for one-click login next time')
+                    : tr('登录成功后加密保存已解锁的私钥，不保存口令', 'Encrypt and save the unlocked key after login. Discard the passphrase.')}
+                </Label>
+              </>
+            )}
             <p className="text-[11px] leading-4 text-zinc-600">
               {tr('连接目标固定为设备本机 127.0.0.1，可使用任意有效 SSH 端口。', 'Connections target device loopback 127.0.0.1 and may use any valid SSH port.')}
             </p>
           </>
         )}
-        {(err || connectionError) && (
+        {err && (
           <div
             role="alert"
             className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-300"
           >
-            {err || connectionError}
+            {err}
           </div>
         )}
         {!loading && selected !== 'new' && (
           <p className="text-[11px] leading-4 text-zinc-600">
-            {tr('保存的密码由 Manager 加密，仅对你的 Ongrid 账号和当前设备可用。', 'Saved passwords are encrypted by Manager and available only to your Ongrid account on this device.')}
+            {tr('Manager 加密保存密码和私钥，仅供你的 Ongrid 账号连接当前设备。', 'Manager encrypts saved passwords and private keys. Only your Ongrid account can use them on this device.')}
           </p>
         )}
       </div>

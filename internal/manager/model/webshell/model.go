@@ -40,19 +40,21 @@ type Session struct {
 // TableName pins the table name.
 func (Session) TableName() string { return "webshell_sessions" }
 
-// Credential is a personal, device-bound SSH login. PasswordCiphertext is
-// write-only at the API boundary and encrypted before it reaches the DB.
+// Credential is a personal, device-bound SSH login. Existing password rows
+// have a NULL private key. Key rows leave PasswordCiphertext empty.
 type Credential struct {
-	ID                 uint64 `gorm:"primaryKey;autoIncrement"`
-	OngridUserID       uint64 `gorm:"not null;uniqueIndex:uk_webshell_credential_owner_label,priority:1"`
-	DeviceID           uint64 `gorm:"not null;uniqueIndex:uk_webshell_credential_owner_label,priority:2;index"`
-	Label              string `gorm:"size:64;not null;uniqueIndex:uk_webshell_credential_owner_label,priority:3"`
-	SSHUser            string `gorm:"size:64;not null"`
-	SSHPort            uint16 `gorm:"not null;default:22"`
-	PasswordCiphertext string `gorm:"type:text;not null" json:"-"`
-	LastUsedAt         *time.Time
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ID                   uint64  `gorm:"primaryKey;autoIncrement"`
+	OngridUserID         uint64  `gorm:"not null;uniqueIndex:uk_webshell_credential_owner_label,priority:1"`
+	DeviceID             uint64  `gorm:"not null;uniqueIndex:uk_webshell_credential_owner_label,priority:2;index"`
+	Label                string  `gorm:"size:64;not null;uniqueIndex:uk_webshell_credential_owner_label,priority:3"`
+	SSHUser              string  `gorm:"size:64;not null"`
+	SSHPort              uint16  `gorm:"not null;default:22"`
+	PasswordCiphertext   string  `gorm:"type:text;not null" json:"-"`
+	PrivateKeyCiphertext *string `gorm:"type:text" json:"-"`
+	PublicKey            string  `gorm:"type:text"` // OpenSSH authorized_keys line for provisioning
+	LastUsedAt           *time.Time
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }
 
 func (Credential) TableName() string { return "webshell_credentials" }
