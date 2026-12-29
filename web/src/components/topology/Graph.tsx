@@ -4,7 +4,7 @@
 // (so a "hard_dep" edge always reads the same regardless of which
 // custom relation type carries that tag — matches the AIOps dispatch
 // rule).
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -21,6 +21,7 @@ import {
   Position,
   ReactFlow,
   useNodes,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import dagre from '@dagrejs/dagre';
@@ -32,10 +33,19 @@ import type {
 } from '@/api/topology';
 import { useThemeMode } from '@/store/mode';
 import { facingSides, routeAroundNodes } from './route';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { useI18n } from '@/i18n/locale';
+import { groupDeployments, serviceContext, type ServiceTile } from './services';
 import { alignResourceColumns } from './layout';
 
-const NODE_WIDTH = 160;
-const NODE_HEIGHT = 44;
+const NODE_WIDTH = 216;
+const NODE_HEIGHT = 48;
+const MEMBER_HEIGHT = 26;
+
+function tileHeight(tile: ServiceTile) {
+  if (!tile.group?.expanded) return NODE_HEIGHT;
+  return NODE_HEIGHT + Math.min(tile.group.members.length, 6) * MEMBER_HEIGHT;
+}
 const HIDDEN_HANDLE_STYLE = { visibility: 'hidden' as const };
 
 // Per-node-type fill / border colors. Falls back to neutral zinc for
@@ -118,19 +128,27 @@ function visualNodeType(node: TopologyNode | undefined): string {
 // come pre-resolved from the data payload (set up in layoutGraph
 // based on theme) so the node doesn't need its own theme-mode hook.
 function CustomTopologyNode(props: NodeProps) {
+  const { tr } = useI18n();
   const data = props.data as {
-    label: string;
+    tile: ServiceTile;
+    selectedID: number | null;
+    onSelect: Props['onSelect'];
+    onToggle: (key: string, expanded: boolean) => void;
     type: string;
     selected: boolean;
     colors: NodeColor;
     selectionRing: string;
   };
   const colors = data.colors;
+  const { tile, tile: { group } } = data;
+  const context = serviceContext(tile);
+  const label = group ? context || tr('未设置环境和命名空间', 'No environment or namespace') : tile.name;
+  const subtitle = [tile.service_active === false ? tr('近期无上报', 'Inactive') : '', context || data.type].filter(Boolean).join(' · ');
   return (
     <div
       style={{
         width: NODE_WIDTH,
-        height: NODE_HEIGHT,
+        height: tileHeight(tile),
         background: colors.bg,
         border: `1.5px solid ${data.selected ? data.selectionRing : colors.border}`,
         borderRadius: 8,
@@ -147,18 +165,31 @@ function CustomTopologyNode(props: NodeProps) {
       {Object.values(Position).flatMap((position) => (['source', 'target'] as const).map((type) => (
         <Handle key={`${type}-${position}`} id={`${type}-${position}`} type={type} position={position} style={HIDDEN_HANDLE_STYLE} />
       )))}
-      <div
-        style={{
-          fontWeight: 500,
-          fontSize: 12,
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-        }}
-      >
-        {data.label}
-      </div>
-      <div style={{ fontSize: 10, opacity: 0.6, fontFamily: 'monospace' }}>{data.type}</div>
+      {group ? (
+        <>
+          <button type="button" className="nodrag flex shrink-0 items-center gap-1 text-left"
+            aria-expanded={group.expanded} title={label} onClick={() => data.onToggle(group.key, !group.expanded)}>
+            {group.expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            <span className="min-w-0 flex-1 truncate text-xs font-semibold">{label}</span>
+            <span className="tabular-nums">{group.members.length}</span>
+          </button>
+          {group.expanded && (
+            <div className="nodrag nowheel mt-1 flex min-h-0 flex-col overflow-y-auto">
+              {group.members.map(member => (
+                <button key={member.id} type="button" title={member.name}
+                  className="nodrag shrink-0 truncate rounded px-1.5 text-left text-xs hover:bg-indigo-500/20 aria-pressed:bg-indigo-500/25"
+                  style={{ height: MEMBER_HEIGHT }} aria-pressed={data.selectedID === member.id}
+                  onClick={() => data.onSelect(member)}>{member.name}</button>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <div title={`${label} · ${subtitle}`}>
+          <div className="truncate text-xs font-medium">{label}</div>
+          <div className="truncate text-[10px] opacity-80">{subtitle}</div>
+        </div>
+      )}
     </div>
   );
 }
@@ -187,6 +218,12 @@ function AvoidingEdge(props: EdgeProps) {
     labelX = (longest.a.x + longest.b.x) / 2;
     labelY = (longest.a.y + longest.b.y) / 2;
   }
+  // Parallel deployments share the final segment at the host. Keep the
+  // label in the open column gap, at the height of its own source tile.
+  if (props.sourcePosition === Position.Right && props.targetPosition === Position.Left && end.x - start.x >= 96) {
+    labelX = (start.x + end.x) / 2;
+    labelY = start.y;
+  }
   return <BaseEdge id={props.id} path={path} style={props.style} markerEnd={props.markerEnd} markerStart={props.markerStart}
     label={props.label} labelX={labelX} labelY={labelY} labelStyle={props.labelStyle}
     labelShowBg={props.labelShowBg} labelBgStyle={props.labelBgStyle}
@@ -200,16 +237,6 @@ type Props = {
   relations: TopologyRelation[];
   relationTypes: RelationType[];
   selectedID: number | null;
-  /** When true, drop nodes with no inbound or outbound relations from
-   *  the graph. Recommended default for clean views — fresh tenants
-   *  with lots of un-related devices otherwise see a vertical wall of
-   *  orphan cards crowding the layout. */
-  hideOrphans?: boolean;
-  /** Set of relation type names to render. When omitted, all are
-   *  visible. The graph tab passes this from a checklist so operators
-   *  can hide "noise" types (annotation / observation) and focus on
-   *  the failure-propagation set (depends_on / routes_to). */
-  visibleRelationTypes?: Set<string>;
   onSelect(node: TopologyNode): void;
 };
 
@@ -218,24 +245,22 @@ export function TopologyGraph({
   relations,
   relationTypes,
   selectedID,
-  hideOrphans,
-  visibleRelationTypes,
   onSelect,
 }: Props) {
   const { resolved } = useThemeMode();
+  const container = useRef<HTMLDivElement>(null);
+  const flow = useRef<ReactFlowInstance | null>(null);
+  const [narrow, setNarrow] = useState(false);
   const isLight = resolved === 'light';
+  const [expansion, setExpansion] = useState(new Map<string, boolean>());
+  const onToggle = useCallback((key: string, expanded: boolean) => {
+    setExpansion(previous => new Map(previous).set(key, expanded));
+  }, []);
+  const { tiles, links } = useMemo(() => groupDeployments(nodes, relations, expansion, narrow), [nodes, relations, expansion, narrow]);
+  const stacked = narrow && tiles.length <= 8;
   const { rfNodes: layoutNodes, rfEdges: layoutEdges } = useMemo(
-    () =>
-      layoutGraph(
-        nodes,
-        relations,
-        relationTypes,
-        selectedID,
-        hideOrphans ?? false,
-        visibleRelationTypes,
-        isLight,
-      ),
-    [nodes, relations, relationTypes, selectedID, hideOrphans, visibleRelationTypes, isLight],
+    () => layoutGraph(tiles, links, relationTypes, selectedID, isLight, onSelect, onToggle, stacked),
+    [tiles, links, relationTypes, selectedID, isLight, onSelect, onToggle, stacked],
   );
   // React Flow is controlled here because the graph is rebuilt from the
   // server-side topology data. Keep drag positions separately so a node does
@@ -251,11 +276,15 @@ export function TopologyGraph({
   const rfEdges = useMemo(() => {
     const positions = new Map(rfNodes.map((node) => [node.id, node.position]));
     return layoutEdges.map((edge) => {
-      const [source, target] = facingSides(positions.get(edge.source)!, positions.get(edge.target)!);
+      if (stacked && edge.label === 'deployed_on') {
+        return { ...edge, sourceHandle: 'source-right', targetHandle: 'target-right', label: undefined };
+      }
+      const [source, target] = facingSides(positions.get(edge.source)!, positions.get(edge.target)!, NODE_WIDTH);
       return { ...edge, sourceHandle: `source-${source}`, targetHandle: `target-${target}` };
     });
-  }, [rfNodes, layoutEdges]);
+  }, [rfNodes, layoutEdges, stacked]);
   const onNodesChange = useCallback((changes: NodeChange[]) => {
+    if (!changes.some(change => change.type === 'position' || change.type === 'remove')) return;
     setDraggedPositions((previous) => {
       const next = { ...previous };
       for (const change of changes) {
@@ -270,18 +299,21 @@ export function TopologyGraph({
     });
   }, []);
 
-  // Cheap effect: force a window-resize event after first paint so
-  // react-flow recomputes its container bounds. Without it the canvas
-  // sometimes mounts at 0×0 inside a flex parent that hasn't laid out
-  // its children yet.
+  // Refit on an actual canvas resize (e.g. a drawer), never on a data poll.
   useEffect(() => {
-    const t = setTimeout(() => window.dispatchEvent(new Event('resize')), 50);
-    return () => clearTimeout(t);
+    const observer = new ResizeObserver(([entry]) => {
+      setNarrow(entry.contentRect.width < 600);
+      void flow.current?.fitView({ padding: 0.12, maxZoom: 1.2 });
+    });
+    observer.observe(container.current!);
+    return () => observer.disconnect();
   }, []);
 
   return (
-    <div style={{ width: '100%', height: '100%' }}>
-      <ReactFlow
+    <div ref={container} style={{ width: '100%', height: '100%' }}>
+      <ReactFlow<Node, Edge>
+        key={JSON.stringify([stacked, ...expansion])}
+        onInit={instance => { flow.current = instance; }}
         nodes={rfNodes}
         edges={rfEdges}
         nodeTypes={nodeTypes}
@@ -292,7 +324,7 @@ export function TopologyGraph({
         elementsSelectable
         proOptions={{ hideAttribution: true }}
         fitView
-        fitViewOptions={{ padding: 0.2, maxZoom: 1.2 }}
+        fitViewOptions={{ padding: 0.12, maxZoom: 1.2 }}
         minZoom={0.2}
         maxZoom={2.5}
         onNodeClick={(_, n) => {
@@ -308,6 +340,7 @@ export function TopologyGraph({
           gap={20}
         />
         <MiniMap
+          className="max-lg:hidden"
           // Background + mask styled via index.css (.react-flow__minimap*)
           // so dark-mode overrides survive react-flow upgrades. Inline
           // props here only carry the per-node fill / stroke logic.
@@ -328,63 +361,52 @@ export function TopologyGraph({
 // node + edge arrays. Pure function — no react state or DOM access.
 //
 function layoutGraph(
-  nodes: TopologyNode[],
+  nodes: ServiceTile[],
   relations: TopologyRelation[],
   relationTypes: RelationType[],
   selectedID: number | null,
-  hideOrphans: boolean,
-  visibleRelationTypes?: Set<string>,
-  isLight: boolean = false,
+  isLight: boolean,
+  onSelect: Props['onSelect'],
+  onToggle: (key: string, expanded: boolean) => void,
+  stacked: boolean,
 ): { rfNodes: Node[]; rfEdges: Edge[] } {
   const colorTable = isLight ? NODE_COLORS_LIGHT : NODE_COLORS_DARK;
   const colorFallback = isLight ? NODE_COLORS_FALLBACK_LIGHT : NODE_COLORS_FALLBACK_DARK;
   const selectionRing = isLight ? '#0f172a' : '#ffffff';
-  // Filter relations by the visibility set first — a hidden relation
-  // shouldn't make its endpoints "referenced" for orphan logic.
-  const includedRelations = relations.filter(
-    (r) => !visibleRelationTypes || visibleRelationTypes.has(r.type),
-  );
-
-  const allIDs = new Set<number>();
-  for (const n of nodes) allIDs.add(n.id);
-
-  const referenced = new Set<number>();
-  for (const r of includedRelations) {
-    if (allIDs.has(r.src_id) && allIDs.has(r.dst_id)) {
-      referenced.add(r.src_id);
-      referenced.add(r.dst_id);
-    }
-  }
-  const visibleNodes = hideOrphans
-    ? nodes.filter((n) => referenced.has(n.id))
-    : nodes;
-  const visibleNodeIDs = new Set(visibleNodes.map((n) => n.id));
+  const selectedTile = nodes.find(n => n.group?.members.some(m => m.id === selectedID))?.id ?? selectedID;
 
   // Dagre keeps related nodes on nearby rows; resource columns are fixed below.
   const g = new dagre.graphlib.Graph();
   g.setDefaultEdgeLabel(() => ({}));
   g.setGraph({
     rankdir: 'LR',
-    nodesep: 80,
+    nodesep: 36,
     ranksep: 110,
     marginx: 40,
     marginy: 40,
   });
 
-  for (const n of visibleNodes) {
-    g.setNode(String(n.id), { width: NODE_WIDTH, height: NODE_HEIGHT });
+  for (const n of nodes) {
+    g.setNode(String(n.id), { width: NODE_WIDTH, height: tileHeight(n) });
   }
-  for (const r of includedRelations) {
-    if (!visibleNodeIDs.has(r.src_id) || !visibleNodeIDs.has(r.dst_id)) continue;
+  for (const r of relations) {
     g.setEdge(String(r.src_id), String(r.dst_id));
   }
   dagre.layout(g);
 
-  const positions = alignResourceColumns(visibleNodes.map((n) => {
+  const positions = alignResourceColumns(nodes.map((n) => {
     const pos = g.node(String(n.id));
-    return { id: String(n.id), type: visualNodeType(n), x: pos.x - NODE_WIDTH / 2, y: pos.y - NODE_HEIGHT / 2 };
-  }), NODE_WIDTH, NODE_HEIGHT);
-  const rfNodes: Node[] = visibleNodes.map((n) => {
+    return { id: String(n.id), type: visualNodeType(n), x: pos.x - NODE_WIDTH / 2, y: pos.y - pos.height / 2, height: pos.height };
+  }), NODE_WIDTH, NODE_HEIGHT, 36);
+  if (stacked) {
+    let y = 40;
+    for (const [id, pos] of [...positions].sort(([, a], [, b]) => a.x - b.x || a.y - b.y)) {
+      pos.x = 40;
+      pos.y = y;
+      y += g.node(id).height + 32;
+    }
+  }
+  const rfNodes: Node[] = nodes.map((n) => {
     return {
       id: String(n.id),
       type: 'topo',
@@ -394,11 +416,11 @@ function layoutGraph(
       // before the DOM measure pass lands, which on a slow first load
       // makes the minimap look empty even though the canvas is full.
       width: NODE_WIDTH,
-      height: NODE_HEIGHT,
+      height: tileHeight(n),
       data: {
-        label: n.name,
+        tile: n, selectedID, onSelect, onToggle,
         type: visualNodeType(n),
-        selected: selectedID === n.id,
+        selected: selectedTile === n.id,
         // Pre-resolve colors here so CustomTopologyNode stays a pure
         // presentational component (no hook needed inside the
         // ReactFlow render tree).
@@ -417,13 +439,12 @@ function layoutGraph(
   // distinction; the dropper drawer shows the full relation list per
   // node for the labels.
   const seenPairs = new Set<string>();
-  const rfEdges: Edge[] = includedRelations
-    .filter((r) => visibleNodeIDs.has(r.src_id) && visibleNodeIDs.has(r.dst_id))
+  const rfEdges: Edge[] = relations
     .map((r) => {
       const tag = semanticsForType(relationTypes, r.type);
       const stroke = EDGE_COLORS[tag] ?? '#52525b';
       const dash = EDGE_DASH[tag];
-      const isSel = selectedID === r.src_id || selectedID === r.dst_id;
+      const isSel = selectedTile === r.src_id || selectedTile === r.dst_id;
       const pairKey = `${r.src_id}->${r.dst_id}`;
       const showLabel = !seenPairs.has(pairKey);
       seenPairs.add(pairKey);
@@ -434,7 +455,7 @@ function layoutGraph(
         type: 'avoiding',
         animated: false,
         label: showLabel ? r.type : undefined,
-        labelStyle: { fill: stroke, fontSize: 10, fontFamily: 'monospace' },
+        labelStyle: { fill: isLight ? '#475569' : '#cbd5e1', fontSize: 10, fontFamily: 'monospace' },
         labelBgStyle: { fill: isLight ? '#fafafa' : '#09090b', fillOpacity: 0.9 },
         labelBgPadding: [4, 2] as [number, number],
         labelBgBorderRadius: 3,

@@ -6,7 +6,11 @@ import { request } from './client';
 
 // ---------- Node ----------------------------------------------------------
 
+export type ServiceScope = 'recent' | 'all';
+
 export type TopologyNode = {
+  service_active?: boolean;
+  last_seen_at?: string;
   id: number;
   type: string;          // 'device' / 'service' / 'cluster' / 'app' / custom
   name: string;
@@ -16,12 +20,15 @@ export type TopologyNode = {
 };
 
 export type NodeListResp = {
+  service_snapshot?: 'pending' | 'current' | 'stale';
+  hidden_services?: number;
   items: TopologyNode[];
   total: number;
 };
 
-export function listNodes(params?: { type?: string; q?: string; limit?: number; offset?: number }) {
+export function listNodes(params?: { service_scope?: ServiceScope; type?: string; q?: string; limit?: number; offset?: number }) {
   const qs = new URLSearchParams();
+  if (params?.service_scope) qs.set('service_scope', params.service_scope);
   if (params?.type) qs.set('type', params.type);
   if (params?.q) qs.set('q', params.q);
   if (params?.limit) qs.set('limit', String(params.limit));
@@ -67,6 +74,7 @@ export type RelationListResp = {
 };
 
 export function listRelations(params?: {
+  service_scope?: ServiceScope;
   src_id?: number;
   dst_id?: number;
   // src_or_dst_id matches rows where either endpoint == the given id —
@@ -81,6 +89,7 @@ export function listRelations(params?: {
   if (params?.src_id) qs.set('src_id', String(params.src_id));
   if (params?.dst_id) qs.set('dst_id', String(params.dst_id));
   if (params?.src_or_dst_id) qs.set('src_or_dst_id', String(params.src_or_dst_id));
+  if (params?.service_scope) qs.set('service_scope', params.service_scope);
   if (params?.type) qs.set('type', params.type);
   if (params?.limit) qs.set('limit', String(params.limit));
   if (params?.offset) qs.set('offset', String(params.offset));

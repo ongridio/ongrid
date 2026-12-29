@@ -2,9 +2,11 @@ type Point = { x: number; y: number };
 type Box = Point & { width: number; height: number };
 
 // Choose the facing sides from live node positions, including after dragging.
-export function facingSides(source: Point, target: Point): [string, string] {
+export function facingSides(source: Point, target: Point, width = 160): [string, string] {
   const dx = target.x - source.x, dy = target.y - source.y;
-  return Math.abs(dx) / 160 >= Math.abs(dy) / 44
+  // Leave the side of a stacked card when there is a clear column gap.
+  // A vertical handle could route through the next service in its column.
+  return Math.abs(dx) >= width + 48 || Math.abs(dx) >= Math.abs(dy)
     ? dx >= 0 ? ['right', 'left'] : ['left', 'right']
     : dy >= 0 ? ['bottom', 'top'] : ['top', 'bottom'];
 }

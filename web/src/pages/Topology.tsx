@@ -16,6 +16,9 @@ import { Network, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { Modal } from '@/components/Modal';
 import { Button, Card, EmptyStateCard, PageHeader } from '@/components/ui';
+import { ServiceFilter, ServiceInfo, DisconnectedNodes } from '@/components/topology/ServiceControls';
+import { isReportedService, serviceContext } from '@/components/topology/services';
+import { useTopologyData } from '@/components/topology/useTopologyData';
 import { TopologyGraph } from '@/components/topology/Graph';
 import { ApiError } from '@/api/client';
 import { useAuth } from '@/store/auth';
@@ -41,19 +44,24 @@ import {
   type RelationDirection,
   type RelationType,
   type SemanticsTag,
+  type ServiceScope,
   type TopologyNode,
   type TopologyRelation,
 } from '@/api/topology';
 
+const NO_NODES: TopologyNode[] = [];
+const NO_RELATIONS: TopologyRelation[] = [];
+
 type Tab = 'graph' | 'nodes' | 'relation-types';
 
 const isDomainManagedNodeType = (type: string) => type === 'device' || type === 'cluster';
-const isReportedService = (node: TopologyNode) => node.type === 'service' && node.props?.source === 'apm';
+type ViewProps = { isAdmin: boolean; scope: ServiceScope; setScope: (value: ServiceScope) => void };
 
 export default function TopologyPage() {
   const role = useAuth((s) => s.role);
   const isAdmin = role === 'admin';
   const [tab, setTab] = useState<Tab>('graph');
+  const [scope, setScope] = useState<ServiceScope>('recent');
   const { tr } = useI18n();
 
   return (
@@ -83,8 +91,8 @@ export default function TopologyPage() {
           </TabsList>
         }
       />
-      <TabsContent value={tab} className="contents">{tab === 'graph' && <GraphTab isAdmin={isAdmin} />}
-      {tab === 'nodes' && <NodesTab isAdmin={isAdmin} />}
+      <TabsContent value={tab} className="contents">{tab === 'graph' && <GraphTab isAdmin={isAdmin} scope={scope} setScope={setScope} />}
+      {tab === 'nodes' && <NodesTab isAdmin={isAdmin} scope={scope} setScope={setScope} />}
       {tab === 'relation-types' && (
         <div className="flex flex-1 flex-col overflow-auto">
           <NodeTypesPanel isAdmin={isAdmin} />
@@ -110,6 +118,7 @@ function FilterChip({
     <Button variant="plain" size="sm"
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={cn(
         'rounded-full border px-2 py-0.5 text-[11px] transition-colors',
         active
@@ -164,20 +173,23 @@ function buildTypeChips(
   return [{ value: '', label: '__ALL__' }, ...inRegistry, ...extras];
 }
 
-function NodesTab({ isAdmin }: { isAdmin: boolean }) {
+function NodesTab({ isAdmin, scope, setScope }: ViewProps) {
   const { tr, locale } = useI18n();
-  const [items, setItems] = useState<TopologyNode[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState('');
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<TopologyNode | null>(null);
+  const [selectedID, setSelectedID] = useState<number | null>(null);
   // creatingType doubles as visible flag (truthy = open) + type pre-fill
   // for the modal. null = closed.
   const [creatingType, setCreatingType] = useState<string | null>(null);
   const canCreateSelectedType = !isDomainManagedNodeType(typeFilter);
 
+  const load = useCallback(() => listNodes({
+    type: typeFilter || undefined, q: query || undefined, service_scope: scope, limit: 200,
+  }), [typeFilter, query, scope]);
+  const { data, loading, err, refresh: fetchNodes } = useTopologyData(load);
+  const items = data?.items ?? NO_NODES;
+  const total = data?.total ?? 0;
+  const selected = items.find(n => n.id === selectedID);
   const [nodeTypes, setNodeTypes] = useState<NodeType[]>([]);
   const typeChips = useMemo(
     () => buildTypeChips(items, nodeTypes, locale),
@@ -187,32 +199,15 @@ function NodesTab({ isAdmin }: { isAdmin: boolean }) {
     listNodeTypes().then((r) => setNodeTypes(r.items ?? [])).catch(() => undefined);
   }, []);
 
-  const fetchNodes = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await listNodes({ type: typeFilter || undefined, q: query || undefined, limit: 200 });
-      setItems(r.items ?? []);
-      setTotal(r.total ?? 0);
-      setErr(null);
-    } catch (e) {
-      setErr(e instanceof ApiError ? e.message : (e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [typeFilter, query]);
-
-  useEffect(() => {
-    fetchNodes();
-  }, [fetchNodes]);
-
   useAssistantPage('拓扑节点', 'Topology nodes', {
-    node_type: typeFilter, total, selected_node_id: selected?.id, loading,
+    service_scope: scope, node_type: typeFilter, total, selected_node_id: selected?.id, loading,
   });
 
   return (
-    <div className="flex flex-1 overflow-hidden">
-      <div className="flex flex-1 flex-col overflow-hidden">
-        <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/60 px-6 py-3">
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex max-h-[48%] shrink-0 flex-wrap items-center gap-2 overflow-y-auto border-b border-border px-4 py-2">
+          <ServiceFilter scope={scope} onChange={setScope} result={data} />
           <div className="flex flex-wrap items-center gap-1.5">
             {typeChips.map((c) => (
               <FilterChip
@@ -224,7 +219,7 @@ function NodesTab({ isAdmin }: { isAdmin: boolean }) {
               </FilterChip>
             ))}
           </div>
-          <div className="relative ml-2 flex-1 max-w-xs">
+          <div className="relative min-w-36 max-w-xs flex-1">
             <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" />
             <Input
               value={query}
@@ -259,10 +254,8 @@ function NodesTab({ isAdmin }: { isAdmin: boolean }) {
             <div className="text-xs text-zinc-500">{tr('加载中…', 'Loading…')}</div>
           ) : items.length === 0 ? (
             <EmptyStateCard
-              title={tr('没有节点', 'No nodes yet')}
-              hint={isAdmin
-                ? tr('录入第一个开始', 'Add your first node to get started')
-                : tr('联系管理员录入节点', 'Ask an admin to add nodes')}
+              title={tr('当前筛选下没有节点', 'No nodes match these filters')}
+              hint={tr('调整筛选条件，或切换到全部服务查看历史记录。', 'Adjust the filters or choose All services to see historical nodes.')}
               action={isAdmin && canCreateSelectedType ? (
                 <Button variant="primary" onClick={() => setCreatingType(typeFilter || 'service')}>
                   <Plus size={12} /> {creatingTypeLabel(typeFilter, tr)}
@@ -276,7 +269,7 @@ function NodesTab({ isAdmin }: { isAdmin: boolean }) {
                   key={n.id}
                   node={n}
                   selected={selected?.id === n.id}
-                  onClick={() => setSelected(n)}
+                  onClick={() => setSelectedID(n.id)}
                 />
               ))}
             </div>
@@ -286,9 +279,10 @@ function NodesTab({ isAdmin }: { isAdmin: boolean }) {
       </div>
       {selected && (
         <NodeDetailDrawer
+          key={selected.id}
           node={selected}
           isAdmin={isAdmin}
-          onClose={() => setSelected(null)}
+          onClose={() => setSelectedID(null)}
           onChanged={fetchNodes}
         />
       )}
@@ -328,9 +322,10 @@ function NodeCard({
             <span className="rounded bg-zinc-800 px-1 py-0.5 font-mono">{node.type}</span>
             <span className="ml-1.5">#{node.id}</span>
           </div>
+          <ServiceInfo node={node} />
         </div>
       </div>
-      {node.props && typeof node.props === 'object' && Object.keys(node.props).length > 0 && (
+      {!isReportedService(node) && node.props && typeof node.props === 'object' && Object.keys(node.props).length > 0 && (
         <div className="mt-2 line-clamp-1 text-[11px] text-zinc-500">
           {Object.keys(node.props).length} props
         </div>
@@ -415,7 +410,7 @@ function NodeDetailDrawer({
   };
 
   return (
-    <>{dialog}<aside className="flex w-96 shrink-0 flex-col border-l border-zinc-800/60 bg-zinc-950/40">
+    <>{dialog}<aside className="flex w-96 max-w-full shrink-0 flex-col border-l border-border bg-card max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-10">
       <div className="flex items-start justify-between gap-2 border-b border-zinc-800/60 px-4 py-3">
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold text-zinc-100">{node.name}</div>
@@ -423,6 +418,7 @@ function NodeDetailDrawer({
             <span className="rounded bg-zinc-800 px-1 py-0.5 font-mono">{node.type}</span>
             <span className="ml-1.5">#{node.id}</span>
           </div>
+          <ServiceInfo node={node} />
         </div>
         <Button variant="subtle" size="sm"
           type="button"
@@ -568,7 +564,7 @@ function NeighborRow({
         <span className="min-w-0 flex-1 truncate text-zinc-200">
           {otherNode?.name ?? `node #${otherID}`}
           {otherNode && (
-            <span className="ml-1 text-zinc-500">[{otherNode.type}]</span>
+            <span className="ml-1 text-zinc-500">[{serviceContext(otherNode) || otherNode.type}]{otherNode.service_active === false && tr(' · 近期无上报', ' · Inactive')}</span>
           )}
         </span>
         {managed && (
@@ -806,6 +802,7 @@ function AddRelationModal({
   const { tr, locale } = useI18n();
   const [direction, setDirection] = useState<'outgoing' | 'incoming'>('outgoing');
   const [search, setSearch] = useState('');
+  const [includeHistory, setIncludeHistory] = useState(false);
   const [candidates, setCandidates] = useState<TopologyNode[]>([]);
   const [otherID, setOtherID] = useState<number | null>(null);
   const [relTypeName, setRelTypeName] = useState('depends_on');
@@ -818,16 +815,26 @@ function AddRelationModal({
     listRelationTypes().then((r) => setRelTypes(r.items ?? [])).catch(() => undefined);
   }, []);
 
+  const centerID = centerNode.id;
+  const centerIsDevice = centerNode.type === 'device';
+  const centerIsReported = isReportedService(centerNode);
   useEffect(() => {
+    let cancelled = false;
+    setOtherID(null);
+    setCandidates([]);
     const handle = setTimeout(() => {
-      listNodes({ q: search, limit: 20 })
-        .then((r) => setCandidates((r.items ?? []).filter((n) => n.id !== centerNode.id &&
-          !(isReportedService(centerNode) && n.type === 'device') &&
-          !(centerNode.type === 'device' && isReportedService(n)))))
+      listNodes({ q: search, limit: 20, service_scope: includeHistory ? 'all' : 'recent' })
+        .then((r) => {
+          if (!cancelled) setCandidates((r.items ?? []).filter((n) => n.id !== centerID &&
+            !(centerIsReported && n.type === 'device') && !(centerIsDevice && isReportedService(n))));
+        })
         .catch(() => undefined);
     }, 200);
-    return () => clearTimeout(handle);
-  }, [search, centerNode]);
+    return () => {
+      cancelled = true;
+      clearTimeout(handle);
+    };
+  }, [search, includeHistory, centerID, centerIsDevice, centerIsReported]);
 
   const handleCreate = async () => {
     setErr(null);
@@ -916,6 +923,10 @@ function AddRelationModal({
             placeholder={tr('开始输入...', 'Start typing...')}
             className="w-full"
           />
+          <Label className="mt-2 flex items-center gap-1.5 text-xs">
+            <Checkbox checked={includeHistory} onCheckedChange={setIncludeHistory} />
+            {tr('包含历史服务', 'Include inactive services')}
+          </Label>
           <div className="mt-1.5 max-h-48 overflow-auto rounded-md border border-zinc-800 bg-zinc-900/40">
             {candidates.length === 0 ? (
               <div className="px-2.5 py-3 text-center text-[11px] text-zinc-600">{tr('没结果', 'No results')}</div>
@@ -930,7 +941,7 @@ function AddRelationModal({
                     otherID === n.id && 'bg-indigo-500/10',
                   )}
                 >
-                  <span className="truncate text-zinc-200">{n.name}</span>
+                  <span className="min-w-0 truncate text-zinc-200">{n.name}<ServiceInfo node={n} /></span>
                   <span className="text-zinc-500">
                     <span className="font-mono">{n.type}</span> #{n.id}
                   </span>
@@ -1506,30 +1517,18 @@ function CreateRelationTypeModal({
 // flow component. Fine for ≤2k nodes (the working assumption for v1);
 // when we cross that we'll add server-side viewport pagination.
 
-function GraphTab({ isAdmin }: { isAdmin: boolean }) {
+function GraphTab({ isAdmin, scope, setScope }: ViewProps) {
   const { tr, locale } = useI18n();
-  const [nodes, setNodes] = useState<TopologyNode[]>([]);
-  const [relations, setRelations] = useState<TopologyRelation[]>([]);
-  const [relationTypes, setRelationTypes] = useState<RelationType[]>([]);
-  const [nodeTypes, setNodeTypes] = useState<NodeType[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState('');
-  const [selected, setSelected] = useState<TopologyNode | null>(null);
+  const [selectedID, setSelectedID] = useState<number | null>(null);
   // Track which create-modal to show. The chip filter doubles as a
   // pre-fill hint for the modal's type field — if you're looking at
   // 服务, clicking 新建 should propose creating a service.
   const [creatingType, setCreatingType] = useState<string | null>(null);
   const canCreateSelectedType = !isDomainManagedNodeType(typeFilter);
-  // Show ALL nodes by default — including orphans (no relations yet) —
-  // so a freshly-registered fleet doesn't look empty. Orphans only get
-  // pruned when the operator focuses an app (appFocus): the BFS reachable
-  // set naturally drops anything not connected to that app. The manual
-  // toggle below still lets the operator hide orphans globally if the
-  // unwired-device clutter bothers them.
+  // A service may be actively reporting without a device binding.
   const [hideOrphans, setHideOrphans] = useState(false);
-  // Per-relation-type visibility. Initialised lazily once the relation
-  // type catalogue loads (see effect below) — null means "show all".
+  // Null follows all types, including those registered between polls.
   const [visibleRelTypes, setVisibleRelTypes] = useState<Set<string> | null>(null);
   // Focus filter: when set to an app's node id, BFS from there and
   // restrict the graph to nodes reachable via any relation. Lets an
@@ -1538,39 +1537,20 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
   // selecting a service map in Datadog or filtering by app tag.
   const [appFocus, setAppFocus] = useState<number | null>(null);
 
-  const fetchAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [n, r, rt, nt] = await Promise.all([
-        listNodes({ type: typeFilter || undefined, limit: 2000 }),
-        listRelations({ limit: 5000 }),
-        listRelationTypes(),
-        listNodeTypes(),
-      ]);
-      setNodes(n.items ?? []);
-      setRelations(r.items ?? []);
-      setRelationTypes(rt.items ?? []);
-      setNodeTypes(nt.items ?? []);
-      setErr(null);
-    } catch (e) {
-      setErr(e instanceof ApiError ? e.message : (e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [typeFilter]);
-
-  useEffect(() => {
-    fetchAll();
-  }, [fetchAll]);
-
-  // First time relation types load, default to ALL visible (the user's
-  // mental model: "I see everything until I hide something"). After
-  // that, preserve the operator's choices across refreshes.
-  useEffect(() => {
-    if (visibleRelTypes === null && relationTypes.length > 0) {
-      setVisibleRelTypes(new Set(relationTypes.map((rt) => rt.name)));
-    }
-  }, [relationTypes, visibleRelTypes]);
+  const load = useCallback(async () => {
+    const [page, links, rt, nt] = await Promise.all([
+      listNodes({ service_scope: scope, type: typeFilter || undefined, limit: 2000 }),
+      listRelations({ service_scope: scope, limit: 5000 }),
+      listRelationTypes(),
+      listNodeTypes(),
+    ]);
+    return { page, links, relationTypes: rt.items ?? [], nodeTypes: nt.items ?? [] };
+  }, [typeFilter, scope]);
+  const { data, loading, err, refresh: fetchAll } = useTopologyData(load);
+  const { page, links, relationTypes = [], nodeTypes = [] } = data ?? {};
+  const nodes = page?.items ?? NO_NODES;
+  const relations = links?.items ?? NO_RELATIONS;
+  const truncated = nodes.length < (page?.total ?? 0) || relations.length < (links?.total ?? 0);
 
   // App focus: BFS reachable set from the selected app node, walking
   // ALL relations as an undirected graph (operator-defined scope, not
@@ -1595,23 +1575,26 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
   }, [appFocus, relations]);
 
   // displayedNodes folds the app focus on top of the node-type chip.
-  const displayedNodes = useMemo(() => {
+  const focusedNodes = useMemo(() => {
     if (!focusedNodeIDs) return nodes;
     return nodes.filter((n) => focusedNodeIDs.has(n.id));
   }, [nodes, focusedNodeIDs]);
 
-  // visibleRelations folds three filters: app focus, node-type chip,
-  // and relation-type checkboxes. The Graph component re-applies the
-  // same logic internally; we compute here so the "N 关系" count in
-  // the toolbar matches what's actually drawn.
-  const visibleRelations = useMemo(() => {
-    const nodeIDs = new Set(displayedNodes.map((n) => n.id));
-    return relations.filter((r) => {
-      if (!nodeIDs.has(r.src_id) || !nodeIDs.has(r.dst_id)) return false;
-      if (visibleRelTypes && !visibleRelTypes.has(r.type)) return false;
-      return true;
-    });
-  }, [relations, displayedNodes, visibleRelTypes]);
+  // Use the same endpoints for layout, orphan classification, and counts.
+  const { visibleRelations, connected, disconnected } = useMemo(() => {
+    const ids = new Set(focusedNodes.map(n => n.id));
+    const visibleRelations = relations.filter(r =>
+      ids.has(r.src_id) && ids.has(r.dst_id) && (!visibleRelTypes || visibleRelTypes.has(r.type)));
+    const used = new Set(visibleRelations.flatMap(r => [r.src_id, r.dst_id]));
+    return {
+      visibleRelations,
+      connected: focusedNodes.filter(n => used.has(n.id)),
+      disconnected: hideOrphans ? [] : focusedNodes.filter(n => !used.has(n.id)),
+    };
+  }, [relations, focusedNodes, visibleRelTypes, hideOrphans]);
+  const count = connected.length + disconnected.length;
+  const selected = connected.find(n => n.id === selectedID) ?? disconnected.find(n => n.id === selectedID);
+  const selectNode = useCallback((node: TopologyNode) => setSelectedID(node.id), []);
 
   // App list for the focus dropdown — derived from the loaded nodes,
   // sorted by name so the order is stable across refreshes.
@@ -1629,20 +1612,21 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
   );
 
   useAssistantPage('拓扑图谱', 'Topology graph', {
-    nodes: nodes.length, relations: relations.length, node_type: typeFilter,
+    nodes: count, relations: visibleRelations.length, node_type: typeFilter, service_scope: scope,
     focused_app_id: appFocus, selected_node_id: selected?.id, hide_orphans: hideOrphans, loading,
   });
 
   return (
-    <div className="flex flex-1 overflow-hidden">
-      <div className="flex flex-1 flex-col overflow-hidden">
-        <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800/60 px-6 py-3">
+    <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex max-h-[48%] shrink-0 flex-wrap items-center gap-2 overflow-y-auto border-b border-border px-4 py-2">
+          <ServiceFilter scope={scope} onChange={setScope} result={page} />
           {/* App focus dropdown comes first — it's the most coarse
               filter ("which application am I looking at?") and lives
               left of the type chips so the operator's eye lands on
               it before they start narrowing further. */}
           {appNodes.length > 0 && (
-            <FilterField label={tr('聚焦应用', 'Focus app')} className="max-w-sm shrink-0">
+            <FilterField label={tr('聚焦应用', 'Focus app')} className="min-w-0 max-w-full sm:max-w-sm">
               <Select
                 value={appFocus ?? ''}
                 onValueChange={(selectedValue) => setAppFocus(selectedValue ? Number(selectedValue) : null)}
@@ -1668,10 +1652,10 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
               </FilterChip>
             ))}
           </div>
-          <div className="ml-2 text-[11px] text-zinc-600">
+          <div className="min-w-0 truncate text-xs tabular-nums text-text-muted">
             {tr(
-              `${displayedNodes.length} 节点 · ${visibleRelations.length} 关系`,
-              `${displayedNodes.length} nodes · ${visibleRelations.length} relations`,
+              `${count} 节点 · ${visibleRelations.length} 关系`,
+              `${count} nodes · ${visibleRelations.length} relations`,
             )}
             {appFocus != null && (
               <span className="ml-1 text-indigo-400">
@@ -1694,7 +1678,7 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
           <RelationTypeFilter
             relationTypes={relationTypes}
             visible={visibleRelTypes ?? new Set(relationTypes.map((r) => r.name))}
-            onChange={setVisibleRelTypes}
+            onChange={next => setVisibleRelTypes(next.size === relationTypes.length ? null : next)}
           />
           <div className="ml-auto flex items-center gap-1.5">
             <Button onClick={fetchAll} disabled={loading}>
@@ -1712,7 +1696,12 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
             )}
           </div>
         </div>
-        <div className="flex-1 overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {truncated && (
+            <div role="status" className="px-4 pt-2 text-xs text-amber-700 dark:text-amber-300">
+              {tr('图谱仅展示部分节点或关系，请缩小筛选范围。', 'Only part of the graph is shown. Narrow the filters.')}
+            </div>
+          )}
           {err && (
             <div className="m-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
               {err}
@@ -1720,49 +1709,50 @@ function GraphTab({ isAdmin }: { isAdmin: boolean }) {
           )}
           {loading && nodes.length === 0 ? (
             <div className="p-6 text-xs text-zinc-500">{tr('加载中…', 'Loading…')}</div>
-          ) : nodes.length === 0 ? (
+          ) : !data ? null : count === 0 ? (
             <EmptyStateCard className="m-4"
-              title={tr('还没有节点', 'No nodes yet')}
-              hint={isAdmin
-                ? tr('录入第一个开始', 'Add your first node to get started')
-                : tr('联系管理员录入节点', 'Ask an admin to add nodes')}
-              action={isAdmin && canCreateSelectedType ? (
-                <Button variant="primary" onClick={() => setCreatingType(typeFilter || 'service')}>
-                  <Plus size={12} /> {creatingTypeLabel(typeFilter, tr)}
-                </Button>
-              ) : undefined}
-            />
-          ) : displayedNodes.length === 0 ? (
-            <EmptyStateCard className="m-4"
-              title={tr('此应用下还没有节点', 'No nodes under this app')}
-              hint={tr(
-                '给应用挂 member_of / depends_on 关系后再查看',
-                'Add member_of or depends_on relations to this app first',
-              )}
+              title={tr('当前筛选下没有节点', 'No nodes match these filters')}
+              hint={tr('调整筛选条件，或切换到全部服务查看历史记录。', 'Adjust the filters or choose All services to see historical nodes.')}
               action={
-                <Button onClick={() => setAppFocus(null)}>
+                <Button onClick={() => {
+                  setTypeFilter('');
+                  setVisibleRelTypes(null);
+                  setAppFocus(null);
+                  setHideOrphans(false);
+                  setScope('all');
+                }}>
                   {tr('查看全图', 'View full graph')}
                 </Button>
               }
             />
           ) : (
-            <TopologyGraph
-              nodes={displayedNodes}
-              relations={visibleRelations}
-              relationTypes={relationTypes}
-              selectedID={selected?.id ?? null}
-              hideOrphans={hideOrphans}
-              visibleRelationTypes={visibleRelTypes ?? undefined}
-              onSelect={setSelected}
-            />
+            <>
+              {connected.length > 0 && (
+                <div className="min-h-0 flex-1">
+                  <TopologyGraph
+                    key={JSON.stringify([appFocus, visibleRelTypes && [...visibleRelTypes]])}
+                    nodes={connected}
+                    relations={visibleRelations}
+                    relationTypes={relationTypes}
+                    selectedID={selected?.id ?? null}
+                    onSelect={selectNode}
+                  />
+                </div>
+              )}
+              {disconnected.length > 0 && (
+                <DisconnectedNodes nodes={disconnected} standalone={!connected.length}
+                  selectedID={selected?.id} onSelect={selectNode} />
+              )}
+            </>
           )}
         </div>
       </div>
       {selected && (
         <NodeDetailDrawer
+          key={selected.id}
           node={selected}
           isAdmin={isAdmin}
-          onClose={() => setSelected(null)}
+          onClose={() => setSelectedID(null)}
           onChanged={fetchAll}
         />
       )}
