@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -31,6 +32,19 @@ type serviceProps struct {
 
 func isReportedService(node *model.Node) bool {
 	return node != nil && node.Type == string(model.NodeTypeService) && topologyPropsSource(node.PropsJSON) == "apm"
+}
+
+// ServiceSnapshotStatus describes the last complete local synchronization.
+// A failed query never turns all services into inactive ones.
+func (u *Usecase) ServiceSnapshotStatus() string {
+	sec := u.lastServiceSync.Load()
+	if sec == 0 {
+		return "pending"
+	}
+	if time.Since(time.Unix(sec, 0)) > 90*time.Second {
+		return "stale"
+	}
+	return "current"
 }
 
 // ReconcileServiceDeployments mirrors a complete successful telemetry snapshot.
@@ -63,6 +77,16 @@ func (u *Usecase) ReconcileServiceDeployments(ctx context.Context, deployments [
 	if err != nil {
 		return err
 	}
+	err = u.nodes.Transaction(ctx, func(tx context.Context) error {
+		return u.applyServiceDeployments(tx, deployments, devices)
+	})
+	if err == nil {
+		u.lastServiceSync.Store(time.Now().Unix())
+	}
+	return err
+}
+
+func (u *Usecase) applyServiceDeployments(ctx context.Context, deployments []model.ServiceDeployment, devices map[uint64]*device.Device) error {
 	nodes, err := u.nodes.List(ctx, NodeListFilter{Type: string(model.NodeTypeService)})
 	if err != nil {
 		return err
@@ -87,6 +111,7 @@ func (u *Usecase) ReconcileServiceDeployments(ctx context.Context, deployments [
 		existing[[2]uint64{relation.SrcID, relation.DstID}] = relation
 	}
 	keep := make(map[[2]uint64]bool)
+	observed := make(map[uint64]time.Time)
 	for _, deployment := range deployments {
 		props := serviceProps{"apm", deployment.ServiceName, deployment.ServiceNamespace, deployment.Environment}
 		node := services[props]
@@ -100,6 +125,11 @@ func (u *Usecase) ReconcileServiceDeployments(ctx context.Context, deployments [
 				return err
 			}
 			services[props] = node
+		}
+		// A live service may not have a device identity. Prefer the latest
+		// sample across all of its instances, including unbound instances.
+		if seen, ok := observed[node.ID]; !ok || deployment.LastSeenAt.After(seen) {
+			observed[node.ID] = deployment.LastSeenAt
 		}
 		host := devices[deployment.DeviceID]
 		if host == nil || host.NodeID == nil || *host.NodeID == 0 {
@@ -133,5 +163,25 @@ func (u *Usecase) ReconcileServiceDeployments(ctx context.Context, deployments [
 			}
 		}
 	}
-	return nil
+	var inactive []uint64
+	for _, node := range nodes {
+		if !isReportedService(node) {
+			continue
+		}
+		seen, active := observed[node.ID]
+		if !active {
+			if node.ServiceActive == nil || *node.ServiceActive {
+				inactive = append(inactive, node.ID)
+			}
+			continue
+		}
+		if node.LastSeenAt != nil && !node.LastSeenAt.Before(seen) {
+			if node.ServiceActive != nil && *node.ServiceActive {
+				delete(observed, node.ID)
+			} else {
+				observed[node.ID] = *node.LastSeenAt
+			}
+		}
+	}
+	return u.nodes.SetServiceActivity(ctx, observed, inactive)
 }

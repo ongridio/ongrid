@@ -4,14 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
+	"time"
 
-	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	biz "github.com/ongridio/ongrid/internal/manager/biz/topology"
 	model "github.com/ongridio/ongrid/internal/manager/model/topology"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -22,6 +24,44 @@ type NodeRepo struct{ db *gorm.DB }
 func NewNodeRepo(db *gorm.DB) *NodeRepo { return &NodeRepo{db: db} }
 
 var _ biz.NodeRepo = (*NodeRepo)(nil)
+
+func (r *NodeRepo) Transaction(ctx context.Context, fn func(context.Context) error) error {
+	return dbx.Transaction(ctx, r.db, fn)
+}
+
+// SetServiceActivity publishes changed observations without touching updated_at
+// or operator-owned properties. Keep batches below SQLite's bind variable limit.
+func (r *NodeRepo) SetServiceActivity(ctx context.Context, active map[uint64]time.Time, inactive []uint64) error {
+	const batchSize = 200
+	db := dbx.WithContext(ctx, r.db).Model(&model.Node{}).Where("type = ?", model.NodeTypeService)
+	for ids := range slices.Chunk(inactive, batchSize) {
+		if err := db.Session(&gorm.Session{}).Where("id IN ?", ids).UpdateColumn("service_active", false).Error; err != nil {
+			return err
+		}
+	}
+	ids := make([]uint64, 0, len(active))
+	for id := range active {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for batch := range slices.Chunk(ids, batchSize) {
+		args := make([]any, 0, 2*len(batch))
+		for _, id := range batch {
+			var seen *time.Time
+			if at := active[id]; !at.IsZero() {
+				seen = &at
+			}
+			args = append(args, id, seen)
+		}
+		when := "CASE id " + strings.Repeat("WHEN ? THEN ? ", len(batch)) + "END"
+		if err := db.Session(&gorm.Session{}).Where("id IN ?", batch).UpdateColumns(map[string]any{
+			"service_active": true, "last_seen_at": gorm.Expr(when, args...),
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (r *NodeRepo) Create(ctx context.Context, n *model.Node) error {
 	return dbx.WithContext(ctx, r.db).Create(n).Error
@@ -156,6 +196,9 @@ func (r *NodeRepo) Delete(ctx context.Context, id uint64) error {
 }
 
 func applyNodeFilter(q *gorm.DB, f biz.NodeListFilter) *gorm.DB {
+	if f.RecentServices {
+		q = q.Where("service_active IS NULL OR service_active = ?", true)
+	}
 	if f.Type != "" {
 		q = q.Where("type = ?", f.Type)
 	}
