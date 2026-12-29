@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/mcp"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -26,7 +27,7 @@ func (r *Repo) Create(ctx context.Context, s *model.Server) error {
 	if s == nil || strings.TrimSpace(s.Name) == "" {
 		return fmt.Errorf("%w: name required", errs.ErrInvalid)
 	}
-	if err := r.db.WithContext(ctx).Create(s).Error; err != nil {
+	if err := dbx.CreateWithEnabled(r.db.WithContext(ctx), s, s.Enabled); err != nil {
 		if isDup(err) {
 			return fmt.Errorf("%w: mcp server %q already exists", errs.ErrConflict, s.Name)
 		}

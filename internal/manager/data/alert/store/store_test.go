@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
@@ -30,6 +31,35 @@ func newTestRepo(t *testing.T) *Repo {
 		t.Fatalf("Migrate: %v", err)
 	}
 	return NewRepo(db)
+}
+
+func TestSeedDisabledRulesAndChannels(t *testing.T) {
+	ctx := t.Context()
+	repo := newTestRepo(t)
+	cfg := config.AlertConfig{CPUPercent: 90}
+	require.NoError(t, SeedBuiltinRules(ctx, repo, cfg))
+	for _, key := range []string{"cpu_high_default", "swap_high", "fd_exhaustion"} {
+		rule, err := repo.GetRuleByKey(ctx, key)
+		require.NoError(t, err)
+		require.False(t, rule.Enabled, key)
+	}
+
+	// Re-seeding must still preserve the operator's choice.
+	rule, err := repo.GetRuleByKey(ctx, "cpu_high_default")
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateRuleEnabled(ctx, rule.ID, true))
+	require.NoError(t, SeedBuiltinRules(ctx, repo, cfg))
+	stored, err := repo.GetRuleByID(ctx, rule.ID)
+	require.NoError(t, err)
+	require.True(t, stored.Enabled)
+
+	channels := config.NotificationConfig{Webhook: config.NotifyWebhookConfig{
+		Name: "off", URL: "https://example.invalid/hook", Enabled: false,
+	}}
+	require.NoError(t, SeedChannelsFromConfig(ctx, repo, channels))
+	channel, err := repo.GetChannelByName(ctx, "off")
+	require.NoError(t, err)
+	require.False(t, channel.Enabled)
 }
 
 type builtinPreviewProm struct{}

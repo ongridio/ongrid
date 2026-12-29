@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm"
 
 	model "github.com/ongridio/ongrid/internal/manager/model/imbridge"
+	"github.com/ongridio/ongrid/internal/pkg/dbx"
 	"github.com/ongridio/ongrid/internal/pkg/errs"
 )
 
@@ -75,18 +76,10 @@ func (r *Repo) GetAppByAppID(ctx context.Context, provider, appID string) (*mode
 }
 
 func (r *Repo) CreateApp(ctx context.Context, app *model.ImApp) error {
-	// GORM otherwise substitutes the schema default (true) for a false bool.
-	if app.Provider == model.ProviderWeCom && !app.Enabled {
-		err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Create(app).Error; err != nil {
-				return err
-			}
-			return tx.Model(app).UpdateColumn("enabled", false).Error
-		})
-		app.Enabled = false
-		return err
+	if app == nil {
+		return gorm.ErrInvalidValue
 	}
-	return r.db.WithContext(ctx).Create(app).Error
+	return dbx.CreateWithEnabled(r.db.WithContext(ctx), app, app.Enabled)
 }
 
 func (r *Repo) UpdateApp(ctx context.Context, app *model.ImApp) error {

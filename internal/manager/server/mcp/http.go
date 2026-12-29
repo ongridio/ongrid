@@ -104,7 +104,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var in serverInput
+	in := serverInput{Enabled: true}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 		writeErr(w, errors.Join(errs.ErrInvalid, err))
 		return

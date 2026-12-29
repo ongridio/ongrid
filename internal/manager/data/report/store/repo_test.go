@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
@@ -45,6 +46,23 @@ func sampleReport(id string, scheduleID uint64, periodStart time.Time) *model.Re
 		ContentMD:    "# report",
 		DeliveryJSON: `[]`,
 	}
+}
+
+func TestCreateDisabledSchedule(t *testing.T) {
+	repo := newReportTestRepo(t)
+	now := time.Now().UTC()
+	s := &model.ReportSchedule{
+		Name: "paused", Kind: model.KindDaily, CronSpec: "0 9 * * *",
+		Enabled: false, InAppVisible: true, NextFireAt: &now,
+	}
+	require.NoError(t, repo.CreateSchedule(t.Context(), s))
+	stored, err := repo.GetSchedule(t.Context(), s.ID)
+	require.NoError(t, err)
+	require.False(t, stored.Enabled)
+	require.True(t, stored.InAppVisible)
+	due, err := repo.DueSchedules(t.Context(), now.Add(time.Minute))
+	require.NoError(t, err)
+	require.Empty(t, due)
 }
 
 func TestReportSoftDeleteAllowsSchedulePeriodReuse(t *testing.T) {
