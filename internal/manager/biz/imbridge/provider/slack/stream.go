@@ -38,8 +38,12 @@ type envelope struct {
 // envelope.type == "events_api". Same shape Events-API webhook delivers,
 // just wrapped in Socket Mode.
 type eventsAPIPayload struct {
-	TeamID string `json:"team_id"`
-	Event  struct {
+	TeamID         string `json:"team_id"`
+	Authorizations []struct {
+		UserID string `json:"user_id"`
+		IsBot  bool   `json:"is_bot"`
+	} `json:"authorizations"`
+	Event struct {
 		Type     string `json:"type"`      // "message" | "app_mention" | ...
 		Subtype  string `json:"subtype"`   // empty for normal user text; "bot_message", "message_changed" etc. to ignore
 		Channel  string `json:"channel"`   // C…/G…/D… channel id
@@ -260,6 +264,10 @@ func (c *StreamClient) handleEvent(payload json.RawMessage) {
 			slog.String("channel", ev.Channel))
 		return
 	}
+	text := p.messageText()
+	if text == "" {
+		return
+	}
 	in := bizbridge.InboundMessage{ConnectionIdentity: bizbridge.ConnectionIdentity(c.app),
 		Subject:       bizbridge.Subject{Scope: p.TeamID, User: ev.User},
 		Private:       strings.HasPrefix(ev.Channel, "D"),
@@ -269,7 +277,7 @@ func (c *StreamClient) handleEvent(payload json.RawMessage) {
 		ThreadID:      ev.ThreadTS,
 		OpenID:        ev.User,
 		UserName:      ev.User, // Slack only ships user_id here; the bridge logs it
-		Text:          stripMentions(ev.Text),
+		Text:          text,
 		EventID:       ev.TS,
 		ReceiveIDType: "channel",
 	}
@@ -281,6 +289,32 @@ func (c *StreamClient) handleEvent(payload json.RawMessage) {
 			c.log.Warn("slack bridge handle_inbound failed", slog.Any("err", err))
 		}
 	}()
+}
+
+// Resolve the leading address before converting Slack markup to plain text.
+// A single mention on an app_mention event also identifies the recipient
+// when the installation in the event envelope belongs to a user.
+func (p *eventsAPIPayload) messageText() string {
+	raw := p.Event.Text
+	head, rest, ok := strings.Cut(strings.TrimSpace(raw), ">")
+	if !ok || !strings.HasPrefix(head, "<@") || strings.HasPrefix(p.Event.Channel, "D") {
+		return stripMentions(raw)
+	}
+	id, _, _ := strings.Cut(head[2:], "|")
+	if id == "" || strings.ContainsAny(id, "< \r\n\t") {
+		return stripMentions(raw)
+	}
+	self := p.Event.Type == "app_mention" && !strings.Contains(rest, "<@")
+	for _, auth := range p.Authorizations {
+		if auth.IsBot && auth.UserID != "" {
+			self = auth.UserID == id
+			break
+		}
+	}
+	if self {
+		raw = strings.TrimSpace(rest)
+	}
+	return stripMentions(raw)
 }
 
 // stripMentions rewrites Slack's <@U…> mention markup to a bare mention
