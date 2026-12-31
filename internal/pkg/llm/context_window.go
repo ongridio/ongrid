@@ -143,7 +143,7 @@ func builtinWindow(provider, model string) WindowCapability {
 		{ProviderZhipu, "glm-5.3-flash glm-5.3-flashx", 1048576, 131072},
 		{ProviderXiaomi, "mimo-v2.6-flash mimo-v2.6-pro mimo-v2.6-pro-ultraspeed mimo-v2.5 mimo-v2.5-pro", 1048576, 131072},
 		{ProviderDeepSeek, "deepseek-flash deepseek-v4-flash deepseek-v4-pro", 1000000, 384000},
-		{ProviderMiniMax, "minimax-m3 minimax-m3.1-flash", 1000000, 0},
+		{ProviderMiniMax, "minimax-m3 minimax-m3.1-flash minimax-m4", 1000000, 0},
 		{ProviderMiniMax, "minimax-m2.5", 196608, 0},
 		{ProviderMiniMax, "minimax-m2.7 minimax-m2.7-highspeed", 204800, 0},
 		{ProviderKimi, "kimi-k2.5 kimi-k2.6 kimi-k2.7-code kimi-k2.7-code-highspeed", 262144, 0},
