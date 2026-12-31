@@ -234,6 +234,40 @@ func TestProbeValidatesBotAndAppTokens(t *testing.T) {
 // TestStripMentions covers the Slack mention markup we have to rewrite
 // before handing the text to the agent. The agent prompt is plain text
 // — leaving raw `<@U…>` in would have the model echo it back literally.
+func TestGroupMessageText(t *testing.T) {
+	var p eventsAPIPayload
+	if err := json.Unmarshal([]byte(`{"authorizations":[{"user_id":"UAPP","is_bot":true}]}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ channel, text, want string }{
+		{"C1", " <@UAPP>\n/new", "/new"},
+		{"G1", "<@UAPP|bot> ask <@UALICE>", "ask @UALICE"},
+		{"C1", "<@UAPP>", ""},
+		{"C1", "<@UAPP2> /new", "@UAPP2 /new"},
+		{"C1", "<@UALICE> ask <@UAPP>", "@UALICE ask @UAPP"},
+		{"C1", "email ops@example.com", "email ops@example.com"},
+		{"D1", "<@UAPP> /new", "@UAPP /new"},
+	} {
+		p.Event.Type, p.Event.Channel, p.Event.Text = "message", tc.channel, tc.text
+		if got := p.messageText(); got != tc.want {
+			t.Errorf("%s %q = %q, want %q", tc.channel, tc.text, got, tc.want)
+		}
+	}
+	p.Authorizations = nil
+	p.Event.Channel, p.Event.Text = "C1", "<@UAPP> /whoami"
+	if got := p.messageText(); got != "@UAPP /whoami" {
+		t.Errorf("unverified message = %q", got)
+	}
+	p.Event.Type = "app_mention"
+	if got := p.messageText(); got != "/whoami" {
+		t.Errorf("app mention = %q", got)
+	}
+	p.Event.Text = "<@UALICE> ask <@UAPP>"
+	if got := p.messageText(); got != "@UALICE ask @UAPP" {
+		t.Errorf("ambiguous app mention = %q", got)
+	}
+}
+
 func TestStripMentions(t *testing.T) {
 	cases := []struct {
 		in, want string

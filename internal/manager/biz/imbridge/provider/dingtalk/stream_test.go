@@ -50,6 +50,21 @@ func TestInboundFromCallback_WhenTextMessage_NormalizesFields(t *testing.T) {
 	}
 }
 
+func TestGroupAddressIsSeparateFromText(t *testing.T) {
+	data := &chatbot.BotCallbackDataModel{
+		ConversationType: "2", ConversationId: "group", IsInAtList: true,
+		ChatbotUserId: "bot", AtUsers: []chatbot.BotCallbackDataAtUserModel{{DingtalkId: "bot"}},
+		Msgtype: "text", SessionWebhook: "https://example.invalid/session",
+	}
+	for _, text := range []string{"/new", "@张三 查下 CPU", "发给 ops@example.com"} {
+		data.Text.Content = " " + text
+		got, ok := inboundFromCallback("app-1", data)
+		if !ok || got.Text != text {
+			t.Errorf("group text %q = %q, accepted %v", text, got.Text, ok)
+		}
+	}
+}
+
 func TestInboundFromCallback_WhenUnsupportedOrIncomplete_Rejects(t *testing.T) {
 	cases := []struct {
 		name string

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	bizbridge "github.com/ongridio/ongrid/internal/manager/biz/imbridge"
 	"github.com/ongridio/ongrid/internal/manager/biz/imbridge/provider/dingtalk"
@@ -54,6 +55,7 @@ type AppRepo interface {
 }
 
 type Handler struct {
+	feishuBots  feishu.BotIDs
 	wecomProbe  func(context.Context, *model.ImApp) error
 	interaction *bizbridge.Interaction
 	bridge      *bizbridge.Bridge
@@ -113,7 +115,7 @@ type feishuEnvelope struct {
 	Challenge string                 `json:"challenge"` // url_verification only
 	Token     string                 `json:"token"`     // url_verification only
 	Header    map[string]interface{} `json:"header"`    // present on encrypted payloads after decrypt
-	Event     map[string]interface{} `json:"event"`
+	Event     json.RawMessage        `json:"event"`
 }
 
 // feishuChallenge is the response shape Feishu expects when verifying
@@ -212,23 +214,17 @@ func (h *Handler) handleFeishuEvent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Extract the bits we care about. Feishu's message event shape:
-	//   header.event_type == "im.message.receive_v1"
-	//   event.message.chat_id
-	//   event.message.message_id
-	//   event.message.message_type (= "text")
-	//   event.message.content (JSON string: {"text": "..."})
-	//   event.sender.sender_id.{open_id|union_id|user_id}
-	//
-	// We do shallow type-assertions because the platform reserves
-	// the right to add fields.
-	in, ok := extractFeishuMessage(env)
-	if !ok {
-		// Non-message event (e.g. a permission grant) — ack and move on.
+	var event larkim.P2MessageReceiveV1Data
+	if !app.Enabled || env.Header["event_type"] != "im.message.receive_v1" || json.Unmarshal(env.Event, &event) != nil {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
-	in.Provider = model.ProviderFeishu
+	in, ok := feishu.ParseMessage(&event)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	in.EventID, _ = env.Header["event_id"].(string)
 	in.AppID = appID
 
 	// Spawn the agent run on a background goroutine. Feishu's webhook
@@ -237,64 +233,13 @@ func (h *Handler) handleFeishuEvent(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx := context.Background()
 		sender := feishuSender{client: feishu.NewClient(app.AppID, app.AppSecret)}
+		in.Text = h.feishuBots.MessageText(ctx, sender.client, event.Message, in.Text)
 		if err := h.bridge.HandleInbound(ctx, sender, in); err != nil {
 			h.log.Warn("inbound bridge failed", slog.Any("err", err))
 		}
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-// extractFeishuMessage pulls the (chat_id, message_id, text) triple
-// out of the Feishu im.message.receive_v1 envelope. Returns
-// (msg, true) on success.
-func extractFeishuMessage(env feishuEnvelope) (bizbridge.InboundMessage, bool) {
-	out := bizbridge.InboundMessage{}
-	if env.Header == nil || env.Event == nil {
-		return out, false
-	}
-	eventType, _ := env.Header["event_type"].(string)
-	if eventType != "im.message.receive_v1" {
-		return out, false
-	}
-	eventID, _ := env.Header["event_id"].(string)
-	out.EventID = eventID
-
-	msg, _ := env.Event["message"].(map[string]interface{})
-	sender, _ := env.Event["sender"].(map[string]interface{})
-	if msg == nil {
-		return out, false
-	}
-	out.ChatID, _ = msg["chat_id"].(string)
-	// root_id is set on replies; empty for top-level messages
-	out.ThreadID, _ = msg["root_id"].(string)
-	if out.ChatID == "" {
-		return out, false
-	}
-	msgType, _ := msg["message_type"].(string)
-	if msgType != "text" {
-		// S1 supports text only. Cards / files / audio dropped silently.
-		return out, false
-	}
-	contentRaw, _ := msg["content"].(string)
-	// content is a JSON string e.g. `{"text":"hello bot"}`
-	var c struct {
-		Text string `json:"text"`
-	}
-	_ = json.Unmarshal([]byte(contentRaw), &c)
-	out.Text = c.Text
-
-	if sender != nil {
-		if sid, ok := sender["sender_id"].(map[string]interface{}); ok {
-			out.OpenID, _ = sid["open_id"].(string)
-		}
-	}
-
-	// Feishu expects chat_id as the receive_id_type when targeting
-	// the group; for DMs the inbound chat_id is still a chat_id
-	// (private chat is a 1:1 chat in Feishu's model).
-	out.ReceiveIDType = "chat_id"
-	return out, true
 }
 
 // feishuSender adapts the Feishu client to the bridge's Sender

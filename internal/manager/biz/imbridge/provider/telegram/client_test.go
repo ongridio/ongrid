@@ -271,6 +271,29 @@ func TestCallRetryRespectsContext(t *testing.T) {
 	}
 }
 
+func TestGroupMessageText(t *testing.T) {
+	for _, tc := range []struct{ chat, text, want string }{
+		{"group", "@OpsBot /new", "/new"},
+		{"supergroup", " @opsbot\nask @Alice", "ask @Alice"},
+		{"group", "/new@OPSBOT", "/new"},
+		{"group", "/whoami@OpsBot", "/whoami"},
+		{"group", "/new@OpsBot please", "/new please"},
+		{"group", "/new@OtherBot", "/new@OtherBot"},
+		{"group", "@OpsBotExtra /new", "@OpsBotExtra /new"},
+		{"group", "Alice@OpsBot hello", "Alice@OpsBot hello"},
+		{"group", "send to @OpsBot", "send to @OpsBot"},
+		{"group", "@OpsBot", ""},
+		{"private", "@OpsBot /new", "@OpsBot /new"},
+		{"channel", "@OpsBot /new", "@OpsBot /new"},
+	} {
+		for _, id := range []string{"OpsBot", "@OpsBot"} {
+			if got := messageText(tc.text, tc.chat, id); got != tc.want {
+				t.Errorf("%s %q for %s = %q, want %q", tc.chat, tc.text, id, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestStreamClientAllowlist(t *testing.T) {
 	app := &model.ImApp{AppSecret: "tok", AllowFrom: "tg:111, 222 333\n444;111"}
 	c := NewStreamClient(app, nil, nil)

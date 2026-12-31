@@ -196,6 +196,55 @@ func stopped(t *testing.T, ch chan error) error {
 	return nil
 }
 
+func TestGroupPrompt(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"  @小助手 查下 CPU  ", "查下 CPU"},
+		{"@Ops-Bot\u2005/whoami", "/whoami"},
+		{"@改名后\u00a0/new", "/new"},
+		{"@助手\t第一行\n  第二行", "第一行\n  第二行"},
+		{"@助手 发给 ops+ai@example.com", "发给 ops+ai@example.com"},
+		{"@助手 请不要执行\u2005/new", "请不要执行\u2005/new"},
+		{"@助手\u2005", ""},
+		{"@助手 ", ""},
+		{"@张三 @机器人 /new", "@张三 @机器人 /new"},
+		{"@张三\u2005查下 @机器人 的状态", "@张三\u2005查下 @机器人 的状态"},
+		{"@机器人查下CPU", "@机器人查下CPU"},
+		{"@未知名", "@未知名"},
+		{"@中文名\u3000查负载", "查负载"},
+		{"@助手 问下 @小李", "@助手 问下 @小李"},
+		{"@ /whoami", "@ /whoami"},
+		{"@@ops /new", "@@ops /new"},
+		{"@ops@example.com /new", "@ops@example.com /new"},
+		{"发给 @助手", "发给 @助手"},
+		{" plain text ", "plain text"},
+	} {
+		require.Equal(t, tc.want, groupPrompt(tc.raw), "input %q", tc.raw)
+	}
+}
+
+func TestWeComGroupAddressing(t *testing.T) {
+	h := newHarness(t)
+	ws, _ := h.connect(t, 0)
+	send(t, ws, "guest", "guest", "ops", "@值班助手 查下 CPU")
+	send(t, ws, "unlisted", "alice", "unknown", "@值班助手 /new")
+	send(t, ws, "only", "alice", "ops", "@值班助手\u2005")
+	send(t, ws, "first", "alice", "ops", "@值班助手 查下 CPU")
+	require.Equal(t, "1 查下 CPU", reply(t, ws, "first", true))
+
+	send(t, ws, "who", "guest", "unknown", "@新名称\u2005/whoami")
+	require.Equal(t, "Chat ID: unknown", reply(t, ws, "who", false))
+	send(t, ws, "reset", "alice", "ops", "@新名称\n/new")
+	require.NotEmpty(t, reply(t, ws, "reset", false))
+	send(t, ws, "again", "alice", "ops", "@新名称 查询内存")
+	require.Equal(t, "2 查询内存", reply(t, ws, "again", true))
+	send(t, ws, "direct", "alice", "", "@新名称 /new")
+	require.Equal(t, "3 @新名称 /new", reply(t, ws, "direct", true))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	require.Equal(t, 3, h.turns)
+	require.Equal(t, 3, h.sessions)
+}
+
 func TestWeComConversation(t *testing.T) {
 	h := newHarness(t)
 	ws, done := h.connect(t, 0)

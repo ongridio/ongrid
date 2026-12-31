@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	bizbridge "github.com/ongridio/ongrid/internal/manager/biz/imbridge"
 	"github.com/ongridio/ongrid/internal/manager/biz/imbridge/imformat"
@@ -116,6 +118,10 @@ func (c *StreamClient) handle(u Update) {
 			slog.String("chat_id", chatID))
 		return
 	}
+	text := messageText(m.Text, m.Chat.Type, c.app.AppID)
+	if text == "" {
+		return
+	}
 	in := bizbridge.InboundMessage{ConnectionIdentity: bizbridge.ConnectionIdentity(c.app),
 		Subject:       bizbridge.Subject{User: openID},
 		Private:       m.Chat.Type == "private",
@@ -124,7 +130,7 @@ func (c *StreamClient) handle(u Update) {
 		ChatID:        chatID,
 		OpenID:        openID,
 		UserName:      userName,
-		Text:          m.Text,
+		Text:          text,
 		EventID:       strconv.Itoa(u.UpdateID),
 		ReceiveIDType: "chat_id",
 	}
@@ -135,6 +141,31 @@ func (c *StreamClient) handle(u Update) {
 			c.log.Warn("telegram bridge handle_inbound failed", slog.Any("err", err))
 		}
 	}()
+}
+
+// Telegram's app_id is the bot username. Group commands can address it
+// with a suffix instead of a separate leading mention.
+func messageText(raw, chatType, appID string) string {
+	if chatType != "group" && chatType != "supergroup" {
+		return raw
+	}
+	text := strings.TrimSpace(raw)
+	end := strings.IndexFunc(text, unicode.IsSpace)
+	if end < 0 {
+		end = len(text)
+	}
+	command, name, ok := strings.Cut(text[:end], "@")
+	if !ok || name == "" || !strings.EqualFold(name, strings.TrimPrefix(appID, "@")) {
+		return raw
+	}
+	switch command {
+	case "":
+		return strings.TrimSpace(text[end:])
+	case "/new", "/newsession", "/whoami", "/bind":
+		return command + text[end:]
+	default:
+		return raw
+	}
 }
 
 // senderAdapter satisfies bizbridge.Sender. Telegram's editMessageText

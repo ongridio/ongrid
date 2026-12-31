@@ -20,6 +20,7 @@ import (
 // land via the dispatcher and are bridged into the agent runtime.
 // No public webhook URL is required.
 type StreamClient struct {
+	bots   BotIDs
 	app    *model.ImApp
 	bridge *bizbridge.Bridge
 	log    *slog.Logger
@@ -54,61 +55,51 @@ func (c *StreamClient) Run(ctx context.Context) error {
 	return wsClient.Start(ctx)
 }
 
-// onMessage translates a Feishu P2MessageReceiveV1 envelope into the
-// platform-agnostic InboundMessage and hands it to the bridge.
-//
-// The handler returns quickly: bridge.HandleInbound runs the agent
-// (which can take 30s+) on a detached goroutine. Returning from the
-// callback right away keeps the SDK's read loop happy.
-func (c *StreamClient) onMessage(ev *larkim.P2MessageReceiveV1) error {
-	if ev == nil || ev.Event == nil || ev.Event.Message == nil {
-		return nil
+// ParseMessage extracts the common text and routing fields from stream
+// and webhook deliveries. Approval identity stays with the stream adapter.
+func ParseMessage(event *larkim.P2MessageReceiveV1Data) (bizbridge.InboundMessage, bool) {
+	var in bizbridge.InboundMessage
+	if event == nil || event.Message == nil {
+		return in, false
 	}
-	msg := ev.Event.Message
-	if msg.MessageType == nil || *msg.MessageType != "text" {
-		// S1: text-only. Stickers / files / cards dropped silently.
-		return nil
-	}
-	if msg.ChatId == nil || *msg.ChatId == "" {
-		return nil
+	msg := event.Message
+	if msg.MessageType == nil || *msg.MessageType != "text" || msg.ChatId == nil || *msg.ChatId == "" || msg.Content == nil {
+		return in, false
 	}
 	var content struct {
 		Text string `json:"text"`
 	}
-	if msg.Content != nil {
-		_ = json.Unmarshal([]byte(*msg.Content), &content)
+	if json.Unmarshal([]byte(*msg.Content), &content) != nil || content.Text == "" {
+		return in, false
 	}
-	if content.Text == "" {
+	in.Provider = model.ProviderFeishu
+	in.ChatID = *msg.ChatId
+	in.ReceiveIDType = "chat_id"
+	in.Text = content.Text
+	in.Private = msg.ChatType != nil && *msg.ChatType == "p2p"
+	if msg.RootId != nil {
+		in.ThreadID = *msg.RootId
+	}
+	if event.Sender != nil && event.Sender.SenderId != nil && event.Sender.SenderId.OpenId != nil {
+		in.OpenID = *event.Sender.SenderId.OpenId
+	}
+	return in, true
+}
+
+func (c *StreamClient) onMessage(ev *larkim.P2MessageReceiveV1) error {
+	if ev == nil {
 		return nil
 	}
-
-	rootID := ""
-	if msg.RootId != nil {
-		rootID = *msg.RootId
+	in, ok := ParseMessage(ev.Event)
+	if !ok {
+		return nil
 	}
-	eventID := ""
+	in.AppID = c.app.AppID
+	in.ConnectionIdentity = bizbridge.ConnectionIdentity(c.app)
+	in.Subject.User = in.OpenID
 	if ev.EventV2Base != nil && ev.EventV2Base.Header != nil {
-		eventID = ev.EventV2Base.Header.EventID
-	}
-	openID := ""
-	if ev.Event.Sender != nil && ev.Event.Sender.SenderId != nil && ev.Event.Sender.SenderId.OpenId != nil {
-		openID = *ev.Event.Sender.SenderId.OpenId
-	}
-	scope := ""
-	if ev.EventV2Base != nil && ev.EventV2Base.Header != nil {
-		scope = ev.EventV2Base.Header.TenantKey
-	}
-	in := bizbridge.InboundMessage{ConnectionIdentity: bizbridge.ConnectionIdentity(c.app),
-		Subject:       bizbridge.Subject{Scope: scope, User: openID},
-		Private:       msg.ChatType != nil && *msg.ChatType == "p2p",
-		Provider:      model.ProviderFeishu,
-		AppID:         c.app.AppID,
-		ChatID:        *msg.ChatId,
-		ThreadID:      rootID,
-		OpenID:        openID,
-		Text:          content.Text,
-		EventID:       eventID,
-		ReceiveIDType: "chat_id",
+		in.EventID = ev.EventV2Base.Header.EventID
+		in.Subject.Scope = ev.EventV2Base.Header.TenantKey
 	}
 	sender := senderAdapter{client: NewClient(c.app.AppID, c.app.AppSecret)}
 
@@ -119,6 +110,7 @@ func (c *StreamClient) onMessage(ev *larkim.P2MessageReceiveV1) error {
 	// wsClient.Start ctx instead.
 	go func() {
 		ctx := context.Background()
+		in.Text = c.bots.MessageText(ctx, sender.client, ev.Event.Message, in.Text)
 		if err := c.bridge.HandleInbound(ctx, sender, in); err != nil {
 			c.log.Warn("feishu bridge handle_inbound failed", slog.Any("err", err))
 		}

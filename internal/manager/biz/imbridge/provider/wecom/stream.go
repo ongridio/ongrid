@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -353,22 +355,47 @@ func (s *connection) inbound(bot string, f frame) (bridge.InboundMessage, bool) 
 	if f.Headers.RequestID == "" || json.Unmarshal(f.Body, &b) != nil || b.Type != "text" || b.ID == "" || b.BotID != bot || b.From.User == "" {
 		return bridge.InboundMessage{}, false
 	}
+	var text string
 	switch b.ChatType {
 	case "single":
 		b.ChatID = b.From.User
+		text = strings.TrimSpace(b.Text.Content)
 	case "group":
 		if b.ChatID == "" {
 			return bridge.InboundMessage{}, false
 		}
+		text = groupPrompt(b.Text.Content)
 	default:
 		return bridge.InboundMessage{}, false
 	}
-	text := strings.TrimSpace(b.Text.Content)
 	if text == "" {
 		return bridge.InboundMessage{}, false
 	}
 	return bridge.InboundMessage{ConnectionIdentity: s.identity, Provider: model.ProviderWeCom, AppID: bot, ChatID: b.ChatID, ThreadID: b.ChatType + "-" + s.identity,
 		Private: b.ChatType == "single", OpenID: b.From.User, EventID: b.ID, ReceiveIDType: b.ChatType, Text: text}, true
+}
+
+var emailAddress = regexp.MustCompile(`[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}`)
+
+// WeCom sends the display name in plain text, without a mention ID.
+// Only consume a single leading address. Stop at the first space (including
+// U+2005) so later whitespace in the prompt cannot turn prose into a command.
+func groupPrompt(raw string) string {
+	text := strings.TrimLeftFunc(raw, unicode.IsSpace)
+	tail, ok := strings.CutPrefix(text, "@")
+	if !ok {
+		return strings.TrimSpace(text)
+	}
+	i := strings.IndexFunc(tail, unicode.IsSpace)
+	if i <= 0 || strings.ContainsAny(tail[:i], "@/:：") {
+		return strings.TrimSpace(text)
+	}
+	body := strings.TrimSpace(tail[i:])
+	if strings.Contains(body, "@") && strings.Contains(emailAddress.ReplaceAllString(body, ""), "@") {
+		// More than one possible addressee. We cannot identify the bot.
+		return strings.TrimSpace(text)
+	}
+	return body
 }
 
 // Serialise turns for the same session, including /new. Each waiter has
